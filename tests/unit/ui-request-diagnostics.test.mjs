@@ -94,12 +94,30 @@ test('serialization keeps all 16 report limit entries ahead of optional report d
   assert.deepEqual(parsed.diagnostics.limits.map((limit) => limit.stepIndex), Array.from({ length: 16 }, (_, index) => index));
 });
 
+test('snapshot storage diagnostics preserve only the typed cause, stage and relevant budget', () => {
+  const raw = { cause: 'timeout', phase: 'publication_baseline', timeoutMs: 500, retryAfterMs: 4000,
+    configKey: 'untrusted-key', redisUrl: 'rediss://internal.example', key: 'private-snapshot-key' };
+  function diagnostic(snapshotStorage) {
+    return api.response(result({ code: 'snapshot_storage_unavailable', diagnostics: { snapshotStorage } }, { status: 503 }), context);
+  }
+  const timeout = api.serialize(diagnostic(raw));
+  assert.deepEqual(JSON.parse(timeout).diagnostics.snapshotStorage, {
+    phase: 'publication_baseline', cause: 'timeout', timeoutMs: 500, configKey: 'CMDBDYNAMIC_REDIS_TIMEOUT_MS'
+  });
+  assert.doesNotMatch(timeout, /internal\.example|private-snapshot-key|untrusted-key|retryAfterMs/);
+  assert.deepEqual(diagnostic({ ...raw, phase: 'snapshot_read', cause: 'backoff' }).diagnostics.snapshotStorage, {
+    phase: 'snapshot_read', cause: 'backoff', retryAfterMs: 4000
+  });
+  assert.equal(diagnostic({ ...raw, cause: 'private-error' }).diagnostics.snapshotStorage, undefined);
+});
+
 test('publication notice localizes limit and source, shows a different requested value, and hides unknown codes', () => {
   const source = fs.readFileSync(new URL('../../scripts/dev-proxy-server.mjs', import.meta.url), 'utf8');
   const sandbox = vm.createContext({ uiRequestDiagnostics: api, state: { language: 'ru' }, DEFAULT_PERMISSION_DENIED_TEXT: '' });
   const dictionaryStart = source.indexOf('  var I18N = {');
   vm.runInContext(source.slice(dictionaryStart, source.indexOf('\n  };', dictionaryStart) + 5), sandbox);
-  for (const name of ['t', 'uiErrorMessage', 'reportLimitSummary', 'publicationErrorMessage']) {
+  for (const name of ['t', 'escapeHtml', 'isSourceReadError', 'uiErrorMessage', 'snapshotStorageErrorText', 'executionLimitGroups', 'executionLimitSettingKey',
+    'executionLimitLabel', 'reportLimitSummary', 'publicationErrorMessage', 'renderRestCallBreakdown']) {
     const start = source.indexOf('  function ' + name + '(');
     vm.runInContext(source.slice(start, source.indexOf('\n  }', start) + 4), sandbox);
   }
@@ -115,10 +133,17 @@ test('publication notice localizes limit and source, shows a different requested
   assert.equal(notice([]).text, 'Не удалось опубликовать снимок.');
   assert.equal(notice([]).diagnostic.code, code);
   const timeout = { table: '', phase: 'commit', reason: 'deadline_exceeded', limitName: 'executionTimeoutMs',
-    unit: 'milliseconds', effectiveLimit: 60000, elapsedMs: 60001 };
+    configKey: 'executionTimeoutMs', unit: 'milliseconds', effectiveLimit: 60000, elapsedMs: 60001 };
   assert.match(notice([limit, timeout], 422).text, /Варианты выбора/);
   assert.match(notice([limit, timeout], 504).text, /Запись снимка: Истекло время выполнения.*Прошло: 60001 мс/);
-  assert.doesNotMatch(notice([limit, timeout], 504).text, /Варианты выбора|commit/);
+  assert.match(notice([limit, timeout], 504).text, /Настройка: «Время выполнения»/);
+  assert.doesNotMatch(notice([limit, timeout], 504).text, /Варианты выбора|commit|executionTimeoutMs/);
+  const rest = notice([{ ...limit, limitName: 'maxRestCalls', configKey: 'maxRestCallsMax', unit: 'calls',
+    restCallsByOperation: { lists: 20, cards: 4, lookups: 1, schema: 'private-schema', unauthorized: 12345 } }]);
+  assert.match(rest.text, /Настройка: «Максимум REST-вызовов»/);
+  const breakdown = sandbox.renderRestCallBreakdown(rest.diagnostic.diagnostics.limits);
+  assert.match(breakdown, /REST-запросы по операциям: списки: 20; карточки: 4; поиск: 1/);
+  assert.doesNotMatch(breakdown, /private-schema|12345/);
 });
 
 test('diagnostic ownership rejects stale template, section, revision, generation and runtime', () => {

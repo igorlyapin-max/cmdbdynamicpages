@@ -17,7 +17,7 @@ const names = [
   'stagedTemplateTransfer', 'templateVersionOwner', 'templateVersionOwnerIsCurrent', 'fetchVersions', 'loadVersion', 'renderVersions',
   'clearDraftExecutionState', 'selectedExtractionSource', 'renderActionButton', 'publishModelForSpec',
   'templateWriteKey', 'templateWritePending', 'templateTransferActionState', 'templateSaveBlockTitle', 'templatePublishBlockTitle',
-  'templatePublicationNotice', 'runtimeQuery', 'publicSnapshotRunPath', 'publicSnapshotRevision',
+  'templatePublicationNotice', 'verifyPublishedSnapshotRead', 'runtimeQuery', 'publicSnapshotRunPath', 'publicSnapshotRevision',
   'syncImportedDiagramSaveGate', 'renderTemplateTransferIssues', 'renderTemplateTransferSaveIssues',
   'applyPublicationToSpec', 'publicationRefreshConsentMissing', 'handlePublicationRefreshChange',
   'renderPublicationEditor', 'applyPublicationEditor', 'publishSnapshot', 'validateUiResponse',
@@ -28,11 +28,13 @@ const names = [
   'viewLargeSelectionClassNames', 'viewLargeFieldMetadata', 'viewLargeSimpleFieldModel', 'renderViewLargeSimpleFieldOptions',
   'hydrateViewLargeSimpleFields', 'viewLargeSimpleFieldStatus', 'catalogAttributeLoadKey',
   'viewLargeAdvancedResultFields', 'viewLargeResultFieldAvailable', 'boundedReportSetting', 'currentReportRowLimits', 'reportRowRecommendationHelp',
+  'executionLimitCap', 'reportRequestTimeoutMs', 'draftPreviewRequestTimeoutMs',
   'diagramImportUniqueStageCardSources',
   'viewLargeSimpleSelector', 'viewLargeSelectorMode', 'renderViewLargeChoiceOptions', 'renderFieldHelp',
   'renderViewLargeField', 'renderViewLargeSelect', 'renderViewLargePicker', 'renderViewLargeSelectorFields',
   'renderViewLargeFilter', 'renderViewLargeReductionFields', 'renderViewLargeReductions',
   'renderViewLargeTableDetails', 'renderViewLargeGroupPicker', 'renderViewLargeTable', 'renderViewComposerColumnRow', 'renderViewComposerEditor',
+  'renderSourceReadPolicy', 'defaultsToRestrictedSourceRead', 'applySourceReadPolicy',
   'renderColumnSelectOptions', 'normalizeColumnOption', 'columnOptionLabel', 'uniqueList', 'renderCatalogFieldPicker',
   'catalogFieldPickerSelectedLabel', 'renderCatalogFieldPickerPrompt', 'renderCompactMultiSelect', 'compactMultiSelectSummary',
   'catalogFieldPickerOptions', 'catalogFieldPickerMatches', 'renderCatalogFieldPickerRows', 'selectCatalogFieldPickerField',
@@ -47,7 +49,7 @@ const functions = names.map((name) => {
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }).join('\n');
 const viewLargeExecutionHelpers = bindViewLargeExecutionHelpers(source)();
-const translations = [...source.matchAll(/^      ((?:transfer|publication|viewComposer|viewLarge|multiSelect|fieldPicker|fieldRequired|fieldHelpAria|ordinaryRowCeiling|pagedRowCeiling|reportRowRecommendations)\w*): ('[^\n]*'),$/gm)].map((match) => [match[1], Function('return ' + match[2])()]);
+const translations = [...source.matchAll(/^      ((?:transfer|publication|viewComposer|viewLarge|multiSelect|fieldPicker|fieldRequired|fieldHelpAria|ordinaryRowCeiling|pagedRowCeiling|reportRowRecommendations|sourceRead)\w*): ('[^\n]*'),$/gm)].map((match) => [match[1], Function('return ' + match[2])()]);
 const split = translations.findIndex(([key], index) => index > 0 && key === translations[0][0]);
 const en = Object.fromEntries(translations.slice(0, split));
 const ru = Object.fromEntries(translations.slice(split));
@@ -266,6 +268,12 @@ async function withPage(run, viewport = { width: 1280, height: 1000 }, contextOp
             sharedAcrossUsers: true, backend: 'memory', key: 'a'.repeat(16), specHash: savedSpecHash, paramsHash: 'b'.repeat(64),
             publishedAt: '2026-01-01T00:00:00Z', snapshotRevision: 'd'.repeat(64) } } });
       }
+      if (url.pathname === '/api/public-snapshots/existing/run') {
+        return route.fulfill({ json: { success: true, action: 'run', snapshotFound: true, template: { code: 'existing' },
+          params: {}, result: { tables: [] }, cache: { enabled: true, scope: 'staticSnapshot', status: 'snapshot-hit',
+            sharedAcrossUsers: true, backend: 'memory', key: 'a'.repeat(16), specHash: 'a'.repeat(64), paramsHash: 'b'.repeat(64),
+            publishedAt: '2026-01-01T00:00:00Z', snapshotRevision: 'd'.repeat(64) } } });
+      }
       if (url.pathname === '/api/draft/preview') return route.fulfill({json:{success:true,result:{tables:[]}}});
       if (url.pathname.startsWith('/api/templates')) return route.fulfill({json:{success:true,template:{...route.request().postDataJSON(),id:7,specHash:'a'.repeat(64)},executionValidation:{executable:true}}});
       throw new Error('Unexpected request: ' + url);
@@ -277,16 +285,16 @@ async function withPage(run, viewport = { width: 1280, height: 1000 }, contextOp
   } finally { await browser.close(); }
 }
 
-async function withFullDesigner({ locale, section, runtimeConfig, spec, attributes }, run) {
+async function withFullDesigner({ locale, section, runtimeConfig, spec, attributes, root, viewport, configResponse, previewResponse }, run) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/google-chrome' });
   const origin = 'https://designer.test';
   const base = '/cmdbuild/dynamicpages/ui/designer';
-  const session = { username: 'editor', role: 'Admin' };
+  const session = { username: 'editor', role: 'Admin', rolePrivileges: { admin_classes_modify: true } };
   let saved = { ...original, spec };
   const config = { exists: true, runtimeConfig: structuredClone(runtimeConfig) };
   const writes = [];
   try {
-    const page = await browser.newPage();
+    const page = await browser.newPage({ viewport });
     page.setDefaultTimeout(5000);
     const errors = [];
     page.on('pageerror', (error) => errors.push(error.message));
@@ -294,7 +302,7 @@ async function withFullDesigner({ locale, section, runtimeConfig, spec, attribut
       const url = new URL(route.request().url());
       if (url.pathname.startsWith(base)) {
         return route.fulfill({ contentType: 'text/html', body: renderDynamicPagesShell({
-          mode: 'designer', session, designerSection: url.pathname.split('/').at(-1)
+          mode: 'designer', session, root, designerSection: url.pathname.split('/').at(-1)
         }) });
       }
       const method = route.request().method();
@@ -306,15 +314,18 @@ async function withFullDesigner({ locale, section, runtimeConfig, spec, attribut
       }
       let json = { success: true, data: [] };
       if (name === 'session') json.session = session;
-      if (name === 'schema') json.schema = { root: 'Cst_QueryTool', ready: true };
+      if (name === 'schema') json.schema = { root: root || 'Cst_QueryTool', ready: true };
       if (name === 'csrf') json.token = 'test-csrf';
       if (name === 'templates') json.data = spec ? [saved] : [];
+      if (name === 'preview' && previewResponse) return route.fulfill(previewResponse);
       if (name === 'config') {
         if (method === 'PUT') {
           const body = route.request().postDataJSON();
-          writes.push({ scope: url.searchParams.get('scope'), body });
-          config.runtimeConfig = url.searchParams.get('scope') === 'general'
-            ? { ...config.runtimeConfig, runtimeCache: body.runtimeConfig.runtimeCache } : body.runtimeConfig;
+          const write = { scope: url.searchParams.get('scope'), body, ...(root ? { root: url.searchParams.get('root') } : {}) };
+          writes.push(write);
+          const response = configResponse?.(write, config);
+          if (response) return route.fulfill(response);
+          config.runtimeConfig = { ...config.runtimeConfig, ...body.runtimeConfig };
         }
         json.config = config;
       }
@@ -331,6 +342,29 @@ async function withFullDesigner({ locale, section, runtimeConfig, spec, attribut
     try { await run(page, writes); }
     finally { assert.deepEqual(errors, []); }
   } finally { await browser.close(); }
+}
+
+for (const ttlSeconds of [undefined, 28800, 601]) {
+  test(`Designer reads and saves template cache TTL in seconds: ${ttlSeconds ?? 'default'}`, async () => {
+    const spec = {
+      version: 1,
+      steps: [{ type: 'selectCards', className: 'Item', as: 'items' }],
+      result: { tables: [{ name: 'items', columns: ['Code'] }] },
+      ...(ttlSeconds === undefined ? {} : { cache: { ttlSeconds } })
+    };
+    await withFullDesigner({ locale: 'en', section: 'templates', runtimeConfig: defaultRuntimeConfig(), spec }, async (page, writes) => {
+      await page.locator('[data-action="select-template"][data-code="existing"]').click();
+      await page.locator('a[data-designer-section="cache"]').click();
+      const input = page.getByRole('spinbutton', { name: 'Template cache TTL, seconds' });
+      await input.waitFor();
+      const expected = ttlSeconds ?? 600;
+      assert.equal(await input.inputValue(), String(expected));
+      const response = page.waitForResponse((res) => res.request().method() === 'PUT' && new URL(res.url()).pathname.endsWith('/templates/existing'));
+      await page.locator('.designer-actionbar [data-action="save-template"]').click();
+      await response;
+      assert.equal(writes[0].body.spec.cache.ttlSeconds, expected);
+    });
+  });
 }
 
 for (const section of ['visualization', 'diagram']) {
@@ -455,10 +489,11 @@ test('Designer output mode preserves saved diagrams and unsaved editor fields', 
 });
 
 test('Designer saves general settings without submitting an unchanged above-ceiling row limit', async () => {
-  const ceiling = defaultRuntimeConfig().executionLimits.maxRowsMax;
+  const shell = renderDynamicPagesShell({ mode: 'designer', session: {} });
+  const ceiling = JSON.parse(shell.match(/window\.CMDP_BOOT=(.*?);<\/script>/)[1]).reportExecutionCaps.maxRowsMax;
   for (const locale of ['ru', 'en']) {
     await withFullDesigner({ locale, section: 'general-settings',
-      runtimeConfig: { executionLimits: { maxRowsMax: ceiling + 200 }, runtimeCache: { refreshCooldownSec: 180 } } },
+      runtimeConfig: { executionLimits: { maxRowsMax: ceiling + 200, maxPagedRows: ceiling + 500 }, runtimeCache: { refreshCooldownSec: 180 } } },
     async (page, writes) => {
       const general = page.locator('#cmdp-general-settings');
       const warning = general.getByRole('status');
@@ -481,9 +516,104 @@ test('Designer saves general settings without submitting an unchanged above-ceil
       await page.locator('[data-action="save-config"]').click();
       await page.locator('.notice.ok').filter({ hasText: locale === 'ru' ? 'Настройки сохранены' : 'Config saved' }).waitFor();
       assert.equal(writes[1].body.runtimeConfig.executionLimits.maxRowsMax, ceiling);
-      assert.equal(writes[1].body.runtimeConfig.runtimeCache.refreshCooldownSec, 240);
+      assert.equal(writes[1].scope, 'execution');
+      assert.deepEqual(Object.keys(writes[1].body.runtimeConfig), ['executionLimits']);
     });
   }
+});
+
+test('Designer validates and saves all execution limits without overwriting sibling config', async () => {
+  const runtimeConfig = defaultRuntimeConfig();
+  const previousLimits = structuredClone(runtimeConfig.executionLimits);
+  let rejected = false;
+  await withFullDesigner({ locale: 'ru', section: 'settings', root: 'Root_Limits', runtimeConfig,
+    viewport: { width: 430, height: 900 },
+    configResponse(write) {
+      if (write.scope !== 'execution' || rejected) return;
+      rejected = true;
+      return { status: 422, json: { success: false, code: 'runtime_config_invalid', errors: [
+        { path: 'executionLimits.executionTimeoutMs', min: 1000, max: 36500 }
+      ] } };
+    }
+  }, async (page, writes) => {
+    const form = page.locator('[data-report-limit-controls]');
+    const save = page.locator('[data-action="save-config"]');
+    await form.waitFor();
+    assert.equal(await form.locator('input:not([readonly])').count(), Object.keys(previousLimits).length);
+    assert.equal(await form.locator('section').count(), 3);
+    assert.ok(await form.evaluate((el) => el.scrollWidth <= el.clientWidth), 'execution fields fit the narrow layout');
+    assert.match(await page.locator('#cmdp-report-timeout-description').innerText(), /Текущее: .* с · Потолок: /);
+    assert.equal(await page.locator('#cmdp-report-timeout').getAttribute('inputmode'), 'decimal');
+    const fail = async (id, value, error) => {
+      const field = page.locator('#' + id);
+      const original = await field.inputValue();
+      await field.fill(value);
+      await save.click();
+      await page.getByRole('alert').filter({ hasText: error }).waitFor();
+      assert.equal(await field.inputValue(), value, 'invalid draft is retained');
+      await field.fill(original);
+      assert.deepEqual(writes, []);
+    };
+    await fail('cmdp-report-page-size', '101', /Строк на странице.*100/);
+    await fail('cmdp-runtime-max-rows-max', String(previousLimits.maxPagedRows), /Строк в обычном отчёте/);
+    await fail('cmdp-runtime-max-rows-preview-default', String(previousLimits.maxRowsMax + 1), /Строк предпросмотра.*Строк в обычном отчёте/);
+    await fail('cmdp-runtime-max-rest-calls-max', '1', /Запросов к CMDBuild.*Максимум REST-вызовов/);
+    await fail('cmdp-report-timeout', '37,5011', /не более трёх знаков/);
+
+    await page.locator('#cmdp-assistant-llm-model').fill('unsaved-operator-model');
+    await page.locator('#cmdp-runtime-refresh-cooldown-sec').fill('240');
+    await page.locator('#cmdp-report-timeout').fill('37,501');
+    await page.locator('#cmdp-runtime-max-paged-rows').fill(String(previousLimits.maxPagedRows - 1));
+    await page.locator('#cmdp-runtime-max-rows-max').fill(String(previousLimits.maxRowsMax - 1));
+    await save.click();
+    await page.getByRole('alert').filter({ hasText: /Время выполнения.*36.5/ }).waitFor();
+    assert.equal(await page.locator('#cmdp-report-timeout').inputValue(), '37,501');
+    assert.equal(writes[0].body.runtimeConfig.executionLimits.executionTimeoutMs, 37501);
+
+    await page.locator('#cmdp-report-timeout').fill('36,501');
+    await save.click();
+    await page.locator('.notice.ok').getByText('Настройки сохранены.', { exact: true }).waitFor();
+    assert.deepEqual(writes[1], { scope: 'execution', root: 'Root_Limits', body: { runtimeConfig: { executionLimits: {
+      ...previousLimits, maxRowsMax: previousLimits.maxRowsMax - 1, maxPagedRows: previousLimits.maxPagedRows - 1, executionTimeoutMs: 36501
+    } } } });
+    assert.equal(await page.locator('#cmdp-report-timeout').inputValue(), '36.501');
+    assert.equal(await page.locator('#cmdp-assistant-llm-model').inputValue(), 'unsaved-operator-model');
+    assert.equal(await page.locator('#cmdp-runtime-refresh-cooldown-sec').inputValue(), '240');
+
+    await page.locator('#cmdp-report-timeout').fill('80');
+    await page.locator('[data-action="save-assistant-settings"]').click();
+    await page.waitForFunction(() => document.querySelector('.notice.ok')?.textContent.includes('Настройки сохранены'));
+    assert.equal(writes[2].scope, null);
+    assert.equal(writes[2].body.runtimeConfig.assistant.llm.model, 'unsaved-operator-model');
+    assert.equal(writes[2].body.runtimeConfig.runtimeCache.refreshCooldownSec, runtimeConfig.runtimeCache.refreshCooldownSec);
+    assert.equal(Object.hasOwn(writes[2].body.runtimeConfig, 'executionLimits'), false);
+    assert.equal(await page.locator('#cmdp-report-timeout').inputValue(), '80');
+    assert.match(await page.locator('#cmdp-report-timeout-description').innerText(), /36.501 с/);
+  });
+});
+
+test('Designer draft preview uses persisted preview rows and execution timeout from its root', async () => {
+  const runtimeConfig = defaultRuntimeConfig();
+  Object.assign(runtimeConfig.executionLimits, { maxRowsPreviewDefault: 43, maxRowsDataPreviewDefault: 73, executionTimeoutMs: 71250 });
+  const spec = { version: 1, steps: [{ type: 'selectCards', as: 'items', className: 'Item' }],
+    result: { tables: [{ name: 'items', columns: ['Code'] }] } };
+  await withFullDesigner({ locale: 'en', section: 'templates', root: 'Root_Limits', runtimeConfig, spec,
+    previewResponse: { status: 422, json: { success: false, code: 'preview_validation_failed', message: 'Preview rejected by test.' } }
+  }, async (page) => {
+    await page.locator('[data-action="select-template"][data-code="existing"]').click();
+    await page.locator('a[data-designer-section="run"]').click();
+    const [preview] = await Promise.all([
+      page.waitForRequest((req) => new URL(req.url()).pathname.endsWith('/draft/preview')),
+      page.locator('[data-action="visualize-editor"]').click()
+    ]);
+    const query = new URL(preview.url()).searchParams;
+    assert.equal(query.get('root'), 'Root_Limits');
+    assert.equal(query.get('maxRows'), '43');
+    const diagnostic = page.locator('[data-ui-diagnostic-report]').first();
+    await diagnostic.waitFor({ state: 'attached' });
+    const padding = await page.evaluate(() => window.CMDP_BOOT.draftPreviewUiGraceMs);
+    assert.equal(JSON.parse(await diagnostic.textContent()).clientTimeoutMs, 71250 + padding);
+  });
 });
 
 test('Designer rejects bad numeric input and removes a selection limit only on deliberate clear', async () => {
@@ -1484,8 +1614,9 @@ test('Designer publication defaults to personal and publishes without extra cons
     assert.equal(await mode.inputValue(), 'personal');
     assert.equal(await page.locator('#cmdp-publish-shared-refresh-warning').isVisible(), false);
     await page.locator('[data-action="publish-snapshot"]').click();
-    await page.waitForFunction(() => evidence.requests.length === 3 && !state.savingTemplate);
-    const { requests: [save, baseline, publish], errors } = await page.evaluate(() => evidence);
+    await page.waitForFunction(() => evidence.requests.length === 4 && !state.savingTemplate &&
+      templatePublicationNotice()?.snapshotRead?.status === 'snapshotReadAvailable');
+    const { requests: [save, baseline, publish, read], errors } = await page.evaluate(() => evidence);
     assert.deepEqual(errors, []);
     assert.equal(save.body.spec.publish.refreshMode, 'personal');
     assert.equal(Object.hasOwn(save.body.spec.publish, 'sharedRefreshAccepted'), false);
@@ -1495,6 +1626,8 @@ test('Designer publication defaults to personal and publishes without extra cons
     assert.equal(publish.path, '/api/templates/existing/publish?root=Root_A');
     assert.equal(publish.timeoutMs, 70000);
     assert.deepEqual(publish.body, { params: {}, savedSpecHash: 'a'.repeat(64), publishBaseline: 'c'.repeat(64) });
+    assert.equal(read.path, '/api/public-snapshots/existing/run?root=Root_A&cmdpTableShell=1');
+    assert.equal(read.method ?? 'GET', 'GET');
   });
 });
 

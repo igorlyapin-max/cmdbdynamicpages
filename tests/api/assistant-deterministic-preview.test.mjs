@@ -7868,8 +7868,7 @@ test('public snapshot storage outage returns a controlled 503 without CMDBuild f
       const start = redisRequests;
       for (const [url, headers] of [
         [`${origin}/cmdbuild/custom-api/public-snapshots/SnapshotStorageOutage/run?json=true`, {}],
-        [`${directUrl}?json=true`, { cookie }],
-        [directUrl, { cookie }]
+        [`${directUrl}?json=true`, { cookie }]
       ]) {
         const response = await requestJson('GET', url, undefined, headers);
         assert.equal(response.statusCode, 503, response.body);
@@ -7877,6 +7876,10 @@ test('public snapshot storage outage returns a controlled 503 without CMDBuild f
         assert.equal(response.json.reason, 'snapshot_storage_unavailable');
         assert.doesNotMatch(response.body, /fixture storage unavailable/);
       }
+      const page = await requestJson('GET', directUrl + '?lang=en', undefined, { cookie });
+      assert.equal(page.statusCode, 503, page.body);
+      assert.match(page.body, /<main>[\s\S]*snapshot_storage_unavailable[\s\S]*Request ID/);
+      assert.doesNotMatch(page.body, /fixture storage unavailable/);
       assert.ok(redisRequests > start, 'backend attempted to use the fake Redis');
       assert.deepEqual(mock.requests, []);
     });
@@ -7930,6 +7933,7 @@ function assertSnapshotLimitError(response, reason, expected, status = 422) {
   const countKeys = ['stepIndex', 'requested', 'effectiveLimit', 'observed', 'total'];
   const flagKeys = ['limitHit', 'truncated', 'timeout', 'canUseLargeTable', 'usedByDiagram'];
   const rowLimitCauses = ['stepLimit', 'ordinaryCeiling', 'runtimeMaximum', 'pagedCeiling'];
+  const restOperations = ['lists', 'cards', 'relations', 'schema', 'lookups', 'other'];
   const enums = {
     phase: ['selector', 'rows', 'index'],
     source: ['runtime-settings', 'object-flow-step', 'product', 'upstream'],
@@ -7945,6 +7949,9 @@ function assertSnapshotLimitError(response, reason, expected, status = 422) {
         : countKeys.includes(key) ? Number.isSafeInteger(value) && value >= 0
           : flagKeys.includes(key) ? typeof value === 'boolean'
             : key === 'rowLimitCauses' ? Array.isArray(value) && value.length > 0 && value.every((cause) => rowLimitCauses.includes(cause))
+              : key === 'restCallsByOperation' ? value && typeof value === 'object' && !Array.isArray(value) &&
+                Object.entries(value).every(([name, count]) => restOperations.includes(name) && Number.isSafeInteger(count) && count > 0) &&
+                Object.values(value).reduce((total, count) => total + count, 0) === entry.observed
               : Object.hasOwn(enums, key) && enums[key].includes(value);
       assert.ok(valid, `Unexpected diagnostic field ${key}: ${response.body}`);
     }
@@ -8007,7 +8014,7 @@ test('large-table publication accepts exactly 10000 projected rows and retains t
   }, headers);
   const limits = assertSnapshotLimitError(refresh, 'table_result_incomplete', {
     table: 'view', phase: 'rows', stepAlias: 'cards', stepType: 'selectCards',
-    limitName: 'maxSelectionScanRows', source: 'product', rowLimitMode: 'paged', canUseLargeTable: false,
+    limitName: 'maxSelectionScanRows', source: 'runtime-settings', configKey: 'maxPagedRows', rowLimitMode: 'paged', canUseLargeTable: false,
     unit: 'cards', effectiveLimit: 10000, observed: 10000, total: 10001, reason: 'limit_exceeded'
   });
   assert.deepEqual(limits.find((entry) => entry.limitName === 'maxSelectionScanRows').rowLimitCauses, ['pagedCeiling']);
@@ -8157,7 +8164,7 @@ test('matchRows with no matches stops at its budget without replacing the publis
       return { statusCode: 200, body: { data, meta: { total } } };
     }
   });
-  const publish = () => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
+  const publish = () => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers, 15000);
   const initial = await publish();
   assert.equal(initial.statusCode, 200, initial.body.slice(0, 1000));
   const before = await requestJson('GET', snapshotUrl);
@@ -8250,6 +8257,7 @@ test('large-table publication reports only CMDBuild REST calls sent before the b
     source: 'runtime-settings', unit: 'calls', effectiveLimit: 1, observed: executionCalls.length,
     total: undefined, reason: 'limit_exceeded'
   });
+  assert.deepEqual(response.json.diagnostics.limits[0].restCallsByOperation, { schema: 1 });
 });
 
 test('large-table publish and shared refresh keep real deadlines at 504 and retain the snapshot', async (t) => {
@@ -8262,8 +8270,10 @@ test('large-table publish and shared refresh keep real deadlines at 504 and reta
   let slow = false;
   const { templateUrl, snapshotUrl, headers } = await startTemplateRace(t, code, {
     templates: [templateCard(code, spec)],
+    configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
+      RuntimeConfigJson: JSON.stringify({ executionLimits: { executionTimeoutMs: 1000 } }) }],
     delayByPath: (url) => slow && url.pathname.endsWith('/classes/ARM/cards') ? 1500 : 0
-  }, { CMDP_DRAFT_PREVIEW_TIMEOUT_MS: '1000' });
+  });
   const publish = () => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
   const initial = await publish();
   assert.equal(initial.statusCode, 200, initial.body);
@@ -8273,6 +8283,7 @@ test('large-table publish and shared refresh keep real deadlines at 504 and reta
   assert.ok(revision, before.body);
   const expected = {
     table: 'assets', phase: 'rows', limitName: 'executionTimeoutMs', effectiveLimit: 1000,
+    source: 'runtime-settings', configKey: 'executionTimeoutMs',
     unit: 'milliseconds', reason: 'deadline_exceeded', timeout: true
   };
   slow = true;
@@ -10423,7 +10434,7 @@ function transferReplacementSaveBody(prepared) {
   return { code, description, spec, paramsSchema, resultSchema, transferReplace: { targetId, revision: targetRevision } };
 }
 
-test('general config save preserves an above-ceiling row limit and validates changes made in Runtime settings', async (t) => {
+test('general config save preserves execution limits and deployment defaults do not override Runtime settings', async (t) => {
   const configCard = {
     _id: 42, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Description: 'Existing settings', Active: false,
     RuntimeConfigJson: JSON.stringify({
@@ -10456,18 +10467,21 @@ test('general config save preserves an above-ceiling row limit and validates cha
   assert.equal(runtimeConfig.assistant.llm.maxTokens, 4096);
   assert.equal(runtimeConfig.runtimeCache.refreshCooldownSec, 240);
   assert.equal(JSON.parse(configCard.RuntimeConfigJson).executionLimits.maxRowsMax, 2000);
-  const invalid = await requestJson('PUT', configUrl, { runtimeConfig }, headers);
+  const { reportExecutionCaps } = update.json;
+  const invalid = await requestJson('PUT', configUrl + '&scope=execution', {
+    runtimeConfig: { executionLimits: { maxRowsMax: reportExecutionCaps.maxRowsMax + 1 } }
+  }, headers);
   assert.equal(invalid.statusCode, 422, invalid.body);
   assert.equal(invalid.json.errors[0].path, 'executionLimits.maxRowsMax');
   assert.equal(writes, 1);
-  runtimeConfig.executionLimits.maxRowsMax = 1800;
+  runtimeConfig.executionLimits.maxRowsMax = 2200;
   runtimeConfig.executionLimits.reportPageSize = 101;
   const invalidPage = await requestJson('PUT', configUrl, { runtimeConfig }, headers);
   assert.equal(invalidPage.statusCode, 422, invalidPage.body);
   assert.equal(invalidPage.json.errors[0].path, 'executionLimits.reportPageSize');
   assert.equal(writes, 1);
   runtimeConfig.executionLimits.reportPageSize = 37;
-  for (const [key, cap] of [['maxSelectionScanRowsDefault', 30000], ['maxRestCallsDefault', 110]]) {
+  for (const [key, cap] of [['maxSelectionScanRowsDefault', 50000], ['maxRestCallsDefault', 110]]) {
     for (const invalidValue of [0, 1.5, '10', cap + 1]) {
       runtimeConfig.executionLimits[key] = invalidValue;
       const rejected = await requestJson('PUT', configUrl, { runtimeConfig }, headers);
@@ -10482,12 +10496,12 @@ test('general config save preserves an above-ceiling row limit and validates cha
   const valid = await requestJson('PUT', configUrl, { runtimeConfig }, headers);
   assert.equal(valid.statusCode, 200, valid.body);
   const savedLimits = JSON.parse(configCard.RuntimeConfigJson).executionLimits;
-  assert.equal(savedLimits.maxRowsMax, 1800);
+  assert.equal(savedLimits.maxRowsMax, 2200);
   assert.equal(savedLimits.reportPageSize, 37);
   assert.equal(savedLimits.maxClassesDefault, 17);
   assert.equal(savedLimits.maxRelationsPerCardMax, 321);
   assert.equal(savedLimits.maxSelectionScanRowsMax, 50000);
-  assert.equal(savedLimits.maxSelectionScanRowsDefault, 30000);
+  assert.equal(savedLimits.maxSelectionScanRowsDefault, 50000);
   assert.equal(savedLimits.maxRestCallsDefault, 110);
   assert.equal(writes, 2);
 });

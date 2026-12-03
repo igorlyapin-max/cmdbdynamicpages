@@ -32,7 +32,7 @@
 - Row grouping отключает сортировку/фильтры, потому что merged cells требуют стабильного порядка строк.
 - Runtime result cache работает через Redis с memory fallback для dev.
 - Cache behavior задается на уровне шаблона: `permissionOnly`, `visibilityHash`, `privateUser`, `disabled`.
-- TTL кэша шаблона редактируется в часах, default для новых шаблонов 8 часов.
+- TTL кэша результата редактируется в Designer в целых секундах. Значение по умолчанию для новых шаблонов и встроенной спецификации `CmdbBuildView` — `600` секунд. Уже сохранённые значения TTL не перезаписываются; статические снимки и системный интервал ручного обновления кэша не меняются.
 - System refresh cooldown хранится в `Cst_QueryToolConfig.RuntimeConfigJson.runtimeCache.refreshCooldownSec`.
 - Static snapshot publication сохраняет результат в Redis и отдает его без проверки прав зрителя на исходные объекты.
 - BAA verification exchange удален из runtime/API surface; legacy BAA поля очищаются или отклоняются validation.

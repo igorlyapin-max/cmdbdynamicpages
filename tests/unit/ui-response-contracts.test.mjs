@@ -10,7 +10,8 @@ const functions = ['responseResult', 'parseResponse', 'validateUiResponse', 'cre
   'runtimeSettingsScope', 'runtimeSettingsScopeIsCurrent', 'captureTemplateEditorSnapshot', 'saveTemplateSnapshot',
   'templateWriteKey', 'templateWritePending', 'templatePublicationNotice', 'exactReportLaunchQuery',
   'isSnapshotHash', 'isSnapshotResult', 'isPersistedSnapshotCache', 'validateSnapshotMutationResponse', 'snapshotMutationOutcomeUnknown',
-  'draftPreviewRequestTimeoutMs', 'saveTemplate', 'extractByTemplate', 'extractionIsRunning', 'extractionMatchesDraft', 'extractionCaptureDetails', 'runDraftAction',
+  'draftPreviewRequestTimeoutMs', 'reportRequestTimeoutMs', 'executionLimitCap', 'boundedReportSetting',
+  'saveTemplate', 'extractByTemplate', 'extractionIsRunning', 'extractionMatchesDraft', 'extractionCaptureDetails', 'runDraftAction',
   'visualizeInEditor', 'queueDiagramImportRuntimePreview', 'runDiagramImportRuntimePreview'];
 const helpers = functions.map((name) => {
   const start = source.indexOf('  function ' + name + '(');
@@ -83,6 +84,22 @@ async function invoke(h, name, ...args) {
   // Some consumers do not return their request promise.
   for (let i = 0; i < 30; i += 1) await Promise.resolve();
 }
+
+test('report transport deadline uses configured limits or the hard ceiling when the root config is unknown', async () => {
+  const { sandbox, state } = await harness('{}');
+  sandbox.boot.draftPreviewTimeoutMs = 60000;
+  sandbox.boot.draftPreviewUiGraceMs = 5000;
+  sandbox.boot.reportExecutionCaps = { executionTimeoutMs: 300000 };
+  assert.equal(sandbox.reportRequestTimeoutMs(true), 310000);
+  state.config = { active: true, runtimeConfig: { executionLimits: { executionTimeoutMs: 91250 } } };
+  assert.equal(sandbox.draftPreviewRequestTimeoutMs(), 96250);
+  assert.equal(sandbox.reportRequestTimeoutMs(true), 101250);
+  state.config.runtimeConfig.executionLimits.executionTimeoutMs = 500000;
+  assert.equal(sandbox.draftPreviewRequestTimeoutMs(), 305000);
+  state.config.active = false;
+  state.config.runtimeConfig.executionLimits.executionTimeoutMs = 1000;
+  assert.equal(sandbox.draftPreviewRequestTimeoutMs(), 305000);
+});
 
 test('snapshot mutations only treat known API gateway failures as definitive after dispatch', async () => {
   const { sandbox } = await harness('{}');

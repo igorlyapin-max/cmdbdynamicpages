@@ -6018,7 +6018,8 @@ test('[required:publication-outcome] Designer distinguishes a proven deadline fr
       const [initial] = await Promise.all([page.waitForResponse((response) => isPublish(response.request())), publish.click()]);
       assert.equal(initial.status(), 200, await initial.text());
       const initialAck = await initial.json();
-      await page.getByText('Снимок опубликован.', { exact: true }).waitFor();
+      await page.getByText('Снимок записан.', { exact: true }).waitFor();
+      await page.getByText('Отчёт доступен по ссылке.', { exact: true }).waitFor();
       const snapshotUrl = `${api}/public-snapshots/${code}/run?` + new URLSearchParams({ snapshotParams: JSON.stringify([['site', 42]]) });
       const initialSnapshot = await page.request.get(snapshotUrl);
       assert.equal(initialSnapshot.status(), 200, await initialSnapshot.text());
@@ -6126,7 +6127,7 @@ test('[required:publication-outcome] Designer distinguishes a proven deadline fr
         await check.waitFor();
         await details.locator('summary').filter({ hasText: `publication-${fixture}` }).waitFor();
         assert.match(await alert.innerText(), /Результат публикации неизвестен/);
-        assert.equal(await page.getByText('Снимок опубликован.', { exact: true }).count(), 0);
+        assert.equal(await page.getByText('Снимок записан.', { exact: true }).count(), 0);
         assert.equal(await publish.isDisabled(), true);
         const beforeCheck = posts.length;
         if (fixture === 'proxy-502') {

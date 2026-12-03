@@ -6,6 +6,7 @@ import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostic
 import { LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE, queryLargeTablePage } from '../../scripts/report-table-pages.mjs';
 import { resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
+import { REPORT_EXECUTION_CAPS } from '../../scripts/dev-proxy-server.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
 
 const source = readFileSync(new URL('../../scripts/dev-proxy-server.mjs', import.meta.url), 'utf8');
@@ -25,6 +26,7 @@ Object.assign(shellBindings, {
   LARGE_TABLE_DEFAULT_PAGE_SIZE,
   LARGE_TABLE_MAX_PAGE_SIZE,
   DRAFT_PREVIEW_TIMEOUT_MS: 5000,
+  REPORT_EXECUTION_CAPS,
   REPORT_ROW_LIMITS: { ordinary: 1800, paged: 8000, recommendedOrdinary: 2000, recommendedPaged: 10000 },
   DEFAULT_EMPTY_RESULT_TEXT: 'Nothing to display.',
   DEFAULT_PERMISSION_DENIED_TEXT: 'Denied',
@@ -112,6 +114,59 @@ async function withViewer({ kind, snapshotRefreshSessionPresent = false, locale 
   }
 }
 
+test('a cold mixed Viewer loads independent results and fences rapid selections across rows and diagrams', async () => {
+  const late = deferred();
+  const keyA = 'k_' + 'A'.repeat(43);
+  const keyB = 'k_' + 'B'.repeat(43);
+  const metadata = (id) => ({ viewerBlock: id, viewerSelectors: [keyed.name] });
+  const dependent = { ...table('Dependent table'), published: true, ...metadata('table-1') };
+  const dependentDiagram = { ...diagram, name: 'Dependent diagram', ...metadata('diagram-1') };
+  const independentDiagram = { ...diagram, name: 'Independent diagram', nodes: [{ id: 'independent', label: 'Independent node' }] };
+  const first = shellPayload({ kind: 'dynamic' }, [keyed, { ...dependent, awaitingSelection: true }]);
+  first.result.diagrams = [independentDiagram, { ...dependentDiagram, nodes: [], awaitingSelection: true }];
+  try {
+    await withViewer({ kind: 'dynamic', respond: async ({ query: q }) => {
+      if (!q) return first;
+      if (q.op === 'options') return { items: [{ key: keyA, label: 'Object A' }, { key: keyB, label: 'Object B' }], total: 2, offset: 0, limit: q.limit };
+      const key = q.op === 'dependents' ? q.selections[0][1] : q.key;
+      if (key === keyA) await late.promise;
+      const suffix = key === keyA ? 'A' : 'B';
+      if (q.op === 'rows') return rowPage(q, ['Keyed ' + suffix], { viewId: 'view-' + suffix });
+      const changed = shellPayload({ kind: 'dynamic' }, [{ ...dependent, rows: [{ value: 'Table ' + suffix }] }]);
+      changed.result.diagrams = [{ ...dependentDiagram, nodes: [{ id: suffix, label: 'Diagram ' + suffix }] }];
+      return changed;
+    } }, async (page, calls) => {
+      const width = 1280;
+      const region = page.getByRole('region', { name: keyed.name });
+      const picker = action(region, 'picker');
+      const independent = page.locator('[data-result-diagram]').filter({ hasText: 'Independent diagram' });
+      await assertVisibleInWidth(independent.getByText('Independent node', { exact: true }), width);
+      for (const id of ['table-1', 'diagram-1']) {
+        await assertVisibleInWidth(page.locator('[data-viewer-block="' + id + '"]').getByRole('status'), width);
+      }
+      assert.equal(calls.some(({ query }) => query?.op === 'rows' || query?.op === 'dependents'), false);
+      await independent.evaluate((node) => { node.dataset.preserved = 'yes'; });
+      const select = async (name) => {
+        await picker.click();
+        await region.getByRole('button', { name, exact: true }).and(action(region, 'option')).click();
+      };
+      await Promise.all([page.waitForRequest((req) => tableQuery(req)?.op === 'dependents'), select('Object A')]);
+      await select('Object B');
+      await assertVisibleInWidth(page.getByRole('cell', { name: 'Keyed B' }), width);
+      await assertVisibleInWidth(page.getByRole('cell', { name: 'Table B' }), width);
+      await assertVisibleInWidth(page.getByText('Diagram B', { exact: true }), width);
+      late.resolve();
+      assert.equal(await independent.getAttribute('data-preserved'), 'yes');
+      const updates = calls.filter(({ query }) => query?.op === 'dependents');
+      assert.deepEqual(updates.map(({ query }) => [query.changed, query.selections]), [
+        [[keyed.name], [[keyed.name, keyA]]], [[keyed.name], [[keyed.name, keyB]]]
+      ]);
+      assert.deepEqual(updates.map(({ params }) => params.snapshotParams), [typed, typed]);
+      assert.equal(await page.getByText(/^(Table|Keyed|Diagram) A$/).count(), 0);
+    });
+  } finally { late.resolve(); }
+});
+
 test('report limit controls and remediation use deployment values in both locales', async () => {
   for (const [locale, source, action, clear] of [
     ['ru', /Итоговые данные → Источник данных/, /Все строки, постранично/, /уменьшите значение или очистите поле/i],
@@ -121,8 +176,8 @@ test('report limit controls and remediation use deployment values in both locale
       const summary = await page.evaluate(() => {
         const fixture = document.createElement('section');
         fixture.id = 'row-limit-fixture';
-        fixture.innerHTML = window.reportLimitTest.fields({ maxRowsMax: 1700, maxRowsDefault: 500,
-          maxRowsPreviewDefault: 25, maxRowsDataPreviewDefault: 100 }) +
+        fixture.innerHTML = window.reportLimitTest.fields({ maxRowsMax: 1800, maxRowsDefault: 500,
+          maxRowsPreviewDefault: 25, maxRowsDataPreviewDefault: 100, maxPagedRows: 8000 }) +
           window.reportLimitTest.view({ sourceAlias: 'chosen' }, [], {});
         document.body.append(fixture);
         const ordinary = { reason: 'row_limit_configuration_conflict', phase: 'rows', sourceLabel: 'Source label',
@@ -141,16 +196,15 @@ test('report limit controls and remediation use deployment values in both locale
       assert.doesNotMatch(summary.ordinary, /internal_alias/);
       assert.doesNotMatch(summary.paged, action);
       assert.match(summary.paged, /8001/);
-      assert.equal(await page.locator('[data-report-limit-controls] input').count(), 5);
+      assert.equal(await page.locator('[data-report-limit-controls] input').count(), Object.keys(REPORT_EXECUTION_CAPS).length);
       assert.equal(await page.locator('#cmdp-report-page-size').inputValue(), '50');
       assert.equal(await page.locator('#cmdp-report-page-size').getAttribute('max'), '100');
-      assert.equal(await page.locator('#cmdp-report-timeout[readonly]').inputValue(), '5');
-      const technical = page.locator('#row-limit-fixture details');
-      await technical.locator('summary').click();
-      assert.match(await technical.innerText(), /1800/);
-      assert.match(await technical.innerText(), /8000/);
-      assert.equal(await technical.locator('input').count(), 0);
-      assert.equal(await page.locator('#cmdp-runtime-max-rows-max').getAttribute('max'), '1800');
+      assert.equal(await page.locator('#cmdp-report-timeout').inputValue(), '5');
+      assert.equal(await page.locator('#cmdp-report-timeout').isEditable(), true);
+      assert.equal(await page.locator('#cmdp-runtime-max-paged-rows').inputValue(), '8000');
+      assert.equal(await page.locator('#cmdp-runtime-max-rows-max').inputValue(), '1800');
+      assert.equal(await page.locator('#cmdp-runtime-max-rows-max').getAttribute('max'), String(REPORT_EXECUTION_CAPS.maxRowsMax));
+      assert.equal(await page.locator('#cmdp-runtime-max-paged-rows').getAttribute('max'), String(REPORT_EXECUTION_CAPS.maxPagedRows));
       const help = await page.locator('#cmdp-view-large-mode-help').textContent();
       for (const value of ['1800', '8000', '2000', '10000']) assert.match(help, new RegExp(value));
     });
@@ -429,7 +483,8 @@ test('dynamic grouped view resets on key change and does not calculate automatic
       }
       if (!q.viewId && q.key === 'two') await (expire ? reopenedIndex.promise : secondIndex.promise);
       return rowPage(q, [(q.view === 'rows' ? 'Rows for ' : 'Summary for ') + q.key], {
-        viewId: q.viewId || (expire ? 'reopened' : 'index-' + q.key)
+        viewId: q.viewId || (expire ? 'reopened' : 'index-' + q.key),
+        ...(expire && !q.viewId ? { selectedOption: { key: 'two', label: 'Renamed second object' } } : {})
       });
     } }, async (page, calls) => {
       const region = page.getByRole('region', { name: keyed.name });
@@ -485,6 +540,7 @@ test('dynamic grouped view resets on key change and does not calculate automatic
       reopenedIndex.resolve();
       await region.getByText('Summary for two', { exact: true }).waitFor();
       assert.equal(await rows.isEnabled(), true);
+      assert.equal(await action(region, 'picker').textContent(), 'Renamed second object');
       const requests = calls.filter(({ query }) => query?.op === 'rows');
       assert.deepEqual(requests.map(({ query: q }) => [q.key, q.offset, q.view, q.viewId]), [
         ['one', 0, undefined, undefined], ['one', 0, 'rows', 'index-one'], ['two', 0, undefined, undefined],
@@ -549,8 +605,9 @@ test('an expired keyed view recovers after selecting the same object from refres
       await reopen.press('Enter');
       const choose = action(region, 'choose');
       await assertVisibleInWidth(choose, 390);
-      assert.equal(await picker.textContent(), 'Only object');
-      assert.equal(await search.inputValue(), 'needle');
+      assert.equal(await picker.textContent(), 'Select an object');
+      assert.equal(await region.locator('[data-large-rows]').textContent(), '');
+      assert.equal(await search.count(), 0, 'row search is hidden until a replacement object is selected');
       await choose.press('Enter');
       await object.waitFor();
       assert.equal(calls.filter(({ query }) => query?.op === 'rows').length, before + 2,

@@ -129,21 +129,25 @@ test('raw runtime fields retain invalid strings, booleans and prompts through re
   assert.equal(Object.keys(context.runtimeSettingsDraft().fields).length, 0);
 });
 
-test('config ACK preserves newer raw revision and clamp warnings, clears only acknowledged revision', async () => {
+test('config ACK preserves newer raw fields and clears only acknowledged fields in its section', async () => {
   const { context, state, calls } = harness();
   const draft = context.runtimeSettingsDraft();
-  draft.fields.number = { value: '9999999' };
+  const setting = 'cmdp-assistant-max-tokens';
+  const otherSetting = 'cmdp-runtime-max-rest-calls-max';
+  draft.fields[setting] = { value: '9999999' };
+  draft.fields[otherSetting] = { value: '1200' };
   draft.revision = 1;
   const pending = context.persistRuntimeConfig('A', {});
   draft.revision = 2;
-  draft.fields.number.value = 'not yet valid';
-  calls[0].resolve({ ok: true, json: { success: true, config: {}, diagnostics: { limits: [{ settingPath: 'assistant.llm.maxTokens', requested: 9999999, effectiveLimit: 8192, absoluteCap: 8192, clamped: true }] } } });
+  draft.fields[setting] = { value: 'not yet valid' };
+  calls[0].resolve({ ok: true, json: { success: true, config: { runtimeConfig: {} }, diagnostics: { limits: [{ settingPath: 'assistant.llm.maxTokens', requested: 9999999, effectiveLimit: 8192, absoluteCap: 8192, clamped: true }] } } });
   await pending;
-  assert.equal(context.runtimeSettingsDraft().fields.number.value, 'not yet valid');
+  assert.equal(context.runtimeSettingsDraft().fields[setting].value, 'not yet valid');
   assert.equal(state.message.type, 'warning');
   assert.match(state.message.text, /requested=9999999, effective=8192, cap=8192/);
   const saved = context.persistRuntimeConfig('A', {});
-  calls[1].resolve({ ok: true, json: { success: true, config: {} } });
+  calls[1].resolve({ ok: true, json: { success: true, config: { runtimeConfig: {} } } });
   await saved;
-  assert.equal(state.runtimeSettingsDraft, null);
+  assert.equal(context.runtimeSettingsDraft().fields[setting], undefined);
+  assert.equal(context.runtimeSettingsDraft().fields[otherSetting].value, '1200');
 });

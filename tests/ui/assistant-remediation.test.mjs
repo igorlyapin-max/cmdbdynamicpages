@@ -253,14 +253,42 @@ function assertWidgetExtractionRequest(call, compiledSpec) {
 
 const writeViewport = { width: 1280, height: 900 };
 const templateApi = '/cmdbuild/custom-api/templates';
+const writeSnapshotPath = '/cmdbuild/custom-api/public-snapshots/write-a/run';
 const writePublishPath = templateApi + '/write-a/publish';
+const writeRoot = 'Writes_QueryTool';
 const publishBaseline = 'e'.repeat(64);
 const writePublishParams = { attrType: 'reference' };
+const typedPublishParams = { enabled: false, site: 42 };
+const typedPublishParamSpec = { enabled: { type: 'boolean', default: false }, site: { type: 'integer', default: 42 } };
+const writtenRevision = 'f'.repeat(64);
 const publishBaselineResponse = (savedSpecHash) => ({
   success: true, action: 'publish', savedSpecHash, snapshotRevision: null, publishBaseline
 });
+const snapshotPublicationResponse = (code, params, specHash) => ({
+  success: true, action: 'publish', template: { code, active: true }, params, result: { tables: [] },
+  cache: { enabled: true, scope: 'staticSnapshot', status: 'snapshot-published', sharedAcrossUsers: true, backend: 'redis',
+    key: 'a'.repeat(16), specHash, paramsHash: 'b'.repeat(64), publishedAt: '2026-01-01T00:00:00Z', snapshotRevision: writtenRevision }
+});
+const snapshotReadResponse = (publication, snapshotRevision = writtenRevision) => ({
+  success: true, action: 'run', template: { code: publication.template.code }, params: publication.params,
+  snapshotFound: Boolean(snapshotRevision), result: publication.result,
+  cache: snapshotRevision ? { ...publication.cache, status: 'snapshot-hit', snapshotRevision } :
+    { scope: 'staticSnapshot', status: 'snapshot-miss' }
+});
+const snapshotReadTimeout = (phase) => ({
+  success: false, code: 'snapshot_storage_unavailable', reason: 'snapshot_storage_unavailable',
+  diagnostics: { snapshotStorage: { phase, cause: 'timeout', timeoutMs: 500 } }
+});
+const snapshotTimeoutText = 'Could not read the snapshot: Redis did not respond within 500 ms.';
 const writeAction = (page, action) => page.locator('button[data-action="' + action + '"]');
 const openSection = (page, section) => page.locator('a[data-designer-section="' + section + '"]').click();
+
+function assertSnapshotReadRequest(call, params) {
+  assert.equal(call.root, writeRoot);
+  assert.equal(call.query.get('cmdpTableShell'), '1');
+  assert.deepEqual(JSON.parse(call.query.get('snapshotParams')), Object.entries(params));
+  assert.equal(call.body, null);
+}
 
 test('[required:final-data-picker] Designer resolves readable attributes and related paths only after a query', async () => {
   const origin = 'https://final-data.test';
@@ -454,21 +482,22 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
   }
 });
 
-async function openWriteFixture(page, section) {
+async function openWriteFixture(page, section, params) {
   await page.locator('#cmdp-language').selectOption('en');
-  return page.evaluate((section) => {
+  return page.evaluate(({ section, params, root }) => {
     const ui = window.remediation;
+    const spec = ui.defaultSpec();
     const first = { id: 17, code: 'write-a', description: 'Initial A', active: true, specHash: 'a'.repeat(64),
-      spec: { ...ui.defaultSpec(), publish: { mode: 'staticSnapshot', warningAccepted: true, paramsMode: 'exact' } } };
+      spec: { ...spec, params: params || spec.params, publish: { mode: 'staticSnapshot', warningAccepted: true, paramsMode: 'exact' } } };
     const second = { ...first, id: 18, code: 'write-b', description: 'Initial B', specHash: 'b'.repeat(64) };
-    ui.state.root = 'Writes_QueryTool';
+    ui.state.root = root;
     ui.state.templates = [first, second];
     ui.state.selectedTemplate = structuredClone(first);
     ui.hydrateDesignerStateFromTemplate({ replaceRunParams: true });
     ui.state.designerSection = section;
     ui.renderDesigner();
     return first;
-  }, section);
+  }, { section, params, root: writeRoot });
 }
 
 async function selectWriteFixture(page, expectRequest, code) {
@@ -560,6 +589,143 @@ test('publish failure survives section navigation and preserves a newer notice',
   });
 });
 
+async function readTypedPublishBaseline(page, expectRequest, first) {
+  const save = expectRequest('PUT', templateApi + '/write-a');
+  const baseline = expectRequest('GET', writePublishPath);
+  await writeAction(page, 'publish-snapshot').click();
+  const { body } = await save.received;
+  const specHash = 'c'.repeat(64);
+  save.respond({ success: true, template: { ...first, ...body, specHash }, executionValidation: { executable: true } });
+  const baselineCall = await baseline.received;
+  assert.equal(baselineCall.root, writeRoot);
+  assert.deepEqual(JSON.parse(baselineCall.query.get('snapshotParams')), Object.entries(typedPublishParams));
+  return { baseline, specHash };
+}
+
+async function startTypedPublication(page, expectRequest, first) {
+  const { baseline, specHash } = await readTypedPublishBaseline(page, expectRequest, first);
+  const publish = expectRequest('POST', writePublishPath);
+  baseline.respond(publishBaselineResponse(specHash));
+  const publishCall = await publish.received;
+  assert.equal(publishCall.root, writeRoot);
+  assert.deepEqual(publishCall.body, { params: typedPublishParams, savedSpecHash: specHash, publishBaseline });
+  const read = expectRequest('GET', writeSnapshotPath);
+  const publication = snapshotPublicationResponse(first.code, publishCall.body.params, specHash);
+  publish.respond(publication);
+  assertSnapshotReadRequest(await read.received, typedPublishParams);
+  return { publication, read };
+}
+
+test('Designer reports a baseline read timeout without sending a publication request', async () => {
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    const first = await openWriteFixture(page, 'publication', typedPublishParamSpec);
+    const { baseline } = await readTypedPublishBaseline(page, expectRequest, first);
+    baseline.respond(snapshotReadTimeout('publication_baseline'), 503);
+    const alert = page.locator('#cmdp-designer-current-notice').getByRole('alert')
+      .filter({ hasText: 'No publication request was sent.' });
+    await alert.waitFor();
+    await assertVisible(alert, writeViewport);
+    assert.ok((await alert.innerText()).includes(snapshotTimeoutText));
+    assert.equal(await writeAction(page, 'retry-published-snapshot-read').count(), 0);
+    assert.equal(await writeAction(page, 'check-current-snapshot').count(), 0);
+    assert.deepEqual(writes.map(({ method, path }) => [method, path]), [['PUT', templateApi + '/write-a']]);
+  });
+});
+
+test('Designer retries only the published snapshot read after a Redis timeout', async () => {
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    const first = await openWriteFixture(page, 'assistant', typedPublishParamSpec);
+    const preview = expectRequest('POST', extractionPath);
+    await writeAction(page, 'draft-preview').click();
+    const draft = await preview.received;
+    assert.equal(draft.root, writeRoot);
+    assert.deepEqual(draft.body.params, typedPublishParams);
+    preview.respond({ success: true, action: 'preview', result: { tables: [] } });
+    await page.getByText('Draft preview completed.', { exact: true }).waitFor();
+    await openSection(page, 'publication');
+
+    const { publication, read } = await startTypedPublication(page, expectRequest, first);
+    const written = page.getByText('Snapshot written.', { exact: true });
+    const checking = page.getByRole('status').filter({ hasText: 'Checking the report link' });
+    const available = page.getByText('The report is available at the link.', { exact: true });
+    const retry = page.getByRole('button', { name: 'Retry reading the snapshot', exact: true });
+    await checking.waitFor();
+    await assertVisible(checking, writeViewport);
+    await assertVisible(written, writeViewport);
+    assert.equal(await available.isVisible(), false);
+    assert.equal(await retry.isDisabled(), true);
+
+    read.respond(snapshotReadTimeout('snapshot_read'), 503);
+    const timeout = page.getByRole('status').filter({ hasText: snapshotTimeoutText });
+    await timeout.waitFor();
+    await assertVisible(timeout, writeViewport);
+    await assertVisible(retry, writeViewport);
+    assert.equal(await retry.getAttribute('data-action'), 'retry-published-snapshot-read');
+    assert.equal(await retry.isEnabled(), true);
+    assert.equal(await available.isVisible(), false);
+    assert.equal(await writeAction(page, 'check-current-snapshot').count(), 0, 'a confirmed write is not an unknown outcome');
+
+    const retryRead = expectRequest('GET', writeSnapshotPath);
+    await retry.click();
+    assertSnapshotReadRequest(await retryRead.received, typedPublishParams);
+    await checking.waitFor();
+    assert.equal(await retry.isDisabled(), true);
+    retryRead.respond(snapshotReadResponse(publication));
+    await available.waitFor();
+    await assertVisible(available, writeViewport);
+    assert.equal(await timeout.isVisible(), false);
+    assert.equal(await retry.isVisible(), false);
+    assert.deepEqual(writes.map(({ method, path }) => [method, path]), [
+      ['POST', extractionPath], ['PUT', templateApi + '/write-a'], ['POST', writePublishPath]
+    ], 'reading and retrying do not save or publish again');
+  });
+});
+
+test('Designer keeps a late published snapshot read on its original template', async () => {
+  await withClient(writeViewport, async ({ page, expectRequest }) => {
+    const first = await openWriteFixture(page, 'publication', typedPublishParamSpec);
+    const { publication, read } = await startTypedPublication(page, expectRequest, first);
+    const notice = page.locator('#cmdp-designer-publication-notice');
+    await notice.getByRole('status').filter({ hasText: 'Checking the report link' }).waitFor();
+    await openSection(page, 'templates');
+    await selectWriteFixture(page, expectRequest, 'write-b');
+    await openSection(page, 'publication');
+
+    read.respond(snapshotReadResponse(publication));
+    // Wait for A's response to settle while B is still the active editor.
+    await page.waitForFunction(({ root, code }) => {
+      const notice = window.remediation.state.templatePublicationNotices.get(JSON.stringify([root, code]));
+      return notice?.snapshotRead?.pending === false;
+    }, { root: writeRoot, code: first.code });
+    assert.equal(await notice.innerText(), '');
+
+    await openSection(page, 'templates');
+    await selectWriteFixture(page, expectRequest, first.code);
+    await openSection(page, 'publication');
+    const available = notice.getByText('The report is available at the link.', { exact: true });
+    await available.waitFor();
+    await assertVisible(available, writeViewport);
+  });
+});
+
+for (const [state, revision, message] of [
+  ['missing', '', 'The written snapshot was not found at the report link.'],
+  ['different', 'd'.repeat(64), 'The report link returned a different snapshot revision.']
+]) {
+  test(`Designer reports a ${state} snapshot after a confirmed publication`, async () => {
+    await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+      const first = await openWriteFixture(page, 'publication', typedPublishParamSpec);
+      const { publication, read } = await startTypedPublication(page, expectRequest, first);
+      read.respond(snapshotReadResponse(publication, revision));
+      const status = page.getByText(message, { exact: true });
+      await status.waitFor();
+      await assertVisible(status, writeViewport);
+      assert.equal(await page.getByText('The report is available at the link.', { exact: true }).isVisible(), false);
+      assert.deepEqual(writes.map(({ method }) => method), ['PUT', 'POST']);
+    });
+  });
+}
+
 test('pending snapshot revocation keeps the Save ACK, localizes the warning and skips Publish', async () => {
   await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
     const first = await openWriteFixture(page, 'publication');
@@ -598,12 +764,14 @@ test('pending snapshot revocation keeps the Save ACK, localizes the warning and 
     baseline.respond(publishBaselineResponse(freshHash));
     const { body: published } = await publication.received;
     assert.deepEqual(published, { params: writePublishParams, savedSpecHash: freshHash, publishBaseline });
-    publication.respond({ success: true, action: 'publish', template: { code: first.code, active: true },
-      params: published.params, result: { tables: [] }, cache: { enabled: true, scope: 'staticSnapshot', status: 'snapshot-published',
-        sharedAcrossUsers: true, backend: 'memory', key: 'a'.repeat(16), specHash: freshHash, paramsHash: 'b'.repeat(64),
-        publishedAt: '2026-01-01T00:00:00Z', snapshotRevision: 'f'.repeat(64) } });
+    const read = expectRequest('GET', writeSnapshotPath);
+    const confirmed = snapshotPublicationResponse(first.code, published.params, freshHash);
+    publication.respond(confirmed);
+    assertSnapshotReadRequest(await read.received, writePublishParams);
+    read.respond(snapshotReadResponse(confirmed));
     await page.locator('button[data-action="publish-snapshot"]:enabled').waitFor();
-    await page.getByText('Снимок опубликован.', { exact: true }).waitFor();
+    await page.getByText('Снимок записан.', { exact: true }).waitFor();
+    await page.getByText('Отчёт доступен по ссылке.', { exact: true }).waitFor();
     assert.equal(await warning.count(), 0);
   });
 });
@@ -642,7 +810,7 @@ for (const change of ['draft', 'template']) {
         assert.equal(await publish.isEnabled(), true);
       } else {
         assert.equal(await page.evaluate(() => window.remediation.state.selectedTemplate.code), 'write-b');
-        assert.equal(await page.getByText('Snapshot published.', { exact: true }).count(), 0);
+        assert.equal(await page.getByText('Snapshot written.', { exact: true }).count(), 0);
       }
     });
   });

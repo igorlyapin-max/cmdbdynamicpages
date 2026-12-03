@@ -15,6 +15,7 @@ test('cmdbBuildView default spec is a protected special template', () => {
 
   assert.equal(spec.kind, CMDB_BUILD_VIEW_KIND);
   assert.equal(spec.protected, true);
+  assert.equal(spec.cache.ttlSeconds, 600);
   assert.equal(DEFAULT_CMDB_BUILD_VIEW_CODE, 'CmdbBuildView');
   assert.equal(isCmdbBuildViewSpec(spec), true);
   assert.deepEqual(validateCmdbBuildViewSpec(spec), []);

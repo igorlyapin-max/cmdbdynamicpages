@@ -326,6 +326,8 @@ GET /cmdbuild/custom-api/templates/<templateCode>/run?root=<technicalRoot>&param
 
 `?root=<technicalRoot>` используется на `/cmdbuild/dynamicpages/ui/run/<code>`, `GET` и `POST /cmdbuild/custom-api/templates/<code>/run`, `POST /cmdbuild/custom-api/templates/<code>/publish` и `GET /cmdbuild/custom-api/public-snapshots/<code>/run`. Только если `root` отсутствует, применяется `CMDBDYNAMICPAGES_ROOT` или `Cst_QueryTool`, если переменная не задана. Пустое, недопустимое или повторное значение даёт `400`. `root` зарезервирован для маршрута: это не вход `spec.params` или JSON `params`, и в хеш бизнес-параметров он не входит.
 
+См. [ссылки на отчёты из вики](docs/wiki-report-links.ru.md): как задать общий параметр для нескольких ссылок или передать его через HTML-форму без JavaScript.
+
 Для HTML, JSON и D2 ссылка просмотра сначала ищет явно опубликованный снимок по техническому root, коду шаблона и бизнес-параметрам. При совпадении CMDBuild не вызывается, независимо от того, отсутствует cookie, действительна или истекла. При отсутствии снимка запрос с cookie переходит на защищённое выполнение с проверкой сессии и прав. При отсутствии и снимка, и cookie шаблон не выполняется. После защищённого `403` повторного поиска снимка нет. Ошибка поиска возвращает HTTP `503` с `reason=snapshot_storage_unavailable` без перехода на защищённый путь.
 
 Отдельный `GET /cmdbuild/custom-api/public-snapshots/<code>/run` остаётся публичным: он читает только сохранённые снимки и не выполняет шаблон.
@@ -364,13 +366,13 @@ Runtime может возвращать не только таблицы, но �
     "scopeMode": "permissionOnly",
     "probeMode": "usedFieldsOnly",
     "shareMode": "endpoint",
-    "ttlSeconds": 28800,
+    "ttlSeconds": 600,
     "allowManualRefresh": true
   }
 }
 ```
 
-Designer показывает TTL в часах. Значение по умолчанию для новых шаблонов: 8 часов (`28800` секунд).
+Designer отображает и редактирует TTL в целых секундах. Значение по умолчанию для новых шаблонов и встроенной спецификации `CmdbBuildView` — `600` секунд. Уже сохранённые значения TTL не перезаписываются. Изменение не затрагивает опубликованные статические снимки и системный интервал ручного обновления кэша.
 
 Режимы:
 

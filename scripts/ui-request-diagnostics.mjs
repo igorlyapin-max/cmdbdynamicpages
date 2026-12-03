@@ -83,7 +83,7 @@ export function createUiRequestDiagnostics() {
         if (!Array.isArray(source[key])) continue;
         result[key] = publication && key === 'limits'
           ? source[key].slice(0, reportLimitCount).map(reportLimitFields).filter(Boolean)
-          : source[key].slice(0, 16).map((item) => fields(item, depth + 1));
+          : source[key].slice(0, 16).map((item) => (depth === 0 && key === 'limits' && reportLimitFields(item)) || fields(item, depth + 1));
       }
       if (publication) {
         const overflow = Array.isArray(source.limits) ? Math.max(0, source.limits.length - reportLimitCount) : 0;
@@ -105,6 +105,35 @@ export function createUiRequestDiagnostics() {
   }
   function isPublicationRequest(phase) {
     return phase === 'publish' || phase === 'refresh-snapshot';
+  }
+  function snapshotStorageFields(input) {
+    const source = object(input);
+    if (!['snapshot_read', 'publication_baseline'].includes(source.phase) ||
+        !['timeout', 'backoff', 'access_denied', 'connection', 'invalid_snapshot', 'unavailable'].includes(source.cause)) return null;
+    const result = { phase: source.phase, cause: source.cause };
+    if (source.cause === 'timeout' && finite(source.timeoutMs) && source.timeoutMs > 0) {
+      result.timeoutMs = source.timeoutMs;
+      result.configKey = 'CMDBDYNAMIC_REDIS_TIMEOUT_MS';
+    }
+    if (source.cause === 'backoff' && finite(source.retryAfterMs) && source.retryAfterMs > 0) result.retryAfterMs = source.retryAfterMs;
+    return result;
+  }
+  function sourceReadFields(input) {
+    const source = object(input);
+    if (!['filtered', 'anchored', 'bounded', 'broad'].includes(source.mode)) return null;
+    const result = { mode: source.mode };
+    if (['local_predicate', 'unrestricted_source', 'selector_source', 'unsupported_filter', 'missing_parameter', 'invalid_filter_value', 'upstream_rejected_filter'].includes(source.reason)) {
+      result.reason = source.reason;
+    }
+    for (const key of ['upstreamCount', 'localCount']) {
+      if (Number.isSafeInteger(source[key]) && source[key] >= 0) result[key] = source[key];
+    }
+    for (const key of ['stepAlias', 'stepType', 'field']) {
+      if (typeof source[key] === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(source[key])) result[key] = source[key];
+    }
+    if (['equals', 'in', 'exists', 'contains', 'startsWith', 'endsWith', 'matches', 'isIpv4', 'isIpv4Network',
+      'ipv4InCidr', 'ipv4InRange', 'ipv4CidrOverlaps', 'ipv4CidrContains'].includes(source.operator)) result.operator = source.operator;
+    return result;
   }
   function reportLimitFields(input) {
     const source = object(input);
@@ -131,6 +160,12 @@ export function createUiRequestDiagnostics() {
       if (finite(source[key]) && source[key] >= 0) item[key] = source[key];
     }
     for (const key of ['limitHit', 'truncated', 'timeout']) if (typeof source[key] === 'boolean') item[key] = source[key];
+    if (item.limitName === 'maxRestCalls') {
+      const counts = object(source.restCallsByOperation);
+      const breakdown = Object.fromEntries(['lists', 'cards', 'relations', 'schema', 'lookups', 'other']
+        .filter((key) => Number.isSafeInteger(counts[key]) && counts[key] > 0).map((key) => [key, counts[key]]));
+      if (Object.keys(breakdown).length) item.restCallsByOperation = breakdown;
+    }
     return item;
   }
   function iso(value) {
@@ -178,6 +213,10 @@ export function createUiRequestDiagnostics() {
     };
     const trace = object(source.assistantTrace);
     const limits = object(source.diagnostics).limits;
+    const snapshotStorage = snapshotStorageFields(object(source.diagnostics).snapshotStorage);
+    if (snapshotStorage) result.diagnostics.snapshotStorage = snapshotStorage;
+    const sourceRead = sourceReadFields(object(source.diagnostics).sourceRead);
+    if (sourceRead) result.diagnostics.sourceRead = sourceRead;
     if (publication && Array.isArray(limits) && limits.length > reportLimitCount) result.truncated = true;
     if (typeof source.requestSent === 'boolean') result.requestSent = source.requestSent;
     if (typeof trace.traceId === 'string' || typeof trace.warning === 'string') {
@@ -261,11 +300,11 @@ export function createUiRequestDiagnostics() {
     let serialized = JSON.stringify(safe, null, 2);
     if (bytes(serialized) <= serializedLimit) return serialized;
     safe.truncated = true;
-    if (isPublicationRequest(safe.phase) && (safe.diagnostics.limits?.length || safe.diagnostics.omittedCount !== undefined)) {
+    if (isPublicationRequest(safe.phase) && (safe.diagnostics.limits?.length || safe.diagnostics.omittedCount !== undefined || safe.diagnostics.sourceRead)) {
       safe.responseExcerpt = '';
       safe.errors = [];
-      const { limits, omittedCount } = safe.diagnostics;
-      safe.diagnostics = { limits, omittedCount };
+      const { limits, omittedCount, sourceRead } = safe.diagnostics;
+      safe.diagnostics = { limits, omittedCount, sourceRead };
       serialized = JSON.stringify(safe, null, 2);
       if (bytes(serialized) <= serializedLimit) return serialized;
       serialized = JSON.stringify(safe);
@@ -282,5 +321,5 @@ export function createUiRequestDiagnostics() {
     }
     return serialized;
   }
-  return { response, exception, sanitize, serialize };
+  return { response, exception, sanitize, serialize, sourceRead: sourceReadFields };
 }

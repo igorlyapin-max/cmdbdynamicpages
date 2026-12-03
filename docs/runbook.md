@@ -294,7 +294,7 @@ In a published snapshot, opening the filter shows its first 10 choices without t
 
 Use **Summary / Rows** on a grouped large table to see group totals or the original visible rows of the same result. Switching keeps the object, search, sort and page size and opens the first page. It uses the existing index and does not recalculate the report, change the snapshot or expose hidden columns. In a dynamic report the switch is available after the selected table has loaded. If the view expires, reopen the table explicitly.
 
-The browser receives 50 records by default and at most 100 per request. **Rows per page** controls this size; the published snapshot uses the value from its latest publication or shared refresh. The separate total source-row budget per paged table is `CMDP_LARGE_TABLE_MAX_ROWS` (default `10000`). A result with exactly that many rows is complete only if the end is confirmed. CMDBuild, relation, and deadline limits apply independently. See [Report row limits](deployment-guide.md#report-row-limits) before raising the budget.
+The browser receives 50 records by default and at most 100 per request. **Rows per page** controls this size; the published snapshot uses the value from its latest publication or shared refresh. The separate total source-row budget per paged table is **Rows in a paged report** (`maxPagedRows`); it defaults to `10000` unless the deployment supplies `CMDP_LARGE_TABLE_MAX_ROWS`. A result with exactly that many rows is complete only if the end is confirmed. CMDBuild, relation, and deadline limits apply independently. See [Report row limits](deployment-guide.md#report-row-limits) before raising the budget.
 
 Publish and both refresh modes return HTTP `422` with `reason=code=table_result_incomplete` when a report is incomplete or exceeds a limit, including the REST budget. This applies to ordinary, mixed, and paged results. Index errors keep their `large_table_*_limit` or `table_view_too_large` code. A `snapshot_refresh_incomplete` response without limit diagnostics means the template or candidate snapshot was not ready; check validation and publication settings rather than raising a limit.
 
@@ -312,7 +312,21 @@ If Redis uses a restricted ACL, the backend account needs `TIME` in addition to 
 
 Public options, rows and group details are available only for the report's visible result table. Neither refresh mode returns a calculation for a stale snapshot revision. On `409`, reload the snapshot or reopen the table. Correlate `report.table_prepared` and `report.table_page_failed` using `X-Request-ID`.
 
-Publish and Refresh share one REST read budget across the ordinary result, filter options, and paged rows. A failed Runtime settings read returns `502 report_runtime_config_unavailable` before recalculation. Check the configuration class and the CMDBuild response using `X-Request-ID` before retrying.
+Publish and Refresh share one REST read budget across the ordinary result, filter options, and paged rows. An administrator can change it under **Designer → Runtime settings → Execution limits** for the selected root. Saved limits apply to the next calculation without restarting the BFF; they do not change an existing snapshot. For `maxRestCalls`, use `restCallsByOperation` to see which operation consumed the budget. The deadline for the whole calculation does not change the independent Redis, CMDBuild HTTP, and proxy timeouts. A failed Runtime settings read returns `502 report_runtime_config_unavailable` before recalculation. Check the configuration class and the CMDBuild response using `X-Request-ID` before retrying.
+
+### Report source reads
+
+Set `"execution": { "requireSourceRestriction": true }` in the template spec to reject a broad business `selectCards` before sending its unfiltered card-list request. Omission or `false` leaves broad reads subject to the normal limits. A row or scan limit does not make a business read restricted. A separately declared compact class selector can still load options within its limits.
+
+Use a direct typed predicate, for example `{ "path": "Site", "op": "equals", "compareAs": "id", "value": 41 }`. The reference ID is not its displayed label. Card IDs (`_id`/`Id`) and compatible integer and boolean equality can be applied upstream. An OR group with any local-only branch remains local as a group; a safe AND condition can still restrict that read. Do not assume text equality will narrow REST reads: local case and display semantics must be preserved. Keyed tables retain direct `Code` and `_id` source restrictions when the selected key can be traced to the source.
+
+On HTTP `422 report_source_restriction_required`, check `diagnostics.sourceRead` and the affected step. Add an upstream-compatible predicate or an anchored source; raising a limit does not fix the restriction. If CMDBuild rejects a sent filter, the backend does not retry with an unfiltered list. In draft preview, inspect `result.trace[].sourceRead` for the read mode (`filtered`, `anchored`, `bounded`, or `broad`), `upstreamCount` (cards or relations read), `localCount` (rows retained), and `reason` when present. A filtered read can still have local predicates and hit execution limits.
+
+Identical successful restricted REST reads can be reused within one calculation under the current session, including across Publish/Refresh phases. The reuse does not carry across executions or sessions and is not the report result cache. `maxRestCalls` counts actual logical reads sent upstream, not reuse hits. To verify this contract with the local mock:
+
+```bash
+node --test --test-name-pattern='source read' tests/api/report-publication-review.test.mjs
+```
 
 ### Cache does not refresh
 

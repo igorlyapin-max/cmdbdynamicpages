@@ -17,7 +17,7 @@ export function defaultCmdbBuildViewSpec() {
       scopeMode: 'permissionOnly',
       probeMode: 'usedFieldsOnly',
       shareMode: 'endpoint',
-      ttlSeconds: 8 * 60 * 60,
+      ttlSeconds: 600,
       allowManualRefresh: true
     },
     cmdbBuildView: {

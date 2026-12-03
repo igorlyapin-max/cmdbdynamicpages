@@ -431,9 +431,15 @@ paths:
       tags: [config]
       summary: Конфигурация выполнения
       description: >
-        Возвращает запрошенные RAW assistant.llm.maxTokens и числовую policy
+        Возвращает сохранённые runtimeConfig.executionLimits для выбранного корня,
+        а также запрошенные RAW assistant.llm.maxTokens и числовую policy
         assistant.diagnostics без подмены effective caps. diagnostics.limits и
         warnings объясняют clamp; effectiveAssistantDiagnostics содержит effective policy.
+      parameters:
+        - name: root
+          in: query
+          description: Корень технической схемы CMDBuild.
+          schema: { type: string, default: Cst_QueryTool }
       responses:
         "200":
           description: Данные карточки конфигурации
@@ -451,15 +457,26 @@ paths:
         числовые значения отклоняются до CMDBuild write. Не включает capture.
         С scope=general обновляет только runtimeConfig.runtimeCache.refreshCooldownSec
         (положительное целое число), сохраняя остальные значения карточки.
+        С scope=execution объединяет переданные runtimeConfig.executionLimits с текущими
+        значениями только выбранного корня. Остальные секции runtimeConfig, описание,
+        активность и неуказанные лимиты не меняются. Требуется право CMDBuild admin_classes_modify,
+        запрос с того же origin и CSRF-токен текущей сессии. Числа проверяются после
+        объединения: Default и PreviewDefault не больше соответствующего Max,
+        maxPagedRows строго больше maxRowsMax. Значения применяются к следующему выполнению
+        без перезапуска BFF и не пересчитывают уже опубликованный снимок.
         executionLimits.reportPageSize принимает целое от 1 до 100; при публикации
         новой версии снимка сохраняется только как настройка отображения.
       parameters:
+        - name: root
+          in: query
+          description: Корень технической схемы CMDBuild, данные других корней не меняются.
+          schema: { type: string, default: Cst_QueryTool }
         - name: scope
           in: query
           description: Без параметра сохраняется полная конфигурация.
           schema:
             type: string
-            enum: [general]
+            enum: [general, execution]
       security:
         - cmdbuildCookie: []
           csrfHeader: []
@@ -469,6 +486,21 @@ paths:
           application/json:
             schema:
               type: object
+              properties:
+                runtimeConfig:
+                  type: object
+                  properties:
+                    executionLimits:
+                      $ref: "#/components/schemas/ReportExecutionSettings"
+            examples:
+              execution:
+                summary: Частичное обновление лимитов с scope=execution
+                value:
+                  runtimeConfig:
+                    executionLimits:
+                      maxPagedRows: 15000
+                      maxSelectionScanRowsDefault: 15000
+                      maxSelectionScanRowsMax: 50000
       responses:
         "200":
           description: Конфигурация сохранена
@@ -476,6 +508,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RuntimeConfigResponse"
+        "403":
+          description: Не пройдена проверка origin, CSRF-токена или права admin_classes_modify для изменения лимитов
         "422":
           description: Некорректные настройки выполнения; CMDBuild write не выполнялся
           content:
@@ -911,6 +945,20 @@ paths:
           schema:
             type: string
             enum: ["true", "1", "yes"]
+        - name: cmdpTableShell
+          in: query
+          description: Оболочка Viewer. Для динамического отчёта с постраничными таблицами результаты, которым нужен недостающий параметр селектора, помечены awaitingSelection. Этот флаг не запускает пересчёт статического снимка.
+          schema: { type: string, enum: ["1"] }
+        - name: cmdpTable
+          in: query
+          description: >
+            JSON для динамической оболочки. op=dependents принимает changed (имена
+            изменённых таблиц-селекторов) и selections (пары [имя таблицы, ключ из options]);
+            возвращает только зависимые блоки. Не передавайте параметры вместо ключей.
+            Для скачивания при d2=true применяется op=diagram с index из viewerDiagramIndex
+            и selections. Списки содержат не более 32 элементов каждый; ключи
+            проверяются по вариантам текущей сессии, версии шаблона и параметров.
+          schema: { type: string, maxLength: 8192 }
       responses:
         "200":
           $ref: "#/components/responses/RuntimeRunResult"
@@ -921,7 +969,11 @@ paths:
         "403":
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404":
-          description: Шаблон не найден в выбранном root
+          description: Шаблон не найден в выбранном root либо выбранный объект больше недоступен
+        "502":
+          description: Для динамической оболочки не удалось подтвердить настройки выполнения
+        "503":
+          $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
     post:
       x-flow-id: OAPI29
       tags: [runtime]
@@ -952,6 +1004,8 @@ paths:
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404":
           description: Шаблон не найден в выбранном root
+        "503":
+          $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
   /cmdbuild/custom-api/templates/{code}/publish:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
@@ -995,7 +1049,7 @@ paths:
         "502":
           description: Не удалось прочитать сохранённый шаблон
         "503":
-          $ref: "#/components/responses/RuntimeSnapshotWriteUnavailable"
+          $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
     post:
       x-flow-id: OAPI30
       tags: [runtime]
@@ -1074,6 +1128,7 @@ paths:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/RuntimeSnapshotLimitError"
+                  - $ref: "#/components/schemas/RuntimeSourceReadError"
                   - type: object
                     required: [reason, message]
                     properties:
@@ -1185,6 +1240,7 @@ paths:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/RuntimeSnapshotLimitError"
+                  - $ref: "#/components/schemas/RuntimeSourceReadError"
                   - type: object
                     required: [reason, message]
                     not:
@@ -1222,6 +1278,9 @@ paths:
         Для таблиц с presentation.largeTable. Динамический расчёт запускается
         при чтении первой страницы; дальнейшие страницы и детали читаются по
         viewId, привязанному к сессии, версии шаблона, параметрам и ключу.
+        Для динамического результата selections передаёт пары [имя таблицы,
+        ключ из options] селекторов, от которых зависит таблица. При открытии
+        выбранного результата сервер также возвращает актуальный selectedOption.
         Личный пересчёт статического отчёта также возвращает приватный viewId.
       security:
         - cmdbuildCookie: []
@@ -1708,6 +1767,12 @@ paths:
                 $ref: "#/components/schemas/ApiResponse"
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
+        "422":
+          description: Не задан обязательный параметр или серверный отбор невозможен
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeSourceReadError"
   /cmdbuild/custom-api/draft/diagram-import/restore:
     post:
       x-flow-id: OAPI38
@@ -2123,8 +2188,9 @@ paths:
         с обычной проверкой сессии и прав. Без cookie остаётся публичный промах
         (snapshotFound=false для JSON), без выполнения шаблона.
         После 403 защищённого пути повторного
-        поиска снимка нет. Ошибка поиска снимка даёт 503 с причиной
-        snapshot_storage_unavailable без перехода на защищённый путь.
+        поиска снимка нет. Ошибка поиска снимка даёт 503 без перехода на
+        защищённый путь: локализованная HTML-страница с причиной и ID запроса
+        либо структурированный JSON для запросов JSON и D2.
         Снимки со старым форматом ключа нужно переопубликовать; такой ключ не читается.
         HTTP-статус HTML оболочки не заменяет статус отдельного запроса данных.
       parameters:
@@ -2168,7 +2234,16 @@ paths:
         "404":
           description: Не найден защищённый шаблон или D2 source выбранного результата
         "503":
-          $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
+          description: Не удалось прочитать опубликованный снимок.
+          headers:
+            X-Request-ID:
+              $ref: "#/components/headers/RequestId"
+          content:
+            text/html:
+              schema: { type: string }
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeSnapshotReadError"
         default:
           description: Прочая ошибка выполнения; см. соответствующий API-контракт
   /cmdbuild/custom-api/assistant/diagnostics/status:
@@ -2505,6 +2580,13 @@ components:
               limit: { type: integer, minimum: 1, maximum: 100 }
               incomplete: { type: boolean }
               viewId: { type: string }
+              selectedOption:
+                type: object
+                description: Актуальная подпись проверенного ключа при первом чтении динамической таблицы.
+                required: [key, label]
+                properties:
+                  key: { type: string }
+                  label: { type: string }
               items:
                 type: array
                 items:
@@ -2714,21 +2796,16 @@ components:
                   reason: { type: string, enum: [snapshot_revocation_unavailable] }
                   message: { type: string }
     RuntimeSnapshotStorageUnavailable:
-      description: Ошибка поиска опубликованного снимка; защищённый путь не вызывается.
+      description: Ошибка чтения опубликованного снимка или исходного состояния публикации.
       headers:
         X-Request-ID:
           $ref: "#/components/headers/RequestId"
       content:
         application/json:
           schema:
-            type: object
-            required: [success, reason]
-            properties:
-              success: { type: boolean, enum: [false] }
-              reason: { type: string, enum: [snapshot_storage_unavailable] }
-              message: { type: string }
+            $ref: "#/components/schemas/RuntimeSnapshotReadError"
     RuntimeSnapshotWriteUnavailable:
-      description: Ошибка доступа к хранилищу или неизвестный исход уже отправленной записи.
+      description: Ошибка чтения или записи в хранилище либо неизвестный исход уже отправленной записи.
       headers:
         X-Request-ID:
           $ref: "#/components/headers/RequestId"
@@ -2736,8 +2813,11 @@ components:
         application/json:
           schema:
             oneOf:
+              - $ref: "#/components/schemas/RuntimeSnapshotReadError"
               - type: object
                 required: [success, reason, code, message]
+                not:
+                  required: [diagnostics]
                 properties:
                   success: { type: boolean, enum: [false] }
                   reason: { type: string, enum: [snapshot_storage_unavailable] }
@@ -2972,6 +3052,79 @@ components:
               bypassRefreshCooldown:
                 type: boolean
   schemas:
+    RuntimeSnapshotReadError:
+      type: object
+      required: [success, reason, code, message, diagnostics]
+      properties:
+        success: { type: boolean, enum: [false] }
+        reason: { type: string, enum: [snapshot_storage_unavailable] }
+        code: { type: string, enum: [snapshot_storage_unavailable] }
+        message: { type: string }
+        diagnostics:
+          type: object
+          required: [snapshotStorage]
+          additionalProperties: false
+          properties:
+            snapshotStorage:
+              $ref: "#/components/schemas/RuntimeSnapshotStorageDiagnostics"
+    RuntimeSnapshotStorageDiagnostics:
+      type: object
+      description: Диагностика чтения без ключа, адреса, содержимого снимка или текста ошибки Redis.
+      required: [phase, cause]
+      additionalProperties: false
+      properties:
+        phase: { type: string, enum: [snapshot_read, publication_baseline] }
+        cause: { type: string, enum: [timeout, backoff, access_denied, connection, invalid_snapshot, unavailable] }
+        timeoutMs:
+          type: number
+          minimum: 1
+          description: Таймаут команды Redis; только для timeout.
+        retryAfterMs:
+          type: number
+          minimum: 1
+          description: Оставшееся время паузы Redis; только для backoff.
+      oneOf:
+        - properties:
+            cause: { type: string, enum: [timeout] }
+          not:
+            required: [retryAfterMs]
+        - properties:
+            cause: { type: string, enum: [backoff] }
+          not:
+            required: [timeoutMs]
+        - properties:
+            cause: { type: string, enum: [access_denied, connection, invalid_snapshot, unavailable] }
+          not:
+            anyOf:
+              - required: [timeoutMs]
+              - required: [retryAfterMs]
+    RuntimeSourceReadError:
+      type: object
+      required: [code, message, diagnostics]
+      properties:
+        success: { type: boolean, enum: [false] }
+        code:
+          type: string
+          enum: [report_source_restriction_required, report_source_parameter_required, report_source_filter_rejected, report_source_filter_invalid]
+        reason: { type: string }
+        message: { type: string }
+        diagnostics:
+          type: object
+          required: [sourceRead]
+          properties:
+            sourceRead:
+              type: object
+              description: Статус чтения и счётчики без значения параметра или REST-фильтра.
+              required: [mode, reason, upstreamCount, localCount]
+              properties:
+                mode: { type: string, enum: [filtered, anchored, bounded, broad] }
+                reason: { type: string, enum: [unsupported_filter, unrestricted_source, missing_parameter, upstream_rejected_filter, invalid_filter_value] }
+                stepAlias: { type: string }
+                stepType: { type: string }
+                field: { type: string }
+                operator: { type: string }
+                upstreamCount: { type: integer, minimum: 0 }
+                localCount: { type: integer, minimum: 0 }
     RuntimeSnapshotLimitError:
       type: object
       required: [reason, code, message, diagnostics]
@@ -2991,7 +3144,9 @@ components:
           $ref: "#/components/schemas/RuntimeSnapshotLimitDiagnostics"
     RuntimeSnapshotDeadlineError:
       type: object
-      description: diagnostics.limits содержит приоритетную запись с reason=deadline_exceeded и limitName=executionTimeoutMs.
+      description: >
+        diagnostics.limits содержит приоритетную запись с reason=deadline_exceeded,
+        limitName=executionTimeoutMs, configKey=executionTimeoutMs и source=runtime-settings.
       required: [reason, code, message, diagnostics]
       properties:
         reason: { type: string }
@@ -3070,6 +3225,17 @@ components:
             Фактически измеренное значение в unit; REST считает вызовы чтения движка, не сетевые повторы этого чтения.
             Не включает непрочитанные записи или отклонённый до отправки вызов.
             Не указывается, если значение неизвестно.
+        restCallsByOperation:
+          type: object
+          description: Счётчики отправленных REST-чтений по типам операций для записи maxRestCalls. Неиспользованные типы могут отсутствовать.
+          additionalProperties: false
+          properties:
+            lists: { type: integer, minimum: 0 }
+            cards: { type: integer, minimum: 0 }
+            relations: { type: integer, minimum: 0 }
+            schema: { type: integer, minimum: 0 }
+            lookups: { type: integer, minimum: 0 }
+            other: { type: integer, minimum: 0 }
         total:
           type: integer
           minimum: 0
@@ -3254,6 +3420,32 @@ components:
               description: Ревизия назначения на момент Prepare; возвращается для replace
               type: string
               pattern: '^sha256:[a-f0-9]{64}$'
+    ReportExecutionSettings:
+      type: object
+      description: >
+        Бюджеты выполнения одного корня. Все значения являются целыми JSON-числами.
+        Defaults указаны для установки без переопределений окружения и сохранённых настроек.
+      properties:
+        maxRowsDefault: { type: integer, minimum: 1, maximum: 10000, default: 500 }
+        maxRowsPreviewDefault: { type: integer, minimum: 1, maximum: 10000, default: 25 }
+        maxRowsDataPreviewDefault: { type: integer, minimum: 1, maximum: 10000, default: 100 }
+        maxRowsMax: { type: integer, minimum: 1, maximum: 10000, default: 2000 }
+        maxPagedRows: { type: integer, minimum: 2, maximum: 50000, default: 10000 }
+        reportPageSize: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        maxRelationsPerCardDefault: { type: integer, minimum: 1, maximum: 50000, default: 100 }
+        maxRelationsPerCardMax: { type: integer, minimum: 1, maximum: 50000, default: 5000 }
+        maxSelectionScanRowsDefault: { type: integer, minimum: 1, maximum: 100000, default: 10000 }
+        maxSelectionScanRowsMax: { type: integer, minimum: 1, maximum: 100000, default: 50000 }
+        maxClassesDefault: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        maxClassesMax: { type: integer, minimum: 1, maximum: 500, default: 500 }
+        maxDomainsDefault: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        maxDomainsMax: { type: integer, minimum: 1, maximum: 500, default: 500 }
+        maxRestCallsDefault: { type: integer, minimum: 1, maximum: 10000, default: 250 }
+        maxRestCallsMax: { type: integer, minimum: 1, maximum: 10000, default: 1000 }
+        maxTraversalDepthDefault: { type: integer, minimum: 1, maximum: 5, default: 1 }
+        maxTraversalDepthMax: { type: integer, minimum: 1, maximum: 5, default: 5 }
+        executionTimeoutMs: { type: integer, minimum: 1000, maximum: 300000, default: 60000 }
+      additionalProperties: true
     RuntimeConfigResponse:
       type: object
       required: [success, config, diagnostics, warnings, effectiveAssistantDiagnostics]
@@ -3262,6 +3454,10 @@ components:
         root: { type: string }
         className: { type: string }
         cmdbuildStatus: { type: integer }
+        reportExecutionCaps:
+          type: object
+          description: Защитные потолки по ключу из executionLimits; не являются сохранёнными значениями.
+          additionalProperties: { type: integer, minimum: 1 }
         config:
           type: object
           description: Карточка конфигурации; runtimeConfig содержит requested RAW числа, не effective caps
@@ -3270,10 +3466,7 @@ components:
               type: object
               properties:
                 executionLimits:
-                  type: object
-                  properties:
-                    reportPageSize: { type: integer, minimum: 1, maximum: 100, default: 50 }
-                  additionalProperties: true
+                  $ref: "#/components/schemas/ReportExecutionSettings"
                 assistant:
                   type: object
                   properties:
@@ -3336,12 +3529,14 @@ components:
               path: { type: string }
               settingPath: { type: string }
               reason: { type: string, enum: [positiveIntegerRequired] }
-              min: { type: integer, enum: [1] }
+              min: { type: integer, minimum: 1 }
+              max: { type: integer, minimum: 1 }
               message: { type: string }
       description: >
-        maxTokens и diagnostics policy требуют positive safe integer JSON numbers.
+        Настройки выполнения проверяются на допустимые диапазоны и совместимость;
+        для ошибки диапазона указаны путь, min и max. maxTokens и diagnostics policy требуют positive safe integer JSON numbers.
         Строки, null, boolean, ноль, отрицательные, дробные и unsafe integers недопустимы.
-        Валидные числа выше deployment caps сохраняются RAW с warnings, не дают 422.
+        Валидные числа Assistant выше deployment caps сохраняются RAW с warnings, не дают 422.
     AssistantDiagnosticReference:
       type: object
       description: >
@@ -3489,8 +3684,19 @@ components:
           type: boolean
         result:
           type: object
-          description: Результат в обычном ответе API без json=true.
+          description: >
+            Результат в обычном ответе API без json=true. В динамической оболочке
+            блоки в tables и diagrams могут содержать viewerBlock (ID блока),
+            viewerSelectors (имена управляющих таблиц), awaitingSelection (нет
+            обязательного выбора) и для диаграмм viewerDiagramIndex (индекс для D2).
           additionalProperties: true
+        tableView:
+          type: object
+          properties:
+            kind: { type: string, enum: [dynamic, public, personal] }
+            pageSize: { type: integer, minimum: 1, maximum: 100 }
+            snapshotRevision: { type: string }
+            viewId: { type: string }
         template:
           type: object
           properties:
@@ -4541,6 +4747,13 @@ components:
           type: object
           x-input-collection-policy: full-spec
           additionalProperties: true
+          properties:
+            execution:
+              type: object
+              properties:
+                requireSourceRestriction:
+                  type: boolean
+                  description: Запрещает неявное широкое чтение источников отчёта.
         params:
           type: object
           additionalProperties: true

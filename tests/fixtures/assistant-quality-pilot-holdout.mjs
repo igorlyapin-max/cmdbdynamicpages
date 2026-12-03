@@ -70,10 +70,11 @@ export function pilotHoldoutRead(caseId) {
   return async (path) => {
     const url = new URL(path, 'http://synthetic.invalid');
     const root = '/cmdbuild/services/rest/v3/classes';
-    const match = url.pathname.match(/^\/cmdbuild\/services\/rest\/v3\/classes\/([A-Za-z]+)\/cards$/);
+    const match = url.pathname.match(/^\/cmdbuild\/services\/rest\/v3\/classes\/([A-Za-z]+)\/(cards|attributes)$/);
     const data = url.origin !== 'http://synthetic.invalid' ? null
       : url.pathname === root ? classes.map(({ name }) => ({ name, active: true }))
-        : match && Object.hasOwn(cards, match[1]) ? cards[match[1]] : null;
+        : match?.[2] === 'attributes' ? classes.find(({ name }) => name === match[1])?.attributes
+          : match?.[2] === 'cards' && Object.hasOwn(cards, match[1]) ? cards[match[1]] : null;
     if (!data) throw new Error(`Unsupported holdout read: ${url.pathname}`);
     const offset = Number(url.searchParams.get('start') ?? 0);
     const limit = Number(url.searchParams.get('limit') ?? data.length);

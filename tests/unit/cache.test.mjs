@@ -36,12 +36,12 @@ const baseSpec = {
   }
 };
 
-test('template cache defaults are endpoint-scoped and keep the 8 hour ttl default', () => {
+test('template cache defaults are endpoint-scoped with a 600-second TTL', () => {
   const runtimeCache = normalizeRuntimeCacheConfig(defaultRuntimeConfig());
   const config = normalizeTemplateCacheConfig({}, runtimeCache);
 
   if (!process.env.CMDBDYNAMIC_TEMPLATE_CACHE_TTL_HOURS) {
-    assert.equal(DEFAULT_TEMPLATE_CACHE_TTL_SEC, 8 * 60 * 60);
+    assert.equal(DEFAULT_TEMPLATE_CACHE_TTL_SEC, 600);
   }
   assert.equal(config.enabled, true);
   assert.equal(config.scopeMode, 'permissionOnly');
@@ -49,6 +49,12 @@ test('template cache defaults are endpoint-scoped and keep the 8 hour ttl defaul
   assert.equal(config.shareMode, 'endpoint');
   assert.equal(config.ttlSeconds, DEFAULT_TEMPLATE_CACHE_TTL_SEC);
   assert.equal(config.allowManualRefresh, true);
+});
+
+test('an explicitly stored template TTL is not replaced by the default', () => {
+  const runtimeCache = normalizeRuntimeCacheConfig(defaultRuntimeConfig());
+  const config = normalizeTemplateCacheConfig({ cache: { ttlSeconds: 28800 } }, runtimeCache);
+  assert.equal(config.ttlSeconds, 28800);
 });
 
 test('privateUser cache mode is separated by current CMDBuild user', () => {
@@ -88,6 +94,22 @@ test('runtime cache keys separate otherwise identical templates under different 
   const keyFor = (root) => runtimeCacheKeyParts(root, template, { city: 'city49' }, { username: 'alice' }, executionOptions, runtimeCache, config, dependencyMap, {}).key;
 
   assert.notEqual(keyFor('Cst_QueryTool'), keyFor('Acme_QueryTool'));
+});
+
+test('changing effective execution limits cannot reuse results computed under the old settings', () => {
+  const runtimeCache = normalizeRuntimeCacheConfig(defaultRuntimeConfig());
+  const cacheConfig = normalizeTemplateCacheConfig(baseSpec, runtimeCache);
+  const template = { code: 'CacheProbe', active: true, spec: baseSpec };
+  const dependencyMap = dependencyMapWithHash(baseSpec);
+  const key = (options) => runtimeCacheKeyParts('Cst_QueryTool', template, { city: 'west' }, { username: 'alice' },
+    options, runtimeCache, cacheConfig, dependencyMap, {}).key;
+  const base = { ...executionOptions, maxSelectionScanRows: 2000, maxRelationsPerCard: 50,
+    traversalDepthDefault: 1, executionDeadlineTimeoutMs: 60000 };
+  for (const [name, value] of Object.entries({ maxSelectionScanRows: 3000, maxRelationsPerCard: 100,
+    traversalDepthDefault: 2, executionDeadlineTimeoutMs: 120000 })) {
+    assert.notEqual(key(base), key({ ...base, [name]: value }), name);
+  }
+  assert.equal(key({ ...base, executionDeadlineAt: 100 }), key({ ...base, executionDeadlineAt: 200 }));
 });
 
 test('execution dependencies mark relation steps and indirect CMDBuild paths, not direct fields', () => {

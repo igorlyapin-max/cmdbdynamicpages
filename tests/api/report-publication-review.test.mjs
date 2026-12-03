@@ -66,7 +66,7 @@ async function upstream(t, templates, read, userForToken = (token) => token) {
     }
     const meta = total === null ? {} : { total: total ?? (Array.isArray(data) ? data.length : 1) };
     res.writeHead(status, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ success: status === 200, data, meta }));
+    res.end(JSON.stringify({ success: override?.success ?? status === 200, data, meta }));
   });
   await listen(server);
   t.after(() => close(server));
@@ -84,8 +84,10 @@ async function backend(t, upstreamOrigin, redisOrigin, env = {}) {
     CMDBDYNAMIC_REDIS_REQUIRED: String(Boolean(redisOrigin)), CMDBDYNAMIC_HEALTH_REDIS_REQUIRED: 'false',
     ...(redisOrigin ? { CMDBDYNAMIC_REDIS_URL: redisOrigin, CMDBDYNAMIC_REDIS_KEY_PREFIX: 'publication-test' } : {}),
     CMDBDYNAMICPAGES_CSRF_SECRET: 'fixture-only-csrf', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'silent', ...env
-  }, stdio: ['ignore', 'ignore', 'pipe'] });
+  }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stdout = '';
   let stderr = '';
+  child.stdout.on('data', (data) => { stdout += data; });
   child.stderr.on('data', (data) => { stderr += data; });
   t.after(async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
@@ -101,18 +103,27 @@ async function backend(t, upstreamOrigin, redisOrigin, env = {}) {
     assert.ok(Date.now() < deadline && child.exitCode === null, stderr);
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  async function request(path, { token, method = 'GET', body } = {}) {
-    const headers = token ? { cookie: 'CMDBuild-Authorization=' + token } : {};
+  async function request(path, { token, method = 'GET', body, headers: extraHeaders = {}, withCsrf = true } = {}) {
+    const headers = { ...extraHeaders, ...(token ? { cookie: 'CMDBuild-Authorization=' + token } : {}) };
     if (method !== 'GET') {
-      const csrf = await request('/csrf', { token });
-      assert.equal(csrf.status, 200, JSON.stringify(csrf.json));
-      Object.assign(headers, { origin, 'content-type': 'application/json', 'x-cmdbdynamicpages-csrf': csrf.json.token });
+      Object.assign(headers, { origin, 'content-type': 'application/json' });
+      if (withCsrf) {
+        const csrf = await request('/csrf', { token });
+        assert.equal(csrf.status, 200, JSON.stringify(csrf.json));
+        headers['x-cmdbdynamicpages-csrf'] = csrf.json.token;
+      }
     }
     const url = origin + (path.startsWith('/cmdbuild/') ? '' : '/cmdbuild/custom-api') + path;
     const response = await fetch(url, { method, headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000) });
     return { status: response.status, ...(response.headers.get('content-type')?.includes('application/json')
       ? { json: await response.json() } : { html: await response.text() }) };
   }
+  request.snapshotReadLogs = () => stdout.split('\n').flatMap((line) => {
+    try {
+      const entry = JSON.parse(line);
+      return entry.event === 'snapshot.read_failed' ? [entry] : [];
+    } catch { return []; }
+  });
   return request;
 }
 
@@ -143,7 +154,8 @@ function redisArguments(input) {
 async function redisFixture(t) {
   const values = new Map();
   const events = [];
-  const faults = { runtimeRead: false, timeReplyDelay: 0, beforeCommit: null, commitAck: 'normal' };
+  const faults = { runtimeRead: false, snapshotRead: '', timeReplyDelay: 0, beforeCommit: null, commitAck: 'normal' };
+  let snapshotReads = 0;
   const sets = new Map();
   const commits = [];
   const redisNow = () => Date.now() + 24 * 60 * 60 * 1000;
@@ -215,6 +227,16 @@ async function redisFixture(t) {
       if (!parsed) return;
       input = input.subarray(parsed.offset);
       const { parts } = parsed;
+      if (parts[0] === 'MGET' && parts[1].includes(':snapshot-state:')) {
+        snapshotReads++;
+        if (faults.snapshotRead === 'timeout') return;
+        if (faults.snapshotRead === 'denied') {
+          socket.end(`-NOPERM fixture-private-detail for ${parts[1]}\r\n`);
+          return;
+        }
+        if (faults.snapshotRead === 'connection') { socket.end(); return; }
+        if (faults.snapshotRead === 'unavailable') { socket.end('-LOADING fixture-private-detail\r\n'); return; }
+      }
       if (faults.runtimeRead && parts[0] === 'GET' && parts[1].includes(':runtime:')) {
         socket.end('-ERR fixture backend unavailable\r\n');
         return;
@@ -247,7 +269,8 @@ async function redisFixture(t) {
   });
   await listen(server);
   t.after(() => close(server));
-  return { origin: 'redis://127.0.0.1:' + server.address().port, values, events, sets, faults, commits, redisNow };
+  return { origin: 'redis://127.0.0.1:' + server.address().port, values, events, sets, faults, commits, redisNow,
+    get snapshotReads() { return snapshotReads; } };
 }
 
 const rows = (...codes) => codes.map((Code, i) => ({ _id: i + 1, Code, Description: Code }));
@@ -261,6 +284,155 @@ async function publish(request, name, spec, token = 'editor', params = {}) {
   assert.equal(baseline.status, 200, JSON.stringify(baseline.json));
   return postPublish(request, name, spec, baseline.json.publishBaseline, token, params);
 }
+
+const storageUnavailable = 'snapshot_storage_unavailable';
+
+function snapshotStorageFailure(response, phase, cause) {
+  assert.equal(response.status, 503, JSON.stringify(response));
+  assert.equal(response.json.success, false);
+  assert.equal(response.json.code, storageUnavailable);
+  assert.equal(response.json.reason, storageUnavailable);
+  const info = response.json.diagnostics?.snapshotStorage;
+  assert.ok(info, JSON.stringify(response.json));
+  assert.deepEqual(Object.keys(response.json.diagnostics), ['snapshotStorage']);
+  assert.deepEqual(Object.keys(info).sort(), ['phase', 'cause',
+    ...(cause === 'timeout' ? ['timeoutMs'] : cause === 'backoff' ? ['retryAfterMs'] : [])].sort());
+  assert.equal(info.phase, phase);
+  assert.equal(info.cause, cause);
+  assert.doesNotMatch(JSON.stringify(response.json), /fixture-private-detail|publication-test:|redis:\/\/|127\.0\.0\.1/i);
+  return info;
+}
+
+test('snapshot read diagnostics preserve timeout, fast backoff, and fail-closed initial HTML', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'ReadTimeout';
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] }, publish: STATIC };
+  const calls = [];
+  const mock = await upstream(t, { [code]: spec, Dynamic: { ...spec, publish: { mode: 'dynamic' } } }, (url) => {
+    calls.push(url.pathname);
+  });
+  const timeoutMs = 140;
+  const retryAfterMs = 10000;
+  const env = { CMDBDYNAMIC_REDIS_TIMEOUT_MS: String(timeoutMs), CMDBDYNAMIC_REDIS_RETRY_AFTER_MS: String(retryAfterMs),
+    CMDP_LOG_LEVEL: 'warn', CMDP_LOG_FORMAT: 'json' };
+  const request = await backend(t, mock, redis.origin, env);
+  const baseline = await readBaseline(request, code);
+  assert.equal(baseline.status, 200, JSON.stringify(baseline));
+  const uiRequest = await backend(t, mock, redis.origin, env);
+  const publicPath = '/public-snapshots/' + code + '/run';
+  const uiPath = '/cmdbuild/dynamicpages/ui/run/' + code;
+  const publicCallsBefore = calls.length;
+  const readsBefore = redis.snapshotReads;
+  redis.faults.snapshotRead = 'timeout';
+
+  const failure = await request(publicPath + '?d2=true', { headers: { 'x-request-id': 'snapshot-timeout-test' } });
+  const timeout = snapshotStorageFailure(failure, 'snapshot_read', 'timeout');
+  assert.equal(timeout.timeoutMs, timeoutMs);
+
+  const html = await uiRequest(uiPath + '?cmdpLang=ru', { headers: {
+    'x-request-id': 'snapshot-html-<check>', 'accept-language': 'en-US'
+  } });
+  assert.equal(html.status, 503);
+  assert.match(html.html, /<html lang="ru">/);
+  assert.match(html.html, /Хранилище опубликованных отчётов/);
+  assert.match(html.html, /Время ожидания/);
+  assert.match(html.html, /snapshot-html-&lt;check&gt;/);
+  assert.doesNotMatch(html.html, /snapshot-html-<check>|publication-test:|redis:\/\/|127\.0\.0\.1/i);
+  assert.equal(redis.snapshotReads, readsBefore + 2);
+
+  const backoff = await request(publicPath, { headers: { 'x-request-id': 'snapshot-backoff-test' } });
+  const backoffInfo = snapshotStorageFailure(backoff, 'snapshot_read', 'backoff');
+  assert.ok(backoffInfo.retryAfterMs > 0 && backoffInfo.retryAfterMs <= retryAfterMs);
+  for (const name of ['Dynamic', 'Unknown']) {
+    const path = '/public-snapshots/' + name + '/run';
+    const response = await request(path, { token: 'editor' });
+    snapshotStorageFailure(response, 'snapshot_read', 'backoff');
+    assert.deepEqual({ ...response.json, diagnostics: {} }, { ...backoff.json, diagnostics: {} });
+  }
+  const english = await uiRequest(uiPath, { headers: { 'accept-language': 'en-US' } });
+  assert.equal(english.status, 503);
+  assert.match(english.html, /<html lang="en">/);
+  assert.match(english.html, /Published report storage is temporarily unavailable/);
+  for (const query of ['?json=true', '?d2=true']) {
+    snapshotStorageFailure(await uiRequest(uiPath + query, { token: 'editor' }), 'snapshot_read', 'backoff');
+  }
+  assert.equal(calls.length, publicCallsBefore, 'outage must not query CMDBuild, even when a cookie is present');
+  snapshotStorageFailure(await request('/templates/' + code + '/run', { token: 'editor' }), 'snapshot_read', 'backoff');
+  snapshotStorageFailure(await readBaseline(request, code), 'publication_baseline', 'backoff');
+  snapshotStorageFailure(await postPublish(request, code, spec, baseline.json.publishBaseline), 'publication_baseline', 'backoff');
+  assert.equal(redis.snapshotReads, readsBefore + 2, 'backoff must not dispatch Redis commands');
+  assert.equal(redis.commits.length, 0);
+
+  for (const [read, requestId, expected] of [
+    [request, 'snapshot-timeout-test', timeout], [request, 'snapshot-backoff-test', backoffInfo],
+    [uiRequest, 'snapshot-html-<check>', timeout]
+  ]) {
+    const matching = read.snapshotReadLogs().filter((event) => event.requestId === requestId);
+    assert.equal(matching.length, 1);
+    assert.deepEqual(matching[0].snapshotStorage, expected);
+    assert.deepEqual(Object.keys(matching[0]).sort(), ['event', 'level', 'requestId', 'service', 'snapshotStorage', 'time']);
+  }
+});
+
+test('snapshot read diagnostics distinguish a missing snapshot from invalid stored state and payload', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'BrokenSnapshot';
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] }, publish: STATIC };
+  const mock = await upstream(t, { [code]: spec }, (url) => {
+    if (url.pathname.endsWith('/classes/Asset/cards')) return { data: rows('original') };
+  });
+  const request = await backend(t, mock, redis.origin);
+  const publicPath = '/public-snapshots/' + code + '/run';
+  const missing = await request(publicPath);
+  assert.equal(missing.status, 200);
+  assert.equal(missing.json.snapshotFound, false);
+  assert.equal(missing.json.diagnostics, undefined);
+  const baseline = await readBaseline(request, code);
+  assert.equal(baseline.status, 200);
+  assert.equal(baseline.json.snapshotRevision, null);
+  assert.equal((await postPublish(request, code, spec, baseline.json.publishBaseline)).status, 200);
+  const stateKey = [...redis.values.keys()].find((key) => key.includes(':snapshot-state:'));
+  const snapshotKey = [...redis.values.keys()].find((key) => key.includes(':snapshot:'));
+  const state = redis.values.get(stateKey);
+  const snapshot = redis.values.get(snapshotKey);
+
+  for (const [key, invalid] of [[stateKey, 'fixture-private-detail'], [snapshotKey, 'fixture-private-detail'],
+    [snapshotKey, ''], [snapshotKey, 'null']]) {
+    const previous = redis.values.get(key);
+    redis.values.set(key, invalid);
+    snapshotStorageFailure(await request(publicPath), 'snapshot_read', 'invalid_snapshot');
+    snapshotStorageFailure(await readBaseline(request, code), 'publication_baseline', 'invalid_snapshot');
+    redis.values.set(key, previous);
+  }
+  redis.values.delete(snapshotKey);
+  const missingPayload = await request(publicPath);
+  assert.equal(missingPayload.status, 200);
+  assert.equal(missingPayload.json.snapshotFound, false);
+  redis.values.set(snapshotKey, snapshot);
+  redis.values.set(stateKey, 'ready:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa');
+  const stale = await request(publicPath);
+  assert.equal(stale.status, 200);
+  assert.equal(stale.json.snapshotFound, false);
+  redis.values.set(stateKey, state);
+  assert.equal((await request(publicPath)).json.snapshotFound, true, 'corrupt reads must not start a Redis pause');
+});
+
+test('snapshot read diagnostics classify ACL rejection, connection close, and other Redis errors', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] }, publish: STATIC };
+  const mock = await upstream(t, { RedisReadFailure: spec }, () => {});
+  for (const [fault, cause] of [['denied', 'access_denied'], ['connection', 'connection'], ['unavailable', 'unavailable']]) {
+    const request = await backend(t, mock, redis.origin, { CMDP_LOG_LEVEL: 'warn', CMDP_LOG_FORMAT: 'json' });
+    redis.faults.snapshotRead = fault;
+    const requestId = 'snapshot-read-' + fault;
+    const response = await request(publishPath('RedisReadFailure'), { token: 'editor', headers: { 'x-request-id': requestId } });
+    const diagnostics = snapshotStorageFailure(response, 'publication_baseline', cause);
+    const matching = request.snapshotReadLogs().filter((event) => event.requestId === requestId);
+    assert.equal(matching.length, 1);
+    assert.deepEqual(matching[0].snapshotStorage, diagnostics);
+    assert.doesNotMatch(JSON.stringify(matching[0]), /fixture-private-detail|publication-test:|redis:\/\/|127\.0\.0\.1/i);
+  }
+});
 
 test('invalid deployment row ceilings refuse startup and name the offending variable', { timeout: 5000 }, async (t) => {
   for (const [ordinary, paged, expected] of [
@@ -318,7 +490,7 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
   const mock = await upstream(t, templates, (url) => {
     if (url.pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{
       _id: 1, Code: ROOT, RootCode: ROOT, Active: true,
-      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRowsDefault: 2, maxRowsMax: 6, reportPageSize: 3 } })
+      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRowsDefault: 2, maxRowsMax: ordinaryCap, reportPageSize: 3 } })
     }] };
     if (!/\/classes\/Asset\/cards(?:\/|$)/.test(url.pathname)) return;
     sourceReads += 1;
@@ -328,7 +500,7 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
     return { data: data.slice(offset, offset + limit), total };
   });
   const request = await backend(t, mock, redis.origin, {
-    CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: String(ordinaryCap), CMDP_LARGE_TABLE_MAX_ROWS: String(pagedCap)
+    CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '3', CMDP_LARGE_TABLE_MAX_ROWS: String(pagedCap)
   });
   const publishTemplate = (code) => publish(request, code, templates[code]);
   const publicRun = (code, query = 'json=true') => request('/public-snapshots/' + code + '/run?' + query);
@@ -356,7 +528,7 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
     total += 1;
     assertRowLimit(await publishTemplate('Ordinary'), {
       rowLimitMode: 'ordinary', reason: 'limit_exceeded', effectiveLimit: ordinaryCap, observed: total,
-      rowLimitCauses: ['ordinaryCeiling'], canUseLargeTable: true
+      rowLimitCauses: ['runtimeMaximum'], canUseLargeTable: true
     });
     assert.deepEqual(await publicRun('Ordinary'), before);
   });
@@ -366,7 +538,7 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
     const readsBefore = sourceReads;
     const commitsBefore = redis.commits.length;
     for (const [code, rowLimitMode, cap, cause, canUseLargeTable] of [
-      ['OrdinaryConflict', 'ordinary', ordinaryCap, 'ordinaryCeiling', true],
+      ['OrdinaryConflict', 'ordinary', ordinaryCap, 'runtimeMaximum', true],
       ['PagedConflict', 'paged', pagedCap, 'pagedCeiling', false]
     ]) {
       assertRowLimit(await publishTemplate(code), {
@@ -607,17 +779,16 @@ test('personal refresh conflicts with republish of an ignore snapshot across two
 });
 
 test('Redis fences delayed snapshot writes and distinguishes a timeout before EVAL', async (t) => {
-  const redis = await redisFixture(t);
   const code = 'CommitDeadline';
   const spec = { version: 1, steps: [SELECT], result: { tables: [PAGED] }, publish: SHARED };
-  const mock = await upstream(t, { [code]: spec }, (url, token) => {
+  const { request, redis, putLimits, getConfig } = await executionConfigFixture(t, { templates: { [code]: spec }, read(url, token) {
     if (url.pathname.endsWith('/classes/Asset/cards')) return { data: rows(token) };
-  });
+  } });
   const timeoutMs = 1000;
-  const request = await backend(t, mock, redis.origin, {
-    CMDP_DRAFT_PREVIEW_TIMEOUT_MS: String(timeoutMs), CMDBDYNAMIC_REDIS_TIMEOUT_MS: '2000'
-  });
   assert.equal((await publish(request, code, spec, 'original')).status, 200);
+  const saved = await putLimits({ executionTimeoutMs: timeoutMs });
+  assert.equal(saved.status, 200, JSON.stringify(saved.json));
+  assert.equal((await getConfig()).runtimeConfig.executionLimits.executionTimeoutMs, timeoutMs);
   const publicPath = '/public-snapshots/' + code + '/run?json=true';
   const before = (await request(publicPath)).json;
   const revision = before.cache.snapshotRevision;
@@ -636,6 +807,9 @@ test('Redis fences delayed snapshot writes and distinguishes a timeout before EV
     const [limit] = response.json.diagnostics.limits;
     assert.deepEqual([limit.phase, limit.table, limit.limitName, limit.reason],
       ['commit', '', 'executionTimeoutMs', 'deadline_exceeded']);
+    assert.equal(limit.source, 'runtime-settings');
+    assert.equal(limit.configKey, 'executionTimeoutMs');
+    assert.equal(limit.effectiveLimit, timeoutMs);
     assert.equal(limit.stepAlias, undefined);
   };
 
@@ -795,6 +969,9 @@ test('a stored page size reaches the public table and details only after shared 
     _id: index + 1, Code: 'item-' + index, Category: 'cat-' + Math.floor(index / 16), Band: 'band-' + Math.floor(index / 4) % 4
   }));
   const mock = await upstream(t, { [code]: spec }, async (url, token, req) => {
+    if (url.pathname.endsWith('/sessions/current') && token === 'admin') {
+      return { data: { username: token, role: 'Admin', rolePrivileges: { admin_classes_modify: true } } };
+    }
     if (url.pathname.endsWith('/Cst_QueryToolConfig/cards/9') && req.method === 'PUT') {
       const input = [];
       for await (const chunk of req) input.push(chunk);
@@ -828,7 +1005,9 @@ test('a stored page size reaches the public table and details only after shared 
   };
   const before = (await request(shellPath)).json.tableView;
   await verify(before, 3);
-  const saved = await request('/config', { token: 'editor', method: 'PUT', body: { runtimeConfig: { executionLimits: { reportPageSize: 2 } } } });
+  const saved = await request(`/config?root=${ROOT}&scope=execution`, {
+    token: 'admin', method: 'PUT', body: { runtimeConfig: { executionLimits: { reportPageSize: 2 } } }
+  });
   assert.equal(saved.status, 200, JSON.stringify(saved.json));
   assert.deepEqual((await request(shellPath)).json.tableView, before);
   const refreshed = await request('/templates/' + code + '/refresh-snapshot?cmdpTableShell=1', { token: 'editor', method: 'POST',
@@ -837,6 +1016,353 @@ test('a stored page size reaches the public table and details only after shared 
   assert.notEqual(refreshed.json.tableView.snapshotRevision, before.snapshotRevision);
   assert.deepEqual((await request(shellPath)).json.tableView, refreshed.json.tableView);
   await verify(refreshed.json.tableView, 2);
+});
+
+const executionConfigPath = (root = ROOT) => '/config?root=' + encodeURIComponent(root);
+
+async function executionConfigFixture(t, { templates = {}, configs = { [ROOT]: {} }, read = () => {} } = {}) {
+  const cards = Object.entries(configs).map(([root, runtimeConfig], index) => ({
+    _id: index + 1, Code: root, RootCode: root, Active: true, Description: `Settings for ${root}`,
+    RuntimeConfigJson: JSON.stringify(runtimeConfig)
+  }));
+  const writes = [];
+  const mock = await upstream(t, templates, async (url, token, req) => {
+    if (url.pathname.endsWith('/sessions/current')) {
+      return { data: { username: token, role: token === 'admin' ? 'Admin' : 'Reader',
+        rolePrivileges: { admin_classes_modify: token === 'admin' } } };
+    }
+    for (const card of cards) {
+      const path = '/classes/' + card.RootCode.replace(/QueryTool$/, '') + 'QueryToolConfig/cards';
+      if (req.method === 'GET' && url.pathname.endsWith(path)) return { data: [card] };
+      if (req.method === 'POST' && url.pathname.endsWith(path)) {
+        writes.push({ root: card.RootCode, method: req.method });
+        return { status: 409 };
+      }
+      if (req.method === 'PUT' && url.pathname.endsWith(path + '/' + card._id)) {
+        const input = [];
+        for await (const chunk of req) input.push(chunk);
+        const payload = JSON.parse(Buffer.concat(input));
+        writes.push({ root: card.RootCode, method: req.method });
+        Object.assign(card, payload);
+        return { data: card };
+      }
+    }
+    return read(url, token);
+  });
+  const redis = await redisFixture(t);
+  const request = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REDIS_TIMEOUT_MS: '2000' });
+  const putLimits = (executionLimits, { root = ROOT, token = 'admin', withCsrf, extraRuntime = {}, ...metadata } = {}) =>
+    request(executionConfigPath(root) + '&scope=execution', { token, method: 'PUT', withCsrf,
+      body: { ...metadata, runtimeConfig: { ...extraRuntime, executionLimits } } });
+  const getConfig = async (root = ROOT) => {
+    const response = await request(executionConfigPath(root), { token: 'admin' });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.equal(response.json.root, root);
+    return response.json.config;
+  };
+  return { request, redis, putLimits, getConfig, writes };
+}
+
+test('scoped execution settings require admin and CSRF, validate bounds without writes, and merge per root', async (t) => {
+  const anotherRoot = 'Other_QueryTool';
+  const { putLimits, getConfig, writes } = await executionConfigFixture(t, { configs: {
+    [ROOT]: { executionLimits: { maxRowsDefault: 321, reportPageSize: 13 },
+      runtimeCache: { refreshCooldownSec: 67 }, assistant: { llm: { maxTokens: 4096 } } },
+    [anotherRoot]: { executionLimits: { reportPageSize: 27 } }
+  } });
+  const original = await getConfig();
+  const other = await getConfig(anotherRoot);
+  const changes = { maxPagedRows: 15000, executionTimeoutMs: 90000, maxRestCallsDefault: 1200, maxRestCallsMax: 1500 };
+  const { executionLimits: defaults } = original.runtimeConfig;
+  assert.equal(defaults.maxRowsMax, 2000);
+  assert.equal(defaults.maxPagedRows, 10000);
+  assert.equal(defaults.executionTimeoutMs, 60000);
+  assert.equal(defaults.maxRestCallsDefault, 250);
+  assert.equal(defaults.maxRestCallsMax, 1000);
+  assert.equal(defaults.maxSelectionScanRowsDefault, 10000);
+  assert.equal(defaults.maxSelectionScanRowsMax, 50000);
+
+  const readerDenied = await putLimits(changes, { token: 'editor' });
+  assert.equal(readerDenied.status, 403, JSON.stringify(readerDenied.json));
+  assert.equal(readerDenied.json.code, 'report_execution_limits_forbidden');
+  const csrfDenied = await putLimits(changes, { withCsrf: false });
+  assert.equal(csrfDenied.status, 403, JSON.stringify(csrfDenied.json));
+  for (const [key, value] of [
+    ['maxRestCallsMax', 10001], ['maxSelectionScanRowsMax', 100001], ['maxRowsMax', 10001],
+    ['maxPagedRows', 50001], ['executionTimeoutMs', 300001], ['maxPagedRows', 0],
+    ['maxPagedRows', '15000'], ['executionTimeoutMs', 999], ['executionTimeoutMs', 1000.5],
+    ['maxPagedRows', defaults.maxRowsMax], ['maxRestCallsDefault', defaults.maxRestCallsMax + 1]
+  ]) {
+    const invalid = await putLimits({ reportPageSize: 2, [key]: value });
+    assert.equal(invalid.status, 422, `${key}: ${JSON.stringify(invalid.json)}`);
+    assert.equal(invalid.json.code, 'runtime_config_invalid');
+    assert.ok(invalid.json.errors.some(({ path }) => path === 'executionLimits.' + key), JSON.stringify(invalid.json));
+  }
+  assert.deepEqual(writes, []);
+  assert.deepEqual(await getConfig(), original);
+
+  const saved = await putLimits(changes, { active: false, description: 'Do not overwrite', extraRuntime: {
+    runtimeCache: { refreshCooldownSec: 2 }, assistant: { llm: { maxTokens: 512 } }
+  } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.json));
+  const expected = { ...original, runtimeConfig: { ...original.runtimeConfig,
+    executionLimits: { ...defaults, ...changes } } };
+  assert.deepEqual(saved.json.config, expected);
+  assert.deepEqual(await getConfig(), expected);
+  assert.deepEqual(await getConfig(anotherRoot), other);
+  assert.deepEqual(writes, [{ root: ROOT, method: 'PUT' }]);
+});
+
+test('dynamic first pages and options fail closed on runtime config errors, but existing views stay readable', async (t) => {
+  const plain = { version: 1, steps: [SELECT], result: { tables: [PAGED] } };
+  const keyed = { ...plain, result: { tables: [{ ...TABLE, presentation: { largeTable: { mode: 'key',
+    selector: { kind: 'result', source: 'items', idField: 'Code', labelField: 'Code', matchField: 'Code' }
+  } } }] } };
+  const card = { _id: 1, Code: ROOT, Active: true };
+  let config = { data: [] };
+  let configReads = 0;
+  let cardReads = 0;
+  const mock = await upstream(t, { ConfigPlain: plain, ConfigKeyed: keyed }, (url) => {
+    if (url.pathname.endsWith('/Cst_QueryToolConfig/cards')) { configReads++; return config; }
+    if (url.pathname.endsWith('/classes/Asset/cards')) {
+      cardReads++;
+      return { data: [{ _id: 1, Code: 'a' }, { _id: 2, Code: 'b' }] };
+    }
+  });
+  const request = await backend(t, mock, undefined, { CMDBUILD_RETRY_MAX_ATTEMPTS: '1' });
+  const page = (name, op, extra = {}) => request(`/templates/${name}/table-page?` + new URLSearchParams({
+    cmdpTable: JSON.stringify({ table: 'items', op, limit: 1, ...extra })
+  }), { token: 'editor' });
+
+  const first = await page('ConfigPlain', 'rows');
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.ok(first.json.viewId);
+  assert.equal(first.json.total, 2);
+  config = { data: [{ ...card, Active: false, RuntimeConfigJson: '{inactive-private' }] };
+  const inactive = await page('ConfigKeyed', 'options');
+  assert.equal(inactive.status, 200, JSON.stringify(inactive.json));
+  assert.equal(inactive.json.items.length, 1);
+  assert.equal(inactive.json.total, 2);
+
+  for (const [failure, status, reason] of [
+    [{ status: 503, data: 'private-upstream' }, 502, 'report_runtime_config_unavailable'],
+    [{ success: false }, 502, 'report_runtime_config_unavailable'],
+    [{ data: 'private-upstream' }, 502, 'report_runtime_config_unavailable'],
+    [{ data: [], total: 1 }, 502, 'report_runtime_config_unavailable'],
+    [{ data: [{ ...card, RuntimeConfigJson: '{malformed-private' }] }, 502, 'report_runtime_config_unavailable'],
+    [{ data: [{ ...card, RuntimeConfigJson: '{"executionLimits":[]}' }] }, 502, 'report_runtime_config_unavailable'],
+    [{ status: 401 }, 403, 'data_access_denied'],
+    [{ data: [{ ...card, _can_read: false }] }, 403, 'data_access_denied']
+  ]) {
+    config = failure;
+    const before = cardReads;
+    for (const response of [await page('ConfigPlain', 'rows'), await page('ConfigKeyed', 'options')]) {
+      assert.equal(response.status, status, JSON.stringify(response.json));
+      assert.equal(response.json.reason, reason);
+      assert.equal(response.json.viewId, undefined);
+      assert.doesNotMatch(JSON.stringify(response.json), /private/);
+    }
+    assert.equal(cardReads, before);
+    const reads = configReads;
+    const next = await page('ConfigPlain', 'rows', { viewId: first.json.viewId, offset: 1 });
+    assert.equal(next.status, 200, JSON.stringify(next.json));
+    assert.equal(next.json.table.rows[0].Code, 'b');
+    assert.equal(configReads, reads);
+    assert.equal(cardReads, before);
+  }
+});
+
+test('scoped general settings patch only the cooldown in raw storage and never overwrite malformed config', async (t) => {
+  const raw = { runtimeCache: { refreshCooldownSec: 5, other: ['keep'] }, executionLimits: { reportPageSize: 7 },
+    assistant: { diagnostics: { extension: true }, prompt: { extension: 'keep' } }, d2: null, extension: { value: 1 } };
+  let card = { _id: 1, Code: ROOT, RootCode: ROOT, Description: '', Active: false, RuntimeConfigJson: JSON.stringify(raw) };
+  let readOverride;
+  const writes = [];
+  const mock = await upstream(t, {}, async (url, _token, req) => {
+    if (req.method === 'GET' && url.pathname.endsWith('/Cst_QueryToolConfig/cards')) {
+      return readOverride || { data: card ? [card] : [] };
+    }
+    if (req.method === 'PUT' && url.pathname.endsWith('/Cst_QueryToolConfig/cards/1') ||
+        req.method === 'POST' && url.pathname.endsWith('/Cst_QueryToolConfig/cards')) {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const payload = JSON.parse(Buffer.concat(chunks));
+      writes.push({ method: req.method, ...payload, RuntimeConfigJson: JSON.parse(payload.RuntimeConfigJson) });
+      card = { _id: 1, ...card, ...payload };
+      return { data: card };
+    }
+  });
+  const request = await backend(t, mock);
+  const put = (refreshCooldownSec) => request(executionConfigPath() + '&scope=general', {
+    token: 'editor', method: 'PUT', body: { active: true, description: 'ignored',
+      runtimeConfig: { runtimeCache: { refreshCooldownSec, other: ['ignored'] }, executionLimits: { reportPageSize: 99 } } }
+  });
+  assert.equal((await put('60')).status, 422);
+  assert.deepEqual(writes, []);
+  const patched = await put(60);
+  assert.equal(patched.status, 200, JSON.stringify(patched.json));
+  assert.equal(card.Active, false);
+  assert.equal(card.Description, '');
+  assert.deepEqual(writes, [{ method: 'PUT', RuntimeConfigJson: { ...raw, runtimeCache: { ...raw.runtimeCache, refreshCooldownSec: 60 } } }]);
+
+  card = { _id: 1, Code: ROOT, RuntimeConfigJson: { extension: null } };
+  assert.equal((await put(70)).status, 200);
+  assert.deepEqual(writes[1], { method: 'PUT', RuntimeConfigJson: { extension: null, runtimeCache: { refreshCooldownSec: 70 } } });
+  assert.equal(Object.hasOwn(card, 'Active'), false);
+  assert.equal(Object.hasOwn(card, 'Description'), false);
+  assert.equal(Object.hasOwn(card, 'RootCode'), false);
+
+  for (const malformed of [undefined, '{malformed-private', '[]', 'null', '{"runtimeCache":null}', '{"runtimeCache":[]}']) {
+    card.RuntimeConfigJson = malformed;
+    const refused = await put(80);
+    assert.equal(refused.status, 502, JSON.stringify(refused.json));
+    assert.equal(refused.json.code, 'runtime_config_unavailable');
+    assert.doesNotMatch(JSON.stringify(refused.json), /malformed-private/);
+    assert.equal(card.RuntimeConfigJson, malformed);
+  }
+  for (const invalidRead of [{ success: false }, { data: [], total: 1 }]) {
+    readOverride = invalidRead;
+    assert.equal((await put(80)).status, 502);
+  }
+  readOverride = { data: [{ ...card, _can_read: false }] };
+  assert.equal((await put(80)).status, 403);
+  assert.equal(writes.length, 2);
+
+  readOverride = undefined;
+  card = undefined;
+  assert.equal((await put(90)).status, 200);
+  assert.deepEqual(writes[2], { method: 'POST', Code: ROOT, RootCode: ROOT, Active: true,
+    Description: `CMDB Dynamic Pages config for ${ROOT}`, RuntimeConfigJson: { runtimeCache: { refreshCooldownSec: 90 } } });
+});
+
+test('scoped execution settings let the same BFF scan and publish 15000 rows in a plain paged table', async (t) => {
+  const code = 'ScopedPlainPagedLimits';
+  const spec = { version: 1, steps: [SELECT], result: { tables: [PAGED] }, publish: STATIC };
+  const records = Array.from({ length: 15000 }, (_, i) => ({ _id: i + 1, Code: `asset-${i + 1}` }));
+  const { request, redis, putLimits, getConfig } = await executionConfigFixture(t, { templates: { [code]: spec }, read(url) {
+    if (!url.pathname.endsWith('/classes/Asset/cards')) return;
+    const start = Number(url.searchParams.get('start') || 0);
+    const limit = Number(url.searchParams.get('limit') || records.length);
+    return { data: records.slice(start, start + limit), total: records.length };
+  } });
+  const save = async (limits) => {
+    const response = await putLimits(limits);
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    const config = (await getConfig()).runtimeConfig.executionLimits;
+    for (const [key, value] of Object.entries(limits)) assert.equal(config[key], value, key);
+  };
+  const blockedByOutput = await publish(request, code, spec);
+  assert.equal(blockedByOutput.status, 422, JSON.stringify(blockedByOutput.json));
+  assert.equal(blockedByOutput.json.code, 'table_result_incomplete');
+  assert.ok(blockedByOutput.json.diagnostics.limits.some(({ rowLimitCauses, effectiveLimit }) =>
+    effectiveLimit === 10000 && rowLimitCauses?.includes('pagedCeiling')), JSON.stringify(blockedByOutput.json));
+
+  await save({ maxPagedRows: 15000, maxSelectionScanRowsMax: 10000 });
+  const blockedByScan = await publish(request, code, spec);
+  assert.equal(blockedByScan.status, 422, JSON.stringify(blockedByScan.json));
+  assert.equal(blockedByScan.json.code, 'table_result_incomplete');
+  assert.ok(blockedByScan.json.diagnostics.limits.some(({ limitName, effectiveLimit, observed, total }) =>
+    limitName === 'maxSelectionScanRows' && effectiveLimit === 10000 && observed === 10000 && total === 15000),
+  JSON.stringify(blockedByScan.json));
+  assert.equal(redis.commits.length, 0);
+
+  await save({ maxSelectionScanRowsDefault: 15000, maxSelectionScanRowsMax: 15000 });
+  const published = await publish(request, code, spec);
+  assert.equal(published.status, 200, JSON.stringify(published.json).slice(0, 2000));
+  assert.equal(redis.commits.length, 1);
+  const shell = await request(`/public-snapshots/${code}/run?cmdpTableShell=1`);
+  assert.equal(shell.status, 200, JSON.stringify(shell.json));
+  const { snapshotRevision, pageSize } = shell.json.tableView;
+  assert.ok(snapshotRevision);
+  assert.equal(snapshotRevision, published.json.cache.snapshotRevision);
+  assert.equal(pageSize, 50);
+  const query = new URLSearchParams({ cmdpTable: JSON.stringify({
+    table: 'items', op: 'rows', offset: 14999, limit: 1, snapshotRevision
+  }) });
+  const page = await request(`/public-snapshots/${code}/table-page?${query}`);
+  assert.equal(page.status, 200, JSON.stringify(page.json));
+  assert.equal(page.json.total, 15000);
+  assert.equal(page.json.incomplete, false);
+  assert.deepEqual(page.json.table.rows, [{ Code: 'asset-15000' }]);
+});
+
+test('scoped execution settings raise a 1000-call REST budget without replacing a snapshot on failure', async (t) => {
+  const code = 'ScopedRestBudget';
+  const spec = { version: 1, steps: [{ ...SELECT, columns: [{ path: 'Reference.Code', as: 'Detail' }] }],
+    result: { tables: [{ ...TABLE, columns: ['Code', 'Detail'] }] }, publish: STATIC };
+  let total = 1;
+  let listReads = 0;
+  let detailReads = 0;
+  const { request, redis, putLimits, getConfig } = await executionConfigFixture(t, { templates: { [code]: spec }, read(url) {
+    if (url.pathname.endsWith('/classes/Asset/attributes')) return { data: [
+      { name: 'Code', type: 'string', active: true },
+      { name: 'Reference', type: 'reference', targetClass: 'Target', active: true }
+    ] };
+    if (url.pathname.endsWith('/classes/Asset/cards')) {
+      listReads += 1;
+      const start = Number(url.searchParams.get('start') || 0);
+      const limit = Number(url.searchParams.get('limit') || total);
+      const data = Array.from({ length: Math.max(0, Math.min(limit, total - start)) }, (_, index) => ({
+        _id: start + index + 1, Code: `asset-${start + index + 1}`, Reference: start + index + 1
+      }));
+      return { data, total };
+    }
+    const card = /\/classes\/Target\/cards\/(\d+)$/.exec(url.pathname);
+    if (!card) return;
+    detailReads += 1;
+    return { data: { _id: Number(card[1]), Code: `detail-${card[1]}` } };
+  } });
+  const setBudget = async (budget) => {
+    const response = await putLimits({ maxRestCallsDefault: budget, maxRestCallsMax: budget });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    const { maxRestCallsDefault, maxRestCallsMax } = (await getConfig()).runtimeConfig.executionLimits;
+    assert.equal(maxRestCallsDefault, budget);
+    assert.equal(maxRestCallsMax, budget);
+  };
+  await setBudget(1000);
+  const initial = await publish(request, code, spec);
+  assert.equal(initial.status, 200, JSON.stringify(initial.json));
+  const publicRun = () => request(`/public-snapshots/${code}/run?json=true`);
+  const before = await publicRun();
+  assert.equal(before.status, 200);
+  assert.deepEqual(before.json.tables[0].rows, [{ Code: 'asset-1', Detail: 'detail-1' }]);
+  assert.ok(before.json.cache.snapshotRevision);
+
+  total = 1005;
+  listReads = detailReads = 0;
+  const failed = await publish(request, code, spec);
+  assert.equal(failed.status, 422, JSON.stringify(failed.json));
+  assert.equal(failed.json.code, 'table_result_incomplete');
+  assert.equal(failed.json.result, undefined);
+  const diagnostic = failed.json.diagnostics?.limits?.find(({ limitName }) => limitName === 'maxRestCalls');
+  assert.ok(diagnostic, JSON.stringify(failed.json));
+  assert.equal(diagnostic.effectiveLimit, 1000);
+  assert.equal(diagnostic.observed, 1000);
+  assert.equal(diagnostic.unit, 'calls');
+  assert.equal(diagnostic.reason, 'limit_exceeded');
+  const breakdown = diagnostic.restCallsByOperation;
+  assert.ok(breakdown, JSON.stringify(diagnostic));
+  assert.ok(Object.entries(breakdown).every(([operation, count]) =>
+    ['cards', 'lists', 'lookups', 'other', 'relations', 'schema'].includes(operation) && Number.isSafeInteger(count) && count >= 0));
+  assert.equal(Object.values(breakdown).reduce((sum, count) => sum + count, 0), 1000);
+  assert.ok(breakdown.cards > 0 && breakdown.lists > 0);
+  assert.equal(breakdown.lists, listReads);
+  assert.equal(breakdown.cards, detailReads);
+  assert.equal(redis.commits.length, 1);
+  assert.deepEqual(await publicRun(), before);
+
+  await setBudget(1200);
+  listReads = detailReads = 0;
+  const published = await publish(request, code, spec);
+  assert.equal(published.status, 200, JSON.stringify(published.json).slice(0, 2000));
+  assert.equal(detailReads, total);
+  assert.equal(redis.commits.length, 2);
+  const after = await publicRun();
+  assert.equal(after.status, 200);
+  assert.equal(after.json.cache.snapshotRevision, published.json.cache.snapshotRevision);
+  assert.notEqual(after.json.cache.snapshotRevision, before.json.cache.snapshotRevision);
+  assert.equal(after.json.tables[0].rows.length, total);
+  assert.deepEqual(after.json.tables[0].rows.at(-1), { Code: 'asset-1005', Detail: 'detail-1005' });
 });
 
 function toggleSpec(mode, publish = STATIC) {
@@ -861,6 +1387,67 @@ function togglePage(request, collection, code, query, options) {
     table: 'items', op: 'rows', ...query
   })), options);
 }
+
+test('keyed 4200-row snapshot survives a Redis read timeout and recovers the same page', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'LargeKeyedSnapshot';
+  const scanLimit = 5000;
+  const spec = toggleSpec('key');
+  spec.steps[0].scanLimit = scanLimit;
+  const cards = Array.from({ length: 4200 }, (_, index) => ({
+    _id: index + 1, Code: 'asset-' + String(index + 1).padStart(4, '0'), Description: index % 2 ? 'west' : 'east'
+  }));
+  const calls = [];
+  const mock = await upstream(t, { [code]: spec }, (url) => {
+    calls.push(url.pathname);
+    if (url.pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{
+      _id: 1, Code: ROOT, RootCode: ROOT, Active: true, RuntimeConfigJson: JSON.stringify({ executionLimits: {
+        maxSelectionScanRowsDefault: scanLimit, maxSelectionScanRowsMax: scanLimit
+      } })
+    }] };
+    if (!url.pathname.endsWith('/classes/Asset/cards')) return;
+    const start = Number(url.searchParams.get('start') || 0);
+    const limit = Number(url.searchParams.get('limit') || cards.length);
+    return { data: cards.slice(start, start + limit), total: cards.length };
+  });
+  const request = await backend(t, mock, redis.origin, {
+    CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '2000', CMDP_LARGE_TABLE_MAX_ROWS: String(scanLimit),
+    CMDBDYNAMIC_REDIS_TIMEOUT_MS: '1000', CMDBDYNAMIC_REDIS_RETRY_AFTER_MS: '1000'
+  });
+  const baseline = await readBaseline(request, code);
+  assert.equal(baseline.status, 200);
+  assert.equal(baseline.json.snapshotRevision, null);
+  const published = await postPublish(request, code, spec, baseline.json.publishBaseline);
+  assert.equal(published.status, 200, JSON.stringify(published.json).slice(0, 2000));
+  assert.equal(redis.commits.length, 1);
+  const callsAfterPublish = calls.length;
+  const shellPath = `/public-snapshots/${code}/run?cmdpTableShell=1`;
+  const shell = await request(shellPath);
+  assert.equal(shell.status, 200);
+  const { snapshotRevision } = shell.json.tableView;
+  const page = (query) => togglePage(request, 'public-snapshots', code, { snapshotRevision, ...query });
+  const options = await page({ op: 'options' });
+  assert.equal(options.status, 200, JSON.stringify(options.json));
+  const key = options.json.items.find(({ label }) => label === 'east').key;
+  const query = { key, view: 'rows', offset: 2098, limit: 2, sort: 'Code', direction: 'asc' };
+  const before = await page(query);
+  assert.equal(before.status, 200, JSON.stringify(before.json));
+  assert.equal(before.json.total, 2100);
+  assert.equal(before.json.incomplete, false);
+  assert.deepEqual(before.json.table.rows, [{ Description: 'east', Code: 'asset-4197' }, { Description: 'east', Code: 'asset-4199' }]);
+
+  redis.faults.snapshotRead = 'timeout';
+  assert.equal(snapshotStorageFailure(await page(query), 'snapshot_read', 'timeout').timeoutMs, 1000);
+  const readsAfterTimeout = redis.snapshotReads;
+  redis.faults.snapshotRead = '';
+  const { retryAfterMs } = snapshotStorageFailure(await request(shellPath), 'snapshot_read', 'backoff');
+  assert.equal(redis.snapshotReads, readsAfterTimeout);
+  await new Promise((resolve) => setTimeout(resolve, retryAfterMs + 20));
+  assert.deepEqual(await request(shellPath), shell);
+  assert.deepEqual(await page(query), before);
+  assert.equal(calls.length, callsAfterPublish, 'public reads must not contact CMDBuild');
+  assert.equal(redis.commits.length, 1, 'read recovery must not rewrite the snapshot');
+});
 
 test('summary/rows toggle uses the published all or keyed index and rejects stale revisions', async (t) => {
   const redis = await redisFixture(t);
@@ -1169,6 +1756,420 @@ test('visibilityHash shares only a complete visibility proof and isolates an ide
     assert.equal(forbidden.json.reason, 'data_access_denied');
     assert.deepEqual(forbidden.json.tables || forbidden.json.result?.tables || [], []);
   }
+});
+
+function sourceFilterMatcher(node, terms) {
+  for (const join of ['and', 'or']) {
+    if (Object.keys(node || {}).length === 1 && Array.isArray(node[join]) && node[join].length >= 2) {
+      const matches = node[join].map((child) => sourceFilterMatcher(child, terms));
+      return (card) => join === 'and' ? matches.every((match) => match(card)) : matches.some((match) => match(card));
+    }
+  }
+  const { attribute, operator, value, parameterType } = node?.simple || {};
+  if (Object.keys(node || {}).length !== 1 || operator !== 'equal' || typeof attribute !== 'string' ||
+    !Array.isArray(value) || value.length !== 1 || typeof value[0] !== 'string' ||
+    (parameterType !== undefined && parameterType !== 'fixed')) throw new Error('Unsupported fixture filter');
+  terms.push([attribute, value[0]]);
+  return (card) => {
+    const actual = card[attribute === 'Id' ? '_id' : attribute];
+    return actual != null && String(actual) === value[0];
+  };
+}
+
+async function sourceReadFixture(t, { templates = {}, cards, rejectFilter = () => false, readExtra = () => {}, redis, unknownTotal = false } = {}) {
+  const reads = [];
+  const origin = await upstream(t, templates, (url, token) => {
+    const extra = readExtra(url);
+    if (extra) return extra;
+    const attrs = /\/classes\/(Asset|Target)\/attributes$/.exec(url.pathname);
+    if (attrs) return { data: [
+      { name: 'Code', type: 'string', active: true, _can_read: true },
+      { name: 'Description', type: 'string', active: true, _can_read: true },
+      { name: 'Site', type: 'reference', targetClass: 'Target', active: true, _can_read: true },
+      { name: 'Rank', type: 'integer', active: true, _can_read: true },
+      { name: 'Enabled', type: 'boolean', active: true, _can_read: true }
+    ] };
+    const list = /\/classes\/(Asset|Target)\/cards$/.exec(url.pathname);
+    if (!list) return;
+    const rawFilter = url.searchParams.get('filter');
+    const start = Number(url.searchParams.get('start') || 0);
+    const limit = Number(url.searchParams.get('limit') || 1000);
+    const read = { className: list[1], token, rawFilter, start, limit, terms: [] };
+    reads.push(read);
+    let matches = () => true;
+    try {
+      if (rawFilter !== null) {
+        const filter = JSON.parse(rawFilter);
+        if (Object.keys(filter || {}).length !== 1) throw new Error('Unsupported fixture filter');
+        matches = sourceFilterMatcher(filter.attribute, read.terms);
+        const rejected = rejectFilter(read);
+        if (rejected) return rejected === true ? { status: 400 } : rejected;
+      }
+    } catch {
+      return { status: 400 };
+    }
+    const data = cards(read.className, token).filter(matches);
+    return { data: data.slice(start, start + limit), total: unknownTotal ? null : data.length };
+  });
+  const request = await backend(t, origin, redis?.origin);
+  const draft = (action, spec, { token = 'editor', params = {}, maxRows } = {}) =>
+    request('/draft/' + action + '?includeDiagrams=false' + (maxRows ? '&maxRows=' + maxRows : ''), {
+      token, method: 'POST', body: { template: { code: 'SourceReadFixture', spec }, params }
+    });
+  return { reads, request, draft };
+}
+
+const eq = (path, value, extra = {}) => ({ path, op: 'equals', value, ...extra });
+const strictSource = { requireSourceRestriction: true };
+const sourceSpec = (steps, execution = strictSource) => ({
+  version: 1, execution, steps, result: { tables: steps.map(({ as }) => ({ ...TABLE, name: as })) }
+});
+
+function assertSourceRead(result, alias, mode, upstreamCount, localCount) {
+  const source = result.trace.find(({ as }) => as === alias)?.sourceRead;
+  assert.ok(source, `Missing sourceRead for ${alias}: ${JSON.stringify(result.trace)}`);
+  assert.deepEqual([source.mode, source.upstreamCount, source.localCount], [mode, upstreamCount, localCount]);
+  if (mode !== 'filtered' || source.reason !== undefined) assert.match(source.reason, /^[a-z][a-z0-9_-]*$/);
+}
+
+test('source read pushes typed AND before pagination and keeps both OR branches local', async (t) => {
+  const cards = [
+    { _id: 501, Code: 'wrong-site', Site: 42, Rank: 7, Enabled: false, Description: 'Keep' },
+    { _id: 502, Code: 'wrong-rank', Site: 41, Rank: 8, Enabled: false, Description: 'Keep' },
+    { _id: 503, Code: 'wrong-flag', Site: 41, Rank: 7, Enabled: true, Description: 'Keep' },
+    { _id: 504, Code: 'id-branch', Site: 41, Rank: 7, Enabled: false, Description: 'discard' },
+    { _id: 505, Code: 'text-branch', Site: 41, Rank: 7, Enabled: false, Description: 'keep' },
+    { _id: 506, Code: 'no-branch', Site: 41, Rank: 7, Enabled: false, Description: 'discard' }
+  ].map((card) => ({ ...card, _Site_description: 'Same display label' }));
+  const { reads, draft } = await sourceReadFixture(t, { cards: () => cards });
+  const spec = sourceSpec([{ ...SELECT, scanLimit: 3, filterJoin: 'any', filters: [
+    eq('Site', 41, { compareAs: 'id' }), eq('Rank', 7), eq('Enabled', false),
+    eq('_id', 504, { scope: 'include' }), eq('Description', 'Keep', { scope: 'include' })
+  ] }]);
+  const response = await draft('preview', spec);
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  assert.deepEqual(response.json.result.tables[0].rows, [{ Code: 'id-branch' }, { Code: 'text-branch' }]);
+  assertSourceRead(response.json.result, 'items', 'filtered', 3, 2);
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].limit, 3);
+  assert.deepEqual(reads[0].terms.slice().sort(), [['Enabled', 'false'], ['Rank', '7'], ['Site', '41']]);
+});
+
+test('source read batches typed reference keys and preserves driver order, duplicates and rechecks', async (t) => {
+  const { reads, draft } = await sourceReadFixture(t, { cards: (name) => name === 'Target' ? [
+    { _id: 41, Code: 'first-driver', Enabled: true },
+    { _id: 42, Code: 'second-driver', Enabled: true },
+    { _id: 41, Code: 'repeated-driver', Enabled: true }
+  ] : [
+    { _id: 501, Code: 'first', Site: 41, _Site_description: 'Shared label' },
+    { _id: 502, Code: 'second', Site: 42, _Site_description: 'Shared label' },
+    { _id: 503, Code: 'decoy', Site: 43, _Site_description: 'Shared label' }
+  ] });
+  const spec = sourceSpec([
+    { ...SELECT, as: 'drivers', className: 'Target', filters: [eq('Enabled', true)] },
+    { ...SELECT, from: 'drivers', filters: [{ path: 'Site', op: 'equals', compareAs: 'id', valueExpression: '${previous._id}' }] }
+  ]);
+  const response = await draft('preview', spec);
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  assert.deepEqual(response.json.result.tables.find(({ name }) => name === 'items').rows,
+    [{ Code: 'first' }, { Code: 'second' }, { Code: 'first' }]);
+  assert.deepEqual(reads.map(({ className, terms }) => [className, terms]), [
+    ['Target', [['Enabled', 'true']]], ['Asset', [['Site', '41'], ['Site', '42']]]
+  ]);
+});
+
+test('source read normalizes Id, CSV reference lists and bare typed expressions before the REST and local predicates', async (t) => {
+  const { reads, draft } = await sourceReadFixture(t, { cards: () => [
+    { _id: 501, Code: 'first', Site: 17, Enabled: false },
+    { _id: 502, Code: 'second', Site: 21, Enabled: false },
+    { _id: 503, Code: 'not selected', Site: 21, Enabled: true }
+  ] });
+  const make = (filters) => sourceSpec([{ ...SELECT, filters }]);
+  for (const field of ['Id', '_id']) {
+    const response = await draft('preview', make([eq(field, 501)]));
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.deepEqual(response.json.result.tables[0].rows, [{ Code: 'first' }]);
+  }
+  const spec = make([
+    { path: 'Site', op: 'in', compareAs: 'id', valueExpression: '${param.sites}' },
+    { path: 'Enabled', op: 'equals', valueExpression: '${param.enabled}' }
+  ]);
+  for (const sites of ['17, 21', [17, 21]]) {
+    const response = await draft('preview', spec, { params: { sites, enabled: false } });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.deepEqual(response.json.result.tables[0].rows, [{ Code: 'first' }, { Code: 'second' }]);
+    assert.deepEqual(reads.at(-1).terms, [['Site', '17'], ['Site', '21'], ['Enabled', 'false']]);
+  }
+  const before = reads.length;
+  const invalid = await draft('preview', spec, { params: { sites: '17, invalid', enabled: false } });
+  assert.equal(invalid.status, 422, JSON.stringify(invalid.json));
+  assert.equal(invalid.json.code, 'report_source_filter_invalid');
+  assert.equal(invalid.json.diagnostics.sourceRead.reason, 'invalid_filter_value');
+  assert.equal(reads.length, before);
+  assert.doesNotMatch(JSON.stringify(invalid.json.diagnostics), /17, invalid/);
+});
+
+test('source read leaves an OR with an unresolved operand local and preserves short-circuit evaluation', async (t) => {
+  const { reads, draft } = await sourceReadFixture(t, { cards: (name) => name === 'Target'
+    ? [{ _id: 41, Code: 'driver', Enabled: true }]
+    : [{ _id: 501, Code: 'visible', Rank: 7, Enabled: true }] });
+  const spec = sourceSpec([
+    { ...SELECT, as: 'drivers', className: 'Target', filters: [eq('Enabled', true)] },
+    { ...SELECT, from: 'drivers', filterJoin: 'any', filters: [
+      eq('Enabled', true), eq('Rank', 7, { scope: 'include' }),
+      { path: 'Rank', op: 'equals', scope: 'include', valueExpression: '${previous.OptionalRank}' }
+    ] }
+  ]);
+  const response = await draft('preview', spec);
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  assert.deepEqual(response.json.result.tables.find(({ name }) => name === 'items').rows, [{ Code: 'visible' }]);
+  assert.deepEqual(reads.filter(({ className }) => className === 'Asset').map(({ terms }) => terms), [[['Enabled', 'true']]]);
+});
+
+test('source read treats text and reference labels as local and strict policy blocks before any business list', async (t) => {
+  const redis = await redisFixture(t);
+  const marker = 'fixture-private-filter-value';
+  const steps = [{ ...SELECT, filters: [eq('Description', marker), eq('Site', '41')] }];
+  const spec = { ...sourceSpec(steps), publish: STATIC };
+  const code = 'StrictSourcePublication';
+  const { request, reads, draft } = await sourceReadFixture(t, { redis, templates: { [code]: spec }, cards: () => [
+    { _id: 501, Code: 'visible', Description: marker.toUpperCase(), Site: 42, _Site_description: '41' },
+    { _id: 502, Code: 'other', Description: 'other', Site: 41, _Site_description: 'Head Office' }
+  ] });
+  const invalid = await draft('validate', sourceSpec(steps, { requireSourceRestriction: 'true' }));
+  assert.equal(invalid.status, 400, JSON.stringify(invalid.json));
+  assert.ok(invalid.json.errors.some(({ path }) => path === '$.execution.requireSourceRestriction'));
+  const blocked = await draft('preview', spec);
+  const publication = await publish(request, code, spec);
+  const orOnly = await draft('preview', sourceSpec([{ ...SELECT, scanLimit: 2, filterJoin: 'any', filters: [
+    eq('_id', 501, { scope: 'include' }), eq('Description', marker, { scope: 'include' })
+  ] }]));
+  for (const response of [blocked, publication, orOnly]) {
+    assert.equal(response.status, 422, JSON.stringify(response.json));
+    assert.equal(response.json.code, 'report_source_restriction_required');
+    const diagnostics = response.json.diagnostics?.sourceRead ?? response.json.sourceRead;
+    assert.ok(diagnostics, JSON.stringify(response.json));
+    assert.equal(diagnostics.mode, 'broad');
+    assert.match(diagnostics.reason, /^[a-z][a-z0-9_-]*$/);
+    assert.deepEqual([diagnostics.upstreamCount, diagnostics.localCount], [0, 0]);
+    assert.doesNotMatch(JSON.stringify(diagnostics), /fixture-private-filter-value|filter=|https?:\/\//i);
+  }
+  assert.deepEqual(reads, []);
+  assert.equal(redis.commits.length, 0);
+
+  const implicit = { version: spec.version, steps, result: spec.result, publish: spec.publish };
+  for (const relaxed of [implicit, { ...spec, execution: { requireSourceRestriction: false } }]) {
+    const response = await draft('preview', relaxed);
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.deepEqual(response.json.result.tables[0].rows, [{ Code: 'visible' }]);
+    assertSourceRead(response.json.result, 'items', 'broad', 2, 1);
+  }
+  assert.deepEqual(reads.map(({ rawFilter }) => rawFilter), [null, null]);
+});
+
+test('source read never falls back to an unfiltered list on a filtered miss or upstream rejection', async (t) => {
+  const { reads, draft } = await sourceReadFixture(t, {
+    cards: () => [{ _id: 501, Code: 'visible' }],
+    rejectFilter: ({ terms }) => terms.some(([field, value]) => field === 'Id' && value === '501') ||
+      (terms.some(([field, value]) => field === 'Id' && value === '502') ? { status: 200, success: false } : false)
+  });
+  const selectById = (path, value) => sourceSpec([{ ...SELECT, filters: [eq(path, value)] }]);
+  const empty = await draft('preview', selectById('_id', 999));
+  assert.equal(empty.status, 200, JSON.stringify(empty.json));
+  assert.deepEqual(empty.json.result.tables[0].rows, []);
+  assertSourceRead(empty.json.result, 'items', 'filtered', 0, 0);
+  const rejected = await draft('preview', selectById('Id', 501));
+  assert.equal(rejected.status, 422, JSON.stringify(rejected.json));
+  assert.equal(rejected.json.code, 'report_source_filter_rejected');
+  const rejectedBody = await draft('preview', selectById('Id', 502));
+  assert.equal(rejectedBody.status, 422, JSON.stringify(rejectedBody.json));
+  assert.equal(rejectedBody.json.code, 'report_source_filter_rejected');
+  assert.deepEqual(reads.map(({ terms }) => terms), [[['Id', '999']], [['Id', '501']], [['Id', '502']]]);
+});
+
+test('source read reuses only identical REST lists within the same execution and current session', async (t) => {
+  let revision = 0;
+  const { reads, draft } = await sourceReadFixture(t, { cards: (_, token) => [
+    { _id: 501, Code: `first-${token}-${revision}`, Rank: 7 },
+    { _id: 502, Code: `second-${token}-${revision}`, Rank: 8 }
+  ] });
+  const selection = (as, rank) => ({ ...SELECT, as, filters: [eq('Rank', rank)] });
+  const spec = sourceSpec([selection('first', 7), selection('same', 7), selection('narrowed', 8)]);
+  for (const token of ['reader-a', 'reader-b', 'reader-a']) {
+    revision += 1;
+    const before = reads.length;
+    const response = await draft('preview', spec, { token });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    const tables = new Map(response.json.result.tables.map(({ name, rows }) => [name, rows]));
+    assert.deepEqual(tables.get('first'), [{ Code: `first-${token}-${revision}` }]);
+    assert.deepEqual(tables.get('same'), tables.get('first'));
+    assert.deepEqual(tables.get('narrowed'), [{ Code: `second-${token}-${revision}` }]);
+    assert.deepEqual(reads.slice(before).map(({ token, terms }) => [token, terms]), [
+      [token, [['Rank', '7']]], [token, [['Rank', '8']]]
+    ]);
+  }
+});
+
+test('source read preserves Code and Id pushdown behind a declared class selector in strict mode', async (t) => {
+  const records = [{ _id: 501, Code: 'wanted' }, { _id: 502, Code: 'other' }];
+  const keyed = (field, source) => ({ ...sourceSpec([SELECT]), result: { tables: [{
+    ...TABLE, presentation: { largeTable: { mode: 'key', selector: {
+      kind: 'class', source, idField: field, labelField: 'Code', matchField: field
+    } } }
+  }] } });
+  const templates = { KeyByCode: keyed('Code', 'Target'), KeyById: keyed('_id', 'Asset') };
+  const { request, reads } = await sourceReadFixture(t, {
+    templates, cards: (name) => name === 'Target' ? [{ _id: 41, Code: 'wanted' }] : records
+  });
+  for (const [code, selectorClass, expected] of [
+    ['KeyByCode', 'Target', ['Code', 'wanted']], ['KeyById', 'Asset', ['Id', '501']]
+  ]) {
+    const page = (query) => togglePage(request, 'templates', code, query, { token: 'reader' });
+    const before = reads.length;
+    const options = await page({ op: 'options' });
+    assert.equal(options.status, 200, JSON.stringify(options.json));
+    const key = options.json.items.find(({ label }) => label === 'wanted')?.key;
+    assert.ok(key, JSON.stringify(options.json));
+    assert.deepEqual(reads.slice(before).map(({ className, rawFilter }) => [className, rawFilter]), [[selectorClass, null]]);
+    const selected = await page({ key });
+    assert.equal(selected.status, 200, JSON.stringify(selected.json));
+    assert.deepEqual(selected.json.table.rows, [{ Code: 'wanted' }]);
+    assert.deepEqual(reads.slice(before + 1).map(({ className, terms }) => [className, terms]), [['Asset', [expected]]]);
+  }
+});
+
+test('source read publication reuses identical lists across selector and paged phases', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'MixedSourceReuse';
+  const first = { ...SELECT, scanLimit: 5, filters: [eq('Rank', 7)] };
+  const spec = { ...sourceSpec([{ ...first, as: 'choices' }, first]), publish: STATIC,
+    result: { tables: [{ ...TABLE, presentation: { largeTable: {
+      mode: 'key', selector: { kind: 'result', source: 'choices', idField: 'Code', labelField: 'Code', matchField: 'Code' }
+    } } }] } };
+  const { request, reads } = await sourceReadFixture(t, { redis, templates: { [code]: spec }, cards: () => [
+    { _id: 501, Code: 'wanted', Rank: 7 }, { _id: 502, Code: 'other', Rank: 8 }
+  ] });
+  const published = await publish(request, code, spec);
+  assert.equal(published.status, 200, JSON.stringify(published.json));
+  const snapshot = await request(`/public-snapshots/${code}/run?cmdpTableShell=1`);
+  assert.equal(snapshot.status, 200, JSON.stringify(snapshot.json));
+  const { snapshotRevision } = snapshot.json.tableView;
+  assert.equal(snapshotRevision, published.json.cache.snapshotRevision);
+  const options = await togglePage(request, 'public-snapshots', code, { op: 'options', snapshotRevision });
+  assert.equal(options.status, 200, JSON.stringify(options.json));
+  assert.deepEqual(options.json.items.map(({ label }) => label), ['wanted']);
+  const page = await togglePage(request, 'public-snapshots', code, { key: options.json.items[0].key, snapshotRevision });
+  assert.equal(page.status, 200, JSON.stringify(page.json));
+  assert.deepEqual(page.json.table.rows, [{ Code: 'wanted' }]);
+  assert.deepEqual(reads.map(({ terms }) => terms), [[['Rank', '7']]]);
+});
+
+test('source read publication can reuse an empty cached lookahead at exact REST budget', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'SourceLookaheadReuse';
+  const first = { ...SELECT, scanLimit: 1, filters: [eq('Rank', 7)] };
+  const spec = { ...sourceSpec([{ ...first, as: 'choices' }, first]), publish: STATIC,
+    result: { tables: [{ ...TABLE, presentation: { largeTable: {
+      mode: 'key', selector: { kind: 'result', source: 'choices', idField: 'Code', labelField: 'Code', matchField: 'Code' }
+    } } }] } };
+  const { request, reads } = await sourceReadFixture(t, { redis, templates: { [code]: spec }, unknownTotal: true,
+    cards: () => [{ _id: 501, Code: 'wanted', Rank: 7 }],
+    readExtra: (url) => url.pathname.endsWith('/Cst_QueryToolConfig/cards') ? { data: [
+      { _id: 1, Code: ROOT, RootCode: ROOT, Active: true, RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault: 6 } }) }
+    ] } : undefined });
+  const response = await publish(request, code, spec);
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  assert.deepEqual(reads.map(({ start, limit }) => [start, limit]), [[0, 1], [1, 1]]);
+});
+
+test('source read matches 300 drivers against 15000 cards with 15 filtered source lists', async (t) => {
+  const drivers = Array.from({ length: 300 }, (_, index) => ({ _id: index + 1, Code: 'driver', Enabled: true }));
+  const cards = Array.from({ length: 15000 }, (_, index) => ({
+    _id: index + 1, Code: `asset-${index + 1}`, Site: index % 300 + 1, Enabled: index < 300
+  }));
+  const { reads, draft } = await sourceReadFixture(t, { cards: (name) => name === 'Target' ? drivers : cards });
+  const spec = sourceSpec([
+    { ...SELECT, as: 'drivers', className: 'Target', filters: [eq('Enabled', true)] },
+    { ...SELECT, from: 'drivers', filters: [
+      eq('Enabled', true), { path: 'Site', op: 'equals', compareAs: 'id', valueColumn: '_id' }
+    ] }
+  ]);
+  const response = await draft('preview', spec, { maxRows: 400 });
+  assert.equal(response.status, 200, JSON.stringify(response.json).slice(0, 1000));
+  assert.deepEqual(response.json.result.tables.find(({ name }) => name === 'items').rows,
+    cards.filter(({ Enabled }) => Enabled).map(({ Code }) => ({ Code })));
+  assertSourceRead(response.json.result, 'items', 'filtered', 300, 300);
+  const lists = reads.filter(({ className }) => className === 'Asset');
+  assert.equal(lists.length, 15);
+  assert.ok(lists.every(({ terms, rawFilter }) => rawFilter !== null &&
+    terms.filter(([field]) => field === 'Site').length === 20));
+});
+
+test('source read narrows 15000 cards over eleven key changes and stays within the caller visibility', async (t) => {
+  const cards = Array.from({ length: 15000 }, (_, index) => ({
+    _id: index + 1, Code: `asset-${index + 1}`, Site: index % 300 + 1
+  }));
+  const { reads, draft } = await sourceReadFixture(t, {
+    cards: (_, token) => token === 'limited' ? cards.filter((card) => Math.floor((card._id - 1) / 300) % 2 === 0) : cards
+  });
+  const spec = { ...sourceSpec([{ ...SELECT, filters: [{ path: 'Site', op: 'equals', compareAs: 'id', valueParam: 'key' }] }]),
+    params: { key: { type: 'integer', required: true } } };
+  const durations = [];
+  for (let key = 1; key <= 11; key++) {
+    const started = performance.now();
+    const response = await draft('preview', spec, { params: { key }, maxRows: 70 });
+    durations.push(performance.now() - started);
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.deepEqual(response.json.result.tables[0].rows.map(({ Code }) => Code),
+      cards.filter(({ Site }) => Site === key).map(({ Code }) => Code));
+    assertSourceRead(response.json.result, 'items', 'filtered', 50, 50);
+  }
+  const limited = await draft('preview', spec, { token: 'limited', params: { key: 1 } });
+  assert.equal(limited.status, 200, JSON.stringify(limited.json));
+  assertSourceRead(limited.json.result, 'items', 'filtered', 25, 25);
+  const empty = await draft('preview', spec, { params: { key: 301 } });
+  assert.equal(empty.status, 200, JSON.stringify(empty.json));
+  assertSourceRead(empty.json.result, 'items', 'filtered', 0, 0);
+  const missing = await draft('preview', spec);
+  assert.equal(missing.status, 422, JSON.stringify(missing.json));
+  assert.equal(missing.json.code, 'report_source_parameter_required');
+  assert.equal(reads.length, 13);
+  assert.ok(reads.every(({ rawFilter }) => rawFilter !== null));
+  durations.sort((a, b) => a - b);
+  t.diagnostic(`Synthetic p95 across 11 uncached requests: ${Math.round(durations[Math.ceil(durations.length * 0.95) - 1])} ms`);
+});
+
+test('source read reuses anchored relation and detail reads without listing the related class', async (t) => {
+  const anchoredReads = [];
+  const { reads, draft } = await sourceReadFixture(t, {
+    cards: (name) => name === 'Asset' ? [{ _id: 501, Code: 'anchor' }] : [],
+    readExtra({ pathname }) {
+      if (pathname.endsWith('/Asset/cards/501/relations')) {
+        anchoredReads.push('relations');
+        return { data: [
+          { _id: 1, _sourceType: 'Asset', _sourceId: 501, _destinationType: 'Target', _destinationId: 41, _domain: 'Owns' },
+          { _id: 2, _sourceType: 'Asset', _sourceId: 501, _destinationType: 'Target', _destinationId: 42, _domain: 'Other' }
+        ] };
+      }
+      if (pathname.endsWith('/Target/cards/41')) {
+        anchoredReads.push('card');
+        return { data: { _id: 41, Code: 'related' } };
+      }
+    }
+  });
+  const relation = { type: 'expandRelations', from: 'items', domain: 'Owns' };
+  const spec = sourceSpec([
+    { ...SELECT, filters: [eq('_id', 501)] },
+    { ...relation, as: 'related' }, { ...relation, as: 'sameRelated' }
+  ]);
+  const response = await draft('preview', spec);
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  for (const alias of ['related', 'sameRelated']) {
+    assert.deepEqual(response.json.result.tables.find(({ name }) => name === alias).rows, [{ Code: 'related' }]);
+    assertSourceRead(response.json.result, alias, 'anchored', 2, 1);
+  }
+  assert.deepEqual(reads.map(({ className, terms }) => [className, terms]), [['Asset', [['Id', '501']]]]);
+  assert.deepEqual(anchoredReads, ['relations', 'card']);
 });
 
 test('a denied relation read fences a late successful computation across Redis-backed processes', async (t) => {

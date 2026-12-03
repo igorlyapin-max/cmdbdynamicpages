@@ -720,13 +720,15 @@ Templates can also define runtime-cache behavior:
     "scopeMode": "permissionOnly",
     "probeMode": "usedFieldsOnly",
     "shareMode": "endpoint",
-    "ttlSeconds": 28800,
+    "ttlSeconds": 600,
     "allowManualRefresh": true
   }
 }
 ```
 
-`ttlSeconds` defines how long this template result is kept in cache; the Designer edits it in hours and defaults new templates to 8 hours. Refresh cooldown is not stored in the template; it is the system setting `runtimeCache.refreshCooldownSec`. `permissionOnly` is the default endpoint-shared mode. It probes only the CMDBuild classes and attributes that the template actually uses in filters, matching, final data, and visualization. `visibilityHash` additionally hashes visible card ids before sharing a cached result. `privateUser` keeps the cache per CMDBuild user/session. `disabled` turns result caching off for the template.
+`ttlSeconds` defines how long the runtime result is cached. The Designer displays and edits it in whole seconds. The default for new templates and the built-in `CmdbBuildView` spec is `600` seconds. Existing saved TTL values are not rewritten. The default change does not affect published static snapshots or the system refresh cooldown (`runtimeCache.refreshCooldownSec`).
+
+`permissionOnly` is the default endpoint-shared mode. It probes only the CMDBuild classes and attributes that the template actually uses in filters, matching, final data, and visualization. `visibilityHash` additionally hashes visible card ids before sharing a cached result. `privateUser` keeps the cache per CMDBuild user/session. `disabled` turns result caching off for the template.
 
 Designer uses a two-level navigation menu for templates, visual design, checks, settings, and help. The top of each Designer route has a sticky contextual action bar: page-level buttons such as apply, save, run, publish, diagnostics, and settings actions stay at the top instead of at the bottom of long forms. It does not show the CMDBuild session block, technical-schema bootstrap block, inline guide, or class-name probe on the main screen. If runtime URL parameters do not provide `className`, advanced JSON users can still store a fallback value in:
 

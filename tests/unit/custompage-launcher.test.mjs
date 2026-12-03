@@ -95,13 +95,14 @@ test('Assistant browser deadline follows the configured MCP timeout with backend
   assert.match(proxySource, /CMDP_D2_IMPORT_ASSISTANT_CHECKPOINT_MAX_BYTES/);
   assert.match(proxySource, /await cacheDelete\('assistant-diagram-mapping', mappingCheckpointOptions\.key/);
 
-  const previewHelperStart = proxySource.indexOf('function draftPreviewRequestTimeoutMs()');
+  const previewHelperStart = proxySource.indexOf('function reportRequestTimeoutMs(snapshotMutation)');
   const previewHelperEnd = proxySource.indexOf('function publicSnapshotRunPath', previewHelperStart);
   const previewHelperSource = proxySource.slice(previewHelperStart, previewHelperEnd);
   assert.ok(previewHelperStart >= 0, 'Draft preview timeout helper is missing.');
-  assert.match(previewHelperSource, /boot\.draftPreviewTimeoutMs/);
+  assert.match(previewHelperSource, /executionLimitCap\('executionTimeoutMs'\)/);
+  assert.match(previewHelperSource, /state\.config\?\.runtimeConfig\?\.executionLimits\?\.executionTimeoutMs/);
   assert.match(previewHelperSource, /boot\.draftPreviewUiGraceMs/);
-  assert.match(previewHelperSource, /backendTimeout \+ grace/);
+  assert.match(previewHelperSource, /boundedReportSetting\(configured, cap, cap\) \+ grace/);
   assert.match(previewHelperSource, /function requestDraftPreview\(path, template, params, requestId, owner\)/);
   assert.match(previewHelperSource, /validateUiResponse\(result, 'preview'\)/);
   assert.match(previewHelperSource, /timeoutMs: draftPreviewRequestTimeoutMs\(\)/);
@@ -1815,7 +1816,7 @@ test('Assistant owns D2 analysis while Diagram saves its current structure and d
   const visualizeStart = proxySource.indexOf('function visualizeInEditor()');
   const visualizeEnd = proxySource.indexOf('function visualizeExternal()', visualizeStart);
   const visualizeSource = proxySource.slice(visualizeStart, visualizeEnd);
-  assert.match(visualizeSource, /authoringPreviewPath\(diagramOnlyPreview \? \{ executionScope: 'diagrams' \} : \{\}\)/);
+  assert.match(visualizeSource, /authoringPreviewPath\(diagramOnlyPreview \? \{ executionScope: 'diagrams' \} : \{ rowLimitKey: 'maxRowsPreviewDefault' \}\)/);
   assert.match(visualizeSource, /diagramImportRuntimePreviewMappingPartial/);
   const runtimeResultStart = proxySource.indexOf('function renderRuntimeResult(');
   const runtimeResultEnd = proxySource.indexOf('function renderExecutionTrace', runtimeResultStart);
@@ -2101,6 +2102,7 @@ test('D2 import helper handles stdin errors without crashing the backend', () =>
 test('runtime diagram view exposes D2 rendered SVG and source download affordances', () => {
   const downloadStart = proxySource.indexOf('function runtimeD2DownloadPath(result, diagram, diagramIndex)');
   const renderStart = proxySource.indexOf('function renderDiagramToolbar(diagram, toolbarHtml, d2DownloadHref)');
+  const viewerBlockStart = proxySource.indexOf('function renderRuntimeViewerBlock(');
   const renderRuntimeStart = proxySource.indexOf('function renderRuntimeResult(');
   const loadRuntimeStart = proxySource.indexOf('function loadRuntime(refresh)');
   assert.ok(downloadStart > -1);
@@ -2109,7 +2111,8 @@ test('runtime diagram view exposes D2 rendered SVG and source download affordanc
   assert.ok(loadRuntimeStart > renderRuntimeStart);
 
   const downloadSource = proxySource.slice(downloadStart, renderStart);
-  const renderSource = proxySource.slice(renderStart, renderRuntimeStart);
+  const renderSource = proxySource.slice(renderStart, viewerBlockStart);
+  const viewerBlockSource = proxySource.slice(viewerBlockStart, renderRuntimeStart);
   const runtimeSource = proxySource.slice(renderRuntimeStart, loadRuntimeStart);
   const loadSource = proxySource.slice(loadRuntimeStart, proxySource.indexOf('function applyRenderedTableFilter'));
 
@@ -2130,6 +2133,7 @@ test('runtime diagram view exposes D2 rendered SVG and source download affordanc
   assert.match(downloadSource, /params\.diagram = selector/);
   assert.match(downloadSource, /publicSnapshotRunPath\(templateCode, params\)/);
   assert.match(downloadSource, /runtimeRunPath\(templateCode, params\)/);
+  assert.match(downloadSource, /op: 'diagram', index: diagram\.viewerDiagramIndex, selections: activeRuntimeSelections\(diagram\.viewerSelectors/);
   assert.match(renderSource, /diagramHasD2Download\(diagram\)/);
   assert.match(renderSource, /data-d2-source-download/);
   assert.match(proxySource, /data-action="download-draft-d2"/);
@@ -2140,13 +2144,13 @@ test('runtime diagram view exposes D2 rendered SVG and source download affordanc
   assert.match(renderSource, /return renderDiagramViewport\(/);
   assert.match(renderSource, /renderDiagramViewport\(fallbackSvg, title\)/);
   assert.match(renderSource, /data-d2-render-unavailable/);
-  assert.match(runtimeSource, /runtimeD2DownloadPath\(result, diagram, diagramIndex\)/);
+  assert.match(viewerBlockSource, /renderResultDiagram\(data, toolbar, runtimeD2DownloadPath\(result, data, index\)\)/);
   assert.match(runtimeSource, /result\.downloadMode === 'draft'/);
   assert.match(proxySource, /result\.downloadMode = 'draft'/);
   assert.match(proxySource, /\^<svg\[\\\\s>\]/);
   assert.match(proxySource, /templateAction === 'run' && !cacheDisabled/);
   assert.doesNotMatch(proxySource, /templateAction === 'run' && !cacheDisabled && !d2Output/);
-  assert.match(runtimeSource, /renderResultDiagram\(diagram, toolbar, d2DownloadHref\)/);
+  assert.match(runtimeSource, /renderRuntimeViewerBlock\(diagram, true, toolbar, result, diagramIndex\)/);
   assert.match(runtimeSource, /function renderRuntimeIntoApp\(result, restoringDynamic\)/);
   assert.match(runtimeSource, /initializeDiagramViewports\(app\)/);
   assert.match(loadSource, /runtimeSystemParam\(entry\[0\]\)/);
@@ -2255,11 +2259,11 @@ test('shared authoring controls keep localized, stable, and compact UI contracts
   const russianLocaleSource = proxySource.slice(proxySource.indexOf('    ru: {'), proxySource.indexOf('  function t(key, vars)'));
   assert.match(russianLocaleSource, /menuRuntimeSettings: 'Настройки выполнения'/);
   assert.doesNotMatch(russianLocaleSource, /Runtime-настройки|draft generation/);
-  assert.match(numberSettingSource, /renderFieldHelp\(id, label, help\)/);
+  assert.match(numberSettingSource, /renderFieldHelp\(id, label, help, options\.positionedHelp\)/);
   assert.match(fieldHelpSource, /class="field-help-button"/);
   assert.match(fieldHelpSource, /role="tooltip"/);
   assert.match(numberSettingSource, /aria-describedby/);
-  assert.doesNotMatch(numberSettingSource, /class="muted"/);
+  assert.match(numberSettingSource, /options\.description \? '<span class="muted"/);
   assert.match(compactSource, /<select multiple hidden data-compact-multi-select-value/);
   assert.match(compactSource, /type="checkbox" data-compact-multi-select-option/);
   assert.match(compactSource, /compactMultiSelectSummary/);
@@ -2318,7 +2322,8 @@ test('object group editor uses one right expression for literals, parameters, an
   assert.doesNotMatch(inferSource, /spec\.visualModel && spec\.visualModel\.mode === 'objectGroup'/);
   assert.match(inferSource, /var cardSteps = steps\.filter\(isDataSelectionStep\)/);
   assert.match(inferSource, /from: selection\.from \|\| ''/);
-  assert.match(inferSource, /rightExpression: filter\.regexExpression !== undefined/);
+  assert.match(inferSource, /rules: filters/);
+  assert.match(proxySource, /function objectGroupRightExpression[\s\S]*typeof rule\.regexExpression === 'string'[\s\S]*typeof rule\.valueExpression === 'string'/);
   assert.match(renderSource, /data-object-selection-field="alias"/);
   assert.match(renderSource, /data-object-selection-field="from"/);
   assert.match(renderSource, /data-object-scope-field="rightExpression"/);
@@ -2331,8 +2336,9 @@ test('object group editor uses one right expression for literals, parameters, an
   assert.match(proxySource, /previous\.Name/);
   assert.doesNotMatch(renderSource, /objectSelectionColumnsText/);
   assert.match(buildSource, /if \(selection\.from\) step\.from = selection\.from/);
-  assert.match(buildSource, /filter\.regexExpression = String\(rule\.rightExpression/);
-  assert.match(buildSource, /filter\.valueExpression = String\(rule\.rightExpression/);
+  assert.match(buildSource, /var expression = String\(rule\.rightExpression/);
+  assert.match(buildSource, /filter\.regexExpression = expression/);
+  assert.match(buildSource, /filter\.valueExpression = expression/);
   assert.match(buildSource, /step\.columns = selection\.columns\.slice\(\)/);
   assert.match(buildSource, /ensureObjectGroupValueColumnSources\(selections\)/);
   assert.match(buildSource, /var finalAlias = objectGroupFinalAliasFromSelections\(selections\)/);
@@ -2608,7 +2614,7 @@ test('relation editor shows the persisted Assistant result label without per-ope
 });
 
 test('shared relation limit controls explicit and deep relation reads', () => {
-  const editorLimitsStart = proxySource.indexOf('function renderExecutionLimitFields(executionLimits)');
+  const editorLimitsStart = proxySource.indexOf('function executionLimitGroups()');
   const editorLimitsEnd = proxySource.indexOf('function schemaFieldValue(', editorLimitsStart);
   const runtimeStart = proxySource.indexOf('function normalizeExecutionLimitConfig(runtimeConfig)');
   const runtimeEnd = proxySource.indexOf('function normalizeRuntimeCacheConfig(runtimeConfig)', runtimeStart);
@@ -2625,9 +2631,8 @@ test('shared relation limit controls explicit and deep relation reads', () => {
   const runtimeSource = proxySource.slice(runtimeStart, runtimeEnd);
   const relationSource = proxySource.slice(relationStart, relationEnd);
   const pathSource = proxySource.slice(pathStart, pathEnd);
-  assert.doesNotMatch(editorLimitsSource, /cmdp-runtime-max-relations-per-card-(?:default|max)/);
-  assert.match(editorLimitsSource, /\['runtimeMaxRelationsPerCardDefault', executionLimits\.maxRelationsPerCardDefault\]/);
-  assert.match(editorLimitsSource, /\['runtimeMaxRelationsPerCardMax', executionLimits\.maxRelationsPerCardMax\]/);
+  assert.match(editorLimitsSource, /\['maxRelationsPerCardDefault', 'maxRelationsPerCardMax', 'relations'\]/);
+  assert.match(editorLimitsSource, /\['maxRelationsPerCardMax', null, 'relations'\]/);
   assert.match(runtimeSource, /maxRelationsPerCardDefault/);
   assert.match(runtimeSource, /maxRelationsPerCardMax/);
   assert.match(relationSource, /limits\.maxRelationsPerCard/);
