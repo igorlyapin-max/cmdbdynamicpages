@@ -211,6 +211,39 @@ test('report limit controls and remediation use deployment values in both locale
   }
 });
 
+test('paged refresh keeps displayed rows on wait or failure and replaces them after confirmation', async () => {
+  let actionResult = 'fail';
+  let version = 'old-view';
+  await withViewer({ kind: 'dynamic', respond(call) {
+    if (call.query) return rowPage(call.query, [version], { viewId: version });
+    if (call.params.refresh === '1') {
+      if (actionResult === 'fail') return { status: 503, body: { reason: 'runtime_cache_unavailable' } };
+      if (actionResult === 'wait') return { success: true, cache: { status: 'refresh-wait', nextRefreshAllowedAt: new Date(Date.now() + 60_000).toISOString() } };
+      version = 'new-view';
+    }
+    return shellPayload({ kind: 'dynamic' }, [all], { cache: { enabled: true, status: version === 'old-view' ? 'ready' : 'refresh' } });
+  } }, async (page, calls) => {
+    const oldRow = page.getByText('old-view', { exact: true });
+    const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+    await assertVisibleInWidth(oldRow, 1280);
+    await refresh.click();
+    await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not confirm the refresh' }), 1280);
+    assert.equal(await oldRow.isVisible(), true);
+    actionResult = 'wait';
+    await refresh.click();
+    await assertVisibleInWidth(page.locator('[data-runtime-refresh-notice="wait"]'), 1280);
+    assert.equal(await oldRow.isVisible(), true);
+    assert.equal(calls.filter(({ query }) => query?.op === 'rows').length, 1);
+    await page.locator('[data-runtime-cache]').evaluate((bar) => bar.setAttribute('data-next-refresh', ''));
+    await page.locator('[data-runtime-refresh-notice="wait"]').waitFor({ state: 'detached' });
+    actionResult = 'refresh';
+    await refresh.click();
+    await assertVisibleInWidth(page.getByText('new-view', { exact: true }), 1280);
+    assert.equal(await oldRow.count(), 0);
+    assert.equal(calls.filter(({ query }) => query?.op === 'rows').at(-1).query.viewId, undefined);
+  });
+});
+
 test('dynamic viewer separates table views and rejects late keyed rows', async () => {
   let expire = false;
   let unblockFirst;
@@ -571,7 +604,9 @@ test('an expired keyed view recovers after selecting the same object from refres
         return { items: [{ key: 'one', label: 'Only object' }], total: 1, offset: q.offset, limit: q.limit };
       }
       if (expired && q.viewId === 'original') return { status: 409, body: { reason: 'table_view_expired' } };
-      if (expired && !q.viewId && optionLoads === 2) return { status: 404, body: { reason: 'table_key_unavailable' } };
+      if (expired && !q.viewId && optionLoads === 2) return { status: 404, body: {
+        reason: 'table_key_unavailable', diagnostics: { selectorOwner: { table: keyed.name } }
+      } };
       if (expired && !q.viewId) await recovery.promise;
       const viewId = expired ? 'recovered' : 'original';
       const label = [viewId, q.view || 'summary', q.search || '-', q.sort || '-'].join(' ');
@@ -640,6 +675,56 @@ test('an expired keyed view recovers after selecting the same object from refres
   } finally {
     recovery.resolve();
   }
+});
+
+test('a dependent rows error resets the selector owner and preserves independent results', async () => {
+  const width = 1280;
+  const key = 'k_' + 'A'.repeat(43);
+  const block = { ...grouped(table('Dependent rows', 'all')), viewerBlock: 'table-2', viewerSelectors: [keyed.name] };
+  let optionsReads = 0;
+  let expire = false;
+  await withViewer({ kind: 'dynamic', respond: ({ query: q }) => {
+    if (!q) return shellPayload({ kind: 'dynamic' }, [ordinary, keyed, { ...block, awaitingSelection: true }]);
+    if (q.op === 'options') {
+      optionsReads++;
+      return { items: [{ key, label: 'Only object' }], total: 1, offset: q.offset, limit: q.limit };
+    }
+    if (q.op === 'dependents') {
+      return shellPayload({ kind: 'dynamic' }, [{ ...block, awaitingSelection: !q.selections.length }]);
+    }
+    if (q.table === block.name && expire) return { status: 404, body: {
+      reason: 'table_key_unavailable', diagnostics: { selectorOwner: { table: keyed.name, parameter: 'choice' } }
+    } };
+    return rowPage(q, [q.table + ' ' + optionsReads], { viewId: q.table + optionsReads });
+  } }, async (page, calls) => {
+    const owner = page.getByRole('region', { name: keyed.name });
+    const dependent = page.getByRole('region', { name: block.name });
+    const independent = page.getByRole('cell', { name: 'Ordinary row' });
+    await independent.evaluate((cell) => { cell.dataset.retained = 'yes'; });
+    await action(owner, 'picker').click();
+    const option = owner.getByRole('button', { name: 'Only object', exact: true });
+    await option.click();
+    await assertVisibleInWidth(dependent.getByRole('cell', { name: 'Dependent rows 1' }), width);
+
+    expire = true;
+    await viewButton(viewGroup(dependent), 'rows', 'Rows').press('Enter');
+    const choose = action(owner, 'choose');
+    await assertVisibleInWidth(choose, width);
+    assert.equal(await choose.evaluate((node) => node === document.activeElement), true);
+    assert.equal(await action(owner, 'picker').textContent(), 'Select an object');
+    assert.equal(await owner.locator('[data-large-rows]').textContent(), '');
+    assert.equal(await dependent.locator('[data-large-rows]').textContent(), '');
+    assert.equal(await independent.getAttribute('data-retained'), 'yes');
+    assert.equal(optionsReads, 1, 'recovery must not open the picker automatically');
+
+    expire = false;
+    await choose.press('Enter');
+    await option.press('Enter');
+    await assertVisibleInWidth(dependent.getByRole('cell', { name: 'Dependent rows 2' }), width);
+    assert.deepEqual(calls.filter(({ query }) => query?.op === 'dependents').map(({ query }) => query.selections),
+      [[[keyed.name, key]], [], [[keyed.name, key]]]);
+    assert.equal(calls.filter(({ query }) => !query).length, 1, 'independent results must not be reloaded');
+  });
 });
 
 test('reopening a dynamic report replaces the table shell when grouping is removed or added', async () => {

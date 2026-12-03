@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import http from 'node:http';
 import test from 'node:test';
+import { createTemplateTransferPackage } from '../../scripts/template-transfer.mjs';
 
 const root = 'Cst_QueryTool';
 const name = 'SelectorShell';
@@ -17,6 +18,9 @@ const spec = {
   result: { tables: [{ name: 'independent', columns: ['Code'] }, selectorTable,
     { name: 'dependent', columns: ['Code'] }, { name: 'dependentPaged', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } }] }
 };
+const duplicateOwnerSpec = { ...spec, result: { tables: spec.result.tables.map((table) =>
+  table.name === 'dependent' ? { ...selectorTable, name: 'dependent' } : table) } };
+const api = '/cmdbuild/custom-api';
 
 async function listen(server, t) {
   server.listen(0, '127.0.0.1');
@@ -38,6 +42,7 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   params: { ...spec.params, outside: { required: true, type: 'boolean' } },
   result: { tables: [...spec.result.tables, { name: 'other', columns: ['Code'] }] } } };
   const reads = [];
+  const writes = [];
   let configUnavailable = false;
   let options = [{ _id: 1, Code: 'Off', Enabled: false }, { _id: 2, Code: 'On', Enabled: true }];
   const attributes = [{ name: 'Code', type: 'string' }, { name: 'Enabled', type: 'boolean' }]
@@ -45,10 +50,14 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   const upstream = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://fixture');
     const { pathname } = url;
+    if (req.method !== 'GET') writes.push([req.method, pathname]);
     let data = [];
-    if (pathname.endsWith('/sessions/current')) data = { username: req.headers['cmdbuild-authorization'], role: 'Reader' };
+    if (pathname.endsWith('/sessions/current')) data = {
+      username: req.headers['cmdbuild-authorization'] === 'one-clone' ? 'one' : req.headers['cmdbuild-authorization'], role: 'Reader'
+    };
+    else if (pathname.endsWith('/classes/Cst_QueryTemplate')) data = { _can_create: true };
     else if (pathname.endsWith('/Cst_QueryTemplate/cards')) data = Object.entries(templates).map(([code, entry]) => ({
-      _id: code, Code: code, Description: code, SpecJson: JSON.stringify(entry), Active: true, _can_read: true
+      _id: code, Code: code, Description: code, SpecJson: JSON.stringify(entry), Active: true, _can_read: true, _can_update: true
     }));
     else if (pathname.endsWith('/Cst_QueryToolConfig/cards')) {
       if (configUnavailable) {
@@ -100,12 +109,15 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
     assert.ok(Date.now() < deadline && bff.exitCode === null, stderr);
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  async function get(action, args = {}, token = 'one', code = name) {
-    const query = new URLSearchParams({ root, ...args });
-    const response = await fetch(`${origin}/cmdbuild/custom-api/templates/${code}/${action}?${query}`,
-      { headers: { cookie: 'CMDBuild-Authorization=' + token }, signal: AbortSignal.timeout(8000) });
+  async function call(path, { args, token = 'one', method = 'GET', body, csrf } = {}) {
+    const response = await fetch(`${origin}${api}/${path}?${new URLSearchParams({ root, ...args })}`, {
+      method, headers: { cookie: 'CMDBuild-Authorization=' + token,
+        ...(csrf ? { origin, 'x-cmdbdynamicpages-csrf': csrf, 'content-type': 'application/json' } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(8000)
+    });
     return { status: response.status, body: await response.json() };
   }
+  const get = (action, args, token, code = name) => call(`templates/${code}/${action}`, { args, token });
   const shell = (args, token, code) => get('run', { cmdpTableShell: '1', ...args }, token, code);
   const page = (query, args) => get('table-page', { cmdpTable: JSON.stringify({ table: 'keyed', ...query }), ...args });
   const update = (selections, args, token, changed = ['keyed']) => shell({
@@ -136,9 +148,16 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   const selection = [['keyed', key]];
   for (const [invalid, status] of [
     [await update([['keyed', false]]), 400], [await update(selection.concat(selection)), 400],
-    [await update(selection, {}, 'another'), 404], [await update(selection, { snapshotParams: JSON.stringify([['chosen', false]]) }), 404],
+    [await update(selection, {}, 'another'), 404], [await update(selection, {}, 'one-clone'), 404],
+    [await update(selection, { snapshotParams: JSON.stringify([['chosen', false]]) }), 404],
     [await update([['keyed', 'k_' + 'x'.repeat(43)]]), 404], [await update(selection, {}, 'one', ['not-a-selector']), 400]
-  ]) assert.equal(invalid.status, status, JSON.stringify(invalid.body));
+  ]) {
+    assert.equal(invalid.status, status, JSON.stringify(invalid.body));
+    if (status === 404) {
+      assert.equal(invalid.body.code, 'table_key_unavailable');
+      assert.deepEqual(invalid.body.diagnostics, { selectorOwner: { table: 'keyed', parameter: 'chosen' } });
+    }
+  }
   assert.equal(reads.filter(([source]) => source === 'Asset').length, 0);
 
   const changed = await update(selection);
@@ -172,7 +191,36 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   const missingKey = await page({ op: 'rows', key });
   assert.equal(missingKey.status, 404);
   assert.equal(missingKey.body.reason, 'table_key_unavailable');
+  const missingDependentKey = await page({ op: 'rows', table: 'dependentPaged', selections: selection });
+  assert.equal(missingDependentKey.status, 404);
+  for (const failure of [missingKey, missingDependentKey]) {
+    assert.deepEqual(failure.body.diagnostics, { selectorOwner: { table: 'keyed', parameter: 'chosen' } });
+  }
   const cleared = await update([]);
   assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
   assert.equal(cleared.body.result.tables.find((table) => table.name === 'dependent').awaitingSelection, true);
+
+  const beforeConflict = reads.length;
+  const csrf = (await call('csrf')).body.token;
+  assert.ok(csrf);
+  const imported = createTemplateTransferPackage({ code: 'ImportedReport', spec: duplicateOwnerSpec }, { producerVersion: 'test' });
+  const save = { code: name, spec: duplicateOwnerSpec };
+  const writeConflicts = [
+    await call('templates', { method: 'POST', body: save, csrf }),
+    await call(`templates/${name}`, { method: 'PUT', body: save, csrf }),
+    await call('template-transfer/prepare', { method: 'POST', body: { package: imported, mode: 'new' }, csrf })
+  ];
+  templates[name] = duplicateOwnerSpec;
+  const runtimeConflicts = [await shell(), await update(selection),
+    await page({ op: 'rows', table: 'dependentPaged', viewId: paged.body.viewId, selections: selection })];
+  for (const failure of [...writeConflicts, ...runtimeConflicts]) {
+    assert.equal(failure.status, writeConflicts.includes(failure) ? 400 : 422, JSON.stringify(failure.body));
+    assert.equal(failure.body.code, 'table_selector_parameter_conflict');
+    assert.equal(failure.body.reason, failure.body.code);
+    assert.deepEqual(failure.body.diagnostics, { selectorOwner: { parameter: 'chosen', tables: ['keyed', 'dependent'] } });
+    assert.ok(failure.body.errors.some(({ path, code }) =>
+      path === '$.result.tables[2].presentation.largeTable.selector.parameter' && code === failure.body.code));
+  }
+  assert.deepEqual(writes, [], 'conflicts must not write a CMDBuild card');
+  assert.equal(reads.length, beforeConflict, 'conflicts must not read business data or reuse a prepared view');
 });

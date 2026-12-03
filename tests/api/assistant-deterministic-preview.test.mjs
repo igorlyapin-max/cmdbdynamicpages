@@ -10448,6 +10448,9 @@ test('general config save preserves execution limits and deployment defaults do 
   const { origin, headers } = await transferApiFixture(t, {
     configCards: [configCard],
     async responseOverride(url, request) {
+      if (request.method === 'GET' && url.pathname === '/cmdbuild/services/rest/v3/classes/Cst_QueryToolConfig/cards') {
+        return { statusCode: 200, body: { success: true, data: [configCard], meta: { total: 1 } } };
+      }
       if (request.method !== 'PUT' || url.pathname !== '/cmdbuild/services/rest/v3/classes/Cst_QueryToolConfig/cards/42') return;
       writes++;
       Object.assign(configCard, await readRequestJson(request));

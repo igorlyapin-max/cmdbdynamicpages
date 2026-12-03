@@ -154,9 +154,12 @@ function redisArguments(input) {
 async function redisFixture(t) {
   const values = new Map();
   const events = [];
-  const faults = { runtimeRead: false, snapshotRead: '', timeReplyDelay: 0, beforeCommit: null, commitAck: 'normal' };
+  const faults = { runtimeRead: false, snapshotRead: '', timeReplyDelay: 0, beforeCommit: null, commitAck: 'normal',
+    sourceUnavailable: false, sourceTimeOffset: 0 };
   let snapshotReads = 0;
   const sets = new Map();
+  const sourceEntries = new Map();
+  const sourceEvents = [];
   const commits = [];
   const redisNow = () => Date.now() + 24 * 60 * 60 * 1000;
   const add = (key, value) => {
@@ -183,6 +186,36 @@ async function redisFixture(t) {
         const count = Number(args[0]);
         const [state, value, index] = args.slice(1, count + 1);
         const argv = args.slice(count + 1);
+        if (state.includes(':report-source-epoch:')) {
+          const old = values.get(state);
+          const now = redisNow();
+          const last = Number(old?.split(':')[0] || 0);
+          const cooldown = Number(argv[1]);
+          if (argv[0] === '1' && last && now < last + cooldown) return [old, 'refresh-wait', last + cooldown - now];
+          if (argv[0] !== '0') {
+            const epoch = `${now}:${argv[2]}`;
+            values.set(state, epoch);
+            return [epoch, 'refresh', cooldown];
+          }
+          const epoch = old || `0:${argv[2]}`;
+          values.set(state, epoch);
+          return [epoch, 'read', 0];
+        }
+        if (state.includes(':source-v1:')) {
+          const entryKey = `${state}:${argv[0]}`;
+          const cached = sourceEntries.get(entryKey);
+          const alive = cached && cached.expiresAt > Date.now() + faults.sourceTimeOffset;
+          if (argv.length === 1) {
+            sourceEvents.push(alive ? 'hit' : 'miss');
+            return alive ? JSON.stringify(cached) : null;
+          }
+          assert.equal(argv.length, 4);
+          const proposed = JSON.parse(argv[3]);
+          if (alive && cached.startedAt >= proposed.startedAt) return 'superseded';
+          sourceEntries.set(entryKey, proposed);
+          sourceEvents.push('store');
+          return 'stored';
+        }
         if (state.includes(':runtime-relation-generation:')) {
           if (key.includes('local generation')) {
             assert.match(key, /SET.*PX.*DEL/);
@@ -241,6 +274,10 @@ async function redisFixture(t) {
         socket.end('-ERR fixture backend unavailable\r\n');
         return;
       }
+      if (faults.sourceUnavailable && parts[0] === 'EVAL' && /:(?:report-source-epoch|source-v1):/.test(parts[3] || '')) {
+        socket.end('-ERR optional source cache unavailable\r\n');
+        return;
+      }
       if (parts[0] === 'TIME') {
         sampledTime = redisNow();
         if (faults.timeReplyDelay) await new Promise((resolve) => setTimeout(resolve, faults.timeReplyDelay));
@@ -269,7 +306,7 @@ async function redisFixture(t) {
   });
   await listen(server);
   t.after(() => close(server));
-  return { origin: 'redis://127.0.0.1:' + server.address().port, values, events, sets, faults, commits, redisNow,
+  return { origin: 'redis://127.0.0.1:' + server.address().port, values, events, sets, faults, commits, redisNow, sourceEntries, sourceEvents,
     get snapshotReads() { return snapshotReads; } };
 }
 
@@ -1020,12 +1057,13 @@ test('a stored page size reaches the public table and details only after shared 
 
 const executionConfigPath = (root = ROOT) => '/config?root=' + encodeURIComponent(root);
 
-async function executionConfigFixture(t, { templates = {}, configs = { [ROOT]: {} }, read = () => {} } = {}) {
+async function executionConfigFixture(t, { templates = {}, configs = { [ROOT]: {} }, read = () => {}, configRead } = {}) {
   const cards = Object.entries(configs).map(([root, runtimeConfig], index) => ({
     _id: index + 1, Code: root, RootCode: root, Active: true, Description: `Settings for ${root}`,
     RuntimeConfigJson: JSON.stringify(runtimeConfig)
   }));
   const writes = [];
+  const payloads = [];
   const mock = await upstream(t, templates, async (url, token, req) => {
     if (url.pathname.endsWith('/sessions/current')) {
       return { data: { username: token, role: token === 'admin' ? 'Admin' : 'Reader',
@@ -1033,7 +1071,7 @@ async function executionConfigFixture(t, { templates = {}, configs = { [ROOT]: {
     }
     for (const card of cards) {
       const path = '/classes/' + card.RootCode.replace(/QueryTool$/, '') + 'QueryToolConfig/cards';
-      if (req.method === 'GET' && url.pathname.endsWith(path)) return { data: [card] };
+      if (req.method === 'GET' && url.pathname.endsWith(path)) return configRead?.(card) || { data: [card] };
       if (req.method === 'POST' && url.pathname.endsWith(path)) {
         writes.push({ root: card.RootCode, method: req.method });
         return { status: 409 };
@@ -1043,6 +1081,7 @@ async function executionConfigFixture(t, { templates = {}, configs = { [ROOT]: {
         for await (const chunk of req) input.push(chunk);
         const payload = JSON.parse(Buffer.concat(input));
         writes.push({ root: card.RootCode, method: req.method });
+        payloads.push(payload);
         Object.assign(card, payload);
         return { data: card };
       }
@@ -1060,12 +1099,12 @@ async function executionConfigFixture(t, { templates = {}, configs = { [ROOT]: {
     assert.equal(response.json.root, root);
     return response.json.config;
   };
-  return { request, redis, putLimits, getConfig, writes };
+  return { request, redis, putLimits, getConfig, writes, payloads };
 }
 
 test('scoped execution settings require admin and CSRF, validate bounds without writes, and merge per root', async (t) => {
   const anotherRoot = 'Other_QueryTool';
-  const { putLimits, getConfig, writes } = await executionConfigFixture(t, { configs: {
+  const { putLimits, getConfig, writes, payloads } = await executionConfigFixture(t, { configs: {
     [ROOT]: { executionLimits: { maxRowsDefault: 321, reportPageSize: 13 },
       runtimeCache: { refreshCooldownSec: 67 }, assistant: { llm: { maxTokens: 4096 } } },
     [anotherRoot]: { executionLimits: { reportPageSize: 27 } }
@@ -1111,6 +1150,23 @@ test('scoped execution settings require admin and CSRF, validate bounds without 
   assert.deepEqual(await getConfig(), expected);
   assert.deepEqual(await getConfig(anotherRoot), other);
   assert.deepEqual(writes, [{ root: ROOT, method: 'PUT' }]);
+  assert.deepEqual(Object.keys(payloads[0]), ['RuntimeConfigJson']);
+});
+
+test('scoped execution settings never write from an unconfirmed configuration read', async (t) => {
+  let failure;
+  const { putLimits, writes } = await executionConfigFixture(t, { configRead: (card) => {
+    if (failure === 'malformed') return { data: [{ ...card, RuntimeConfigJson: '{' }] };
+    if (failure === 'upstream-error') return { success: false, data: [], total: 1 };
+    if (failure === 'incomplete') return { data: [card], total: 2 };
+    if (failure === 'unknown') return { data: [], total: null };
+    if (failure === 'denied') return { data: [{ ...card, _can_read: false }] };
+  } });
+  for (failure of ['malformed', 'upstream-error', 'incomplete', 'unknown', 'denied']) {
+    const result = await putLimits({ reportPageSize: 17 });
+    assert.equal(result.status, failure === 'denied' ? 403 : 502, `${failure}: ${JSON.stringify(result.json)}`);
+  }
+  assert.deepEqual(writes, []);
 });
 
 test('dynamic first pages and options fail closed on runtime config errors, but existing views stay readable', async (t) => {
@@ -1776,7 +1832,8 @@ function sourceFilterMatcher(node, terms) {
   };
 }
 
-async function sourceReadFixture(t, { templates = {}, cards, rejectFilter = () => false, readExtra = () => {}, redis, unknownTotal = false } = {}) {
+async function sourceReadFixture(t, { templates = {}, cards, rejectFilter = () => false, readExtra = () => {}, redis,
+  unknownTotal = false, userForToken } = {}) {
   const reads = [];
   const origin = await upstream(t, templates, (url, token) => {
     const extra = readExtra(url);
@@ -1810,7 +1867,7 @@ async function sourceReadFixture(t, { templates = {}, cards, rejectFilter = () =
     }
     const data = cards(read.className, token).filter(matches);
     return { data: data.slice(start, start + limit), total: unknownTotal ? null : data.length };
-  });
+  }, userForToken);
   const request = await backend(t, origin, redis?.origin);
   const draft = (action, spec, { token = 'editor', params = {}, maxRows } = {}) =>
     request('/draft/' + action + '?includeDiagrams=false' + (maxRows ? '&maxRows=' + maxRows : ''), {
@@ -1831,6 +1888,192 @@ function assertSourceRead(result, alias, mode, upstreamCount, localCount) {
   assert.deepEqual([source.mode, source.upstreamCount, source.localCount], [mode, upstreamCount, localCount]);
   if (mode !== 'filtered' || source.reason !== undefined) assert.match(source.reason, /^[a-z][a-z0-9_-]*$/);
 }
+
+const sourceCacheParamSpec = (execution = {}, scanLimit = 8, table = TABLE) => ({
+  version: 1, execution, cache: { scopeMode: 'privateUser', ttlSeconds: 90 },
+  params: { network: { type: 'string', required: true } },
+  steps: [{ ...SELECT, scanLimit, filters: [{ path: 'Address', op: 'ipv4InCidr', valueParam: 'network' }] }],
+  result: { tables: [table] }
+});
+const sourceCacheFixtureRows = (tag) => [
+  { _id: 1, Code: `First${tag}`, Address: '192.0.2.7' },
+  { _id: 2, Code: `Second${tag}`, Address: '198.51.100.8' }
+];
+const cacheTestNetworkA = '192.0.2.0/24';
+const cacheTestNetworkB = '198.51.100.0/24';
+const sourceCacheRunPath = (code, network, query = {}) => `/templates/${code}/run?` + new URLSearchParams({ network, ...query });
+function assertSourceCacheTrace(response, status, savedRestCalls) {
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  const evidence = response.json.sourceCache?.[0] ?? response.json.result?.trace.find(({ as }) => as === 'items')?.sourceRead.cache;
+  assert.equal(evidence?.status, status);
+  assert.equal(evidence?.savedRestCalls, savedRestCalls);
+  return evidence;
+}
+
+test('Redis report source reuses a complete CIDR source for a different parameter with fixed expiry and session isolation', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = sourceCacheParamSpec();
+  const { request, reads } = await sourceReadFixture(t, { redis, templates: { WarmSource: spec },
+    cards: (_, token) => sourceCacheFixtureRows(token === 'token-b' ? 'Other' : ''), userForToken: () => 'same-user' });
+  const run = (network, token = 'token-a', query = {}) => request(sourceCacheRunPath('WarmSource', network, { json: '1', ...query }), { token });
+  const first = await run(cacheTestNetworkA);
+  assertSourceCacheTrace(first, 'miss', 0);
+  assert.equal(first.json.tables[0].rows[0].Code, 'First');
+  assert.equal(reads.length, 1);
+  const [entry] = redis.sourceEntries.values();
+  assert.equal(entry.expiresAt - entry.startedAt, 90_000);
+  const second = await run(cacheTestNetworkB);
+  assertSourceCacheTrace(second, 'hit', 1);
+  assert.equal(second.json.tables[0].rows[0].Code, 'Second');
+  assert.equal(reads.length, 1);
+  assert.equal(second.json.cache.expiresAt, first.json.cache.expiresAt);
+  assert.equal(second.json.cache.expiresAt, new Date(entry.expiresAt).toISOString());
+  assert.equal(redis.sourceEvents.filter((event) => event === 'store').length, 1);
+
+  const otherSession = await run(cacheTestNetworkB, 'token-b', { maxRows: '15' });
+  assertSourceCacheTrace(otherSession, 'miss', 0);
+  assert.equal(otherSession.json.tables[0].rows[0].Code, 'SecondOther');
+  assert.equal(reads.length, 2);
+
+  const forced = await request(sourceCacheRunPath('WarmSource', cacheTestNetworkB, { json: '1' }), {
+    token: 'token-a', method: 'POST', body: { params: { network: cacheTestNetworkB }, forceRefresh: true }
+  });
+  assertSourceCacheTrace(forced, 'miss', 0);
+  assert.equal(reads.length, 3);
+  redis.faults.sourceTimeOffset = 91_000;
+  const expired = await run('203.0.113.0/24');
+  assertSourceCacheTrace(expired, 'miss', 0);
+  assert.equal(reads.length, 4);
+});
+
+test('Redis report source never stores a partial scan and does not mask a strict read or Redis failure', async (t) => {
+  const redis = await redisFixture(t);
+  const { request, reads, draft } = await sourceReadFixture(t, { redis,
+    templates: { PartialSource: sourceCacheParamSpec({}, 1), StrictSource: sourceCacheParamSpec(strictSource),
+      UnavailableSource: sourceCacheParamSpec(), DisabledSource: { ...sourceCacheParamSpec(), cache: { enabled: false } } },
+    cards: () => sourceCacheFixtureRows('') });
+  const run = (code, network) => request(sourceCacheRunPath(code, network, { json: '1' }), { token: 'editor' });
+  for (const network of [cacheTestNetworkA, cacheTestNetworkB]) {
+    assert.equal(assertSourceCacheTrace(await run('PartialSource', network), 'bypass', 0).reason, 'incomplete_source');
+  }
+  assert.equal(redis.sourceEntries.size, 0);
+  assert.equal(reads.length, 2);
+  const strict = await run('StrictSource', cacheTestNetworkA);
+  assert.equal(strict.status, 422);
+  assert.equal(strict.json.code, 'report_source_restriction_required');
+  assert.equal(reads.length, 2);
+
+  redis.faults.sourceUnavailable = true;
+  const unavailable = await run('UnavailableSource', cacheTestNetworkA);
+  assert.equal(assertSourceCacheTrace(unavailable, 'bypass', 0).reason, 'redis_unavailable');
+  assert.equal(unavailable.json.tables[0].rows[0].Code, 'First');
+  assert.equal(reads.length, 3);
+  assert.equal(redis.sourceEntries.size, 0);
+
+  const disabled = await run('DisabledSource', cacheTestNetworkA);
+  assert.equal(disabled.status, 200);
+  assert.equal(disabled.json.sourceCache, undefined);
+  const preview = await draft('preview', sourceCacheParamSpec(), { params: { network: cacheTestNetworkA } });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.json.result.trace[0].sourceRead.cache, undefined);
+});
+
+test('Redis report source shares a complete list between dynamic page preparations and paged refresh rotates its generation', async (t) => {
+  const redis = await redisFixture(t);
+  const { request, reads } = await sourceReadFixture(t, { redis, templates: { PagedSource: sourceCacheParamSpec({}, 8, PAGED) },
+    cards: () => sourceCacheFixtureRows(''), readExtra: (url) => url.pathname.endsWith('/Cst_QueryToolConfig/cards')
+      ? { data: [{ Code: ROOT, RuntimeConfigJson: JSON.stringify({ runtimeCache: { refreshCooldownSec: 60 } }) }] }
+      : undefined });
+  const page = (network) => request('/templates/PagedSource/table-page?' + new URLSearchParams({
+    network, cmdpTable: JSON.stringify({ op: 'rows', table: 'items' })
+  }), { token: 'editor' });
+  assert.equal((await page(cacheTestNetworkA)).status, 200);
+  assert.equal(reads.length, 1);
+  assert.equal((await page(cacheTestNetworkB)).status, 200);
+  assert.equal(reads.length, 1);
+  const refresh = () => request(sourceCacheRunPath('PagedSource', cacheTestNetworkA, { cmdpTableShell: '1', refresh: '1' }), { token: 'editor' });
+  const refreshed = await refresh();
+  assert.equal(refreshed.status, 200, JSON.stringify(refreshed.json));
+  assert.equal(refreshed.json.cache.status, 'refresh');
+  assert.equal((await page(cacheTestNetworkA)).status, 200);
+  assert.equal(reads.length, 2);
+  const wait = await refresh();
+  assert.equal(wait.status, 200);
+  assert.equal(wait.json.cache.status, 'refresh-wait');
+  assert.ok(Date.parse(wait.json.cache.nextRefreshAllowedAt) > Date.now());
+  assert.equal(wait.json.result, undefined);
+  assert.equal(reads.length, 2);
+  redis.faults.sourceUnavailable = true;
+  const unavailable = await refresh();
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.json.reason, 'runtime_cache_unavailable');
+  assert.equal(reads.length, 2);
+});
+
+test('visibilityHash reads freshly after permissions change without populating Redis source storage', async (t) => {
+  const redis = await redisFixture(t);
+  let revoke = false;
+  const spec = { ...sourceCacheParamSpec(), cache: { scopeMode: 'visibilityHash', ttlSeconds: 90 } };
+  const { request } = await sourceReadFixture(t, { redis, templates: { VisibleSource: spec },
+    readExtra: (url) => url.pathname.endsWith('/classes/Asset/attributes')
+      ? { data: [{ name: 'Address', type: 'string', active: true, _can_read: true }] } : undefined,
+    cards: (_, token) => (revoke || token === 'other' ? sourceCacheFixtureRows('').slice(1) : sourceCacheFixtureRows('')) });
+  const run = (token) => request(sourceCacheRunPath('VisibleSource', cacheTestNetworkA, { json: '1' }), { token });
+  const initial = await run('original');
+  assert.equal(initial.status, 200, JSON.stringify(initial.json));
+  assert.deepEqual(initial.json.tables[0].rows, [{ Code: 'First' }]);
+  assert.equal(initial.json.cache.scopeMode, 'visibilityHash');
+  revoke = true;
+  const after = await run('original');
+  const other = await run('other');
+  for (const response of [after, other]) {
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.deepEqual(response.json.tables[0].rows, []);
+  }
+  assert.notEqual(initial.json.cache.key, after.json.cache.key);
+  assert.equal(other.json.cache.status, 'hit');
+  assert.equal(redis.sourceEntries.size, 0);
+});
+
+test('dynamic keyed views inherit the option expiry and reject selection that expires during preparation', async (t) => {
+  const redis = await redisFixture(t);
+  const keyed = { version: 1, cache: { scopeMode: 'privateUser', ttlSeconds: 1 }, steps: [SELECT], result: { tables: [{
+    ...TABLE, presentation: { largeTable: { mode: 'key', selector: {
+      kind: 'class', source: 'Target', idField: 'Code', labelField: 'Code', matchField: 'Code'
+    } } }
+  }] } };
+  let lagMs = 0;
+  const mock = await upstream(t, { ShortView: keyed, ExpiringSelection: keyed }, async (url) => {
+    if (url.pathname.endsWith('/classes/Target/cards')) return { data: [{ _id: 1, Code: 'one' }] };
+    if (url.pathname.endsWith('/classes/Asset/cards')) {
+      if (lagMs) await new Promise((resolve) => setTimeout(resolve, lagMs));
+      return { data: [{ _id: 1, Code: 'one' }] };
+    }
+  });
+  const request = await backend(t, mock, redis.origin);
+  const page = (code, query) => request(`/templates/${code}/table-page?` + new URLSearchParams({
+    cmdpTable: JSON.stringify({ table: 'items', ...query })
+  }), { token: 'editor' });
+  const options = await page('ShortView', { op: 'options' });
+  assert.equal(options.status, 200, JSON.stringify(options.json));
+  const [optionSource] = redis.sourceEntries.values();
+  assert.ok(optionSource);
+  lagMs = 350;
+  const key = options.json.items[0].key;
+  const prepared = await page('ShortView', { op: 'rows', key });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.json));
+  await new Promise((resolve) => setTimeout(resolve, Math.max(optionSource.expiresAt + 70 - Date.now(), 0)));
+  const expired = await page('ShortView', { op: 'rows', key, viewId: prepared.json.viewId });
+  assert.equal(expired.status, 409, JSON.stringify(expired.json));
+
+  assert.equal((await page('ExpiringSelection', { op: 'options' })).status, 200);
+  lagMs = 1100;
+  const expiredDuringBuild = await page('ExpiringSelection', { op: 'rows', key });
+  assert.equal(expiredDuringBuild.status, 404, JSON.stringify(expiredDuringBuild.json));
+  assert.equal(expiredDuringBuild.json.reason, 'table_key_unavailable');
+  assert.equal(expiredDuringBuild.json.diagnostics.selectorOwner.table, 'items');
+  assert.equal(expiredDuringBuild.json.viewId, undefined);
+});
 
 test('source read pushes typed AND before pagination and keeps both OR branches local', async (t) => {
   const cards = [
@@ -2216,4 +2459,179 @@ test('a denied relation read fences a late successful computation across Redis-b
   assert.equal(unavailable.status, 503);
   assert.equal(unavailable.json.reason, 'runtime_cache_unavailable');
   assert.doesNotMatch(JSON.stringify(unavailable.json), /fixture backend unavailable/);
+});
+
+const ipv4SourceAddress = '192.0.2.10';
+
+function ipv4SourceFixture(t, { readExtra, ...options }) {
+  return sourceReadFixture(t, {
+    ...options,
+    readExtra(url) {
+      if (url.pathname.endsWith('/Asset/attributes')) return { data: [
+        { name: 'Code', type: 'string', active: true, _can_read: true },
+        { name: 'Rank', type: 'integer', active: true, _can_read: true },
+        { name: 'Address', type: 'ipAddress', active: true, _can_read: true },
+        { name: 'AddressText', type: 'string', active: true, _can_read: true },
+        { name: 'Addresses', type: 'ipAddress', multiValued: true, active: true, _can_read: true },
+        { name: 'OtherAddresses', type: 'ipAddress', multiple: true, active: true, _can_read: true }
+      ] };
+      return readExtra?.(url);
+    }
+  });
+}
+
+test('IPv4 source read restricts native equals before pagination and rechecks returned cards', async (t) => {
+  const wanted = { _id: 503, Code: 'wanted', Address: ipv4SourceAddress };
+  const different = { _id: 501, Code: 'different', Address: '192.0.2.11' };
+  const lexicalDecoy = { _id: 502, Code: 'noncanonical', Address: '192.0.2.010' };
+  const observed = [];
+  let overinclusive = false;
+  const { reads, draft } = await ipv4SourceFixture(t, {
+    cards: () => [different, lexicalDecoy, wanted],
+    readExtra(url) {
+      if (!overinclusive || !url.pathname.endsWith('/Asset/cards')) return;
+      observed.push(url.searchParams.get('filter'));
+      return { data: [lexicalDecoy, wanted], total: 2 };
+    }
+  });
+  const spec = { ...sourceSpec([{ ...SELECT, scanLimit: 2, filters: [
+    { path: 'Address', op: 'equals', valueExpression: '${param.address}' }
+  ] }]), params: { address: { type: 'string', required: true } } };
+  const expectedFilter = { attribute: { simple: { attribute: 'Address', operator: 'equal', value: [ipv4SourceAddress] } } };
+  const run = () => draft('preview', spec, { params: { address: ipv4SourceAddress } });
+
+  const filtered = await run();
+  assert.equal(filtered.status, 200, JSON.stringify(filtered.json));
+  assert.deepEqual(filtered.json.result.tables[0].rows, [{ Code: 'wanted' }]);
+  assertSourceRead(filtered.json.result, 'items', 'filtered', 1, 1);
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].limit, 2);
+  assert.deepEqual(JSON.parse(reads[0].rawFilter), expectedFilter);
+
+  overinclusive = true;
+  const rechecked = await run();
+  assert.equal(rechecked.status, 200, JSON.stringify(rechecked.json));
+  assert.deepEqual(rechecked.json.result.tables[0].rows, [{ Code: 'wanted' }]);
+  assertSourceRead(rechecked.json.result, 'items', 'filtered', 2, 1);
+  assert.deepEqual(observed.map((filter) => JSON.parse(filter)), [expectedFilter]);
+});
+
+test('IPv4 source read keeps a mixed OR local and blocks a strict unanchored OR without scanning', async (t) => {
+  const { reads, draft } = await ipv4SourceFixture(t, { cards: () => [
+    { _id: 501, Code: 'native', Address: ipv4SourceAddress, Rank: 7 },
+    { _id: 502, Code: 'text', AddressText: ipv4SourceAddress, Rank: 7 },
+    { _id: 503, Code: 'neither', Address: '192.0.2.11', Rank: 7 }
+  ] });
+  const branches = ['Address', 'AddressText'].map((field) => eq(field, ipv4SourceAddress, { scope: 'include' }));
+  const preview = (filters) => draft('preview', sourceSpec([{ ...SELECT, filterJoin: 'any', filters }]));
+
+  const blocked = await preview(branches);
+  assert.equal(blocked.status, 422, JSON.stringify(blocked.json));
+  assert.equal(blocked.json.code, 'report_source_restriction_required');
+  assert.deepEqual(reads, []);
+
+  const anchored = await preview([eq('Rank', 7), ...branches]);
+  assert.equal(anchored.status, 200, JSON.stringify(anchored.json));
+  assert.deepEqual(anchored.json.result.tables[0].rows, [{ Code: 'native' }, { Code: 'text' }]);
+  assertSourceRead(anchored.json.result, 'items', 'filtered', 3, 2);
+  assert.deepEqual(reads.map(({ terms }) => terms), [[['Rank', '7']]]);
+});
+
+test('IPv4 source read never scans without a filter after upstream rejection', async (t) => {
+  const { reads, draft } = await ipv4SourceFixture(t, {
+    cards: () => [{ _id: 501, Code: 'native', Address: ipv4SourceAddress }],
+    rejectFilter: () => ({ status: 422 })
+  });
+  for (const requireSourceRestriction of [true, false]) {
+    const spec = sourceSpec([{ ...SELECT, filters: [eq('Address', ipv4SourceAddress)] }], { requireSourceRestriction });
+    const before = reads.length;
+    const rejected = await draft('preview', spec);
+    assert.equal(rejected.status, 422, JSON.stringify(rejected.json));
+    assert.equal(rejected.json.code, 'report_source_filter_rejected');
+    assert.equal(rejected.json.diagnostics.sourceRead.reason, 'upstream_rejected_filter');
+    const attempts = reads.slice(before);
+    assert.ok(attempts.length > 0);
+    assert.ok(attempts.every(({ rawFilter }) => rawFilter && rawFilter === attempts[0].rawFilter));
+    assert.deepEqual(attempts[0].terms, [['Address', ipv4SourceAddress]]);
+  }
+});
+
+test('IPv4 source read leaves noncanonical operands and non-native predicates local', async (t) => {
+  const noncanonical = '192.0.2.010';
+  const { reads, draft } = await ipv4SourceFixture(t, { cards: () => [
+    { _id: 501, Code: 'native', Address: ipv4SourceAddress, AddressText: ipv4SourceAddress },
+    { _id: 502, Code: 'noncanonical', Address: noncanonical }
+  ] });
+  const preview = (filter, execution) => draft('preview', sourceSpec([{ ...SELECT, filters: [filter] }], execution));
+  const localPredicates = [
+    ...[noncanonical, ` ${ipv4SourceAddress}`, `${ipv4SourceAddress}\n`, `${ipv4SourceAddress}/32`,
+      '256.0.2.10', '2001:db8::10', [ipv4SourceAddress], `${ipv4SourceAddress},192.0.2.11`]
+      .map((value) => eq('Address', value, { caseSensitive: true })),
+    eq('AddressText', ipv4SourceAddress), eq('Site.Address', ipv4SourceAddress), eq('Addresses', ipv4SourceAddress),
+    eq('OtherAddresses', ipv4SourceAddress),
+    eq('Address', ipv4SourceAddress, { op: 'in', caseSensitive: true }),
+    eq('Address', '192.0.2.0/24', { op: 'ipv4InCidr' }), eq('Address', ipv4SourceAddress, { negate: true })
+  ];
+  for (const filter of localPredicates) {
+    const blocked = await preview(filter);
+    assert.equal(blocked.status, 422, JSON.stringify({ filter, response: blocked.json }));
+    assert.equal(blocked.json.code, 'report_source_restriction_required');
+  }
+  assert.deepEqual(reads, []);
+
+  const local = await preview(eq('Address', noncanonical), { requireSourceRestriction: false });
+  assert.equal(local.status, 200, JSON.stringify(local.json));
+  assert.deepEqual(local.json.result.tables[0].rows, [{ Code: 'noncanonical' }]);
+  assertSourceRead(local.json.result, 'items', 'broad', 2, 1);
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].rawFilter, null);
+
+  const text = await preview(eq('AddressText', ipv4SourceAddress, { caseSensitive: true }));
+  assert.equal(text.status, 200, JSON.stringify(text.json));
+  assert.deepEqual(text.json.result.tables[0].rows, [{ Code: 'native' }]);
+  assert.deepEqual(reads.slice(1).map(({ terms }) => terms), [[['AddressText', ipv4SourceAddress]]]);
+});
+
+test('source read uses previous raw reference IDs for REST and local ID filters', async (t) => {
+  let invalidDriver = false;
+  const { reads, draft } = await sourceReadFixture(t, { cards: (name) => name === 'Target' ? (
+    invalidDriver ? [{ _id: 1, Site: { description: '42' }, Enabled: true }] : [
+      { _id: 1, Site: 41, _Site_description: '42', Enabled: true },
+      { _id: 2, Site: { _id: 43, description: '44' }, Enabled: true }
+    ]
+  ) : [
+    { _id: 501, Code: 'first', Site: 41, Rank: 7 },
+    { _id: 502, Code: 'first-label', Site: 42, Rank: 7 },
+    { _id: 503, Code: 'second', Site: 43, Rank: 7 },
+    { _id: 504, Code: 'second-label', Site: 44, Rank: 7 }
+  ] });
+  const preview = (operand, localOnly = false) => {
+    const filter = { path: 'Site', op: 'equals', compareAs: 'id', ...operand };
+    return draft('preview', sourceSpec([
+      { ...SELECT, as: 'drivers', className: 'Target', filters: [eq('Enabled', true)] },
+      { ...SELECT, from: 'drivers', filters: localOnly
+        ? [eq('Rank', 7), { ...filter, scope: 'include' }, eq('Description', 'never', { scope: 'include' })]
+        : [filter] }
+    ]));
+  };
+  for (const operand of [{ valueColumn: 'Site' }, { sourceColumn: 'Site' }, { fromColumn: 'Site' },
+    { valueExpression: '${previous.Site}' }]) {
+    for (const localOnly of [false, true]) {
+      const before = reads.length;
+      const response = await preview(operand, localOnly);
+      assert.equal(response.status, 200, JSON.stringify(response.json));
+      assert.deepEqual(response.json.result.tables.find(({ name }) => name === 'items').rows,
+        [{ Code: 'first' }, { Code: 'second' }]);
+      assertSourceRead(response.json.result, 'items', 'filtered', localOnly ? 4 : 2, 2);
+      assert.deepEqual(reads.slice(before).map(({ className, terms }) => [className, terms]), [
+        ['Target', [['Enabled', 'true']]], ['Asset', localOnly ? [['Rank', '7']] : [['Site', '41'], ['Site', '43']]]
+      ]);
+    }
+  }
+  invalidDriver = true;
+  const before = reads.length;
+  const invalid = await preview({ valueExpression: '${previous.Site}' });
+  assert.equal(invalid.status, 422, JSON.stringify(invalid.json));
+  assert.equal(invalid.json.code, 'report_source_filter_invalid');
+  assert.deepEqual(reads.slice(before).map(({ className }) => className), ['Target']);
 });

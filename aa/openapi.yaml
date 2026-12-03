@@ -931,6 +931,10 @@ paths:
         - $ref: "#/components/parameters/RuntimeSnapshotParams"
         - name: refresh
           in: query
+          description: >
+            Для динамической постраничной оболочки (cmdpTableShell=1) запрашивает
+            обновление поколения кэша. Ответ cache.status=refresh-wait означает
+            ожидание до cache.nextRefreshAllowedAt, а не обновление данных.
           schema:
             type: string
             enum: ["1"]
@@ -969,11 +973,17 @@ paths:
         "403":
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404":
-          description: Шаблон не найден в выбранном root либо выбранный объект больше недоступен
+          $ref: "#/components/responses/RuntimeViewerNotFound"
+        "422":
+          description: Переданный параметр отчёта конфликтует со значением выбранного селектора
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeSelectorParameterConflict"
         "502":
           description: Для динамической оболочки не удалось подтвердить настройки выполнения
         "503":
-          $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
+          $ref: "#/components/responses/RuntimeRunStorageUnavailable"
     post:
       x-flow-id: OAPI29
       tags: [runtime]
@@ -1005,7 +1015,7 @@ paths:
         "404":
           description: Шаблон не найден в выбранном root
         "503":
-          $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
+          $ref: "#/components/responses/RuntimeRunStorageUnavailable"
   /cmdbuild/custom-api/templates/{code}/publish:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
@@ -1292,7 +1302,8 @@ paths:
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
           $ref: "#/components/responses/RuntimeAccessDenied"
-        "404": { description: Таблица или выбранный объект недоступны }
+        "404":
+          $ref: "#/components/responses/RuntimeViewerNotFound"
         "409": { description: Приватный просмотр истёк или больше не соответствует запросу }
         "422":
           $ref: "#/components/responses/RuntimeTableBudgetExceeded"
@@ -1768,11 +1779,13 @@ paths:
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
         "422":
-          description: Не задан обязательный параметр или серверный отбор невозможен
+          description: Не задан обязательный параметр, серверный отбор невозможен или исчерпан бюджет выполнения
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RuntimeSourceReadError"
+                oneOf:
+                  - $ref: "#/components/schemas/RuntimeSourceReadError"
+                  - $ref: "#/components/schemas/DraftPreviewExecutionLimitError"
   /cmdbuild/custom-api/draft/diagram-import/restore:
     post:
       x-flow-id: OAPI38
@@ -2553,17 +2566,51 @@ paths:
 components:
   responses:
     RuntimeTableBudgetExceeded:
-      description: Шаблон не исполняется в заданных пределах, результат неполный или превышен бюджет индекса
+      description: >
+        Шаблон не исполняется в заданных пределах, результат неполный,
+        превышен бюджет индекса или параметр отчёта конфликтует с селектором.
       content:
         application/json:
           schema:
-            type: object
-            required: [reason, message]
-            properties:
-              reason:
-                type: string
-                example: large_table_membership_limit
-              message: { type: string }
+            oneOf:
+              - $ref: "#/components/schemas/RuntimeSelectorParameterConflict"
+              - type: object
+                required: [reason, message]
+                properties:
+                  reason:
+                    type: string
+                    example: large_table_membership_limit
+                    not: { enum: [table_selector_parameter_conflict] }
+                  message: { type: string }
+    RuntimeViewerNotFound:
+      description: >
+        Шаблон или таблица недоступны либо ключ больше не доступен в вариантах
+        текущего селектора. При table_key_unavailable откройте указанный селектор повторно.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - type: object
+                required: [success, reason, message, diagnostics]
+                properties:
+                  success: { type: boolean, enum: [false] }
+                  reason: { type: string, enum: [table_key_unavailable] }
+                  message: { type: string }
+                  diagnostics:
+                    type: object
+                    required: [selectorOwner]
+                    properties:
+                      selectorOwner:
+                        type: object
+                        required: [table]
+                        properties:
+                          table: { type: string, description: Имя таблицы-селектора. }
+                          parameter: { type: string, description: Параметр селектора, если он задан. }
+              - type: object
+                properties:
+                  reason:
+                    type: string
+                    not: { enum: [table_key_unavailable] }
     RuntimeTablePage:
       description: Ограниченная страница вариантов, итоговых строк или деталей группы
       headers:
@@ -2756,6 +2803,38 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/RuntimeJsonResult"
+          examples:
+            pagedRefresh:
+              summary: Поколение кэша динамического отчёта обновлено
+              value:
+                success: true
+                action: run
+                cache: { status: refresh, nextRefreshAllowedAt: "2026-11-27T12:00:30Z" }
+                result: { tables: [], diagrams: [] }
+            pagedRefreshWait:
+              summary: Действует интервал ожидания, Refresh не выполнен
+              value:
+                success: true
+                action: run
+                cache: { status: refresh-wait, nextRefreshAllowedAt: "2026-11-27T12:00:30Z" }
+    RuntimeRunStorageUnavailable:
+      description: >
+        Не удалось прочитать снимок либо подтвердить обновление поколения кэша
+        для динамической постраничной оболочки. Обновление не подтверждено.
+      headers:
+        X-Request-ID:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/RuntimeSnapshotReadError"
+              - type: object
+                required: [success, reason, message]
+                properties:
+                  success: { type: boolean, enum: [false] }
+                  reason: { type: string, enum: [runtime_cache_unavailable] }
+                  message: { type: string }
     TemplateMutationFailed:
       description: >
         CMDB отклонила запрос или результат записи не подтверждён. При
@@ -3125,6 +3204,36 @@ components:
                 operator: { type: string }
                 upstreamCount: { type: integer, minimum: 0 }
                 localCount: { type: integer, minimum: 0 }
+    DraftPreviewExecutionLimitError:
+      type: object
+      required: [success, code, message, diagnostics]
+      properties:
+        success: { type: boolean, enum: [false] }
+        code: { type: string, enum: [report_execution_limit] }
+        message: { type: string }
+        diagnostics:
+          $ref: "#/components/schemas/RuntimeSnapshotLimitDiagnostics"
+    RuntimeSelectorParameterConflict:
+      type: object
+      required: [success, reason, message, diagnostics]
+      properties:
+        success: { type: boolean, enum: [false] }
+        reason: { type: string, enum: [table_selector_parameter_conflict] }
+        code: { type: string, enum: [table_selector_parameter_conflict] }
+        message: { type: string }
+        diagnostics:
+          type: object
+          required: [selectorOwner]
+          properties:
+            selectorOwner:
+              type: object
+              required: [parameter, tables]
+              properties:
+                parameter: { type: string }
+                tables:
+                  type: array
+                  minItems: 2
+                  items: { type: string }
     RuntimeSnapshotLimitError:
       type: object
       required: [reason, code, message, diagnostics]
@@ -3763,6 +3872,19 @@ components:
             $ref: "#/components/schemas/RuntimeDiagram"
         emptyText:
           type: string
+        sourceCache:
+          type: array
+          description: Диагностика отдельных чтений источника при построении динамического результата, без параметров запроса или карточек.
+          items:
+            type: object
+            required: [alias, status, savedRestCalls]
+            properties:
+              alias: { type: string }
+              status: { type: string, enum: [hit, miss, bypass] }
+              reason:
+                type: string
+                enum: [redis_unavailable, incomplete_source, row_budget, entry_too_large, capacity, superseded, expired]
+              savedRestCalls: { type: integer, minimum: 0 }
         cache:
           type: object
           nullable: true
@@ -3770,7 +3892,15 @@ components:
           properties:
             status:
               type: string
-              description: bypass, если результат получен напрямую без чтения или записи кэша.
+              description: >
+                bypass означает расчёт без чтения или записи кэша. Для успешного
+                запроса Refresh динамической постраничной оболочки статус равен
+                refresh или refresh-wait. refresh-wait не обновляет данные и
+                не возвращает новый результат: сохраняйте текущую выдачу.
+            nextRefreshAllowedAt:
+              type: string
+              format: date-time
+              description: Момент следующего разрешённого Refresh в ISO 8601, когда действует интервал ожидания.
             reason:
               type: string
               description: access_probe_unconfirmed при успешном прямом выполнении после неподтверждённой проверки доступа.

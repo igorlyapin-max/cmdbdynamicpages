@@ -53,6 +53,7 @@ import { createTemplateTransferPackage, readTemplateTransferPackage, templateTra
 import { resolveTemplateParameters, staticSnapshotParamPairs } from './template-parameters.mjs';
 import { runtimeRowIdentity, runtimeRowValue, runtimeSemanticKey, setRuntimeRowSemantics, setRuntimeRowValue,
   inheritRuntimeRowSemantics, mergeRuntimeRowSemantics, deriveRuntimeRowSemantics } from './runtime-row-semantics.mjs';
+import { getReportSource, putReportSource } from './report-source-redis.mjs';
 
 const APPLICATION_BUILD_IDENTITY = readApplicationBuildIdentity();
 const APPLICATION_BUILD = publicApplicationBuildIdentity(APPLICATION_BUILD_IDENTITY);
@@ -8989,7 +8990,7 @@ async function redisCommand(parts, options = {}) {
     throw new Error('Redis is disabled.');
   }
   const now = Date.now();
-  if (!options.force && !options.isolatedDiagnostics && redisState.disabledUntil && redisState.disabledUntil > now) {
+  if (!options.force && !options.isolatedDiagnostics && !options.isolatedReportSource && redisState.disabledUntil && redisState.disabledUntil > now) {
     incMetric('cmdp_redis_errors_total', { reason: 'temporarily_unavailable' });
     throw redisCommandError(redisState.lastError || 'Redis is temporarily unavailable.', 'backoff', {
       retryAfterMs: redisState.disabledUntil - now
@@ -9015,7 +9016,7 @@ async function redisCommand(parts, options = {}) {
   const commit = options.snapshotCommit;
   commands.push(commit ? ['TIME'] : parts);
   const commandTimeoutMs = options.isolatedDiagnostics ? 5000 : REDIS_TIMEOUT_MS;
-  const deadlineWaitMs = commit ? commit.remainingMs() : Infinity;
+  const deadlineWaitMs = commit ? commit.remainingMs() : options.deadlineAt ? options.deadlineAt - now : Infinity;
   const waitMs = Math.min(commandTimeoutMs, deadlineWaitMs);
   if (waitMs <= 0) throw executionDeadlineTimeoutError();
   return await new Promise((resolve, reject) => {
@@ -9050,8 +9051,8 @@ async function redisCommand(parts, options = {}) {
           if (deadlineExpired) { reject(executionDeadlineTimeoutError()); return; }
         }
         if (beforeDispatch) { reject(error); return; }
-        if (options.isolatedDiagnostics) {
-          incMetric('cmdp_redis_errors_total', { reason: 'assistant_diagnostics' });
+        if (options.isolatedDiagnostics || options.isolatedReportSource) {
+          incMetric('cmdp_redis_errors_total', { reason: options.isolatedReportSource ? 'report_source' : 'assistant_diagnostics' });
           reject(error);
           return;
         }
@@ -9071,7 +9072,7 @@ async function redisCommand(parts, options = {}) {
         }
         reject(error);
       } else {
-        if (options.isolatedDiagnostics) { resolve(value); return; }
+        if (options.isolatedDiagnostics || options.isolatedReportSource) { resolve(value); return; }
         const wasUnavailable = redisState.available === false;
         redisState.available = true;
         redisState.lastError = '';
@@ -9146,7 +9147,7 @@ async function redisCommand(parts, options = {}) {
       }
     });
     socket.on('error', (error) => finish(Object.assign(error, { redisFailure: { cause: 'connection' } })));
-    if (commit || options.snapshotRead) {
+    if (commit || options.snapshotRead || options.isolatedReportSource) {
       socket.on('close', () => finish(redisCommandError('Redis connection closed without a complete reply.', 'connection')));
     }
   });
@@ -10711,6 +10712,7 @@ function dynamicPagesClientScript() {
       snapshotPublished: 'Snapshot written.',
       snapshotReadChecking: 'Checking the report link…',
       snapshotReadAvailable: 'The report is available at the link.',
+      snapshotOpenVerified: 'Open verified report',
       snapshotReadMissing: 'The written snapshot was not found at the report link.',
       snapshotReadDifferent: 'The report link returned a different snapshot revision.',
       snapshotReadFailed: 'Could not verify the report link.',
@@ -11593,6 +11595,7 @@ function dynamicPagesClientScript() {
       runtimeSnapshotPublished: 'Snapshot published',
       runtimeCacheRefreshWait: 'Refresh is available in {time}',
       runtimeCacheRefreshReady: 'Refresh is available',
+      runtimeCacheRefreshUnavailable: 'Could not confirm the refresh. The displayed data was not replaced.',
       snapshotReload: 'Reload snapshot',
       snapshotRefreshPersonal: 'Refresh for me',
       snapshotRefreshShared: 'Refresh shared snapshot',
@@ -11684,7 +11687,8 @@ function dynamicPagesClientScript() {
       largeTableSnapshotExpired: 'The snapshot has changed or expired. Reload the snapshot.',
       largeTableViewExpired: 'This table view has expired. Reopen the table.',
       largeTableReopen: 'Reopen table',
-      largeTableKeyUnavailable: 'The selected object is no longer available. Select another object.',
+      largeTableKeyUnavailable: 'The selected object is no longer available. Open the list and select an object.',
+      selectorOwnerConflict: 'Only one selector can set parameter {parameter}: {tables}.',
       runtimeAwaitingSelection: 'Select an object to load this result.',
       runtimeCacheGeneratedAt: 'Generated',
       runtimeCacheExpiresIn: 'Cache expires in {time}',
@@ -12332,6 +12336,7 @@ function dynamicPagesClientScript() {
       snapshotPublished: 'Снимок записан.',
       snapshotReadChecking: 'Проверяется ссылка отчёта…',
       snapshotReadAvailable: 'Отчёт доступен по ссылке.',
+      snapshotOpenVerified: 'Открыть проверенный отчёт',
       snapshotReadMissing: 'Записанный снимок не найден по ссылке отчёта.',
       snapshotReadDifferent: 'По ссылке отчёта доступна другая ревизия снимка.',
       snapshotReadFailed: 'Не удалось проверить ссылку отчёта.',
@@ -13214,6 +13219,7 @@ function dynamicPagesClientScript() {
       runtimeSnapshotPublished: 'Снимок опубликован',
       runtimeCacheRefreshWait: 'Обновление доступно через {time}',
       runtimeCacheRefreshReady: 'Обновление доступно',
+      runtimeCacheRefreshUnavailable: 'Не удалось подтвердить обновление. Данные на экране не заменены.',
       snapshotReload: 'Перечитать снимок',
       snapshotRefreshPersonal: 'Обновить для себя',
       snapshotRefreshShared: 'Обновить общий снимок',
@@ -13305,7 +13311,8 @@ function dynamicPagesClientScript() {
       largeTableSnapshotExpired: 'Снимок изменился или истёк. Перечитайте снимок.',
       largeTableViewExpired: 'Срок действия результата истёк. Откройте таблицу заново.',
       largeTableReopen: 'Открыть таблицу заново',
-      largeTableKeyUnavailable: 'Выбранный объект недоступен. Выберите другой объект.',
+      largeTableKeyUnavailable: 'Выбранный объект недоступен. Откройте список и выберите объект.',
+      selectorOwnerConflict: 'Параметр {parameter} может задавать только один селектор. Конфликтующие таблицы: {tables}.',
       runtimeAwaitingSelection: 'Выберите объект, чтобы загрузить результат.',
       runtimeCacheGeneratedAt: 'Построено',
       runtimeCacheExpiresIn: 'Кэш истекает через {time}',
@@ -13462,7 +13469,6 @@ function dynamicPagesClientScript() {
     assistantAuthoringDirty: false,
     pendingTemplateWrites: new Map(),
     templatePublicationNotices: new Map(),
-    lastPublishedReportLink: null,
     get savingTemplate() { return templateWritePending(readTemplateCode()); },
     templateDirty: false,
     assistantTemplatePromptOverrides: {},
@@ -13576,7 +13582,6 @@ function dynamicPagesClientScript() {
         state.sessionInstance = Number(state.sessionInstance || 0) + 1;
         state.runtimeSettingsDraft = null;
         state.templatePublicationNotices.clear();
-        state.lastPublishedReportLink = null;
       }
       designerSession = value;
     }
@@ -14160,6 +14165,11 @@ function dynamicPagesClientScript() {
 
   function errorText(result) {
     if (isSourceReadError(result?.json?.code)) return t(result.json.code);
+    if (result?.json?.code === 'table_key_unavailable') return t('largeTableKeyUnavailable');
+    var selectorOwner = result?.json?.diagnostics?.selectorOwner;
+    if (result?.json?.code === 'table_selector_parameter_conflict' && Array.isArray(selectorOwner?.tables)) {
+      return t('selectorOwnerConflict', { parameter: selectorOwner.parameter, tables: selectorOwner.tables.join(', ') });
+    }
     if (result?.json?.code === 'report_execution_limits_forbidden') return t('runtimeExecutionLimitsForbidden');
     if (result?.json?.code === 'runtime_config_invalid' && Array.isArray(result.json.errors)) {
       var limits = result.json.errors.flatMap(function (detail) {
@@ -20817,9 +20827,9 @@ function dynamicPagesClientScript() {
   }
 
   function reportLaunchQuery(selected, includeDomValues) {
-    var publishedLink = state.lastPublishedReportLink;
-    if (publishedLink && selected && publishedLink.session === state.session && publishedLink.root === runtimeRoot() &&
-        publishedLink.code === selected.code && publishedLink.specHash === selected.specHash && publishedLink.id === String(selected.id || '')) {
+    var publishedLink = templatePublicationNotice()?.snapshotRead;
+    if (publishedLink?.status === 'snapshotReadAvailable' && selected && publishedLink.code === selected.code &&
+        publishedLink.specHash === selected.specHash && publishedLink.id === String(selected.id || '')) {
       return publishedLink.query;
     }
     var publish = publishModelForSpec(selected && selected.spec);
@@ -27644,10 +27654,10 @@ function dynamicPagesClientScript() {
   }
 
   function runtimeCacheTooltipHtml(cache, refreshText, expiresText) {
-    var html = [
-      '<span>' + escapeHtml(runtimeCacheStatusLabel(cache)) + '</span>',
-      '<span>' + escapeHtml(t('runtimeCacheGeneratedAt')) + ': ' + escapeHtml(cache.generatedAt || cache.publishedAt || '') + '</span>'
-    ];
+    var generated = cache.generatedAt || cache.publishedAt;
+    var html = [];
+    if (cache.status !== 'ready') html.push('<span>' + escapeHtml(runtimeCacheStatusLabel(cache)) + '</span>');
+    if (generated) html.push('<span>' + escapeHtml(t('runtimeCacheGeneratedAt')) + ': ' + escapeHtml(generated) + '</span>');
     if (expiresText) html.push('<span data-runtime-cache-live-expires>' + escapeHtml(expiresText) + '</span>');
     if (refreshText) html.push('<span data-runtime-cache-live-wait>' + escapeHtml(refreshText) + '</span>');
     if (cache.backend) html.push('<span>' + escapeHtml(t('runtimeCacheBackend')) + ': ' + escapeHtml(cache.backend) + '</span>');
@@ -27700,6 +27710,11 @@ function dynamicPagesClientScript() {
     var expiresText = Number.isFinite(expiresMs)
       ? t('runtimeCacheExpiresIn', { time: formatRuntimeDuration(expiresMs - now) })
       : '';
+    var waitNotice = document.querySelector('[data-runtime-refresh-notice="wait"]');
+    if (waitNotice) {
+      if (waitMs <= 0) waitNotice.remove();
+      else if (waitNotice.textContent !== refreshText) waitNotice.textContent = refreshText;
+    }
     if (button) {
       var disabled = waitMs > 0 || state.runtimeRefreshInProgress || button.getAttribute('data-manual-disabled') === 'true';
       if (state.runtimeRefreshInProgress) button.classList.add('refreshing');
@@ -32465,7 +32480,10 @@ function dynamicPagesClientScript() {
     var message = t(check.status) + (reason ? ' ' + reason : '');
     return '<div class="notice ' + type + '" data-published-snapshot-read-status role="status" tabindex="-1">' + escapeHtml(message) + '</div>' +
       (check.diagnostic ? renderTechnicalRequestDiagnostics(check.diagnostic) : '') +
-      (check.status === 'snapshotReadAvailable' ? '' : '<div class="toolbar">' +
+      (check.status === 'snapshotReadAvailable'
+        ? '<div class="toolbar"><a data-verified-report-link href="' + escapeHtml(runtimeTemplateUrl(check.code, check.query, check.root)) +
+          '" target="_blank" rel="noreferrer">' + escapeHtml(t('snapshotOpenVerified')) + '</a></div>'
+        : '<div class="toolbar">' +
         '<button type="button" data-action="retry-published-snapshot-read"' + (check.pending ? ' aria-disabled="true"' : '') + '>' +
         escapeHtml(t('snapshotReadRetry')) + '</button></div>');
   }
@@ -32484,6 +32502,7 @@ function dynamicPagesClientScript() {
       if (!container) return;
       var restoreFocus = document.activeElement === container.querySelector('[data-action="retry-published-snapshot-read"]');
       container.innerHTML = renderTemplatePublicationNotice();
+      if (check.status === 'snapshotReadAvailable') refreshTemplateLaunchUrl();
       if (restoreFocus) {
         var focusTarget = container.querySelector(check.status === 'snapshotReadAvailable'
           ? '[data-published-snapshot-read-status]' : '[data-action="retry-published-snapshot-read"]');
@@ -33428,7 +33447,10 @@ function dynamicPagesClientScript() {
     var published;
     state.message = savingNotice;
     refreshWriteNotice();
-    if (publication) refreshPublicationNotice();
+    if (publication) {
+      refreshPublicationNotice();
+      refreshTemplateLaunchUrl();
+    }
     syncImportedDiagramSaveGate();
     var codeField = document.getElementById('cmdp-code');
     if (codeField) codeField.readOnly = true;
@@ -33450,6 +33472,10 @@ function dynamicPagesClientScript() {
       if (!result.ok) throw createRequestError(result);
       var savedTemplate = result.json.template;
       var revocationPending = result.json.snapshotRevocationPending === true;
+      var checkedSnapshot = state.templatePublicationNotices.get(key)?.snapshotRead;
+      var replacedSnapshotTarget = checkedSnapshot && (checkedSnapshot.specHash !== savedTemplate.specHash ||
+        checkedSnapshot.id !== String(savedTemplate.id || '') || savedTemplate.active === false);
+      if (replacedSnapshotTarget) state.templatePublicationNotices.delete(key);
       if (revocationPending && !state.templatePublicationNotices.get(key)?.snapshotCheck) {
         state.templatePublicationNotices.set(key, { snapshotRevocationPending: true });
       }
@@ -33478,6 +33504,7 @@ function dynamicPagesClientScript() {
         ['id', 'code', 'specHash', 'version', 'updatedAt'].forEach(function (key) {
           if (Object.prototype.hasOwnProperty.call(savedTemplate, key)) state.selectedTemplate[key] = savedTemplate[key];
         });
+        if (replacedSnapshotTarget) refreshTemplateLaunchUrl();
         if (transferCurrent) transferDraft.owner = templateTransferOwner();
         if (!originalEditor || !unchanged) {
           state.templateDirty = true;
@@ -33486,6 +33513,7 @@ function dynamicPagesClientScript() {
         }
       } else {
         state.selectedTemplate = cloneJsonValue(savedTemplate, {});
+        if (replacedSnapshotTarget) refreshTemplateLaunchUrl();
         if (transferCurrent) transferDraft.owner = templateTransferOwner();
         state.templateDirty = false;
         state.assistantFlowApplied = false;
@@ -33551,12 +33579,6 @@ function dynamicPagesClientScript() {
       });
       if (!published.ok) throw createRequestError(published);
       validateSnapshotMutationResponse(published, 'publish', publicationTarget);
-      if (sameScope()) {
-        state.lastPublishedReportLink = Object.assign({}, publicationTarget, {
-          session: saveScope.session, root: saveScope.root, specHash: savedTemplate.specHash
-        });
-        if (sameTemplate()) refreshTemplateLaunchUrl();
-      }
       if (sameEditor()) {
         if (sameDraft() && uiDiagnosticIsCurrent({ owner: owner })) state.result = published;
         if (!sameDraft()) state.templateDirty = true;
@@ -35419,6 +35441,35 @@ function dynamicPagesClientScript() {
     return table?.viewerSelectors?.indexOf(name) >= 0;
   }
 
+  function recoverRuntimeSelector(result, requestItem, focused) {
+    if ((result?.json?.reason || result?.json?.code) !== 'table_key_unavailable') return false;
+    var owner = result.json.diagnostics?.selectorOwner;
+    var item = runtimeLargeTables.find(function (entry) {
+      return entry.view.kind === 'dynamic' && entry.keyed && entry.selection && entry.table.name === owner?.table;
+    });
+    if (!item?.node.isConnected) return false;
+    var focus = document.activeElement;
+    var restoreFocus = item.node.contains(focus) || requestItem?.node.contains(focus) ||
+      focus === document.body && Boolean(focused?.getAttribute('data-large-action'));
+    closeLargeTablePicker(item, false);
+    largeTableStop(item, 'options');
+    item.options = null;
+    item.selection = null;
+    item.restoringSelection = false;
+    resetDynamicTableView(item);
+    resetLargeTableRows(item);
+    item.node.querySelector('[data-large-action="picker"]').disabled = false;
+    syncLargeTableSelection(item);
+    refreshRuntimeDependents(item);
+    var status = item.node.querySelector('[data-large-status]');
+    status.setAttribute('role', 'alert');
+    status.textContent = t('largeTableKeyUnavailable');
+    var target = item.node.querySelector('[data-large-message-action]');
+    target.innerHTML = largeTableButton('choose', 'largeTableChoose', escapeHtml(t('largeTableChoose')));
+    if (restoreFocus) target.querySelector('button').focus({ preventScroll: true });
+    return true;
+  }
+
   function refreshRuntimeDependents(item) {
     if (item && item.view.kind !== 'dynamic') return;
     if (item) {
@@ -35457,6 +35508,7 @@ function dynamicPagesClientScript() {
     }));
     request(path, { signal: controller.signal, maxRetries: 0, timeoutMs: reportRequestTimeoutMs(false) }).then(function (result) {
       if (runtimeDependentsRequest !== controller) return;
+      if (recoverRuntimeSelector(result)) return;
       if (!result.ok || !result.json?.result) throw createRequestError(result);
       var body = result.json.result;
       result.downloadMode = 'template';
@@ -35669,9 +35721,10 @@ function dynamicPagesClientScript() {
       return item.node.isConnected && item.pending[op] === controller && (!detail || item.detail === detailView);
     };
     function failed(result) {
+      if (recoverRuntimeSelector(result, item, focused)) return;
       var reason = result && result.json && result.json.reason;
       var conflict = result && (result.status === 409 || result.status === 410 || item.view.kind === 'public' && result.status === 404);
-      var keyUnavailable = reason === 'table_key_unavailable' && item.keyed;
+      var keyUnavailable = reason === 'table_key_unavailable';
       var recoverViewFocus = !picker && conflict && focusedAction === 'table-view' &&
         item.viewControl?.contains(focused) && document.activeElement === focused;
       var message = isSourceReadError(result?.json?.code) ? t(result.json.code) :
@@ -35684,19 +35737,12 @@ function dynamicPagesClientScript() {
         showLargeTableRecovery(item, message, recoverViewFocus);
         return;
       }
-      if (keyUnavailable && !picker && item.view.kind === 'dynamic') {
-        item.selection = null;
-        resetDynamicTableView(item);
-        resetLargeTableRows(item);
-        syncLargeTableSelection(item);
-        refreshRuntimeDependents(item);
-      }
       statusNode.setAttribute('role', 'alert');
       statusNode.textContent = message;
       var target = picker ? item.node.querySelector('[data-large-option-pager]') : destination.querySelector('[data-large-message-action]');
       item.retry[op] = offset;
-      var action = conflict ? (item.view.kind === 'public' ? 'reload' : 'reopen') : keyUnavailable ? 'choose' : op + '-retry';
-      var label = conflict ? (item.view.kind === 'public' ? 'snapshotReload' : 'largeTableReopen') : keyUnavailable ? 'largeTableChoose' : 'largeTableRetry';
+      var action = conflict ? (item.view.kind === 'public' ? 'reload' : 'reopen') : op + '-retry';
+      var label = conflict ? (item.view.kind === 'public' ? 'snapshotReload' : 'largeTableReopen') : 'largeTableRetry';
       target.innerHTML = largeTableButton(action, label, escapeHtml(t(label)));
     }
     return request(largeTablePagePath(item, op, params), { signal: controller.signal, maxRetries: 0 }).then(function (response) {
@@ -36207,12 +36253,27 @@ function dynamicPagesClientScript() {
   }
 
   function loadRuntime(refresh) {
+    if (refresh && state.runtimeRefreshInProgress) return;
     updateChrome();
-    stopRuntimeLargeTables();
-    if (state.runtimeCountdownTimer) window.clearInterval(state.runtimeCountdownTimer);
     state.runtimeSnapshotCheck = null;
     state.runtimeRefreshInProgress = Boolean(refresh);
-    app.innerHTML = '<div class="notice">' + escapeHtml(refresh ? t('runtimeRefreshing') : t('runningTemplate')) + '</div>';
+    if (!refresh) {
+      stopRuntimeLargeTables();
+      if (state.runtimeCountdownTimer) window.clearInterval(state.runtimeCountdownTimer);
+      app.innerHTML = '<div class="notice">' + escapeHtml(t('runningTemplate')) + '</div>';
+    } else {
+      app.querySelector('[data-runtime-refresh-notice]')?.remove();
+      refreshRuntimeCountdown();
+    }
+    function keepDisplayedResult(message, failed) {
+      var notice = document.createElement('div');
+      notice.className = 'notice' + (failed ? ' error' : '');
+      notice.setAttribute('role', failed ? 'alert' : 'status');
+      notice.setAttribute('data-runtime-refresh-notice', failed ? 'failed' : 'wait');
+      notice.textContent = message;
+      app.prepend(notice);
+      refreshRuntimeCountdown();
+    }
     var templateCode = boot.templateCode || '';
     // Keep the typed wire value for protected and public requests, including D2 downloads.
     var params = Object.fromEntries(Array.from(new URLSearchParams(window.location.search || ''))
@@ -36231,13 +36292,26 @@ function dynamicPagesClientScript() {
       });
       return;
     }
-    request(runtimeRunPath(templateCode, params, Boolean(refresh), false, true), { timeoutMs: reportRequestTimeoutMs(false) }).then(function (result) {
+    request(runtimeRunPath(templateCode, params, Boolean(refresh), false, true), {
+      timeoutMs: reportRequestTimeoutMs(false), ...(refresh ? { maxRetries: 0 } : {})
+    }).then(function (result) {
       result.downloadMode = 'template';
       state.runtimeRefreshInProgress = false;
+      var cache = result.json?.cache;
+      if (refresh && result.ok && cache?.status === 'refresh-wait') {
+        app.querySelector('[data-runtime-cache]')?.setAttribute('data-next-refresh', cache.nextRefreshAllowedAt || '');
+        keepDisplayedResult(t('runtimeCacheRefreshWait', { time: formatRuntimeDuration(Date.parse(cache.nextRefreshAllowedAt) - Date.now()) }));
+        return;
+      }
+      if (refresh && !result.ok && result.json?.reason === 'runtime_cache_unavailable') {
+        keepDisplayedResult(t('runtimeCacheRefreshUnavailable') + (result.requestId ? ' ' + t('runtimeRequestId') + ': ' + result.requestId : ''), true);
+        return;
+      }
       renderRuntimeIntoApp(result);
       startRuntimeCountdown();
     }).catch(function (error) {
       state.runtimeRefreshInProgress = false;
+      if (refresh) return keepDisplayedResult(t('runtimeCacheRefreshUnavailable'), true);
       app.innerHTML = '<div class="notice error">' + escapeHtml(error.message || String(error)) + '</div>';
     });
   }
@@ -40539,6 +40613,75 @@ function runtimeUserCacheScope(sessionData) {
   };
 }
 
+const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
+const REPORT_SOURCE_CACHE_EPOCH = `
+local current = redis.call('GET', KEYS[1])
+local last = tonumber(string.match(current or '', '^(%d+):')) or 0
+local clock = redis.call('TIME')
+local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local cooldown = tonumber(ARGV[2])
+local ttl = math.max(tonumber(ARGV[4]), cooldown)
+local status = 'read'
+if ARGV[1] == '1' and last > 0 and now < last + cooldown then
+  return {current, 'refresh-wait', last + cooldown - now}
+end
+if ARGV[1] ~= '0' then
+  current = string.format('%.0f', now) .. ':' .. ARGV[3]
+  status = 'refresh'
+elseif not current then
+  current = '0:' .. ARGV[3]
+end
+if status == 'refresh' or last == 0 then
+  redis.call('SET', KEYS[1], current, 'PX', ttl)
+elseif redis.call('PTTL', KEYS[1]) < ttl then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+return {current, status, status == 'refresh' and cooldown or 0}`;
+
+function createReportSourceCache(authToken, root, template, sessionData, cacheConfig, options = {}) {
+  const session = sanitizeSession(sessionData);
+  if (!cacheConfig.enabled || cacheConfig.scopeMode === 'visibilityHash' ||
+    !authToken || !session || !(session.userId || session.username)) return null;
+  const ttlMs = cacheConfig.ttlSeconds * 1000;
+  const scope = hashJson(['source-epoch-v2', CMDBUILD_ORIGIN, root, template.id, template.code,
+    template.specHash || hashJson(template.spec), template.updatedAt, ttlMs, sha256Hex(authToken),
+    runtimeUserCacheScope(sessionData), session.locale, session.language, session.multigroup, sessionData.rolePrivileges || {}]);
+  const state = {
+    ttlMs, scope, expiresAt: Infinity, unavailable: !REDIS_ENABLED, namespace: REDIS_KEY_PREFIX,
+    command: (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt: options.deadlineAt })
+  };
+  let epochPromise;
+  state.epoch = () => epochPromise ||= (async () => {
+    if (state.unavailable) return null;
+    try {
+      // Missing (even evicted) generations get a new id, never an old/default one.
+      const reply = await state.command(['EVAL', REPORT_SOURCE_CACHE_EPOCH, 1, cacheKey('report-source-epoch', scope),
+        options.refresh ? (options.forceRefresh ? 2 : 1) : 0, options.cooldownMs || 0, crypto.randomUUID(), ttlMs]);
+      const [epoch, status, waitMs] = Array.isArray(reply) ? reply : [];
+      if (typeof epoch !== 'string' || !/^\d+:[0-9a-f-]{36}$/.test(epoch) ||
+        !(options.refresh ? ['refresh', 'refresh-wait'] : ['read']).includes(status) ||
+        !Number.isSafeInteger(waitMs) || waitMs < 0) throw new Error('Invalid source cache generation.');
+      state.refreshStatus = status;
+      if (waitMs > 0) state.nextRefreshAllowedAt = new Date(Date.now() + waitMs).toISOString();
+      return epoch;
+    } catch {
+      state.unavailable = true;
+      return null;
+    }
+  })();
+  return state;
+}
+
+function reportSourceCacheDiagnostics(result) {
+  const diagnostics = [];
+  for (const stage of result?.trace || []) {
+    const cache = stage.sourceRead?.cache;
+    if (cache) diagnostics.push({ alias: stage.as, ...cache });
+    if (diagnostics.length >= REPORT_LIMIT_DIAGNOSTICS_MAX) break;
+  }
+  return diagnostics;
+}
+
 const CARD_BUILTIN_FIELDS = new Set(['Class', '_id', 'Id', 'Code', 'Description']);
 
 function directCardFieldFromPath(path) {
@@ -40936,7 +41079,8 @@ function runtimeCacheKeyParts(root, template, params, sessionData, executionOpti
     contextHash
   };
   if (dependencyMap?.relationSensitive) keyPayload.relationFence = 1;
-  if (keyPayload.scopeMode === 'visibilityHash' || visibilityFallback) keyPayload.visibilityProof = 1;
+  if (keyPayload.scopeMode === 'visibilityHash' || visibilityFallback ||
+    normalizeTemplateCacheConfig(template.spec, runtimeCacheConfig).scopeMode === 'visibilityHash') keyPayload.visibilityProof = 2;
   if (cacheScope !== 'endpoint') keyPayload.userScopeHash = userScopeHash;
   return {
     key: hashJson(keyPayload),
@@ -41284,9 +41428,14 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   const restricted = template.spec.execution?.requireSourceRestriction === true;
   // The result cache currently verifies access by reading an unfiltered sample.
   if (!configuredCache.enabled || restricted) {
+    const reportSourceCache = createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
+      refresh: options.forceRefreshRequested || options.refreshRequested && configuredCache.allowManualRefresh,
+      cooldownMs: options.forceRefreshRequested ? 0 : runtimeCacheConfig.refreshCooldownSec * 1000,
+      deadlineAt: executionOptions.executionDeadlineAt
+    });
     return {
       result: await executeTemplateSpec(authToken, template.spec, params, {
-        ...executionOptions
+        ...executionOptions, reportSourceCache
       }),
       cache: {
         enabled: restricted && configuredCache.enabled,
@@ -41397,7 +41546,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     };
   }
 
-  if (!relationSensitive && runtimeResultInFlight.has(keyParts.key)) {
+  if (!relationSensitive && !refreshRequested && runtimeResultInFlight.has(keyParts.key)) {
     entry = await runtimeResultInFlight.get(keyParts.key);
     entry.lastServedAt = Date.now();
     return {
@@ -41406,15 +41555,25 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     };
   }
 
+  // An explicit refresh must not join an older build or let that build replace it.
+  while (!relationSensitive && refreshRequested && runtimeResultInFlight.has(keyParts.key)) {
+    await waitForExecutionDeadline(runtimeResultInFlight.get(keyParts.key).catch(() => null),
+      executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
+    assertDeadline();
+  }
   const promise = (async () => {
     // A relation rebuild uses this request's session, never another session's
     // in-flight build. Do not keep serving the former result after a denial.
     const generation = relationSensitive
       ? await beginRuntimeRelationCacheBuild(keyParts.key, Math.max(resultTtlMs, 5 * 60_000)) : null;
     const buildStartedAt = Date.now();
+    const reportSourceCache = createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
+      refresh: forceRefreshRequested || refreshRequested && templateCacheConfig.allowManualRefresh,
+      deadlineAt: executionOptions.executionDeadlineAt
+    });
     let result;
     try {
-      result = await executeTemplateSpec(authToken, template.spec, params, { ...executionOptions, dependencyMap });
+      result = await executeTemplateSpec(authToken, template.spec, params, { ...executionOptions, dependencyMap, reportSourceCache });
     } catch (error) {
       if (relationSensitive && errorLooksPermissionDenied(error)) await revokeRuntimeRelationCache(keyParts.key);
       throw error;
@@ -41423,6 +41582,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       scopeMode: templateCacheConfig.scopeMode
     }, (Date.now() - buildStartedAt) / 1000);
     const createdAt = Date.now();
+    const expiresAt = Math.min(createdAt + resultTtlMs, reportSourceCache?.expiresAt ?? Infinity);
     const newEntry = {
       key: keyParts.key,
       keyShort: keyParts.keyShort,
@@ -41448,19 +41608,27 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       contentHash: runtimeResultContentHash(result),
       createdAt,
       lastServedAt: createdAt,
-      expiresAt: createdAt + resultTtlMs,
+      expiresAt,
       refreshCooldownMs,
       resultTtlMs,
       allowManualRefresh: templateCacheConfig.allowManualRefresh
     };
-    if (relationSensitive) {
+    const storageTtlMs = expiresAt - Date.now();
+    if (storageTtlMs <= 0) {
+      newEntry.cacheBackend = cached.backend;
+      if (relationSensitive) {
+        const current = REDIS_ENABLED ? await runtimeRelationCacheCommand('read', "return redis.call('GET', KEYS[1])",
+          [cacheKey('runtime-relation-generation', keyParts.key)]) : memoryGet(runtimeRelationCacheGenerations, keyParts.key);
+        if (current !== generation) throw Object.assign(new Error('Relation cache access changed during execution.'), { cmdbuildStatus: 403 });
+      }
+    } else if (relationSensitive) {
       newEntry.cacheBackend = REDIS_ENABLED ? 'redis' : 'memory';
-      if (!await storeRuntimeRelationCache(root, template.code, keyParts.key, generation, newEntry, resultTtlMs)) {
+      if (!await storeRuntimeRelationCache(root, template.code, keyParts.key, generation, newEntry, storageTtlMs)) {
         throw Object.assign(new Error('Relation cache access changed during execution.'), { cmdbuildStatus: 403 });
       }
     } else {
-      newEntry.cacheBackend = await cacheSetJson('runtime', keyParts.key, newEntry, resultTtlMs, runtimeResultCache);
-      await registerRuntimeTemplateCacheKey(root, template.code, keyParts.key, resultTtlMs);
+      newEntry.cacheBackend = await cacheSetJson('runtime', keyParts.key, newEntry, storageTtlMs, runtimeResultCache);
+      await registerRuntimeTemplateCacheKey(root, template.code, keyParts.key, storageTtlMs);
     }
     return newEntry;
   })();
@@ -42240,6 +42408,7 @@ function runtimeJsonDiagrams(result, options = {}) {
 
 function runtimeJsonResponsePayload(payload, options = {}) {
   const result = payload.result || { tables: [] };
+  const sourceCache = reportSourceCacheDiagnostics(result);
   return {
     success: Boolean(payload.success),
     action: payload.action || 'run',
@@ -42252,6 +42421,7 @@ function runtimeJsonResponsePayload(payload, options = {}) {
     }),
     emptyText: result.emptyText || DEFAULT_EMPTY_RESULT_TEXT,
     warnings: Array.isArray(result.warnings) ? result.warnings.map((item) => String(item || '')).filter(Boolean) : [],
+    ...(sourceCache.length ? { sourceCache } : {}),
     cache: payload.cache || null,
     html: result.kind === 'html' && result.htmlTrusted ? result.html : undefined
   };
@@ -56288,6 +56458,31 @@ function reportPagedTables(spec) {
   return (Array.isArray(spec?.result?.tables) ? spec.result.tables : []).filter((table) => table?.presentation?.largeTable);
 }
 
+function reportSelectorOwnerConflicts(spec) {
+  const owners = new Map();
+  const tables = Array.isArray(spec?.result?.tables) ? spec.result.tables : [];
+  tables.forEach((table, index) => {
+    const selector = normalizeLargeTable(table?.presentation?.largeTable)?.selector;
+    if (!selector?.parameter || typeof table.name !== 'string' || !table.name) return;
+    const entries = owners.get(selector.parameter) || [];
+    entries.push({ name: table.name, index });
+    owners.set(selector.parameter, entries);
+  });
+  return [...owners].filter(([, entries]) => entries.length > 1).map(([parameter, entries]) => ({
+    path: `$.result.tables[${entries[1].index}].presentation.largeTable.selector.parameter`,
+    code: 'table_selector_parameter_conflict',
+    message: 'A report parameter can have only one selector owner.',
+    selectorOwner: { parameter, tables: entries.map(({ name }) => name) }
+  }));
+}
+
+function reportSelectorOwnerConflictDetails(errors) {
+  const conflict = errors.find((error) => error.code === 'table_selector_parameter_conflict');
+  return conflict ? {
+    code: conflict.code, reason: conflict.code, diagnostics: { selectorOwner: conflict.selectorOwner }
+  } : {};
+}
+
 function reportTableUsesParameter(value, name, options = {}) {
   if (!value || typeof value !== 'object') return false;
   return Object.entries(value).some(([key, child]) => ([
@@ -56590,9 +56785,9 @@ function reportTableOwner(authToken, session, root, template, params) {
   return hashJson([sha256Hex(authToken), runtimeUserCacheScope(session), root, template.id, template.code, template.specHash, params]);
 }
 
-function putReportTableView(owner, indexes, key = '') {
+function putReportTableView(owner, indexes, key = '', expiresAt = Infinity) {
   const id = crypto.randomUUID();
-  storeReportTableView(id, { owner, indexes, key });
+  storeReportTableView(id, { owner, indexes, key }, undefined, expiresAt);
   return id;
 }
 
@@ -56600,7 +56795,7 @@ function reportTableOptionsViewId(owner, tableName, limits) {
   return 'options:' + hashJson([owner, tableName, limits]);
 }
 
-function storeReportTableView(id, view, remainingMs) {
+function storeReportTableView(id, view, remainingMs, sourceExpiresAt = Infinity) {
   const bytes = Buffer.byteLength(JSON.stringify(view.indexes || view.available));
   if (remainingMs) assertSnapshotDeadline(remainingMs);
   if (bytes > REPORT_TABLE_VIEW_MAX_BYTES / 2) {
@@ -56615,7 +56810,7 @@ function storeReportTableView(id, view, remainingMs) {
     reportTableViews.delete(entryId);
     totalBytes -= view.bytes;
   }
-  reportTableViews.set(id, { ...view, bytes, expiresAt: now + REPORT_TABLE_VIEW_TTL_MS });
+  reportTableViews.set(id, { ...view, bytes, expiresAt: Math.min(now + REPORT_TABLE_VIEW_TTL_MS, sourceExpiresAt) });
 }
 
 function parseReportTableQuery(requestUrl) {
@@ -56850,7 +57045,11 @@ function safeReportDiagnosticLabel(value, authToken) {
 }
 
 function reportLimitErrorDetails(error, denied, authToken) {
-  if (denied || !error.reportLimits?.length && !error.sourceRead) return {};
+  if (denied) return {};
+  const selector = error.selectorOwner ? { selectorOwner: error.selectorOwner } : {};
+  if (!error.reportLimits?.length && !error.sourceRead) {
+    return error.selectorOwner ? { diagnostics: selector } : {};
+  }
   const limits = (error.reportLimits || []).map(({ priority, table, stepAlias, sourceAlias, sourceLabel, stepLabel, ...item }) => ({
     ...item, table: safeReportDiagnosticLabel(table, authToken),
     ...(stepAlias === undefined ? {} : { stepAlias: safeReportDiagnosticLabel(stepAlias, authToken) }),
@@ -56858,7 +57057,7 @@ function reportLimitErrorDetails(error, denied, authToken) {
     ...(sourceLabel ? { sourceLabel: safeReportDiagnosticLabel(sourceLabel, authToken) } : {}),
     ...(stepLabel ? { stepLabel: safeReportDiagnosticLabel(stepLabel, authToken) } : {})
   }));
-  return { diagnostics: { limits, ...(error.reportLimitsOmitted > 0 ? { omittedCount: error.reportLimitsOmitted } : {}),
+  return { diagnostics: { ...selector, limits, ...(error.reportLimitsOmitted > 0 ? { omittedCount: error.reportLimitsOmitted } : {}),
     ...(error.sourceRead ? { sourceRead: { ...error.sourceRead, stepAlias: safeReportDiagnosticLabel(error.sourceRead.stepAlias, authToken) } } : {}) } };
 }
 
@@ -56951,12 +57150,19 @@ function reportTableKeyValue(value, idField) {
   return typeof id === 'number' || typeof id === 'string' ? String(id) : id;
 }
 
+function createSelectorKeyExpiredError({ table, parameter }) {
+  return Object.assign(snapshotStoreError('table_key_unavailable',
+    'The selected item is no longer available. Reopen the selector.', 404), {
+    selectorOwner: { table, ...(parameter ? { parameter } : {}) }
+  });
+}
+
 function lookupReportTableOption(owner, table, selector, key, limits) {
   const view = reportTableViews.get(reportTableOptionsViewId(owner, table, limits));
   const items = view?.expiresAt > Date.now()
     ? view.available.rows.filter((row) => encodeLargeTableKey(row[selector.idField]) === key) : [];
-  if (!items.length) throw snapshotStoreError('table_key_unavailable', 'The selected item is no longer available. Reopen the selector.', 404);
-  return { rows: items, incomplete: view.available.incomplete };
+  if (!items.length) throw createSelectorKeyExpiredError({ table, parameter: selector.parameter });
+  return { rows: items, incomplete: view.available.incomplete, expiresAt: view.expiresAt };
 }
 
 function reportTableParameterValue(spec, parameter, value) {
@@ -56975,16 +57181,28 @@ function reportTableParameterValue(spec, parameter, value) {
   throw snapshotStoreError('report_source_filter_invalid', 'The selected item is not valid for the parameter type.', 422);
 }
 
-function resolveViewerSelections(spec, owner, params, selections, limits) {
+function resolveViewerSelections(spec, owner, params, selections, limits, optionEvidence) {
   const paged = reportPagedTables(spec);
   const values = selections.map(([name, key]) => {
     const table = paged.find((item) => item.name === name);
     const selector = table && normalizeLargeTable(table.presentation.largeTable)?.selector;
     if (!selector?.parameter) throw snapshotStoreError('table_page_invalid', 'Unknown report selector.', 400);
     const option = lookupReportTableOption(owner, name, selector, key, limits);
+    includeReportOptionExpiry(optionEvidence, option, name, selector);
     return [selector.parameter, reportTableParameterValue(spec, selector.parameter, option.rows[0][selector.idField])];
   });
   return { ...params, ...Object.fromEntries(values) };
+}
+
+function includeReportOptionExpiry(evidence, option, table, selector) {
+  if (evidence && option.expiresAt < evidence.expiresAt) {
+    evidence.expiresAt = option.expiresAt;
+    evidence.owner = { table, parameter: selector.parameter };
+  }
+}
+
+function assertReportOptionFresh(evidence) {
+  if (evidence.expiresAt <= Date.now()) throw createSelectorKeyExpiredError(evidence.owner);
 }
 
 function reportTableRowMatches(row, restriction) {
@@ -57151,6 +57369,11 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     const template = sanitizeTemplateCard(found.card);
     const table = template?.active && reportPagedTables(template.spec).find((entry) => entry.name === query.table);
     if (!table) throw snapshotStoreError('table_not_available', 'Report table not found.', 404);
+    const conflicts = reportSelectorOwnerConflicts(template.spec);
+    if (conflicts.length) {
+      sendJson(res, 422, { success: false, message: conflicts[0].message, ...reportSelectorOwnerConflictDetails(conflicts), errors: conflicts });
+      return;
+    }
     const baseOwner = reportTableOwner(authToken, session.data, root, template, params);
     const selections = parseViewerSelections(query.selections);
     const owner = selections.length ? hashJson([baseOwner, selections]) : baseOwner;
@@ -57175,8 +57398,11 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     }), configDeadline, REPORT_EXECUTION_CAPS.executionTimeoutMs);
     limits = normalizeExecutionLimitConfig(runtimeConfig);
     deadlineAt = startedAt + limits.executionTimeoutMs;
+    const reportSourceCache = requestUrl.searchParams.get('noCache') !== '1'
+      ? createReportSourceCache(authToken, root, template, session.data, normalizeTemplateCacheConfig(template.spec, runtimeConfig), { deadlineAt })
+      : null;
     const options = { ...reportTableExecutionOptions(limits, deadlineAt, runtimeConfig?.executionLimits),
-      matchBudget: { checked: 0 }, isDisconnected: () => res.destroyed };
+      matchBudget: { checked: 0 }, isDisconnected: () => res.destroyed, reportSourceCache };
     const config = normalizeLargeTable(table.presentation.largeTable);
     const optionViewId = reportTableOptionsViewId(baseOwner, table.name, limits);
     if (query.op === 'options' || config.mode === 'key' && !query.key) {
@@ -57185,21 +57411,26 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       const index = buildLargeTableIndex(emptyTable, available.rows, { maxRows: limits.maxPagedRows });
       assertExecutionDeadline(options.executionDeadlineAt, limits.executionTimeoutMs);
       const result = tablePageResult(index, query);
-      if (config.mode === 'key') storeReportTableView(optionViewId, { available });
+      if (config.mode === 'key') storeReportTableView(optionViewId, { available }, undefined, reportSourceCache?.expiresAt);
       logInfo('report.table_options_prepared', { ...context, table: table.name, sourceReads: available.evidence.sourceReads });
       sendJson(res, 200, result);
       return;
     }
     let available = { rows: [], incomplete: false };
     let selectedValue;
+    const optionEvidence = { expiresAt: Infinity };
     if (config.mode === 'key') {
       available = lookupReportTableOption(baseOwner, table.name, config.selector, query.key, limits);
       selectedValue = available.rows[0][config.selector.idField];
+      includeReportOptionExpiry(optionEvidence, available, table.name, config.selector);
     }
-    const scopedParams = resolveViewerSelections(template.spec, baseOwner, params, selections, limits);
+    const scopedParams = resolveViewerSelections(template.spec, baseOwner, params, selections, limits, optionEvidence);
     const prepared = await buildReportTableIndex(authToken, template.spec, table, scopedParams, options, available, query.key, selectedValue);
     if (res.destroyed) return;
-    const viewId = putReportTableView(owner, { [table.name]: prepared.index }, query.key);
+    assertReportOptionFresh(optionEvidence);
+    const expiresAt = Math.min(optionEvidence.expiresAt, reportSourceCache?.expiresAt ?? Infinity);
+    if (expiresAt <= Date.now()) throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
+    const viewId = putReportTableView(owner, { [table.name]: prepared.index }, query.key, expiresAt);
     const selection = config.mode === 'key' ? prepared.index.options.find(({ key }) => key === query.key) : null;
     sendJson(res, 200, { ...tablePageResult(prepared.index, query), viewId,
       ...(selection ? { selectedOption: { key: selection.key, label: selection.label } } : {}) });
@@ -57215,7 +57446,8 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     const details = reportLimitErrorDetails(error, denied, authToken);
     logWarn('report.table_page_failed', { ...context, reason, status, ...details });
     if (!res.destroyed) sendJson(res, status, {
-      success: false, reason, ...snapshotStorageErrorDetails(error), ...(error.reportLimits?.length || error.sourceRead || reason === 'report_source_filter_invalid' ? { code: reason, ...details } : {}), message: denied ? DEFAULT_PERMISSION_DENIED_TEXT
+      success: false, reason, ...snapshotStorageErrorDetails(error),
+      ...(details.diagnostics || reason === 'report_source_filter_invalid' ? { code: reason, ...details } : {}), message: denied ? DEFAULT_PERMISSION_DENIED_TEXT
         : error.reason || queryInvalid ? error.message : 'Could not load the report table.'
     });
   } finally {
@@ -57665,7 +57897,7 @@ function validateTemplateSpec(spec) {
     spec.execution.requireSourceRestriction !== undefined && typeof spec.execution.requireSourceRestriction !== 'boolean')) {
     errors.push({ path: '$.execution.requireSourceRestriction', message: 'Source restriction policy must be a boolean.' });
   }
-  errors.push(...validateReportTables(spec));
+  errors.push(...reportSelectorOwnerConflicts(spec), ...validateReportTables(spec));
   if (spec.publish !== undefined) {
     if (!spec.publish || typeof spec.publish !== 'object' || Array.isArray(spec.publish)) {
       errors.push({ path: '$.publish', message: 'Template publish settings must be an object.' });
@@ -58332,7 +58564,7 @@ function validateTemplateSpecForStorage(spec, options) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
     return [{ path: '$', message: 'Template spec must be an object.' }];
   }
-  errors.push(...validateReportTables(spec, options));
+  errors.push(...reportSelectorOwnerConflicts(spec), ...validateReportTables(spec, options));
   if (Buffer.byteLength(stableJsonStringify(spec), 'utf8') > TEMPLATE_REQUEST_MAX_BYTES) {
     errors.push({ path: '$', message: `Template spec exceeds configured maxBytes=${TEMPLATE_REQUEST_MAX_BYTES}.` });
   }
@@ -62245,22 +62477,28 @@ function resolveSelectionClassName(step, params, driverRow) {
   return String(value === undefined || value === null ? '' : value).trim();
 }
 
-function resolveSelectionExpected(filter, params, driverRow) {
+const SELECTION_PREVIOUS_COLUMN_KEYS = ['valueColumn', 'sourceColumn', 'fromColumn'];
+
+function ownSelectionOperand(row, name) {
+  return row && Object.hasOwn(row, name) ? row[name] : undefined;
+}
+
+function selectionPreviousIdOperand(driverRow, name) {
+  const raw = runtimeRowValue(driverRow, name, ownSelectionOperand);
+  const id = (value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? value._id ?? value.id ?? value.Id ?? value._id_value ?? value.value ?? '' : value;
+  return Array.isArray(raw) ? raw.map(id) : id(raw);
+}
+
+function resolveSelectionExpected(filter, params, driverRow, compareIds = false) {
   if (Object.prototype.hasOwnProperty.call(filter, 'valueExpression')) {
     const expression = String(filter.valueExpression ?? '');
     const token = expression.matchAll(SELECTION_RIGHT_EXPRESSION_TOKEN).next().value;
-    if (token?.[0] === expression) return selectionExpressionOperand(token[1], token[2], params, driverRow);
-    return resolveSelectionRightExpression(filter.valueExpression, params, driverRow, false);
+    if (token?.[0] === expression) return selectionExpressionOperand(token[1], token[2], params, driverRow, compareIds);
+    return resolveSelectionRightExpression(expression, params, driverRow, false, compareIds);
   }
-  if (Object.prototype.hasOwnProperty.call(filter, 'valueColumn')) {
-    return driverRow[filter.valueColumn];
-  }
-  if (Object.prototype.hasOwnProperty.call(filter, 'sourceColumn')) {
-    return driverRow[filter.sourceColumn];
-  }
-  if (Object.prototype.hasOwnProperty.call(filter, 'fromColumn')) {
-    return driverRow[filter.fromColumn];
-  }
+  const previousKey = SELECTION_PREVIOUS_COLUMN_KEYS.find((key) => Object.hasOwn(filter, key));
+  if (previousKey) return compareIds ? selectionPreviousIdOperand(driverRow, filter[previousKey]) : driverRow[filter[previousKey]];
   if (Object.prototype.hasOwnProperty.call(filter, 'valueParam')) {
     return params[filter.valueParam];
   }
@@ -62566,9 +62804,9 @@ function escapeRegexLiteral(value) {
   return String(value === undefined || value === null ? '' : value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function selectionExpressionOperand(kind, name, params, driverRow) {
-  const source = kind === 'previous' ? driverRow : params;
-  const value = source && Object.hasOwn(source, name) ? source[name] : undefined;
+function selectionExpressionOperand(kind, name, params, driverRow, compareIds = false) {
+  const value = kind === 'previous' && compareIds ? selectionPreviousIdOperand(driverRow, name)
+    : ownSelectionOperand(kind === 'previous' ? driverRow : params, name);
   if (value === undefined || value === null) {
     throw Object.assign(new Error(kind === 'previous'
       ? `Previous-result field ${name} is not available for this selection row.`
@@ -62577,9 +62815,10 @@ function selectionExpressionOperand(kind, name, params, driverRow) {
   return value;
 }
 
-function resolveSelectionRightExpression(expression, params, driverRow, escapeForRegex) {
+function resolveSelectionRightExpression(expression, params, driverRow, escapeForRegex, compareIds = false) {
   return String(expression || '').replace(SELECTION_RIGHT_EXPRESSION_TOKEN, (_, kind, name) => {
-    const text = displayCardValue(selectionExpressionOperand(kind, name, params, driverRow));
+    const operand = selectionExpressionOperand(kind, name, params, driverRow, compareIds);
+    const text = compareIds && kind === 'previous' ? selectionFilterIds(operand, 'in').join(', ') : displayCardValue(operand);
     return escapeForRegex ? escapeRegexLiteral(text) : text;
   });
 }
@@ -62732,7 +62971,7 @@ async function cardMatchesSelectionFilter(cmdbuildExecRequest, pathCache, classN
   const builtinId = path === 'Id' || path === '_id';
   if (filter.compareAs === 'id' || builtinId && ['equals', 'in'].includes(op)) {
     const id = sourceFilterId(referenceValueId(builtinId ? card._id ?? card.Id : card[path]));
-    const expected = selectionFilterIds(resolveSelectionExpected(filter, params, driverRow), op);
+    const expected = resolveSelectionExpectedIds(filter, params, driverRow, op);
     const matched = id !== null && expected.includes(id);
     return negate ? !matched : matched;
   }
@@ -62878,6 +63117,10 @@ function selectionFilterIds(value, operator) {
   return ids;
 }
 
+function resolveSelectionExpectedIds(filter, params, driverRow, operator) {
+  return selectionFilterIds(resolveSelectionExpected(filter, params, driverRow, true), operator);
+}
+
 function reportSourcePredicate(filter) {
   const field = filter.path || filter.attribute || filter.column || filter.field;
   const operator = normalizeObjectGroupFilterOperator(filter);
@@ -62899,7 +63142,7 @@ function combineSourcePredicates(operator, nodes) {
 }
 
 function selectionOperandUsesDriver(filter) {
-  return ['valueColumn', 'sourceColumn', 'fromColumn'].some((field) => Object.hasOwn(filter, field)) ||
+  return SELECTION_PREVIOUS_COLUMN_KEYS.some((field) => Object.hasOwn(filter, field)) ||
     /\$\{previous\./.test(String(filter.valueExpression ?? ''));
 }
 
@@ -62908,12 +63151,16 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
     const { field, operator } = reportSourcePredicate(filter);
     if (!field || !['equals', 'in'].includes(operator) || normalizeObjectGroupFilterNegate(filter)) return null;
     const attribute = field === '_id' ? 'Id' : field;
+    let raw;
     let candidates;
     try {
-      const raw = resolveSelectionExpected(filter, params, driverRow);
-      candidates = filter.compareAs === 'id' || attribute === 'Id' ? selectionFilterIds(raw, operator)
-        : operator === 'in' && typeof raw === 'string' ? raw.split(',').map((item) => item.trim())
+      if (filter.compareAs === 'id' || attribute === 'Id') {
+        candidates = resolveSelectionExpectedIds(filter, params, driverRow, operator);
+      } else {
+        raw = resolveSelectionExpected(filter, params, driverRow);
+        candidates = operator === 'in' && typeof raw === 'string' ? raw.split(',').map((item) => item.trim())
           : Array.isArray(raw) ? raw : [raw];
+      }
     } catch (error) {
       if (error.code === 'selection_operand_missing' ||
         error.code === 'report_source_filter_invalid' && !required) return null;
@@ -62928,9 +63175,11 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
     } else {
       const typedCandidate = filter.compareAs === 'id' || candidates.every((value) =>
         /^(?:true|false|-?(?:0|[1-9][0-9]*))$/i.test(String(value)));
-      if (!typedCandidate && !filter.caseSensitive) return null;
+      // Local equals is lexical: do not normalize noncanonical IPv4 operands.
+      const ipv4Candidate = operator === 'equals' && typeof raw === 'string' && net.isIPv4(raw);
+      if (!typedCandidate && !ipv4Candidate && !filter.caseSensitive) return null;
       const schema = (await getAttributes()).find((item) => item.name === attribute);
-      if (!schema || schema.multiValued) return null;
+      if (!schema || schema.multiValued || schema.multiple) return null;
       const type = String(schema.type || '').toLowerCase();
       if (type === 'reference' && filter.compareAs === 'id') {
         values = candidates;
@@ -62941,6 +63190,8 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
           Number.isSafeInteger(Number(value)) && String(Number(value)) === String(value) ? String(value) : null);
       } else if (type === 'boolean') {
         values = candidates.map((value) => /^(true|false)$/i.test(String(value)) ? String(value).toLowerCase() : null);
+      } else if (type === 'ipaddress' && ipv4Candidate) {
+        values = candidates;
       } else if (type === 'string' && filter.caseSensitive) {
         values = candidates.map((value) => typeof value === 'string' ? value : null);
       } else return null;
@@ -63053,20 +63304,24 @@ async function requestCompleteCardsForSelectionScan(request, className, limit, f
   const rows = [];
   const ids = new Set();
   let total = null;
+  let confirmedPages = true;
   const finish = (reason, evidence) => {
     if (reason) request.recordReportLimit?.(evidence || reportLimitEvidence('maxSelectionScanRows', limit, rows.length, 'cards', {
       ...budget, total, reason
     }));
-    return { ok: true, statusCode: 200, json: { data: rows.slice(0, limit) }, truncated: Boolean(reason), total };
+    return { ok: true, statusCode: 200, json: { data: rows.slice(0, limit) }, truncated: Boolean(reason), total,
+      sourceComplete: !reason && confirmedPages && total === rows.length && ids.size === rows.length };
   };
   while (rows.length < limit) {
     const pageLimit = Math.min(1000, limit - rows.length);
     const response = await requestCardsForSelection(request, className, pageLimit, fields, rows.length, filter);
     if (!response.ok) return response;
     const page = selectionPageEvidence(response, rows.length, pageLimit, total);
+    confirmedPages &&= !page.conflict && executionPageTotal(response) !== null && page.rows.length <= pageLimit;
     total = page.total;
     let repeats = false;
     for (const row of page.rows) {
+      confirmedPages &&= sourceFilterId(row?._id) !== null;
       if (row?._id == null) continue;
       const id = String(row._id);
       if (ids.has(id)) repeats = true;
@@ -63108,11 +63363,16 @@ async function requestCardsForSelectionScan(cmdbuildExecRequest, className, scan
   const rows = [];
   let start = 0;
   let knownTotal = null;
+  let confirmedTotal = null;
+  let confirmedPages = true;
   while (rows.length < limit) {
     const pageLimit = Math.min(pageSize, limit - rows.length);
     const response = await requestCardsForSelection(cmdbuildExecRequest, className, pageLimit, fields, start, filter);
     if (!response.ok) return response;
     const pageRows = Array.isArray(response.json && response.json.data) ? response.json.data : [];
+    const evidence = selectionPageEvidence(response, start, pageLimit, confirmedTotal);
+    confirmedPages &&= !evidence.conflict && executionPageTotal(response) !== null && pageRows.length <= pageLimit;
+    confirmedTotal = evidence.total;
     const metaTotal = executionPageTotal(response, true);
     if (metaTotal !== null) knownTotal = metaTotal >= rows.length + pageRows.length ? metaTotal : null;
     rows.push.apply(rows, pageRows);
@@ -63129,8 +63389,59 @@ async function requestCardsForSelectionScan(cmdbuildExecRequest, className, scan
     statusCode: 200,
     json: { data: rows.slice(0, limit) },
     truncated,
-    total: knownTotal
+    total: knownTotal,
+    sourceComplete: !truncated && confirmedPages && confirmedTotal === rows.length && new Set(rows.map((row) => sourceFilterId(row?._id)).filter(Boolean)).size === rows.length
   };
+}
+
+async function readReportSelectionSource(request, sourceCache, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe) {
+  const fetchSource = () => requestCardsForSelectionScan(request, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe);
+  if (!sourceCache) return { cards: await fetchSource() };
+  const bypass = (reason) => ({ status: 'bypass', reason, savedRestCalls: 0 });
+  if (sourceCache.unavailable) return { cards: await fetchSource(), cache: bypass('redis_unavailable') };
+  const epoch = await sourceCache.epoch();
+  request.assertAccess?.();
+  if (!epoch) return { cards: await fetchSource(), cache: bypass('redis_unavailable') };
+  const key = hashJson([sourceCache.scope, epoch, className, filter || null, fields]);
+  try {
+    const entry = await getReportSource(sourceCache.command, sourceCache.namespace, key);
+    if (entry && Array.isArray(entry.rows) && entry.rows.length <= limit && entry.rows.length <= REPORT_SOURCE_CACHE_MAX_ROWS &&
+      Number.isSafeInteger(entry.expiresAt) && entry.expiresAt > Date.now() && Number.isSafeInteger(entry.savedRestCalls) && entry.savedRestCalls > 0) {
+      request.assertAccess?.();
+      sourceCache.expiresAt = Math.min(sourceCache.expiresAt, entry.expiresAt);
+      return { cards: { ok: true, statusCode: 200, json: { data: entry.rows }, truncated: false, total: entry.rows.length },
+        cache: { status: 'hit', savedRestCalls: entry.savedRestCalls } };
+    }
+  } catch {
+    sourceCache.unavailable = true;
+    return { cards: await fetchSource(), cache: bypass('redis_unavailable') };
+  }
+  const startedAt = Date.now();
+  const before = request.getRestCallBreakdown?.().lists || 0;
+  const cards = await fetchSource();
+  const expiresAt = startedAt + sourceCache.ttlMs;
+  const rows = cards.json?.data;
+  const restLists = (request.getRestCallBreakdown?.().lists || 0) - before;
+  if (!cards.sourceComplete || !Array.isArray(rows) || restLists < 1) return { cards, cache: bypass('incomplete_source') };
+  if (rows.length > REPORT_SOURCE_CACHE_MAX_ROWS) return { cards, cache: bypass('row_budget') };
+  try {
+    const stored = await putReportSource(sourceCache.command, sourceCache.namespace, key,
+      { rows, startedAt, expiresAt, savedRestCalls: restLists }, expiresAt);
+    if (stored !== 'stored') return { cards, cache: bypass(stored) };
+    sourceCache.expiresAt = Math.min(sourceCache.expiresAt, expiresAt);
+    return { cards, cache: { status: 'miss', savedRestCalls: 0 } };
+  } catch {
+    sourceCache.unavailable = true;
+    return { cards, cache: bypass('redis_unavailable') };
+  }
+}
+
+function mergeSourceCacheEvidence(previous, current) {
+  if (!current || !previous) return current || previous;
+  const savedRestCalls = previous.savedRestCalls + current.savedRestCalls;
+  if (current.status === 'miss' || previous.status === 'miss') return { status: 'miss', savedRestCalls };
+  const chosen = current.status === 'bypass' ? current : previous;
+  return { ...chosen, savedRestCalls };
 }
 
 function assistantObjectFlowSelectionAliases(spec) {
@@ -63189,6 +63500,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   const selectedClasses = new Set();
   let scanTruncated = false;
   let scannedCards = 0;
+  let upstreamCards = 0;
   let classScopeTruncated = false;
   const classesCache = { loaded: false, classes: [], ok: false };
   const resolvedClassCache = new Map();
@@ -63253,7 +63565,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
     rowLimitReached: true,
     rowLimit: maxRows,
     scannedCards,
-    sourceRead: { ...sourceRead, upstreamCount: scannedCards, localCount: rows.length },
+    sourceRead: { ...sourceRead, upstreamCount: upstreamCards, localCount: rows.length },
     selectionScan: selectionScan(),
     relationLimitReached: Boolean(pathCache.relationLimitReached)
   });
@@ -63315,9 +63627,10 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
           ? { source: 'runtime-settings', configKey: 'maxSelectionScanRowsMax', requested: scanLimit + scannedCards }
           : scanBudget;
         let cards;
+        let cachedSource;
         try {
-          cards = await requestCardsForSelectionScan(cmdbuildExecRequest, className, remainingScan, readFields, requireComplete,
-            sourceFilter, cardBudget, limits.maxRestCalls, !atScanMaximum);
+          ({ cards, cache: cachedSource } = await readReportSelectionSource(cmdbuildExecRequest, sourcePolicy.cache,
+            className, remainingScan, readFields, requireComplete, sourceFilter, cardBudget, limits.maxRestCalls, !atScanMaximum));
         } catch (error) {
           if (!sourceFilter || ![200, 400, 422].includes(error.cmdbuildStatus)) throw error;
           throw sourceReadError('report_source_filter_rejected', 'CMDBuild rejected the source filter; no unfiltered retry was attempted.',
@@ -63331,6 +63644,8 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
           throw new Error(`CMDBuild cards request for ${className} failed with status ${cards.statusCode}.`);
         }
         scannedCards += cards.json?.data?.length || 0;
+        if (cachedSource?.status !== 'hit') upstreamCards += cards.json?.data?.length || 0;
+        if (cachedSource) sourceRead.cache = mergeSourceCacheEvidence(sourceRead.cache, cachedSource);
         cardsByClass.set(classReadKey, {
           className,
           rows: Array.isArray(cards.json && cards.json.data) ? cards.json.data : [],
@@ -63377,7 +63692,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
     rowLimitReached: false,
     rowLimit: maxRows,
     scannedCards,
-    sourceRead: { ...sourceRead, upstreamCount: scannedCards, localCount: rows.length },
+    sourceRead: { ...sourceRead, upstreamCount: upstreamCards, localCount: rows.length },
     selectionScan: selectionScan(),
     relationLimitReached: Boolean(pathCache.relationLimitReached)
   };
@@ -65154,7 +65469,8 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         const extraPaths = options.reportTableRawProjection?.alias === step.as ? options.reportTableRawProjection.fields : [];
         context[step.as] = await executeSelectCards(cmdbuildExecRequest, step, effectiveParams, context, limits, dependencyMap, assistantSelectionAliases,
           options.strictDataReads === true, tableRestriction, extraPaths, {
-            strict: spec.execution?.requireSourceRestriction === true, explicitSelector: options.explicitSelectorSource === true
+            strict: spec.execution?.requireSourceRestriction === true, explicitSelector: options.explicitSelectorSource === true,
+            cache: options.reportSourceCache
           });
       } else if (step.type === 'listDomains') {
         context[step.as] = await executeListDomains(cmdbuildExecRequest, stageLimits);
@@ -66254,7 +66570,8 @@ async function handleTemplateTransfer(req, res, requestUrl, authToken) {
     const raw = body.template;
     // A portable draft can carry an unresolved selector for target attestation.
     const errors = validateTemplateSpecForStorage(raw && raw.spec, { checkReportProjection: false });
-    if (errors.length) { sendJson(res, 400, { success: false, code: 'template_transfer_invalid', message: 'Template spec validation failed.', errors }); return; }
+    if (errors.length) { sendJson(res, 400, { success: false, code: 'template_transfer_invalid',
+      message: 'Template spec validation failed.', ...reportSelectorOwnerConflictDetails(errors), errors }); return; }
     const schema = buildTechnicalSchema(root);
     const access = await cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(schema.classNames.template)}`, authToken);
     if (!access.ok || access.json?.data?._can_read === false) { sendJson(res, access.ok ? 403 : 502, { success: false, message: 'Template read permission could not be verified.' }); return; }
@@ -66280,6 +66597,11 @@ async function handleTemplateTransfer(req, res, requestUrl, authToken) {
   if (existing && (existing.protected || target.card._can_read === false)) { sendJson(res, 403, { success: false, code: 'template_transfer_target_forbidden', message: 'The target template cannot be replaced by import.' }); return; }
   if (existing ? !await requireTemplateUpdatePermission(authToken, res, target.schema, target.card, code) : !await requireTemplateClassPermission(authToken, res, target.schema, '_can_create')) return;
   if (existing && (!isSpecHash(body.baseSpecHash) || body.baseSpecHash !== existing.specHash)) { sendJson(res, 409, { success: false, code: 'template_spec_conflict', message: 'The target template changed. Reload it before preparing replacement.' }); return; }
+  const conflicts = reportSelectorOwnerConflicts(portable.spec);
+  if (conflicts.length) {
+    sendJson(res, 400, { success: false, message: conflicts[0].message, ...reportSelectorOwnerConflictDetails(conflicts), errors: conflicts });
+    return;
+  }
   // Resolve schema-typed literals before accepting overrides; arbitrary JSON paths are never writable.
   const budget = { calls: 0 };
   const validation = await validateTemplateTransferTarget(authToken, root, portable.spec, budget);
@@ -66315,7 +66637,8 @@ async function handleTemplateTransfer(req, res, requestUrl, authToken) {
   {
     const spec = await prepareTemplateTransferD2(portable.spec, validation);
     const storageErrors = validateTemplateSpecForStorage(spec, { checkReportProjection: false });
-    if (storageErrors.length) { sendJson(res, 400, { success: false, code: 'template_transfer_invalid', message: 'Imported template is invalid.', errors: storageErrors }); return; }
+    if (storageErrors.length) { sendJson(res, 400, { success: false, code: 'template_transfer_invalid',
+      message: 'Imported template is invalid.', ...reportSelectorOwnerConflictDetails(storageErrors), errors: storageErrors }); return; }
     const execution = executionValidationForSpec(spec);
     validation.issues.push(...execution.errors.map((item) => templateTransferIssue(item.path, 'template_transfer_execution_incomplete', item.message, 'warning')));
     const template = { ...portable, code, description: body.description === undefined ? portable.description : String(body.description), active: existing ? existing.active : false, owner: existing ? existing.owner : session.data.username, updatedAt: existing ? existing.updatedAt : null, ...(existing ? { id: existing.id, specHash: existing.specHash } : {}), spec };
@@ -66815,10 +67138,23 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       return withTemplateMutationLock(root, ['RuntimeConfig'], async () => {
         let found;
         let payload;
-        if (generalOnly) {
+        let stored;
+        if (generalOnly || executionOnly) {
           try {
             found = await findStrictConfigCard(authToken, root);
-            payload = runtimeCooldownPatch(found, cooldown);
+            if (generalOnly) {
+              payload = runtimeCooldownPatch(found, cooldown);
+            } else {
+              const { card, response, schema } = found;
+              const matching = response.json.data.filter((item) => item.RootCode === schema.root || item.Code === schema.root);
+              stored = card ? safeJsonValue(card.RuntimeConfigJson, null) : {};
+              if (!completeVisibilityPage(response) || matching.length > 1 ||
+                (card && !((typeof card._id === 'string' && card._id) || Number.isSafeInteger(card._id))) ||
+                !isRuntimeConfigObject(stored) ||
+                (stored.executionLimits !== undefined && !isRuntimeConfigObject(stored.executionLimits))) {
+                throw reportRuntimeConfigUnavailable();
+              }
+            }
           } catch (error) {
             if (error.code !== 'report_runtime_config_unavailable') throw error;
             const schema = found?.schema || buildTechnicalSchema(root);
@@ -66855,15 +67191,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             message: 'Runtime settings contain invalid values.', errors });
           const executionLimits = { ...currentLimits, ...requestedLimits };
           if (executionOnly) {
-            const current = found.card;
-            const runtime = safeJsonValue(current?.RuntimeConfigJson, {});
-            const stored = runtime && typeof runtime === 'object' && !Array.isArray(runtime) ? runtime : {};
-            payload = current ? {
-              Code: current.Code,
-              Description: current.Description,
-              RootCode: current.RootCode,
-              Active: current.Active,
-              RuntimeConfigJson: cmdbuildJsonAttribute({ ...stored, executionLimits })
+            payload = found.card ? {
+              RuntimeConfigJson: cmdbuildJsonAttribute({ ...stored, executionLimits: { ...stored.executionLimits, ...executionLimits } })
             } : normalizeConfigPayload({ runtimeConfig: { executionLimits } }, found.schema.root);
           } else {
             const requested = requestedRuntimeConfig && typeof requestedRuntimeConfig === 'object' && !Array.isArray(requestedRuntimeConfig)
@@ -66887,13 +67216,14 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             method: 'POST',
             body: payload
           });
+        const writeOk = saved.ok && saved.json?.success !== false;
         const config = sanitizeConfigCard(saved.json && saved.json.data, found.schema.root);
         const configDiagnostics = assistantConfigResponseDiagnostics(config.runtimeConfig);
-        if (saved.ok && configDiagnostics.diagnostics.limits.length) logLimitDiagnostics('runtime.config.limit_clamped', {
+        if (writeOk && configDiagnostics.diagnostics.limits.length) logLimitDiagnostics('runtime.config.limit_clamped', {
           requestId: req.cmdpRequestId || '', authSource: backendLogUser, root: found.schema.root
         }, configDiagnostics.diagnostics.limits);
-        sendJson(res, saved.ok ? 200 : 502, {
-          success: saved.ok,
+        sendJson(res, writeOk ? 200 : 502, {
+          success: writeOk,
           cmdbuildStatus: saved.statusCode,
           root: found.schema.root,
           className: found.schema.classNames.config,
@@ -68888,6 +69218,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         sendJson(res, 400, {
           success: false,
           message: 'Template spec validation failed.',
+          ...reportSelectorOwnerConflictDetails(rawSpecErrors),
           errors: rawSpecErrors
         });
         return;
@@ -68904,6 +69235,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         sendJson(res, 400, {
           success: false,
           message: 'Template spec validation failed.',
+          ...reportSelectorOwnerConflictDetails(specErrors),
           errors: specErrors
         });
         return;
@@ -69084,6 +69416,11 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
 
       const template = sanitizeTemplateCard(found.card);
       if (publishBaselineRead) {
+        const conflicts = reportSelectorOwnerConflicts(template.spec);
+        if (conflicts.length) {
+          sendJson(res, 400, { success: false, message: conflicts[0].message, ...reportSelectorOwnerConflictDetails(conflicts), errors: conflicts });
+          return;
+        }
         const publish = normalizePublishConfig(template.spec);
         try {
           if (!template.active || publish.mode !== 'staticSnapshot' || !publish.warningAccepted) {
@@ -69103,6 +69440,13 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           currentTemplate: template, phase: 'publish_precondition', cause: 'spec_hash_changed' });
         return;
       }
+      if (templateAction === 'run') {
+        const conflicts = reportSelectorOwnerConflicts(template.spec);
+        if (conflicts.length) {
+          sendJson(res, 422, { success: false, message: conflicts[0].message, ...reportSelectorOwnerConflictDetails(conflicts), errors: conflicts });
+          return;
+        }
+      }
       const includeDiagrams = templateOutputIncludesDiagrams(template.spec);
       const diagramAuthoringStatus = diagramAuthoringStatusForSpec(template.spec);
       if (includeDiagrams && (diagramAuthoringStatus.status === 'unsupported' || diagramAuthoringStatus.status === 'needsReanalysis')) {
@@ -69113,6 +69457,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       if (templateAction === 'validate') {
         sendJson(res, errors.length ? 400 : 200, {
           success: errors.length === 0,
+          ...reportSelectorOwnerConflictDetails(errors),
           template: {
             code: template.code,
             description: template.description,
@@ -69125,6 +69470,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       if (errors.length) {
         sendJson(res, 400, {
           success: false,
+          ...reportSelectorOwnerConflictDetails(errors),
           template: {
             code: template.code,
             description: template.description,
@@ -69385,20 +69731,43 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             configDeadline, configRequest.deadlineTimeoutMs);
           executionLimits = normalizeExecutionLimitConfig(strictConfig);
           executionOptions = executionOptionsFor(executionLimits);
+          const cacheConfig = normalizeTemplateCacheConfig(template.spec, strictConfig);
+          const refreshSource = forceRefreshRequested || refreshRequested && cacheConfig.allowManualRefresh;
+          const reportSourceCache = !cacheDisabled ? createReportSourceCache(authToken, root, template, session.data, cacheConfig, {
+            deadlineAt: executionOptions.executionDeadlineAt, refresh: refreshSource,
+            forceRefresh: forceRefreshRequested, cooldownMs: normalizeRuntimeCacheConfig(strictConfig).refreshCooldownSec * 1000
+          }) : null;
           const plan = dynamicViewerBlocks(template.spec, includeDiagrams, params);
           const update = runtimeReadOnly ? viewerSelectionUpdate(requestUrl, d2Output) : null;
           if (update?.changed.some((name) => !plan.owners.some(({ table }) => table === name)) ||
             update?.selections.some(([name]) => !plan.owners.some(({ table }) => table === name))) {
             throw snapshotStoreError('table_page_invalid', 'Unknown report selector.', 400);
           }
+          const optionEvidence = { expiresAt: Infinity };
           const scopedParams = update ? resolveViewerSelections(template.spec,
-            reportTableOwner(authToken, session.data, root, template, params), params, update.selections, executionLimits) : params;
+            reportTableOwner(authToken, session.data, root, template, params), params, update.selections, executionLimits, optionEvidence) : params;
           if (update?.diagramIndex !== undefined) {
             plan.tables = [];
             plan.diagrams = plan.diagrams.filter(({ index }) => index === update.diagramIndex);
           }
+          if (!update) {
+            if (refreshSource && reportSourceCache && REDIS_ENABLED && !await reportSourceCache.epoch()) {
+              throw snapshotStoreError('runtime_cache_unavailable', 'Could not confirm the report source refresh.', 503);
+            }
+            cache = {
+              enabled: true, allowManualRefresh: cacheConfig.allowManualRefresh,
+              status: reportSourceCache?.refreshStatus || (refreshSource ? 'refresh' : 'ready'),
+              ...(reportSourceCache?.nextRefreshAllowedAt ? { nextRefreshAllowedAt: reportSourceCache.nextRefreshAllowedAt } : {})
+            };
+            if (refreshSource) logInfo('runtime.source_refresh', { ...runtimeLogContext, stage: 'source_cache', status: cache.status });
+          }
+          if (cache?.status === 'refresh-wait') {
+            sendJson(res, 200, { success: true, action: templateAction, cache });
+            return;
+          }
           result = await executeDynamicViewerShell(authToken, template.spec, plan, scopedParams,
-            { ...executionOptions, skipD2Render: d2Output }, update?.changed);
+            { ...executionOptions, skipD2Render: d2Output, reportSourceCache }, update?.changed);
+          assertReportOptionFresh(optionEvidence);
         } else if (templateAction === 'run' && !cacheDisabled) {
           const cached = await executeTemplateRunWithCache(authToken, root, template, params, session.data, executionOptions, {
             refreshRequested,
@@ -69417,6 +69786,9 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             scopeMode: cache && cache.scopeMode || '',
             backend: cache && cache.backend || '',
             accessReason: cache?.accessProbe?.reason || cache?.reason || undefined,
+            sourceCache: reportSourceCacheDiagnostics(result).map(({ alias, ...evidence }) => ({
+              alias: safeReportDiagnosticLabel(alias, authToken), ...evidence
+            })),
             rowsCount: countResultRows(result),
             refreshRequested: Boolean(refreshRequested),
             forceRefreshRequested: Boolean(forceRefreshRequested)
@@ -69437,7 +69809,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         ensureSnapshotDeadlineEvidence(error, publicationDeadlineAt || executionOptions?.executionDeadlineAt, publicationPhase,
           publicationDeadlineAt ? publicationTimeoutMs : executionOptions?.executionDeadlineTimeoutMs);
         const details = reportLimitErrorDetails(error, permissionDenied, authToken);
-        const code = templateAction === 'publish' || error.reportLimits?.length || error.sourceRead || reason === 'report_source_filter_invalid'
+        const code = templateAction === 'publish' || details.diagnostics ||
+          reason === 'report_source_filter_invalid' || reason === 'runtime_cache_unavailable'
           ? reason || error.code : undefined;
         incMetric('cmdp_template_run_errors_total', {
           action: templateAction,
@@ -69710,6 +70083,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           sendJson(res, 400, {
             success: false,
             message: 'Template spec validation failed.',
+            ...reportSelectorOwnerConflictDetails(rawSpecErrors),
             errors: rawSpecErrors
           });
           return;
@@ -69730,6 +70104,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           sendJson(res, 400, {
             success: false,
             message: 'Template spec validation failed.',
+            ...reportSelectorOwnerConflictDetails(specErrors),
             errors: specErrors
           });
           return;

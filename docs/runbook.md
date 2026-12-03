@@ -320,13 +320,23 @@ Set `"execution": { "requireSourceRestriction": true }` in the template spec to 
 
 Use a direct typed predicate, for example `{ "path": "Site", "op": "equals", "compareAs": "id", "value": 41 }`. The reference ID is not its displayed label. Card IDs (`_id`/`Id`) and compatible integer and boolean equality can be applied upstream. An OR group with any local-only branch remains local as a group; a safe AND condition can still restrict that read. Do not assume text equality will narrow REST reads: local case and display semantics must be preserved. Keyed tables retain direct `Code` and `_id` source restrictions when the selected key can be traced to the source.
 
+A direct `ipAddress` field supports upstream `equals` for a canonical IPv4 address without a mask. CIDRs, ranges, negation and reference paths remain local; string equality retains its own matching rules.
+
 On HTTP `422 report_source_restriction_required`, check `diagnostics.sourceRead` and the affected step. Add an upstream-compatible predicate or an anchored source; raising a limit does not fix the restriction. If CMDBuild rejects a sent filter, the backend does not retry with an unfiltered list. In draft preview, inspect `result.trace[].sourceRead` for the read mode (`filtered`, `anchored`, `bounded`, or `broad`), `upstreamCount` (cards or relations read), `localCount` (rows retained), and `reason` when present. A filtered read can still have local predicates and hit execution limits.
 
-Identical successful restricted REST reads can be reused within one calculation under the current session, including across Publish/Refresh phases. The reuse does not carry across executions or sessions and is not the report result cache. `maxRestCalls` counts actual logical reads sent upstream, not reuse hits. To verify this contract with the local mock:
+Identical successful restricted REST reads can be reused in memory within one calculation under the current session, including across Publish/Refresh phases. `maxRestCalls` counts actual logical reads sent upstream, not reuse hits. To verify this contract with the local mock:
 
 ```bash
 node --test --test-name-pattern='source read' tests/api/report-publication-review.test.mjs
 ```
+
+Dynamic reports with caching enabled can also reuse a **proven complete** `selectCards` source in Redis across requests with the same upstream filter, projection and CMDBuild session. A parameter used only by a local predicate, such as a CIDR, does not split that source cache. The source restriction policy is checked before lookup. Drafts, publication and static snapshots do not use this cache.
+
+The source cache requires Redis 7.4+ and uses the report's effective `ttlSeconds`. A hit does not renew expiry; a result built from a cached source cannot outlive it. An accepted manual refresh changes the source generation for that session. The limits are 20,000 cards and 8 MiB per entry, and 64 MiB per BFF namespace. When the optional source cache is unavailable or exceeds its budget, the existing read path remains in force. `sourceCache` in the dynamic JSON response describes `hit`, `miss` or `bypass` and saved REST requests for the calculation that produced the result.
+
+Templates configured for `visibilityHash` never reuse cached source rows, even when the result falls back to a private cache. A paged refresh returns `cache.status=refresh-wait` with `nextRefreshAllowedAt` during cooldown; no new result is returned. `503 runtime_cache_unavailable` means the generation change was not confirmed. Keep the displayed rows and retry explicitly. A read does not start a cooldown.
+
+Before rolling out this version, check saved dynamic templates for more than one large-table selector bound to the same input parameter. Keep the parameter binding on only one selector and save the template in Designer. Stop old BFF instances before routing requests to the new version; do not flush Redis. Invalid or incomplete reads of Runtime settings prevent a scoped execution-limits save from changing any settings.
 
 ### Cache does not refresh
 
