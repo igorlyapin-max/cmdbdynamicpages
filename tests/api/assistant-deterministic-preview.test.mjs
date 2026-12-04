@@ -9206,7 +9206,7 @@ test('static snapshot refresh keeps personal data local and uses the opened exac
   const malformed = await requestJson('GET', `${api}/templates/${exactCode}/refresh-snapshot?snapshotParams=invalid`, undefined, reader);
   assert.equal(malformed.statusCode, 400, malformed.body);
   const exactGet = await requestJson('GET', refresh(exactCode), undefined, reader);
-  assert.deepEqual(exactGet.json, { available: true, mode: 'personal' }, exactGet.body);
+  assert.deepEqual(exactGet.json, { available: true, mode: 'personal', snapshotRevision: exactBefore.json.cache.snapshotRevision }, exactGet.body);
 
   const personal = await requestJson('POST', refresh(exactCode), { ...expectPersonal, params: { code: 'tampered' } }, reader);
   assert.equal(personal.statusCode, 200, personal.body);
@@ -9216,52 +9216,52 @@ test('static snapshot refresh keeps personal data local and uses the opened exac
   assert.deepEqual((await publicReport(exactCode)).json, exactBefore.json);
 
   const untrusted = { code: 'tampered', slot: 99, enabled: true };
-  const sharedGet = await requestJson('GET', refresh(sharedCode, untrusted), undefined, reader);
-  assert.deepEqual(sharedGet.json, { available: true, mode: 'shared' }, sharedGet.body);
+  const sharedGet = await requestJson('GET', refresh(sharedCode, untrusted), undefined, editor);
+  assert.deepEqual(sharedGet.json, { available: true, mode: 'shared', snapshotRevision: sharedBefore.json.cache.snapshotRevision }, sharedGet.body);
   const previousShared = { expectedMode: 'shared', expectedSnapshotRevision: sharedBefore.json.cache.snapshotRevision };
-  const wrongMode = await requestJson('POST', refresh(sharedCode, untrusted), { ...previousShared, expectedMode: 'personal' }, reader);
+  const wrongMode = await requestJson('POST', refresh(sharedCode, untrusted), { ...previousShared, expectedMode: 'personal' }, editor);
   assert.equal(wrongMode.statusCode, 409, wrongMode.body);
   assert.equal(wrongMode.json.reason, 'snapshot_refresh_conflict');
-  const updated = await requestJson('POST', refresh(sharedCode, untrusted), previousShared, reader);
+  const updated = await requestJson('POST', refresh(sharedCode, untrusted), previousShared, editor);
   assert.equal(updated.statusCode, 200, updated.body);
   assert.equal(updated.json.mode, 'shared');
   assert.deepEqual(updated.json.params, params);
-  assert.equal(updated.json.result.tables[0].rows[0].Description, 'reader');
+  assert.equal(updated.json.result.tables[0].rows[0].Description, 'editor');
   const publicUpdated = await publicReport(sharedCode);
-  assert.equal(publicUpdated.json.tables[0].rows[0].Description, 'reader');
+  assert.equal(publicUpdated.json.tables[0].rows[0].Description, 'editor');
   const expectShared = { expectedMode: 'shared', expectedSnapshotRevision: updated.json.cache.snapshotRevision };
   assert.equal(expectShared.expectedSnapshotRevision, publicUpdated.json.cache.snapshotRevision);
   assert.notEqual(expectShared.expectedSnapshotRevision, previousShared.expectedSnapshotRevision);
-  const obsolete = await requestJson('POST', refresh(sharedCode, untrusted), previousShared, reader);
+  const obsolete = await requestJson('POST', refresh(sharedCode, untrusted), previousShared, editor);
   assert.equal(obsolete.statusCode, 409, obsolete.body);
   const originalSpecJson = sharedCard.SpecJson;
   sharedCard.SpecJson = JSON.stringify({ ...shared, publish: { ...shared.publish, publicD2Source: true } });
   const beforeDirectChange = mock.requests.length;
-  const stalePolicy = await requestJson('POST', refresh(sharedCode), expectShared, reader);
+  const stalePolicy = await requestJson('POST', refresh(sharedCode), expectShared, editor);
   assert.equal(stalePolicy.statusCode, 409, stalePolicy.body);
   assert.equal(mock.requests.slice(beforeDirectChange).some((item) => item.pathname.endsWith('/classes/ARM/cards')), false);
   sharedCard.SpecJson = originalSpecJson;
 
   sourceStatus = 403;
-  const dataDenied = await requestJson('POST', refresh(sharedCode), expectShared, reader);
+  const dataDenied = await requestJson('POST', refresh(sharedCode), expectShared, editor);
   assert.equal(dataDenied.statusCode, 403, dataDenied.body);
   assert.equal(dataDenied.json.reason, 'data_access_denied');
   assert.equal(dataDenied.json.result, undefined);
   sourceStatus = 200;
   malformedData = true;
-  const incompleteRead = await requestJson('POST', refresh(sharedCode), expectShared, reader);
+  const incompleteRead = await requestJson('POST', refresh(sharedCode), expectShared, editor);
   assert.equal(incompleteRead.statusCode, 502, incompleteRead.body);
   assert.equal(incompleteRead.json.reason, 'snapshot_refresh_data_unavailable');
   malformedData = false;
   truncate = true;
-  const partial = await requestJson('POST', refresh(sharedCode), expectShared, reader);
+  const partial = await requestJson('POST', refresh(sharedCode), expectShared, editor);
   assertSnapshotLimitError(partial, 'table_result_incomplete', {
     table: 'items', phase: 'rows', stepAlias: 'items', limitName: 'maxRows', reason: 'limit_exceeded'
   });
   assert.deepEqual((await publicReport(sharedCode)).json, publicUpdated.json);
   truncate = false;
   delayMs = 1300;
-  const timedOut = await requestJson('POST', refresh(sharedCode), expectShared, reader);
+  const timedOut = await requestJson('POST', refresh(sharedCode), expectShared, editor);
   assertSnapshotLimitError(timedOut, 'snapshot_refresh_timeout', {
     table: 'items', phase: 'rows', limitName: 'executionTimeoutMs', effectiveLimit: 1000,
     unit: 'milliseconds', reason: 'deadline_exceeded', timeout: true
@@ -9269,7 +9269,7 @@ test('static snapshot refresh keeps personal data local and uses the opened exac
   assert.deepEqual((await publicReport(sharedCode)).json, publicUpdated.json);
   delayMs = 0;
   empty = true;
-  const updatedEmpty = await requestJson('POST', refresh(sharedCode), expectShared, reader);
+  const updatedEmpty = await requestJson('POST', refresh(sharedCode), expectShared, editor);
   assert.equal(updatedEmpty.statusCode, 200, updatedEmpty.body);
   assert.deepEqual((await publicReport(sharedCode)).json.tables[0].rows, []);
 });

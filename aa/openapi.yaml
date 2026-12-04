@@ -1168,20 +1168,26 @@ paths:
       x-flow-id: OAPI58
       tags: [runtime]
       summary: Проверить доступность пересчёта открытого снимка
-      description: Проверяет сессию, доступность сохранённого шаблона и снимка. Не выполняет отчёт и не меняет данные.
+      description: >
+        Проверяет сессию, шаблон, снимок и эффективный режим для текущего пользователя.
+        shared требует явного разрешения в шаблоне и того же права CMDBuild,
+        что и публикация из Designer; иначе доступный пересчёт является личным.
+        Не выполняет отчёт и не меняет данные. Viewer использует режим только
+        если возвращённая snapshotRevision совпадает с открытым снимком.
       security:
         - cmdbuildCookie: []
       responses:
         "200":
-          description: Режим обновления из сохранённого шаблона
+          description: Эффективный режим обновления для текущей сессии
           content:
             application/json:
               schema:
                 type: object
-                required: [available, mode]
+                required: [available, mode, snapshotRevision]
                 properties:
                   available: { type: boolean, enum: [true] }
                   mode: { type: string, enum: [personal, shared] }
+                  snapshotRevision: { type: string, pattern: "^[a-f0-9]{64}$" }
         "400": { description: Недопустимые технический root или параметры }
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
@@ -1189,6 +1195,7 @@ paths:
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404": { description: Доступный актуальный снимок не найден }
         "409": { description: Обновление текущего снимка недоступно }
+        "502": { description: Не удалось прочитать шаблон или подтвердить право публикации (template_permission_check_failed) }
         "503":
           $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
     post:
@@ -1196,10 +1203,12 @@ paths:
       tags: [runtime]
       summary: Пересчитать открытый статический отчёт
       description: >
-        Выполняет сохранённый шаблон под текущей CMDBuild-сессией без требования
-        права редактирования. Использует параметры существующего снимка,
-        включая режим ignore. personal возвращает результат только вызывающему;
-        shared атомарно заменяет публичный снимок при неизменённых шаблоне и снимке.
+        Выполняет сохранённый шаблон под текущей CMDBuild-сессией и использует
+        параметры открытого снимка, включая режим ignore. personal не требует
+        права публикации и возвращает результат только вызывающему.
+        shared требует явного разрешения в шаблоне и того же права CMDBuild,
+        что и публикация из Designer. Право проверяется перед расчётом и повторно
+        перед атомарной заменой публичного снимка.
         После расчёта personal повторно проверяет ревизию и дедлайн до выдачи
         результата и сохранения личного представления. Redis атомарно проверяет
         ревизию, поколение и дедлайн до записи shared. При ошибке лимита,
@@ -1260,7 +1269,7 @@ paths:
                       message: { type: string }
         "429": { description: Достигнут предел параллельных вычислений }
         "502":
-          description: Не удалось прочитать Runtime settings (report_runtime_config_unavailable) или данные отчёта; снимок не заменён
+          description: Не удалось проверить право публикации (template_permission_check_failed), прочитать Runtime settings (report_runtime_config_unavailable) или данные отчёта; снимок не заменён
         "503":
           $ref: "#/components/responses/RuntimeSnapshotWriteUnavailable"
         "504":
@@ -2642,7 +2651,23 @@ components:
                   properties:
                     key: { type: string }
                     label: { type: string }
-              table: { type: object }
+              table:
+                type: object
+                properties:
+                  cellLinks:
+                    type: object
+                    description: >-
+                      Готовые ссылки по индексу строки на текущей странице и ключу видимой колонки.
+                      Пустой объект означает, что вычисленных ссылок нет; старые снимки могут не содержать поле.
+                    additionalProperties:
+                      type: object
+                      additionalProperties:
+                        type: object
+                        required: [href, text, target]
+                        properties:
+                          href: { type: string }
+                          text: { type: string }
+                          target: { type: string, enum: [self, blank] }
               groupIds:
                 type: array
                 items: { type: string }

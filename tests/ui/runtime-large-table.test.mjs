@@ -114,6 +114,57 @@ async function withViewer({ kind, snapshotRefreshSessionPresent = false, locale 
   }
 }
 
+test('public paged cells use the resolved link for the current row and do not revive unresolved links', async () => {
+  const pageTable = {
+    ...all,
+    presentation: { ...all.presentation, columnLinks: {
+      value: { mode: 'link', urlTemplate: '/cmdbuild/ui/#classes/${mysource.sourceClass}/cards/${mysource.sourceId}' }
+    } }
+  };
+  const rows = [{ value: 'Beta', id: 22 }, { value: 'Alpha', id: 11 }, { value: 'Missing', id: null }];
+  await withViewer({ kind: 'public', respond: ({ query: q }) => {
+    if (!q) return shellPayload({ kind: 'public', snapshotRevision: 'revision-1', pageSize: 1 }, [pageTable],
+      { snapshotFound: true, cache: { snapshotRevision: 'revision-1' } });
+    const ordered = q.sort ? [...rows].sort((a, b) => a.value.localeCompare(b.value)) : rows;
+    const row = ordered[q.offset];
+    const cellLinks = row.id ? { 0: { value: {
+      href: '/cmdbuild/ui/#classes/ARM/cards/' + row.id, text: 'Open ' + row.value, target: 'blank'
+    } } } : {};
+    return { ...rowPage(q, [row.value]), total: rows.length, limit: 1, table: {
+      ...pageTable, rows: [{ value: row.value }], cellLinks
+    } };
+  } }, async (page) => {
+    const region = page.getByRole('region', { name: all.name });
+    const link = (name) => region.getByRole('link', { name: 'Open ' + name });
+    await link('Beta').waitFor();
+    assert.equal(await link('Beta').getAttribute('href'), '/cmdbuild/ui/#classes/ARM/cards/22');
+    await action(region, 'sort').click();
+    await link('Alpha').waitFor();
+    assert.equal(await link('Alpha').getAttribute('href'), '/cmdbuild/ui/#classes/ARM/cards/11');
+    assert.equal(await link('Alpha').getAttribute('target'), '_blank');
+    await action(region, 'rows-next').click();
+    await link('Beta').waitFor();
+    await action(region, 'rows-next').click();
+    await region.getByText('Missing', { exact: true }).waitFor();
+    assert.equal(await region.getByRole('link').count(), 0);
+  });
+});
+
+test('public paged cells do not interpolate legacy templates in the browser', async () => {
+  const pageTable = { ...all, presentation: {
+    ...all.presentation, columnLinks: { value: { mode: 'link', urlTemplate: '/cards/${mysource.sourceId}' } }
+  } };
+  await withViewer({ kind: 'public', respond: ({ query: q }) => !q
+    ? shellPayload({ kind: 'public', snapshotRevision: 'revision-1' }, [pageTable],
+      { snapshotFound: true, cache: { snapshotRevision: 'revision-1' } })
+    : { ...rowPage(q, ['No source']), table: { ...pageTable, rows: [{ value: 'No source' }] } }
+  }, async (page) => {
+    const region = page.getByRole('region', { name: all.name });
+    await region.getByText('No source', { exact: true }).waitFor();
+    assert.equal(await region.getByRole('link').count(), 0);
+  });
+});
+
 test('a cold mixed Viewer loads independent results and fences rapid selections across rows and diagrams', async () => {
   const late = deferred();
   const keyA = 'k_' + 'A'.repeat(43);
@@ -262,6 +313,125 @@ for (const paged of [false, true]) test(`${paged ? 'paged' : 'ordinary'} refresh
     assert.equal(await refresh.count(), 0);
     assert.equal(calls.filter(({ params }) => params.refresh === '1').length, 6, 'manual Refresh must not retry automatically');
   });
+});
+
+test('dynamic refresh commits active pages together and clears visible data on table-page denial', async () => {
+  const failedPage = deferred();
+  const readyPage = deferred();
+  const deniedPage = deferred();
+  const obsolete = deferred();
+  const key = 'k_' + 'A'.repeat(43);
+  const dependent = { ...ordinary, viewerBlock: 'table-1', viewerSelectors: [keyed.name] };
+  let version = 'old';
+  let next = 'failed';
+  try {
+    await withViewer({ kind: 'dynamic', respond: async ({ params, query: q }) => {
+      if (!q) {
+        if (params.refresh === '1') version = next;
+        return shellPayload({ kind: 'dynamic', pageSize: 3 }, [all, grouped(keyed), { ...dependent, awaitingSelection: true }], {
+          cache: { enabled: true, status: params.refresh === '1' ? 'refresh' : 'ready' }
+        });
+      }
+      if (q.op === 'options') return { items: [{ key, label: 'Chosen object' }], total: 1, offset: 0, limit: q.limit };
+      if (q.op === 'dependents') return shellPayload({ kind: 'dynamic' }, [
+        { ...dependent, rows: [{ value: 'Dependent ' + version }] }
+      ]);
+      if (q.table === all.name) {
+        if (q.offset === 3) {
+          await obsolete.promise;
+          return rowPage(q, ['Obsolete row'], { viewId: 'all-old' });
+        }
+        return rowPage(q, ['All ' + version], { viewId: 'all-' + version, total: 6 });
+      }
+      const current = version;
+      if (q.view === 'rows' && current === 'failed') {
+        await failedPage.promise;
+        return { status: 502, body: { success: false } };
+      }
+      if (q.view === 'rows' && current === 'ready') await readyPage.promise;
+      if (q.view === 'rows' && current === 'denied') {
+        await deniedPage.promise;
+        return { status: 403, body: { reason: 'data_access_denied' } };
+      }
+      return rowPage(q, [[q.view || 'summary', current, q.search || '-', q.sort || '-'].join(' ')], {
+        viewId: 'keyed-' + current, selectedOption: { key, label: 'Chosen object ' + current }
+      });
+    } }, async (page, calls) => {
+      const region = page.getByRole('region', { name: keyed.name });
+      const allRegion = page.getByRole('region', { name: all.name });
+      const rows = viewButton(viewGroup(region), 'rows', 'Rows');
+      const picker = action(region, 'picker');
+      const search = region.getByRole('searchbox', { name: 'Search table' });
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const row = (name) => page.getByRole('cell', { name, exact: true });
+      const startRefresh = () => Promise.all([
+        page.waitForRequest((req) => {
+          const q = tableQuery(req);
+          return q?.table === keyed.name && q.view === 'rows';
+        }),
+        refresh.click()
+      ]);
+      await picker.click();
+      await region.getByRole('button', { name: 'Chosen object', exact: true }).click();
+      await row('summary old - -').waitFor();
+      await search.fill('needle');
+      await row('summary old needle -').waitFor();
+      await action(region, 'sort').click();
+      await row('summary old needle value').waitFor();
+      await rows.click();
+      const old = row('rows old needle value');
+      await assertVisibleInWidth(old, 1280);
+      await assertVisibleInWidth(row('Dependent old'), 1280);
+      await old.evaluate((cell) => { cell.dataset.retained = 'yes'; });
+      const [outdated] = await Promise.all([
+        page.waitForRequest((req) => tableQuery(req)?.table === all.name && tableQuery(req)?.offset === 3),
+        action(allRegion, 'rows-next').click()
+      ]);
+
+      const [failed] = await startRefresh();
+      assert.deepEqual(tableQuery(failed), { table: keyed.name, op: 'rows', limit: 3, key, viewId: 'keyed-failed',
+        offset: 0, search: 'needle', view: 'rows', sort: 'value', direction: 'asc' });
+      assert.equal(await refresh.getAttribute('aria-disabled'), 'true');
+      await assertVisibleInWidth(old, 1280);
+      await assertVisibleInWidth(row('All old'), 1280);
+      assert.equal(await row('All failed').count(), 0);
+      failedPage.resolve();
+      await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not confirm the refresh' }), 1280);
+      assert.equal(await old.getAttribute('data-retained'), 'yes');
+      await assertVisibleInWidth(row('Dependent old'), 1280);
+
+      next = 'ready';
+      await startRefresh();
+      await assertVisibleInWidth(old, 1280);
+      assert.equal(await row('All ready').count(), 0);
+      const cancelled = page.waitForEvent('requestfailed', (req) => req === outdated);
+      readyPage.resolve();
+      await assertVisibleInWidth(row('rows ready needle value'), 1280);
+      await assertVisibleInWidth(row('All ready'), 1280);
+      await assertVisibleInWidth(row('Dependent ready'), 1280);
+      assert.match((await cancelled).failure().errorText, /abort/i);
+      obsolete.resolve();
+      assert.equal(await row('Obsolete row').count(), 0);
+      assert.equal(await old.count(), 0);
+      assert.equal(await rows.getAttribute('aria-pressed'), 'true');
+      assert.equal(await search.inputValue(), 'needle');
+      assert.equal(await picker.innerText(), 'Chosen object ready');
+
+      next = 'denied';
+      await startRefresh();
+      await assertVisibleInWidth(row('rows ready needle value'), 1280);
+      deniedPage.resolve();
+      await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: /access/i }), 1280);
+      assert.equal(await page.locator('[data-result-table], [data-result-diagram]').count(), 0);
+      assert.equal(await refresh.count(), 0);
+      assert.equal(calls.filter(({ params }) => params.refresh === '1').length, 3);
+    });
+  } finally {
+    failedPage.resolve();
+    readyPage.resolve();
+    deniedPage.resolve();
+    obsolete.resolve();
+  }
 });
 
 test('dynamic viewer separates table views and rejects late keyed rows', async () => {
@@ -959,7 +1129,7 @@ test('public reload and personal refresh keep their transport, selected key and 
     const q = call.query;
     if (path.endsWith('/csrf')) return { success: true, token: 'fixture' };
     if (path.endsWith('/refresh-snapshot')) {
-      if (call.method === 'GET') return { available: true, mode: 'personal' };
+      if (call.method === 'GET') return { available: true, mode: 'personal', snapshotRevision: revision };
       return shellPayload({ kind: 'personal', viewId: 'personal-id' }, [grouped(keyed)], {
         snapshotFound: true, action: 'refresh-snapshot', mode: 'personal', template: { code: 'Report', active: true }, cache: null
       });
@@ -1021,9 +1191,68 @@ test('public reload and personal refresh keep their transport, selected key and 
   });
 });
 
+test('shared refresh permission check failure leaves the old snapshot and reports a definite failure', async () => {
+  const snapshotRevision = 'a'.repeat(64);
+  await withViewer({ kind: 'public', snapshotRefreshSessionPresent: true, respond(call) {
+    if (call.path.endsWith('/csrf')) return { success: true, token: 'fixture' };
+    if (call.path.endsWith('/refresh-snapshot')) {
+      if (call.method === 'GET') return { available: true, mode: 'shared', snapshotRevision };
+      return { status: 502, body: { success: false, action: 'refresh-snapshot', reason: 'template_permission_check_failed' } };
+    }
+    return shellPayload(undefined, [{ ...ordinary, rows: [{ value: 'Published row' }] }], {
+      snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision }
+    });
+  } }, async (page, calls) => {
+    await page.getByText('Published row', { exact: true }).waitFor();
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.getByRole('button', { name: 'Refresh shared snapshot' }).click();
+    await page.getByText('Could not verify permission to replace the shared snapshot.', { exact: false }).waitFor();
+    assert.equal(await page.getByText('Published row', { exact: true }).isVisible(), true);
+    assert.equal(await page.locator('[data-snapshot-current-check]').innerText(), '');
+    assert.deepEqual(calls.filter(({ method }) => method === 'POST').map(({ body }) => body),
+      [{ expectedMode: 'shared', expectedSnapshotRevision: snapshotRevision }]);
+  });
+});
+
+for (const revisionChanged of [false, true]) {
+  test('shared refresh rechecks capability without replaying POST: ' + (revisionChanged ? 'revision changed' : 'personal allowed'), async () => {
+    const snapshotRevision = 'a'.repeat(64);
+    let denied = false;
+    await withViewer({ kind: 'public', snapshotRefreshSessionPresent: true, respond(call) {
+      if (call.path.endsWith('/csrf')) return { success: true, token: 'fixture' };
+      if (call.path.endsWith('/refresh-snapshot')) {
+        if (call.method === 'GET') return { available: true, mode: denied ? 'personal' : 'shared',
+          snapshotRevision: denied && revisionChanged ? 'b'.repeat(64) : snapshotRevision };
+        denied = true;
+        return { status: 403, body: { success: false, action: 'refresh-snapshot', reason: 'template_update_forbidden' } };
+      }
+      return shellPayload(undefined, [{ ...ordinary, rows: [{ value: 'Published row' }] }], {
+        snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision }
+      });
+    } }, async (page, calls) => {
+      const shared = page.getByRole('button', { name: 'Refresh shared snapshot' });
+      const personal = page.getByRole('button', { name: 'Refresh for me' });
+      page.once('dialog', (dialog) => dialog.accept());
+      await shared.click();
+      if (revisionChanged) {
+        await page.locator('[data-snapshot-status]').filter({ hasText: 'The template or snapshot changed. Reload the snapshot and try again.' }).waitFor();
+        assert.equal(await personal.count(), 0);
+      } else {
+        await personal.waitFor();
+        assert.equal(await personal.isEnabled(), true);
+      }
+      assert.equal(await shared.count(), 0);
+      assert.equal(await page.getByText('Published row', { exact: true }).isVisible(), true);
+      assert.deepEqual(calls.filter(({ path }) => path.endsWith('/refresh-snapshot')).map(({ method }) => method),
+        ['GET', 'POST', 'GET']);
+    });
+  });
+}
+
 test('shared refresh keeps Rows mode and changes the row and detail page size but not option size', async () => {
   const before = 'a'.repeat(64);
   const after = 'b'.repeat(64);
+  let capabilityRevision = before;
   const cache = (snapshotRevision, status) => ({
     scope: 'staticSnapshot', status, enabled: true, sharedAcrossUsers: true, backend: 'redis',
     key: 'a'.repeat(16), publishedAt: '2026-11-26T06:00:00Z', specHash: 'c'.repeat(64), paramsHash: 'any', snapshotRevision
@@ -1031,7 +1260,8 @@ test('shared refresh keeps Rows mode and changes the row and detail page size bu
   await withViewer({ kind: 'public', snapshotRefreshSessionPresent: true, respond(call) {
     if (call.path.endsWith('/csrf')) return { success: true, token: 'fixture' };
     if (call.path.endsWith('/refresh-snapshot')) {
-      if (call.method === 'GET') return { available: true, mode: 'shared' };
+      if (call.method === 'GET') return { available: true, mode: 'shared', snapshotRevision: capabilityRevision };
+      capabilityRevision = after;
       return shellPayload({ kind: 'public', snapshotRevision: after, pageSize: 2 }, [grouped(keyed)], {
         snapshotFound: true, action: 'refresh-snapshot', mode: 'shared', template: { code: 'Report', active: true },
         cache: cache(after, 'snapshot-published')

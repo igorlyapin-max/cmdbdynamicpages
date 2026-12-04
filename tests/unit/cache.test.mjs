@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 
 import {
   DEFAULT_TEMPLATE_CACHE_TTL_SEC,
@@ -9,7 +10,8 @@ import {
   normalizeTemplateCacheConfig,
   reportParamsFromUrl,
   runtimeCacheKeyParts,
-  runtimeCacheMeta
+  runtimeCacheMeta,
+  validateTemplateSpecForStorage
 } from '../../scripts/dev-proxy-server.mjs';
 
 const executionOptions = {
@@ -36,12 +38,12 @@ const baseSpec = {
   }
 };
 
-test('template cache defaults are endpoint-scoped with a 600-second TTL', () => {
+test('template cache defaults are endpoint-scoped with a 600-hour TTL', () => {
   const runtimeCache = normalizeRuntimeCacheConfig(defaultRuntimeConfig());
   const config = normalizeTemplateCacheConfig({}, runtimeCache);
 
   if (!process.env.CMDBDYNAMIC_TEMPLATE_CACHE_TTL_HOURS) {
-    assert.equal(DEFAULT_TEMPLATE_CACHE_TTL_SEC, 600);
+    assert.equal(DEFAULT_TEMPLATE_CACHE_TTL_SEC, 2_160_000);
   }
   assert.equal(config.enabled, true);
   assert.equal(config.scopeMode, 'permissionOnly');
@@ -51,10 +53,30 @@ test('template cache defaults are endpoint-scoped with a 600-second TTL', () => 
   assert.equal(config.allowManualRefresh, true);
 });
 
-test('an explicitly stored template TTL is not replaced by the default', () => {
+test('template cache TTL keeps explicit seconds and caps the effective runtime TTL at 600 hours', () => {
   const runtimeCache = normalizeRuntimeCacheConfig(defaultRuntimeConfig());
-  const config = normalizeTemplateCacheConfig({ cache: { ttlSeconds: 28800 } }, runtimeCache);
-  assert.equal(config.ttlSeconds, 28800);
+  for (const [ttlSeconds, expected] of [[1, 1], [601, 601], [28_800, 28_800], [2_160_000, 2_160_000], [2_160_001, 2_160_000]]) {
+    const spec = { ...baseSpec, cache: { ttlSeconds } };
+    assert.equal(normalizeTemplateCacheConfig(spec, runtimeCache).ttlSeconds, expected);
+    assert.equal(validateTemplateSpecForStorage(spec).some(({ path }) => path === '$.cache.ttlSeconds'), ttlSeconds !== expected);
+  }
+});
+
+test('template cache TTL hours env override sets the default, subject to the same cap', () => {
+  const moduleUrl = new URL('../../scripts/dev-proxy-server.mjs', import.meta.url).href;
+  const script = `
+    import { normalizeTemplateCacheConfig } from ${JSON.stringify(moduleUrl)};
+    console.log(JSON.stringify([
+      normalizeTemplateCacheConfig({}).ttlSeconds,
+      normalizeTemplateCacheConfig({ cache: { ttlSeconds: 601 } }).ttlSeconds
+    ]));
+  `;
+  for (const [hours, expected] of [['36.5', 131_400], ['900', 2_160_000]]) {
+    const output = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8', env: { ...process.env, CMDBDYNAMIC_TEMPLATE_CACHE_TTL_HOURS: hours }
+    });
+    assert.deepEqual(JSON.parse(output), [expected, 601]);
+  }
 });
 
 test('privateUser cache mode is separated by current CMDBuild user', () => {

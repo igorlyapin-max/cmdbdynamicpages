@@ -168,7 +168,8 @@ test('Object groups round-trip explicit reference ID matching through visual rul
 test('Designer materializes a preserved relation source path on the original card and matches its actual value', async () => {
   const classes = [
     { name: 'Asset', attributes: [{ name: 'Hub', type: 'reference', targetClass: 'Hub' }] },
-    { name: 'Room', attributes: [{ name: 'Hub', type: 'reference', targetClass: 'Hub' }] },
+    { name: 'Room', attributes: [{ name: 'Hub', type: 'reference', targetClass: 'Hub' },
+      { name: 'Origin_System', description: 'Related system', type: 'string' }] },
     { name: 'Hub', attributes: [{ name: 'Tag', description: 'Site tag', type: 'string' }] },
     { name: 'Target', attributes: [{ name: 'Tag', type: 'string' }] }
   ];
@@ -181,7 +182,8 @@ test('Designer materializes a preserved relation source path on the original car
   const relation = { id: 'relation:rooms', type: 'relation', from: 'assets', as: 'rooms', domain: 'AssetRoom',
     targetClass: 'Room', sourcePrefix: 'Origin_', direction: 'source', distinct: false };
   const match = { id: 'match:matches', type: 'match', from: 'rooms', with: 'targets', as: 'matches', rightPrefix: 'Target_',
-    rules: [{ action: 'include', operator: 'equals', leftColumn: projection, rightColumn: 'Tag' }] };
+    rules: [{ action: 'include', operator: 'equals', leftColumn: projection, rightColumn: 'Tag' },
+      { action: 'include', operator: 'equals', leftColumn: 'Origin_System', rightColumn: 'Tag' }] };
   const spec = {
     version: 1,
     visualModels: [{ mode: 'objectGroup', selections }, { mode: 'objectMatching', selections, operations: [relation, match], output: { alias: 'matches' } }],
@@ -195,7 +197,8 @@ test('Designer materializes a preserved relation source path on the original car
   const catalog = { classes, domains, limits: { includeAttributes: true } };
   await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
     await seed({ id: 1, active: true, code: 'relation-origin', description: 'Relation origin', spec }, 'relations');
-    const rule = page.locator('[data-matching-rule-field="leftColumn"]');
+    const rules = page.locator('[data-matching-rule-field="leftColumn"]');
+    const rule = rules.first();
     const expandMatch = page.locator('[data-action="relation-operation-expand"][data-relation-operation-id="match:matches"]');
     await expandMatch.click();
     const picker = rule.locator('..');
@@ -214,6 +217,10 @@ test('Designer materializes a preserved relation source path on the original car
     await seed(saved, 'relations');
     await expandMatch.click();
     assert.equal(await rule.inputValue(), projection);
+    assert.equal(await rules.nth(1).inputValue(), 'Origin_System');
+    const relatedField = action(rules.nth(1).locator('..'), 'catalog-field-picker-toggle').filter({ hasText: 'Related system' });
+    await relatedField.waitFor();
+    assert.equal(await relatedField.innerText(), 'Related system');
     const step = (name) => saved.spec.steps.find(({ as }) => as === name);
     assert.ok(step('assets').columns.some(({ path }) => path === 'Hub.Tag'));
     assert.ok(!step('rooms').columns?.includes(projection));
@@ -224,7 +231,7 @@ test('Designer materializes a preserved relation source path on the original car
       '/classes/Asset/cards': [{ _id: 1, Code: 'asset', Hub: 10 }],
       '/classes/Target/cards': [{ _id: 2, Code: 'target', Tag: 'source-tag' }],
       '/classes/Asset/cards/1/relations': [{ _id: 5, _sourceType: 'Asset', _sourceId: 1, _destinationType: 'Room', _destinationId: 3, _domain: 'AssetRoom' }],
-      '/classes/Room/cards/3': { _id: 3, Code: 'room', Hub: 11 },
+      '/classes/Room/cards/3': { _id: 3, Code: 'room', Hub: 11, Origin_System: 'source-tag' },
       '/classes/Hub/cards/10': { _id: 10, Tag: 'source-tag' },
       '/classes/Hub/cards/11': { _id: 11, Tag: 'target-tag' }
     };

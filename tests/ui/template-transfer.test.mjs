@@ -360,8 +360,13 @@ async function withFullDesigner({ locale, section, runtimeConfig, spec, attribut
   } finally { await browser.close(); }
 }
 
-for (const ttlSeconds of [undefined, 28800, 601]) {
-  test(`Designer reads and saves template cache TTL in seconds: ${ttlSeconds ?? 'default'}`, async () => {
+for (const [ttlSeconds, hours, editedHours, savedSeconds] of [
+  [undefined, '600', '600', 2_160_000],
+  [28_800, '8', '36.5', 131_400],
+  [601, '0.166944', undefined, 601],
+  [1, '0.000278', undefined, 1]
+]) {
+  test(`Designer shows template cache TTL in hours and saves seconds: ${ttlSeconds ?? 'default'}`, async () => {
     const spec = {
       version: 1,
       steps: [{ type: 'selectCards', className: 'Item', as: 'items' }],
@@ -371,14 +376,36 @@ for (const ttlSeconds of [undefined, 28800, 601]) {
     await withFullDesigner({ locale: 'en', section: 'templates', runtimeConfig: defaultRuntimeConfig(), spec }, async (page, writes) => {
       await page.locator('[data-action="select-template"][data-code="existing"]').click();
       await page.locator('a[data-designer-section="cache"]').click();
-      const input = page.getByRole('spinbutton', { name: 'Template cache TTL, seconds' });
-      await input.waitFor();
-      const expected = ttlSeconds ?? 600;
-      assert.equal(await input.inputValue(), String(expected));
+      const input = page.getByRole('spinbutton', { name: 'Template cache TTL, hours' });
+      const save = page.locator('.designer-actionbar [data-action="save-template"]');
+      await input.waitFor({ state: 'visible' });
+      const bounds = await input.boundingBox();
+      assert.ok(bounds?.width > 0 && bounds?.height > 0);
+      assert.equal(await input.getAttribute('max'), '600');
+      assert.equal(await input.inputValue(), hours);
+      assert.equal(await input.evaluate((field) => field.validity.valid), true);
+      if (ttlSeconds === 28800) {
+        await input.fill('1');
+        await input.press('End');
+        await input.press('e');
+        assert.equal(await input.evaluate((field) => field.validity.badInput), true);
+        await save.click();
+        await page.getByText('Invalid value for Template cache TTL, hours.', { exact: true }).waitFor();
+        assert.equal(writes.length, 0);
+        await input.fill(hours);
+      }
+      if (ttlSeconds === undefined) {
+        await input.fill('600.01');
+        await save.click();
+        await page.getByText('Invalid value for Template cache TTL, hours.', { exact: true }).waitFor();
+        assert.equal(writes.length, 0);
+      }
+      if (editedHours !== undefined) await input.fill(editedHours);
       const response = page.waitForResponse((res) => res.request().method() === 'PUT' && new URL(res.url()).pathname.endsWith('/templates/existing'));
-      await page.locator('.designer-actionbar [data-action="save-template"]').click();
+      await save.click();
       await response;
-      assert.equal(writes[0].body.spec.cache.ttlSeconds, expected);
+      assert.equal(writes[0].body.spec.cache.ttlSeconds, savedSeconds);
+      assert.equal(Object.hasOwn(writes[0].body.spec.cache, 'ttlHours'), false);
     });
   });
 }
@@ -1719,7 +1746,7 @@ test('Designer publication gates shared refresh and clears consent when switched
     const runtimeMode = page.locator('#cmdp-publish-mode');
     const refreshMode = page.getByRole('combobox', { name: 'Обновление из отчёта' });
     const warning = page.locator('#cmdp-publish-shared-refresh-warning');
-    const consent = page.getByRole('checkbox', { name: 'Разрешаю читателям отчёта заменять общий снимок' });
+    const consent = page.getByRole('checkbox', { name: 'Разрешаю пользователям с правом публикации заменять общий снимок из отчёта' });
     const save = page.locator('[data-action="save-template"]');
     const apply = page.locator('[data-action="apply-publication"]');
     const publish = page.locator('[data-action="publish-snapshot"]');

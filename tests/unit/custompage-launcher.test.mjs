@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
 import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostics-ui.mjs';
+import { DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS } from '../../scripts/dev-proxy-server.mjs';
 import { resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
 
@@ -149,6 +150,7 @@ function generatedDynamicPagesClientScript() {
     'DEFAULT_EMPTY_RESULT_TEXT',
     'DEFAULT_PERMISSION_DENIED_TEXT',
     'DEFAULT_TEMPLATE_CACHE_TTL_SEC',
+    'MAX_TEMPLATE_CACHE_TTL_HOURS',
     'D2_IMPORT_SEMANTIC_MODEL_REVISION',
     'D2_IMPORT_ENDPOINT_PROFILE_VERSION',
     'D2_IMPORT_STRUCTURE_TREE_VERSION',
@@ -174,7 +176,7 @@ function generatedDynamicPagesClientScript() {
     return Number(match[1]);
   });
   return factory(createUiRequestDiagnostics, createAssistantDiagnosticsUi, resolveTemplateParameters, staticSnapshotParamPairs,
-    bindViewLargeExecutionHelpers(proxySource), 'empty result', 'permission denied', 3600, ...versions, 'assistant system prompt',
+    bindViewLargeExecutionHelpers(proxySource), 'empty result', 'permission denied', DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS, ...versions, 'assistant system prompt',
     'object flow prompt', 'semantic plan prompt', 'diagram semantics prompt', 'diagram binding intent prompt', 'diagram placement prompt',
     'diagram connections prompt', 'diagram critique prompt')();
 }
@@ -2151,7 +2153,7 @@ test('runtime diagram view exposes D2 rendered SVG and source download affordanc
   assert.match(proxySource, /templateAction === 'run' && !cacheDisabled/);
   assert.doesNotMatch(proxySource, /templateAction === 'run' && !cacheDisabled && !d2Output/);
   assert.match(runtimeSource, /renderRuntimeViewerBlock\(diagram, true, toolbar, result, diagramIndex\)/);
-  assert.match(runtimeSource, /function renderRuntimeIntoApp\(result, restoringDynamic\)/);
+  assert.match(runtimeSource, /function renderRuntimeIntoApp\(result, restoringDynamic, preparedTables\)/);
   assert.match(runtimeSource, /initializeDiagramViewports\(app\)/);
   assert.match(loadSource, /runtimeSystemParam\(entry\[0\]\)/);
   assert.match(loadSource, /result\.downloadMode = 'template'/);

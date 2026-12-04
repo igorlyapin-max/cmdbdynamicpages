@@ -248,7 +248,9 @@ function contractError(code, message, indexBudget) {
 }
 
 // matchValues and groupValues are private, row-aligned values from before projection.
-export function buildLargeTableIndex(table, optionRows = [], { matchValues, groupValues, maxRows = LARGE_TABLE_ROW_BUDGET } = {}) {
+export function buildLargeTableIndex(table, optionRows = [], {
+  matchValues, groupValues, resolveCellLinks, maxRows = LARGE_TABLE_ROW_BUDGET
+} = {}) {
   const rawConfig = table?.presentation?.largeTable;
   if (rawConfig == null) return null;
   const columns = Array.isArray(table.columns) ? [...new Set(table.columns.filter(identifier))] : [];
@@ -311,7 +313,9 @@ export function buildLargeTableIndex(table, optionRows = [], { matchValues, grou
     const group = config.groupKeys.length ? opaqueId('g_', (
       groupValues === undefined ? config.groupKeys.map((field) => own(row, field)) : groupValues[index]
     ).map(groupValue)) : null;
-    return { visible, group, meta: safeRowMeta(table, columns, index) };
+    const links = resolveCellLinks?.(visible, index, columns);
+    return { visible, group, meta: safeRowMeta(table, columns, index),
+      ...(links && Object.keys(links).length ? { links } : {}) };
   });
 
   const groupsByScope = {};
@@ -333,6 +337,7 @@ export function buildLargeTableIndex(table, optionRows = [], { matchValues, grou
 
   return freezeTree({
     version: 1,
+    ...(resolveCellLinks ? { cellLinksResolved: true } : {}),
     table: tableHeader(table, columns, config),
     options: [...options.values()].sort((a, b) => compare(a.label, b.label) || compare(a.key, b.key)),
     byKey,
@@ -514,6 +519,9 @@ export function queryLargeTablePage(index, query = {}) {
   const selected = rows.slice(offset, offset + limit);
   // Metadata indexes are relative to the returned page, never to the source rows.
   const cellMeta = Object.fromEntries(selected.flatMap(({ meta }, position) => meta ? [[position, meta]] : []));
-  const table = { ...index.table, rows: selected.map(({ visible }) => visible), cellMeta };
+  const cellLinks = index.cellLinksResolved
+    ? Object.fromEntries(selected.flatMap(({ links }, position) => links ? [[position, links]] : [])) : undefined;
+  const table = { ...index.table, rows: selected.map(({ visible }) => visible), cellMeta,
+    ...(cellLinks ? { cellLinks } : {}) };
   return { table, total: rows.length, offset, limit, incomplete, ...(summary ? { groupIds: selected.map(({ group: id }) => id) } : {}) };
 }

@@ -40,6 +40,13 @@ function close(server) {
   return new Promise((resolve) => server.close(resolve));
 }
 
+function templateCard(code, spec, canUpdate) {
+  return {
+    _id: code, Code: code, Description: code, SpecJson: JSON.stringify(spec),
+    Active: true, _can_read: true, ...(canUpdate === undefined ? {} : { _can_update: canUpdate })
+  };
+}
+
 async function upstream(t, templates, read, userForToken = (token) => token) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://fixture');
@@ -52,10 +59,8 @@ async function upstream(t, templates, read, userForToken = (token) => token) {
     if (override) ({ data = [], status = 200, total } = override);
     else if (path.endsWith('/sessions/current')) data = { username: userForToken(token), role: 'Reader' };
     else if (path.endsWith('/Cst_QueryTemplate/cards')) {
-      data = Object.entries(templates).map(([code, spec]) => ({
-        _id: code, Code: code, Description: code, SpecJson: JSON.stringify(spec),
-        Active: true, _can_read: true, _can_update: true
-      }));
+      data = Object.entries(templates).map(([code, spec]) =>
+        templateCard(code, spec, !['reader', 'different-reader'].includes(token)));
     } else if (path.endsWith('/Cst_QueryToolConfig/cards')) {
       data = [{ _id: 1, Code: ROOT, RootCode: ROOT, Active: true,
         RuntimeConfigJson: JSON.stringify({ runtimeCache: { refreshCooldownSec: 1 } }) }];
@@ -184,7 +189,7 @@ async function redisFixture(t) {
       case 'DEL': return remove([key, ...args]);
       case 'EVAL': {
         const count = Number(args[0]);
-        const [state, value, index] = args.slice(1, count + 1);
+        const [state, value, index, generationIndex] = args.slice(1, count + 1);
         const argv = args.slice(count + 1);
         if (state.includes(':report-source-epoch:')) {
           const old = values.get(state);
@@ -215,6 +220,31 @@ async function redisFixture(t) {
           sourceEntries.set(entryKey, proposed);
           sourceEvents.push('store');
           return 'stored';
+        }
+        if (state.includes(':runtime-result-generation:')) {
+          if (count === 2) {
+            assert.match(key, /SADD[\s\S]*PTTL[\s\S]*SET[\s\S]*return generation/);
+            const generation = argv[2] === '1' ? argv[0] : values.get(state) || argv[0];
+            add(value, argv[3]);
+            values.set(state, generation);
+            return generation;
+          }
+          assert.equal(count, 4);
+          assert.match(key, /GET[\s\S]*return 0[\s\S]*SADD[\s\S]*SET/);
+          if (values.get(state) !== argv[0]) return 0;
+          if (argv[5] === '1') {
+            if (!values.has(value)) return 0;
+          } else {
+            add(index, argv[3]);
+          }
+          add(generationIndex, argv[6]);
+          values.set(value, argv[1]);
+          return 1;
+        }
+        if (state.includes(':runtime-result-generation-index:')) {
+          assert.equal(count, 1);
+          assert.match(key, /SMEMBERS[\s\S]*DEL/);
+          return remove([...(sets.get(state) || [])].map((id) => argv[0] + id).concat(state));
         }
         if (state.includes(':runtime-relation-generation:')) {
           if (key.includes('local generation')) {
@@ -724,6 +754,92 @@ test('paged snapshot publication ignores retained diagram mappings only in table
   assert.equal(redis.commits.length, commitsBefore, 'the configuration conflict must not commit a snapshot');
 });
 
+test('paged all-mode links stay row-aligned in public snapshots and dynamic views', async (t) => {
+  const code = 'PagedLinks';
+  const dynamicCode = 'DynamicPagedLinks';
+  const spec = {
+    version: 1,
+    params: { site: { type: 'string', required: true, default: 'west' } },
+    steps: [SELECT],
+    result: { tables: [{
+      ...PAGED,
+      columns: ['Code', 'Description'],
+      presentation: { ...PAGED.presentation, columnLinks: {
+        Code: {
+          mode: 'link', urlTemplate: '${mysource.sourceURLSelection1}',
+          textTemplate: '${param.site}: ${mysource.value} (${row.Description})', target: 'blank'
+        },
+        Description: {
+          mode: 'link', urlTemplate: '/cmdbuild/ui/#classes/${mysource.sourceClass}/cards/${mysource.sourceId}?label=${row.Description}'
+        }
+      } }
+    }] }
+  };
+  const cards = rows('needle-b', 'skip', 'needle-c', 'needle-a').map((card) => ({
+    ...card, Class: 'Asset', Description: card.Code === 'needle-a' ? '' : 'Label ' + card._id, Private: 'unprojected-card-value'
+  }));
+  let sourceReads = 0;
+  const redis = await redisFixture(t);
+  const snapshotSpec = { ...spec, publish: { ...STATIC, paramsMode: 'exact' } };
+  const mock = await upstream(t, { [code]: snapshotSpec, [dynamicCode]: spec }, (url) => {
+    if (url.pathname.endsWith('/classes/Asset/cards')) {
+      sourceReads += 1;
+      return { data: cards };
+    }
+  });
+  const request = await backend(t, mock, redis.origin);
+  const params = { site: 'east' };
+  const published = await publish(request, code, snapshotSpec, 'editor', params);
+  assert.equal(published.status, 200, JSON.stringify(published.json));
+
+  const assertNoRawSourceMetadata = (payload) => {
+    const exposed = JSON.stringify(payload).match(
+      /"(?:_id|Class|source|sourceClass|sourceId|sourceUrls|sourceURL\w*|domainPath|Private)"\s*:|unprojected-card-value/u);
+    assert.equal(exposed?.[0], undefined, 'response exposes raw source metadata');
+  };
+  const assertPage = (response, total, site, ...expectedCards) => {
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.equal(response.json.total, total);
+    const { table } = response.json;
+    assert.deepEqual(table.rows, expectedCards.map(({ Code, Description }) => ({ Code, Description })));
+    assert.deepEqual(table.cellLinks, Object.fromEntries(expectedCards.map(({ _id, Code, Description }, index) => {
+      const href = '/cmdbuild/ui/#classes/Asset/cards/' + _id;
+      return [index, {
+        Code: { href, text: `${site}: ${Code} (${Description})`, target: 'blank' },
+        Description: { href: href + '?label=' + Description, text: Description, target: 'self' }
+      }];
+    })));
+    assertNoRawSourceMetadata(response.json);
+  };
+  const pagePath = (collection, template, query, requestParams = {}) => `/${collection}/${template}/table-page?` + new URLSearchParams({
+    ...requestParams, cmdpTable: JSON.stringify({ table: 'items', op: 'rows', ...query })
+  });
+  const sorted = { sort: 'Code', direction: 'desc', limit: 2 };
+  const filtered = { ...sorted, search: 'NEEDLE', offset: 1 };
+
+  const readsAfterPublish = sourceReads;
+  const shell = await request(`/public-snapshots/${code}/run?` + new URLSearchParams({ ...params, cmdpTableShell: '1' }));
+  assert.equal(shell.status, 200, JSON.stringify(shell.json));
+  const { snapshotRevision } = shell.json.tableView;
+  assert.ok(snapshotRevision);
+  const publicPage = (query) => request(pagePath('public-snapshots', code, { snapshotRevision, ...query }, params));
+  assertNoRawSourceMetadata(shell.json);
+  await t.test('anonymous row pages read resolved links from the snapshot', async () => {
+    assertPage(await publicPage({ limit: 2 }), 4, 'east', cards[0], cards[1]);
+    assertPage(await publicPage(sorted), 4, 'east', cards[1], cards[2]);
+    assertPage(await publicPage(filtered), 3, 'east', cards[0], cards[3]);
+    assert.equal(sourceReads, readsAfterPublish, 'published links must be returned without reading live cards');
+  });
+
+  await t.test('dynamic row pages preserve resolved links when reusing the view', async () => {
+    const dynamicPage = (query) => request(pagePath('templates', dynamicCode, query), { token: 'reader' });
+    const first = await dynamicPage(sorted);
+    assertPage(first, 4, 'west', cards[1], cards[2]);
+    assert.ok(first.json.viewId);
+    assertPage(await dynamicPage({ ...filtered, viewId: first.json.viewId }), 3, 'west', cards[0], cards[3]);
+  });
+});
+
 test('anonymous run, viewer shell and public paging expose only the canonical table, even with an old index', async (t) => {
   const redis = await redisFixture(t);
   const hidden = { name: 'hidden', columns: ['Code'], presentation: { largeTable: { mode: 'key',
@@ -813,6 +929,145 @@ test('personal refresh conflicts with republish of an ignore snapshot across two
   assert.equal((await a(page, { token: 'reader' })).json.table.rows[0].Code, 'reader');
   assert.equal((await a(page, { token: 'different-reader' })).status, 409);
   assert.deepEqual((await b(publicRun)).json, current.json);
+});
+
+test('static refresh requires both shared opt-in and the current session publish permission', async (t) => {
+  const redis = await redisFixture(t);
+  const shared = { version: 1, steps: [SELECT], result: { tables: [PAGED] }, publish: SHARED };
+  const personal = { ...shared, publish: STATIC };
+  const templates = { SharedAccess: shared, NoSharedOptIn: personal };
+  const calls = [];
+  const mock = await upstream(t, templates, ({ pathname }, token) => {
+    const path = pathname.replace('/cmdbuild/services/rest/v3', '');
+    calls.push({ path, token });
+    if (path === '/classes/Cst_QueryTemplate/cards') {
+      // Explicit card denial takes precedence; the independent editor uses the class fallback.
+      const canUpdate = token === 'reader' ? false : token === 'publisher' ? true : undefined;
+      return { data: Object.entries(templates).map(([code, spec]) => templateCard(code, spec, canUpdate)) };
+    }
+    if (path === '/classes/Cst_QueryTemplate') {
+      return token === 'unverified' ? { status: 503 } : { data: { _can_update: true } };
+    }
+    if (path === '/classes/Asset/cards') return { data: rows(token) };
+  });
+  const request = await backend(t, mock, redis.origin);
+  const open = (code) => request('/public-snapshots/' + code + '/run?json=true');
+  const refreshPath = (code) => '/templates/' + code + '/refresh-snapshot';
+  const refresh = (code, token, expectedMode, expectedSnapshotRevision) =>
+    request(refreshPath(code) + '?cmdpTableShell=1', {
+      token, method: 'POST', body: { expectedMode, expectedSnapshotRevision }
+    });
+  const assertCapability = async (code, token, mode, snapshotRevision) => {
+    const response = await request(refreshPath(code), { token });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.equal(response.json.available, true);
+    assert.equal(response.json.mode, mode);
+    assert.equal(response.json.snapshotRevision, snapshotRevision);
+  };
+  const assertDenied = (response, status, reason) => {
+    assert.equal(response.status, status, JSON.stringify(response.json));
+    assert.equal(response.json.reason, reason);
+    assert.equal(response.json.result, undefined);
+    assert.equal(response.json.tableView, undefined);
+  };
+  const assertNoReportReads = (since) => {
+    const aclPaths = ['/sessions/current', '/classes/Cst_QueryTemplate/cards', '/classes/Cst_QueryTemplate'];
+    assert.deepEqual(calls.slice(since).filter(({ path }) => !aclPaths.includes(path)), []);
+  };
+  for (const [code, spec] of Object.entries(templates)) {
+    const published = await publish(request, code, spec, 'publisher');
+    assert.equal(published.status, 200, JSON.stringify(published.json));
+  }
+
+  const before = await open('SharedAccess');
+  const revision = before.json.cache.snapshotRevision;
+  assert.ok(revision);
+  const beforeChecks = calls.length;
+  await assertCapability('SharedAccess', 'reader', 'personal', revision);
+  await assertCapability('SharedAccess', 'independent-editor', 'shared', revision);
+  assertDenied(await refresh('SharedAccess', 'reader', 'shared', revision), 403, 'template_update_forbidden');
+  assertDenied(await request(refreshPath('SharedAccess'), { token: 'unverified' }), 502, 'template_permission_check_failed');
+  assertDenied(await refresh('SharedAccess', 'unverified', 'shared', revision), 502, 'template_permission_check_failed');
+  assertNoReportReads(beforeChecks);
+  assert.equal(redis.commits.length, 2, 'only the two initial publications wrote');
+  assert.deepEqual(await open('SharedAccess'), before);
+
+  const reader = await refresh('SharedAccess', 'reader', 'personal', revision);
+  assert.equal(reader.status, 200, JSON.stringify(reader.json));
+  assert.equal(reader.json.mode, 'personal');
+  assert.equal(reader.json.tableView.kind, 'personal');
+  assert.ok(reader.json.tableView.viewId);
+  assert.deepEqual(await open('SharedAccess'), before);
+
+  const noOptIn = await open('NoSharedOptIn');
+  await assertCapability('NoSharedOptIn', 'independent-editor', 'personal', noOptIn.json.cache.snapshotRevision);
+  assertDenied(await refresh('NoSharedOptIn', 'independent-editor', 'shared', noOptIn.json.cache.snapshotRevision),
+    409, 'snapshot_refresh_conflict');
+  const editorPersonal = await refresh('NoSharedOptIn', 'independent-editor', 'personal', noOptIn.json.cache.snapshotRevision);
+  assert.equal(editorPersonal.status, 200, JSON.stringify(editorPersonal.json));
+  assert.equal(editorPersonal.json.mode, 'personal');
+  assert.equal(editorPersonal.json.tableView.kind, 'personal');
+  assert.deepEqual(await open('NoSharedOptIn'), noOptIn);
+  assert.equal(redis.commits.length, 2, 'personal refreshes did not write a public snapshot');
+
+  const editorShared = await refresh('SharedAccess', 'independent-editor', 'shared', revision);
+  assert.equal(editorShared.status, 200, JSON.stringify(editorShared.json));
+  assert.equal(editorShared.json.mode, 'shared');
+  assert.equal(editorShared.json.tableView.kind, 'public');
+  const after = await open('SharedAccess');
+  assert.notEqual(after.json.cache.snapshotRevision, revision);
+  assert.equal(after.json.cache.snapshotRevision, editorShared.json.tableView.snapshotRevision);
+  assert.equal(after.json.tables[0].rows[0].Code, 'independent-editor');
+  assert.equal(redis.commits.length, 3);
+});
+
+test('shared refresh rechecks publish permission after computation and keeps the original snapshot on revocation', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'RevokedRefresh';
+  const spec = { version: 1, steps: [SELECT], result: { tables: [PAGED] }, publish: SHARED };
+  const entered = deferredSignal();
+  const release = deferredSignal();
+  const editorPermissions = [];
+  let editorCanUpdate = true;
+  const mock = await upstream(t, { [code]: spec }, async ({ pathname }, token) => {
+    if (pathname.endsWith('/Cst_QueryTemplate/cards') && token === 'revoked-editor') {
+      editorPermissions.push(editorCanUpdate);
+      return { data: [templateCard(code, spec, editorCanUpdate)] };
+    }
+    if (pathname.endsWith('/classes/Asset/cards')) {
+      if (token === 'revoked-editor') {
+        entered.resolve();
+        await release.promise;
+      }
+      return { data: rows(token) };
+    }
+  });
+  const request = await backend(t, mock, redis.origin);
+  const initial = await publish(request, code, spec, 'publisher');
+  assert.equal(initial.status, 200, JSON.stringify(initial.json));
+  const publicPath = '/public-snapshots/' + code + '/run?json=true';
+  const before = await request(publicPath);
+  assert.equal(before.status, 200);
+  assert.equal(before.json.tables[0].rows[0].Code, 'publisher');
+  const pending = request('/templates/' + code + '/refresh-snapshot?cmdpTableShell=1', {
+    token: 'revoked-editor', method: 'POST',
+    body: { expectedMode: 'shared', expectedSnapshotRevision: before.json.cache.snapshotRevision }
+  });
+  try {
+    await Promise.race([entered.promise, pending.then((response) => assert.fail(JSON.stringify(response)))]);
+    assert.ok(editorPermissions.includes(true), 'the initial template read granted editor access');
+    editorCanUpdate = false;
+  } finally {
+    release.resolve();
+  }
+  const rejected = await pending;
+  assert.equal(rejected.status, 403, JSON.stringify(rejected.json));
+  assert.equal(rejected.json.reason, 'template_update_forbidden');
+  assert.equal(rejected.json.result, undefined);
+  assert.equal(rejected.json.tableView, undefined);
+  assert.equal(editorPermissions.at(-1), false);
+  assert.equal(redis.commits.length, 1, 'nothing was written after revocation');
+  assert.deepEqual(await request(publicPath), before);
 });
 
 test('Redis fences delayed snapshot writes and distinguishes a timeout before EVAL', async (t) => {
@@ -1046,6 +1301,11 @@ test('a stored page size reaches the public table and details only after shared 
     token: 'admin', method: 'PUT', body: { runtimeConfig: { executionLimits: { reportPageSize: 2 } } }
   });
   assert.equal(saved.status, 200, JSON.stringify(saved.json));
+  assert.deepEqual((await request(shellPath)).json.tableView, before);
+  const readerRefresh = await request('/templates/' + code + '/refresh-snapshot?cmdpTableShell=1', { token: 'reader', method: 'POST',
+    body: { expectedMode: 'personal', expectedSnapshotRevision: before.snapshotRevision } });
+  assert.equal(readerRefresh.status, 200, JSON.stringify(readerRefresh.json));
+  assert.equal(readerRefresh.json.tableView.kind, 'personal');
   assert.deepEqual((await request(shellPath)).json.tableView, before);
   const refreshed = await request('/templates/' + code + '/refresh-snapshot?cmdpTableShell=1', { token: 'editor', method: 'POST',
     body: { expectedMode: 'shared', expectedSnapshotRevision: before.snapshotRevision } });
@@ -1873,7 +2133,7 @@ async function sourceReadFixture(t, { templates = {}, cards, rejectFilter = () =
     request('/draft/' + action + '?includeDiagrams=false' + (maxRows ? '&maxRows=' + maxRows : ''), {
       token, method: 'POST', body: { template: { code: 'SourceReadFixture', spec }, params }
     });
-  return { reads, request, draft };
+  return { origin, reads, request, draft };
 }
 
 const eq = (path, value, extra = {}) => ({ path, op: 'equals', value, ...extra });
@@ -1909,6 +2169,230 @@ function assertSourceCacheTrace(response, status, savedRestCalls) {
   assert.equal(evidence?.savedRestCalls, savedRestCalls);
   return evidence;
 }
+
+test('ordinary result generations fence an old in-flight build in Redis across two BFFs and in memory', async (t) => {
+  for (const shared of [true, false]) {
+    await t.test(shared ? 'two BFFs with Redis' : 'one BFF with memory', async (t) => {
+      const redis = shared ? await redisFixture(t) : null;
+      const code = 'ResultGenerationRace';
+      const entered = deferredSignal();
+      const release = deferredSignal();
+      let current = 'Old';
+      const mock = await upstream(t, { [code]: sourceCacheParamSpec() }, async (url, token) => {
+        if (!url.pathname.endsWith('/classes/Asset/cards')) return;
+        const captured = current;
+        if (token === 'slow') { entered.resolve(); await release.promise; }
+        return { data: sourceCacheFixtureRows(captured) };
+      }, () => 'same-user');
+      const a = await backend(t, mock, redis?.origin);
+      const b = shared ? await backend(t, mock, redis.origin) : a;
+      const run = (request, token, query = {}) =>
+        request(sourceCacheRunPath(code, cacheTestNetworkA, { json: '1', ...query }), { token });
+      const pending = run(a, 'slow');
+      let refreshed;
+      try {
+        await Promise.race([entered.promise, pending.then((response) => assert.fail(JSON.stringify(response)))]);
+        current = 'New';
+        refreshed = await b(sourceCacheRunPath(code, cacheTestNetworkA, { json: '1' }), {
+          token: 'editor', method: 'POST', body: { forceRefresh: true, params: { network: cacheTestNetworkA } }
+        });
+        assert.equal(refreshed.status, 200, JSON.stringify(refreshed.json));
+        assert.equal(refreshed.json.cache.status, 'force-refresh');
+        assert.deepEqual(refreshed.json.tables[0].rows, [{ Code: 'FirstNew' }]);
+      } finally { release.resolve(); }
+      const old = await pending;
+      assert.equal(old.status, 200, JSON.stringify(old.json));
+      assert.deepEqual(old.json.tables[0].rows, [{ Code: 'FirstOld' }]);
+      assert.equal(old.json.cache.key, refreshed.json.cache.key, 'the public key must remain logical');
+      const hit = await run(a, 'editor');
+      assert.equal(hit.status, 200, JSON.stringify(hit.json));
+      assert.equal(hit.json.cache.status, 'hit');
+      assert.deepEqual(hit.json.tables[0].rows, [{ Code: 'FirstNew' }]);
+      if (shared) assert.equal([...redis.values.keys()].filter((key) => key.includes(':runtime:')).length, 1);
+    });
+  }
+});
+
+test('ordinary result generations rotate on accepted refresh failure, but not on a source refresh failure or wait', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'ResultGenerationRefresh';
+  let reads = 0;
+  let reject = false;
+  const mock = await upstream(t, { [code]: sourceCacheParamSpec() }, (url) => {
+    if (url.pathname.endsWith('/Cst_QueryToolConfig/cards')) {
+      return { data: [{ Code: ROOT, RuntimeConfigJson: JSON.stringify({ runtimeCache: { refreshCooldownSec: 60 } }) }] };
+    }
+    if (!url.pathname.endsWith('/classes/Asset/cards')) return;
+    reads++;
+    return reject ? { status: 403 } : { data: sourceCacheFixtureRows(reads === 1 ? 'Old' : 'New') };
+  });
+  const a = await backend(t, mock, redis.origin);
+  const b = await backend(t, mock, redis.origin);
+  const run = (request, query = {}) => request(sourceCacheRunPath(code, cacheTestNetworkA, { json: '1', ...query }), { token: 'editor' });
+  const initial = await run(a);
+  assert.equal(initial.status, 200, JSON.stringify(initial.json));
+  assert.deepEqual(initial.json.tables[0].rows, [{ Code: 'FirstOld' }]);
+  const [generationKey] = [...redis.values.keys()].filter((key) => key.includes(':runtime-result-generation:'));
+  assert.ok(generationKey);
+  const initialGeneration = redis.values.get(generationKey);
+
+  redis.faults.sourceUnavailable = true;
+  const unavailable = await run(b, { refresh: '1' });
+  assert.equal(unavailable.status, 503, JSON.stringify(unavailable.json));
+  assert.equal(unavailable.json.reason, 'runtime_cache_unavailable');
+  assert.equal(redis.values.get(generationKey), initialGeneration);
+  assert.equal(reads, 1);
+  redis.faults.sourceUnavailable = false;
+
+  reject = true;
+  const denied = await run(b, { refresh: '1' });
+  assert.equal(denied.status, 403, JSON.stringify(denied.json));
+  const acceptedGeneration = redis.values.get(generationKey);
+  assert.notEqual(acceptedGeneration, initialGeneration);
+  const wait = await run(a, { refresh: '1' });
+  assert.equal(wait.status, 200, JSON.stringify(wait.json));
+  assert.equal(wait.json.cache.status, 'refresh-wait');
+  assert.equal(wait.json.result, undefined);
+  assert.equal(reads, 2);
+  assert.equal(redis.values.get(generationKey), acceptedGeneration);
+
+  reject = false;
+  const recovered = await run(a);
+  assert.equal(recovered.status, 200, JSON.stringify(recovered.json));
+  assert.equal(recovered.json.cache.status, 'miss');
+  assert.deepEqual(recovered.json.tables[0].rows, [{ Code: 'FirstNew' }]);
+  assert.equal((await run(b)).json.cache.status, 'hit');
+});
+
+test('ordinary result generation replaces a warm hit across both BFFs even when Refresh cannot store the new rows', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'UnstableRefreshResult';
+  const records = Array.from({ length: 1001 }, (_, index) => ({
+    _id: index + 1, Code: 'Old-' + (index + 1), Address: index === 0 ? '192.0.2.7' : '203.0.113.1'
+  }));
+  let unstablePage = 0;
+  let refreshing = false;
+  const { origin, request: a, reads } = await sourceReadFixture(t, {
+    redis, templates: { [code]: sourceCacheParamSpec({}, 1100) },
+    cards: () => {
+      if (!refreshing) return records;
+      const Code = ++unstablePage % 3 === 0 ? 'ChangedDuringVerification' : 'New';
+      return [{ ...records[0], Code }, ...records.slice(1)];
+    }
+  });
+  const b = await backend(t, origin, redis.origin);
+  const run = (request, query = {}) => request(sourceCacheRunPath(code, cacheTestNetworkA, { json: '1', ...query }), { token: 'editor' });
+  const warm = await run(a);
+  assertSourceCacheTrace(warm, 'miss', 0);
+  const hit = await run(b);
+  assert.equal(hit.json.cache.status, 'hit');
+  assert.deepEqual(hit.json.tables[0].rows, [{ Code: 'Old-1' }]);
+  assert.equal(reads.length, 4);
+  const physicalEntries = () => [...redis.values].filter(([key]) => key.includes(':runtime:'));
+  const oldEntries = physicalEntries();
+  assert.equal(oldEntries.length, 1);
+  assert.equal(redis.sourceEntries.size, 1);
+
+  refreshing = true;
+  const refreshed = await run(b, { refresh: '1' });
+  assert.equal(assertSourceCacheTrace(refreshed, 'bypass', 0).reason, 'source_changed_during_scan');
+  assert.equal(refreshed.json.cache.status, 'refresh');
+  assert.equal(refreshed.json.cache.key, warm.json.cache.key);
+  assert.deepEqual(refreshed.json.tables[0].rows, [{ Code: 'New' }]);
+  assert.deepEqual(physicalEntries(), oldEntries, 'unverified refresh must not store a new result');
+  assert.equal(redis.sourceEntries.size, 1, 'unverified refresh must not store a new source');
+
+  for (const request of [a, b]) {
+    const subsequent = await run(request);
+    assert.equal(assertSourceCacheTrace(subsequent, 'bypass', 0).reason, 'source_changed_during_scan');
+    assert.equal(subsequent.json.cache.status, 'miss');
+    assert.deepEqual(subsequent.json.tables[0].rows, [{ Code: 'New' }]);
+  }
+  assert.equal(reads.length, 13, 'each post-rotation request must actually read and verify its source');
+  assert.deepEqual(physicalEntries(), oldEntries, 'the old physical entry remains but is no longer addressable');
+});
+
+test('ordinary result refresh fails closed when the access probe cannot address a warm result', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'ResultGenerationProbe';
+  const spec = { ...sourceCacheParamSpec(), cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 } };
+  let probeUnavailable = false;
+  let reads = 0;
+  const mock = await upstream(t, { [code]: spec }, (url) => {
+    if (url.pathname.endsWith('/classes/Asset/attributes')) {
+      return probeUnavailable ? { status: 503 } : {
+        data: ['Code', 'Description', 'Address'].map((name) => ({ name, type: 'string', active: true }))
+      };
+    }
+    if (!url.pathname.endsWith('/classes/Asset/cards')) return;
+    reads++;
+    return { data: sourceCacheFixtureRows(probeUnavailable ? 'Bypass' : 'Warm') };
+  });
+  const a = await backend(t, mock, redis.origin);
+  const b = await backend(t, mock, redis.origin);
+  const path = sourceCacheRunPath(code, cacheTestNetworkA, { json: '1' });
+  const run = (request, target = path) => request(target, { token: 'editor' });
+  const warm = await run(a);
+  assert.equal(warm.status, 200, JSON.stringify(warm.json));
+  assert.equal(warm.json.cache.status, 'miss');
+  const generations = () => [...redis.values].filter(([key]) => /:(?:report-source-epoch|runtime-result-generation):/.test(key));
+  const before = generations();
+
+  probeUnavailable = true;
+  const bypass = await run(b);
+  assert.equal(bypass.status, 200, JSON.stringify(bypass.json));
+  assert.equal(bypass.json.cache.status, 'bypass');
+  assert.deepEqual(bypass.json.tables[0].rows, [{ Code: 'FirstBypass' }]);
+  const readsBeforeRefresh = reads;
+  const rejected = await run(b, path + '&refresh=1');
+  assert.equal(rejected.status, 503, JSON.stringify(rejected.json));
+  assert.equal(rejected.json.reason, 'runtime_cache_unavailable');
+  assert.equal(reads, readsBeforeRefresh);
+  assert.deepEqual(generations(), before);
+
+  probeUnavailable = false;
+  const hit = await run(b);
+  assert.equal(hit.json.cache.status, 'hit');
+  assert.deepEqual(hit.json.tables[0].rows, [{ Code: 'FirstWarm' }]);
+});
+
+test('ordinary result generation registry revokes cold builds on template invalidation across BFFs', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'ResultGenerationInvalidation';
+  const original = sourceCacheParamSpec();
+  const next = sourceCacheParamSpec({}, 9);
+  const templates = { [code]: original };
+  const entered = deferredSignal();
+  const release = deferredSignal();
+  const mock = await upstream(t, templates, async (url, token, req) => {
+    if (req.method === 'PUT' && url.pathname.endsWith('/Cst_QueryTemplate/cards/' + code)) {
+      templates[code] = next;
+      return { data: templateCard(code, next, true) };
+    }
+    if (!url.pathname.endsWith('/classes/Asset/cards')) return;
+    if (token === 'slow') { entered.resolve(); await release.promise; }
+    return { data: sourceCacheFixtureRows(token === 'slow' ? 'Old' : 'New') };
+  }, () => 'same-user');
+  const a = await backend(t, mock, redis.origin);
+  const b = await backend(t, mock, redis.origin);
+  const path = sourceCacheRunPath(code, cacheTestNetworkA, { json: '1' });
+  const pending = a(path, { token: 'slow' });
+  const generationKeys = () => [...redis.values.keys()].filter((key) => key.includes(':runtime-result-generation:'));
+  try {
+    await Promise.race([entered.promise, pending.then((response) => assert.fail(JSON.stringify(response)))]);
+    assert.equal(generationKeys().length, 1);
+    const change = await b('/templates/' + code, { token: 'editor', method: 'PUT', body: { code, spec: next } });
+    assert.equal(change.status, 200, JSON.stringify(change.json));
+    assert.equal(change.json.cacheInvalidation.runtime.complete, true);
+    assert.equal(generationKeys().length, 0);
+  } finally { release.resolve(); }
+  assert.equal((await pending).status, 200);
+  assert.ok(![...redis.values.keys()].some((key) => key.includes(':runtime:')));
+  const fresh = await a(path, { token: 'editor' });
+  assert.equal(fresh.status, 200, JSON.stringify(fresh.json));
+  assert.equal(fresh.json.cache.status, 'miss');
+  assert.deepEqual(fresh.json.tables[0].rows, [{ Code: 'FirstNew' }]);
+});
 
 test('Redis report source reuses a complete CIDR source for a different parameter with fixed expiry and session isolation', async (t) => {
   const redis = await redisFixture(t);

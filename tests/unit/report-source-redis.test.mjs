@@ -97,6 +97,18 @@ test('real Redis: source quota, freshness, namespace isolation and absolute expi
   const command = (parts) => { hashes.add(parts[3]); return redisCli(parts); };
   t.after(async () => { if (hashes.size) await redisCli(['DEL', ...hashes]); });
 
+  await t.test('a 600-hour source TTL does not wrap at the signed 32-bit millisecond boundary', async () => {
+    const namespace = `${prefix}:long-ttl`;
+    const startedAt = Date.now();
+    const expiresAt = startedAt + 600 * 3600 * 1000;
+    assert.equal(await putReportSource(command, namespace, 'entry', makeEntry(startedAt), expiresAt), 'stored');
+    assert.equal((await getReportSource(command, namespace, 'entry')).expiresAt, expiresAt);
+    const [hash] = hashes;
+    const fields = await redisCli(['HKEYS', hash]);
+    assert.equal(await redisCli(['PEXPIRETIME', hash]), expiresAt);
+    assert.deepEqual(await redisCli(['HPEXPIRETIME', hash, 'FIELDS', 2, ...fields]), [expiresAt, expiresAt]);
+  });
+
   await t.test('refresh wins and reads and rejected writes never extend expiry', async () => {
     const namespace = `${prefix}:freshness`;
     const now = Date.now();
@@ -104,7 +116,7 @@ test('real Redis: source quota, freshness, namespace isolation and absolute expi
     assert.equal(await putReportSource(command, namespace, 'entry', makeEntry(now - 2), now + 10_000), 'stored');
     const fresh = makeEntry(now - 1, 'fresh');
     assert.equal(await putReportSource(command, namespace, 'entry', fresh, expiresAt), 'stored');
-    const [hash] = hashes;
+    const hash = [...hashes].at(-1);
     assert.equal(await putReportSource(command, namespace, 'entry', makeEntry(now - 2), now + 10_000), 'superseded');
     assert.equal(await putReportSource(command, namespace, 'entry', makeEntry(now - 1), now + 10_000), 'superseded');
     assert.equal(await putReportSource(command, namespace, 'other', makeEntry(now - 2), now - 1), 'expired');

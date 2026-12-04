@@ -32,6 +32,9 @@ async function listen(server, t) {
 
 async function redisFixture(t) {
   const epochs = new Map();
+  const resultGenerations = new Map();
+  const results = new Map();
+  const generationIndexes = new Map();
   const faults = { missingEpoch: false, delayedStore: false };
   const sockets = new Set();
   const bulk = (value) => `$${Buffer.byteLength(value)}\r\n${value}\r\n`;
@@ -73,6 +76,30 @@ async function redisFixture(t) {
         } else if (command === 'EVAL' && key.includes(':source-v1:') && parts.length === 8) {
           if (faults.delayedStore) setTimeout(() => socket.write(bulk('stored')), 1100).unref();
           else socket.write(bulk('stored'));
+        } else if (command === 'EVAL' && key.includes(':runtime-result-generation:')) {
+          const count = Number(parts[2]);
+          const args = parts.slice(3 + count);
+          if (count === 2) {
+            const [token, , rotate, logicalId] = args;
+            const generation = rotate === '1' ? token : resultGenerations.get(key) || token;
+            if (!generationIndexes.has(parts[4])) generationIndexes.set(parts[4], new Set());
+            generationIndexes.get(parts[4]).add(logicalId);
+            resultGenerations.set(key, generation);
+            socket.write(bulk(generation));
+          } else {
+            assert.equal(count, 4);
+            const [generation, payload, , , , touch] = args;
+            const storageKey = parts[4];
+            const stored = resultGenerations.get(key) === generation && (touch !== '1' || results.has(storageKey));
+            if (stored) results.set(storageKey, payload);
+            socket.write(stored ? ':1\r\n' : ':0\r\n');
+          }
+        } else if (command === 'EVAL' && key.includes(':runtime-result-generation-index:')) {
+          assert.equal(Number(parts[2]), 1);
+          for (const id of generationIndexes.get(key) || []) resultGenerations.delete(parts[4] + id);
+          socket.write(generationIndexes.delete(key) ? ':1\r\n' : ':0\r\n');
+        } else if (command === 'GET' && results.has(parts[1])) {
+          socket.write(bulk(results.get(parts[1])));
         } else if (command === 'PING') socket.write('+PONG\r\n');
         else if (command === 'SET') socket.write('+OK\r\n');
         else if (command === 'SADD' || command === 'EXPIRE') socket.write(':1\r\n');
