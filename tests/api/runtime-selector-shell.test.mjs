@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import http from 'node:http';
+import net from 'node:net';
 import test from 'node:test';
 import { createTemplateTransferPackage } from '../../scripts/template-transfer.mjs';
 
@@ -29,6 +30,64 @@ async function listen(server, t) {
   return server.address().port;
 }
 
+async function redisFixture(t) {
+  const epochs = new Map();
+  const faults = { missingEpoch: false, delayedStore: false };
+  const sockets = new Set();
+  const bulk = (value) => `$${Buffer.byteLength(value)}\r\n${value}\r\n`;
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    let buffer = Buffer.alloc(0);
+    socket.on('data', (data) => {
+      buffer = Buffer.concat([buffer, data]);
+      for (;;) {
+        const header = buffer.indexOf('\r\n');
+        if (header < 0) return;
+        const parts = [];
+        let offset = header + 2;
+        const length = Number(buffer.subarray(1, header));
+        for (let i = 0; i < length; i++) {
+          const end = buffer.indexOf('\r\n', offset);
+          if (end < 0) return;
+          const size = Number(buffer.subarray(offset + 1, end));
+          offset = end + 2 + size + 2;
+          if (offset > buffer.length) return;
+          parts.push(buffer.subarray(end + 2, offset - 2).toString());
+        }
+        buffer = buffer.subarray(offset);
+        const [command, , , key, action, cooldown, id] = parts;
+        if (command === 'EVAL' && key.includes(':report-source-epoch:')) {
+          if (faults.missingEpoch) { socket.write('$-1\r\n'); continue; }
+          let epoch = epochs.get(key);
+          let status = 'read';
+          let wait = 0;
+          if (action !== '0') {
+            status = epoch && action === '1' ? 'refresh-wait' : 'refresh';
+            wait = Number(cooldown);
+            if (status === 'refresh') epoch = `${Date.now()}:${id}`;
+          }
+          epoch ||= `0:${id}`;
+          if (action !== '0') epochs.set(key, epoch);
+          socket.write('*3\r\n' + bulk(epoch) + bulk(status) + ':' + wait + '\r\n');
+        } else if (command === 'EVAL' && key.includes(':source-v1:') && parts.length === 8) {
+          if (faults.delayedStore) setTimeout(() => socket.write(bulk('stored')), 1100).unref();
+          else socket.write(bulk('stored'));
+        } else if (command === 'PING') socket.write('+PONG\r\n');
+        else if (command === 'SET') socket.write('+OK\r\n');
+        else if (command === 'SADD' || command === 'EXPIRE') socket.write(':1\r\n');
+        else socket.write('$-1\r\n');
+      }
+    });
+  });
+  const port = await listen(server);
+  t.after(() => new Promise((resolve) => {
+    for (const socket of sockets) socket.destroy();
+    server.close(resolve);
+  }));
+  return { faults, url: 'redis://127.0.0.1:' + port };
+}
+
 function matchesFilter(rule, card) {
   if (rule.and) return rule.and.every((child) => matchesFilter(child, card));
   const { attribute, operator, value } = rule.simple;
@@ -37,7 +96,12 @@ function matchesFilter(rule, card) {
 }
 
 test('dynamic shell defers only selector-dependent blocks and resolves scoped, typed keys', async (t) => {
-  const templates = { [name]: spec, MissingOwner: { ...spec, steps: [...spec.steps,
+  const redis = await redisFixture(t);
+  const templates = { [name]: spec,
+    OrdinaryRefresh: { version: 1, cache: { scopeMode: 'privateUser' },
+      steps: [spec.steps[0]], result: { tables: [spec.result.tables[0]] } },
+    ExpiringSelector: { ...spec, cache: { ttlSeconds: 1 } },
+    MissingOwner: { ...spec, steps: [...spec.steps,
     select('other', 'Asset', [{ path: 'Enabled', op: 'equals', valueParam: 'outside' }])],
   params: { ...spec.params, outside: { required: true, type: 'boolean' } },
   result: { tables: [...spec.result.tables, { name: 'other', columns: ['Code'] }] } } };
@@ -92,7 +156,8 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   const origin = 'http://127.0.0.1:' + port;
   const bff = spawn(process.execPath, ['scripts/dev-proxy-server.mjs'], { env: {
     ...process.env, NODE_ENV: 'test', PROXY_HOST: '127.0.0.1', PROXY_PORT: String(port), CMDBUILD_ORIGIN: 'http://127.0.0.1:' + upstreamPort,
-    CMDBDYNAMIC_REDIS_ENABLED: 'false', CMDBDYNAMIC_REDIS_REQUIRED: 'false', CMDBDYNAMIC_HEALTH_REDIS_REQUIRED: 'false',
+    CMDBDYNAMIC_REDIS_ENABLED: 'true', CMDBDYNAMIC_REDIS_URL: redis.url, CMDBDYNAMIC_REDIS_TIMEOUT_MS: '2500',
+    CMDBDYNAMIC_REDIS_REQUIRED: 'false', CMDBDYNAMIC_HEALTH_REDIS_REQUIRED: 'false',
     CMDBDYNAMICPAGES_CSRF_SECRET: 'selector-test-csrf', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'silent'
   }, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
@@ -119,7 +184,7 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   }
   const get = (action, args, token, code = name) => call(`templates/${code}/${action}`, { args, token });
   const shell = (args, token, code) => get('run', { cmdpTableShell: '1', ...args }, token, code);
-  const page = (query, args) => get('table-page', { cmdpTable: JSON.stringify({ table: 'keyed', ...query }), ...args });
+  const page = (query, args, code) => get('table-page', { cmdpTable: JSON.stringify({ table: 'keyed', ...query }), ...args }, 'one', code);
   const update = (selections, args, token, changed = ['keyed']) => shell({
     cmdpTable: JSON.stringify({ op: 'dependents', changed, selections }), ...args
   }, token);
@@ -199,6 +264,44 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   const cleared = await update([]);
   assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
   assert.equal(cleared.body.result.tables.find((table) => table.name === 'dependent').awaitingSelection, true);
+
+  for (const code of ['OrdinaryRefresh', name]) {
+    const refresh = (args) => shell({ refresh: '1', ...args }, 'one', code);
+    const beforeUnavailable = reads.length;
+    redis.faults.missingEpoch = true;
+    const unavailable = await refresh();
+    assert.equal(unavailable.status, 503, JSON.stringify(unavailable.body));
+    assert.equal(unavailable.body.reason, 'runtime_cache_unavailable');
+    assert.equal(unavailable.body.result, undefined);
+    assert.equal(reads.length, beforeUnavailable);
+    redis.faults.missingEpoch = false;
+    const refreshed = await refresh();
+    assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+    assert.equal(refreshed.body.cache.status, 'refresh');
+    assert.ok(refreshed.body.result);
+    const beforeWait = reads.length;
+    const waiting = await refresh({ maxRows: '7' });
+    assert.equal(waiting.status, 200, JSON.stringify(waiting.body));
+    assert.equal(waiting.body.cache.status, 'refresh-wait');
+    assert.ok(Date.parse(waiting.body.cache.nextRefreshAllowedAt) > Date.now());
+    assert.equal(waiting.body.result, undefined);
+    assert.equal(reads.length, beforeWait);
+    const bypass = await shell({ refresh: '1', noCache: '1' }, 'one', code);
+    assert.equal(bypass.status, 200, JSON.stringify(bypass.body));
+    assert.notEqual(bypass.body.cache?.status, 'refresh');
+  }
+
+  redis.faults.delayedStore = true;
+  const expiredOptions = await page({ op: 'options' }, {}, 'ExpiringSelector');
+  assert.equal(expiredOptions.status, 404, JSON.stringify(expiredOptions.body));
+  assert.equal(expiredOptions.body.reason, 'table_key_unavailable');
+  assert.deepEqual(expiredOptions.body.diagnostics, { selectorOwner: { table: 'keyed', parameter: 'chosen' } });
+  assert.equal(expiredOptions.body.items, undefined);
+  redis.faults.delayedStore = false;
+  const freshOptions = await page({ op: 'options' }, {}, 'ExpiringSelector');
+  assert.equal(freshOptions.status, 200, JSON.stringify(freshOptions.body));
+  const freshRows = await page({ op: 'rows', key: freshOptions.body.items[0].key }, {}, 'ExpiringSelector');
+  assert.equal(freshRows.status, 200, JSON.stringify(freshRows.body));
 
   const beforeConflict = reads.length;
   const csrf = (await call('csrf')).body.token;

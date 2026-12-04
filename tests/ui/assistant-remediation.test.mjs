@@ -40,7 +40,7 @@ function clientScript() {
   // Suppress only startup I/O; retain the real renderers, event handlers and request pipeline.
   return script.replace(startup, `window.remediation = { state, assistantDiagnosticsUi, renderDesigner,
     captureVisibleDesignerState, captureRuntimeSettings, runtimeSettingsDraft, defaultRuntimeConfig, defaultSpec,
-    hydrateDesignerStateFromTemplate, getRunParamsFromSpec };
+    hydrateDesignerStateFromTemplate, getRunParamsFromSpec, matchingPickerQuery, flowColumnOptionRows, renderMatchingFieldPage };
     setupLanguageSelector();`);
 }
 
@@ -297,22 +297,29 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
   const session = { username: 'fixture-editor', role: 'Admin', rolePrivileges: { admin_classes_modify: true } };
   const root = 'Cst_QueryTool';
   const inherited = 'InheritedName';
+  const inheritedLabel = 'Inherited label';
   const denied = 'DeniedName';
   const exactPath = 'Hub.DisplayCode';
+  const pathLabel = 'Hub -> Display code';
+  const bulkFields = Array.from({ length: 64 }, (_, index) => {
+    const suffix = String(index + 1).padStart(2, '0');
+    return { name: 'BulkAttr' + suffix, description: 'Bulk signal ' + suffix, type: 'string' };
+  });
   const assetAttributes = [
-    { name: inherited, type: 'string', inherited: true, permissions: { _can_read: true } },
+    { name: inherited, description: inheritedLabel, type: 'string', inherited: true, permissions: { _can_read: true } },
     { name: denied, type: 'string', permissions: { _can_read: false } },
     { name: 'Rank', type: 'integer' },
-    { name: 'Hub', type: 'reference', targetClass: 'Hub' }
+    { name: 'Hub', type: 'reference', targetClass: 'Hub' },
+    ...bulkFields
   ];
   const catalog = {
     classes: [
       { name: 'Asset', attributes: [] },
-      { name: 'Hub', attributes: [{ name: 'DisplayCode', type: 'string' }, { name: 'Rank', type: 'integer' }] }
+      { name: 'Hub', attributes: [] }
     ],
     domains: [],
     limits: { includeAttributes: true },
-    warnings: { attributeErrors: [{ className: 'Asset' }] }
+    warnings: { attributeErrors: [{ className: 'Asset' }, { className: 'Hub' }] }
   };
   let saved = {
     id: 7, code: 'final-data-picker', description: 'Final Data fixture', active: true, specHash: 'a'.repeat(64),
@@ -323,6 +330,7 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
     }
   };
   const modelRequests = [], writes = [], unexpected = [], errors = [];
+  const hubMetadata = Promise.withResolvers();
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/google-chrome' });
   try {
     const page = await browser.newPage({ viewport: writeViewport, serviceWorkers: 'block' });
@@ -338,6 +346,12 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
         }
         if (method === 'GET' && pathname.startsWith(api + '/model/')) modelRequests.push(pathname);
         if (method === 'GET') {
+          if (pathname === api + '/model/classes/Hub/attributes') {
+            await hubMetadata.promise;
+            return route.fulfill({ json: { data: [
+              { name: 'DisplayCode', description: 'Display code', type: 'string' }, { name: 'Rank', type: 'integer' }
+            ] } });
+          }
           const responses = {
             '/session': { session },
             '/schema': { schema: { root, ready: true } },
@@ -371,7 +385,7 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
     };
     await page.goto(origin + designer + '?lang=ru');
     await page.locator('[data-action="select-template"][data-code="final-data-picker"]').waitFor();
-    // Seed the related class through the real catalog cache, leaving Asset lazy.
+    // Seed the class graph without attribute metadata for either class.
     await page.locator('#cmdp-catalog-header').click();
     await page.getByText('каталог готов', { exact: true }).waitFor();
     await page.clock.install();
@@ -394,9 +408,16 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
       await search(picker).fill(text);
       await page.clock.runFor(200);
     };
+    const next = (picker) => picker.locator('[data-catalog-field-picker-page="next"]');
+    const assertSelected = async (picker, label) => {
+      const button = toggle(picker).and(picker.getByText(label, { exact: true }));
+      await button.waitFor();
+      assert.equal(await button.innerText(), label);
+    };
 
     const directRow = rows.nth((await rows.count()) - 1);
     const directPicker = pickerFor(directRow);
+    assert.equal(await directPicker.getAttribute('data-catalog-field-picker-kind'), 'view');
     await toggle(directPicker).click();
     await search(directPicker).waitFor();
     assert.equal(await search(directPicker).inputValue(), '');
@@ -404,9 +425,13 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
     await directPicker.getByText('Введите минимум 1 символ для поиска.', { exact: true }).waitFor();
     assert.deepEqual(await values(directPicker), [], 'blank input must not enumerate fields');
     assert.equal(await directPicker.locator('select').count(), 0, 'no eager select');
-    assert.deepEqual(modelRequests, [api + '/model/catalog'], 'opening Final Data and an empty picker must not load lazy metadata');
+    assert.ok(!modelRequests.includes(api + '/model/classes/Hub/attributes'), 'a saved direct field and empty search must not traverse related classes');
 
     await query(directPicker, 'e');
+    await directPicker.getByRole('status').filter({ hasText: 'Загрузка полей...' }).waitFor();
+    assert.deepEqual(await values(directPicker), [], 'no provisional rows while a reachable class is loading');
+    assert.equal(await next(directPicker).count(), 0);
+    hubMetadata.resolve();
     const [directRu, relatedRu] = groups(directPicker, 'ru');
     await option(directRu, inherited).waitFor();
     await option(relatedRu, exactPath).waitFor();
@@ -421,15 +446,24 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
     await option(directRu, 'Rank').waitFor();
     await option(relatedRu, 'Hub.Rank').waitFor();
     const placeholders = ['id', 'label', 'group', 'parent', 'href', 'source', 'target', 'child'];
-    for (const prefix of ['Выборка1', 'Выборка 1']) {
+    const byPrefix = new Map();
+    for (const prefix of ['Выборка1', 'Выборка 1', 'вы', 'выбор']) {
       await query(directPicker, '');
       await directPicker.getByText('Введите минимум 1 символ для поиска.', { exact: true }).waitFor();
       await query(directPicker, prefix);
-      await option(directRu, inherited).waitFor();
-      await option(relatedRu, exactPath).waitFor();
-      const matches = await values(directPicker);
+      await next(directPicker).waitFor();
+      const firstPage = await values(directPicker);
+      await next(directPicker).click();
+      assert.equal(await next(directPicker).isDisabled(), true);
+      const matches = [...firstPage, ...await values(directPicker)].sort();
+      assert.ok(matches.includes(inherited) && matches.includes(exactPath), `${prefix} must find both direct and related fields`);
       assert.deepEqual(matches.filter((value) => value === denied || placeholders.includes(value)), [],
         `${prefix} must not expose denied attributes or D2 placeholders`);
+      byPrefix.set(prefix, matches);
+    }
+    assert.deepEqual(byPrefix.get('вы'), byPrefix.get('выбор'), 'both partial prefixes expose the same candidates across pages');
+    assert.deepEqual(byPrefix.get('вы'), byPrefix.get('Выборка 1'));
+    for (const prefix of ['Выборка1', 'Выборка 1']) {
       await query(directPicker, prefix + '.' + exactPath);
       await option(relatedRu, exactPath).waitFor();
       assert.deepEqual(await values(directPicker), [exactPath], 'qualified path search returns only the selected source field');
@@ -440,7 +474,11 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
       assert.deepEqual(await values(directPicker), [], `${unavailable} is not a Final Data field`);
     }
     await query(directPicker, inherited);
-    await option(directRu, inherited).click();
+    const inheritedOption = option(directRu, inherited);
+    await inheritedOption.getByText(inheritedLabel, { exact: true }).waitFor();
+    await inheritedOption.getByText('Выборка1', { exact: true }).waitFor();
+    await inheritedOption.click();
+    await assertSelected(directPicker, inheritedLabel);
     assert.equal(await directRow.locator(field).inputValue(), inherited);
     await directRow.locator('[data-view-column-field="title"]').fill('Inherited field');
 
@@ -449,11 +487,37 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
     await toggle(pathPicker).click();
     await query(pathPicker, exactPath);
     const pathOption = option(groups(pathPicker, 'ru')[1], exactPath);
-    await pathOption.waitFor();
+    await pathOption.getByText(pathLabel, { exact: true }).waitFor();
     assert.deepEqual(await values(pathPicker), [exactPath], 'the exact path is resolved without unrelated columns');
+    assert.equal(await pathOption.getAttribute('title'), exactPath);
+    assert.ok(!(await pathOption.innerText()).includes(exactPath), 'technical path belongs only in the tooltip');
     await pathOption.click();
+    await assertSelected(pathPicker, pathLabel);
     assert.equal(await pathRow.locator(field).inputValue(), exactPath);
     await pathRow.locator('[data-view-column-field="title"]').fill('Related field');
+
+    const bulkRow = rows.nth((await rows.count()) - 1);
+    const bulkPicker = pickerFor(bulkRow);
+    const bulkGroup = groups(bulkPicker, 'ru')[0];
+    const range = (label) => bulkPicker.getByRole('status').filter({ hasText: label });
+    await toggle(bulkPicker).click();
+    await query(bulkPicker, 'BulkAttr');
+    await range(/^1\u201360 из 64$/).waitFor();
+    const firstPage = await values(bulkGroup);
+    assert.equal(firstPage.length, 60);
+    await next(bulkPicker).click();
+    await range(/^61\u201364 из 64$/).waitFor();
+    const secondPage = await values(bulkGroup);
+    assert.deepEqual([...firstPage, ...secondPage].sort(), bulkFields.map(({ name }) => name));
+    assert.equal(await next(bulkPicker).isDisabled(), true);
+    await bulkPicker.locator('[data-catalog-field-picker-page="previous"]').click();
+    assert.deepEqual(await values(bulkGroup), firstPage);
+    await next(bulkPicker).click();
+    assert.deepEqual(await values(bulkGroup), secondPage);
+    const bulkValue = secondPage.at(-1);
+    const bulkLabel = bulkFields.find(({ name }) => name === bulkValue).description;
+    await option(bulkGroup, bulkValue).click();
+    await assertSelected(bulkPicker, bulkLabel);
 
     await writeAction(page, 'apply-view-composer').click();
     await page.locator('#cmdp-designer-notice').getByText('Итоговые данные применены к Spec JSON.', { exact: true }).waitFor();
@@ -462,24 +526,104 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
     await writeAction(page, 'save-template').click();
     assert.equal((await saveResponse).status(), 200);
     assert.equal(writes.length, 1);
-    assert.deepEqual(writes[0].spec.result.tables[0].columns, ['Code', inherited, exactPath]);
-    assert.deepEqual(writes[0].spec.result.tables[0].columnLabels, { [inherited]: 'Inherited field', [exactPath]: 'Related field' });
+    assert.deepEqual(writes[0].spec.result.tables[0].columns, ['Code', inherited, exactPath, bulkValue]);
+    assert.equal(writes[0].spec.result.tables[0].columnLabels[inherited], 'Inherited field');
+    assert.equal(writes[0].spec.result.tables[0].columnLabels[exactPath], 'Related field');
 
     await page.goto(origin + designer + '?lang=en');
     await openFinalData();
     assert.deepEqual(await rows.locator(field).evaluateAll((nodes) => nodes.map((node) => node.value)),
-      ['Code', inherited, exactPath, ''], 'reopening the saved template restores the actual selected values');
+      ['Code', inherited, exactPath, bulkValue, ''], 'reopening the saved template restores the actual selected values');
     const reopenedPicker = pickerFor(rows.last());
     await toggle(reopenedPicker).click();
     await query(reopenedPicker, 'e');
     const [directEn, relatedEn] = groups(reopenedPicker, 'en');
     await option(directEn, inherited).waitFor();
     await option(relatedEn, exactPath).waitFor();
+    await assertSelected(pickerFor(rows.nth(1)), inheritedLabel);
+    await assertSelected(pickerFor(rows.nth(2)), pathLabel);
+    await assertSelected(pickerFor(rows.nth(3)), bulkLabel);
     assert.deepEqual(unexpected, [], 'all browser requests are isolated fixture calls');
     assert.deepEqual(errors, [], 'no browser runtime errors');
   } finally {
+    hubMetadata.resolve();
     await browser.close();
   }
+});
+
+test('matching picker filters and hydrates a doubly prefixed field without reading a denied path', async () => {
+  await withClient(writeViewport, async ({ page }) => {
+    const actual = await page.evaluate(() => {
+      const ui = window.remediation;
+      ui.state.catalog = { classes: [
+        { name: 'Asset', attributes: [{ name: 'Code', type: 'string' }] },
+        { name: 'Room', attributes: [
+          { name: 'Hub', type: 'reference', targetClass: 'Hub' },
+          { name: 'PrivateHub', type: 'reference', targetClass: 'PrivateHub' }
+        ] },
+        { name: 'Hub', attributes: [{ name: 'Signal', description: 'Measured signal', type: 'string' }] },
+        { name: 'PrivateHub', permissions: { _can_read: false }, attributes: [{ name: 'Signal', type: 'string' }] }
+      ], domains: [] };
+      ui.state.catalogAttributeLoaded = { asset: true, room: true, hub: true };
+      const spec = { steps: [] };
+      const model = { selections: [{ alias: 'assets', className: 'Asset' }, { alias: 'rooms', className: 'Room' }], operations: [
+        { type: 'match', as: 'inner', from: 'assets', with: 'rooms', rightPrefix: 'Inner_' },
+        { type: 'match', as: 'outer', from: 'assets', with: 'inner', rightPrefix: 'Outer_' }
+      ] };
+      const resolve = (text, exact) => {
+        const query = ui.matchingPickerQuery(model, spec, 'outer', 2, text);
+        const rows = ui.flowColumnOptionRows(model, spec, 'outer', 2, {}, true, '', query, exact);
+        return { rows: rows.map(({ value, label }) => [value, label]), missing: [...query.missing] };
+      };
+      return [resolve('outer.Outer_Inner_Hub.Signal'), resolve('', 'Outer_Inner_Hub.Signal'), resolve('', 'Outer_Inner_PrivateHub.Signal')];
+    });
+    const readable = { rows: [['Outer_Inner_Hub.Signal', 'Hub -> Measured signal']], missing: [] };
+    assert.deepEqual(actual, [readable, readable, { rows: [], missing: [] }]);
+  });
+});
+
+test('matching picker pages 15k synthetic attributes', async (t) => {
+  await withClient(writeViewport, async ({ page }) => {
+    const evidence = await page.evaluate(() => {
+      const ui = window.remediation;
+      const attributes = Array.from({ length: 15000 }, (_, index) => {
+        const number = 15000 - index;
+        return { name: 'Synthetic' + number, description: 'Synthetic attribute ' + number, type: 'string' };
+      });
+      ui.state.catalog = { classes: [{ name: 'Asset', attributes }], domains: [] };
+      ui.state.catalogAttributeLoaded = { asset: true };
+      const spec = { steps: [] };
+      const model = { selections: [{ alias: 'assets', className: 'Asset' }] };
+      const picker = document.createElement('div');
+      picker.innerHTML = '<div role="listbox"></div><div data-catalog-field-picker-pages></div>';
+      document.body.append(picker);
+      const results = picker.querySelector('[role="listbox"]');
+      const search = { page: 0 };
+      const startedAt = performance.now();
+      const query = ui.matchingPickerQuery(model, spec, 'assets', 0, 'synthetic');
+      const rows = ui.flowColumnOptionRows(model, spec, 'assets', 0, {}, true, '', query);
+      function render(number) {
+        search.page = number;
+        ui.renderMatchingFieldPage(picker, results, rows, query, '', search);
+        return Array.from(results.querySelectorAll('[role="option"]'), (node) => Number(node.getAttribute('data-catalog-field-picker-value').slice(9)));
+      }
+      const first = render(0);
+      const initialMs = performance.now() - startedAt;
+      const ordered = search.ordered;
+      const pageStartedAt = performance.now();
+      const next = render(1);
+      const nextMs = performance.now() - pageStartedAt;
+      return { count: rows.length, initialMs, nextMs, first, next, last: render(249), back: render(0), reusedOrder: search.ordered === ordered };
+    });
+    const sequence = (start) => Array.from({ length: 60 }, (_, index) => start + index);
+    assert.equal(evidence.count, 15000);
+    assert.deepEqual(evidence.first, sequence(1));
+    assert.deepEqual(evidence.next, sequence(61));
+    assert.deepEqual(evidence.last, sequence(14941));
+    assert.deepEqual(evidence.back, evidence.first);
+    assert.equal(evidence.reusedOrder, true);
+    t.diagnostic(`Chrome, 15,000 readable candidates: search + first page ${evidence.initialMs.toFixed(1)} ms; next page ${evidence.nextMs.toFixed(1)} ms (JS + DOM, excludes I/O and paint).`);
+  });
 });
 
 async function openWriteFixture(page, section, params) {

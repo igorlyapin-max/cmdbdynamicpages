@@ -2635,3 +2635,76 @@ test('source read uses previous raw reference IDs for REST and local ID filters'
   assert.equal(invalid.json.code, 'report_source_filter_invalid');
   assert.deepEqual(reads.slice(before).map(({ className }) => className), ['Target']);
 });
+
+test('Redis source cache measures a cold and warm CIDR run for 15000 cards', async (t) => {
+  const cards = Array.from({ length: 15000 }, (_, index) => ({
+    _id: index + 1, Code: 'asset-' + (index + 1),
+    Address: index === 0 ? '192.0.2.7' : index === 14999 ? '198.51.100.8' : '203.0.113.1'
+  }));
+  const redis = await redisFixture(t);
+  const spec = sourceCacheParamSpec({}, 15001);
+  const { request, reads } = await sourceReadFixture(t, {
+    redis, templates: { LargeSource: spec }, cards: () => cards
+  });
+  const run = (network) => request(sourceCacheRunPath('LargeSource', network, { json: '1' }), { token: 'editor' });
+  const elapsed = async (network) => {
+    const start = performance.now();
+    const readsBefore = reads.length;
+    const response = await run(network);
+    return { ms: Math.round(performance.now() - start), lists: reads.length - readsBefore, response };
+  };
+  const cold = await elapsed(cacheTestNetworkA);
+  const warm = await elapsed(cacheTestNetworkB);
+  assertSourceCacheTrace(cold.response, 'miss', 0);
+  assertSourceCacheTrace(warm.response, 'hit', 15);
+  assert.deepEqual(cold.response.json.tables[0].rows, [{ Code: 'asset-1' }]);
+  assert.deepEqual(warm.response.json.tables[0].rows, [{ Code: 'asset-15000' }]);
+  assert.deepEqual([cold.lists, warm.lists], [30, 0]);
+  t.diagnostic(`15000 synthetic cards; cold ${cold.ms} ms/${cold.lists} lists, warm ${warm.ms} ms/${warm.lists} lists`);
+});
+
+test('Redis skips both source and result entries if verification observes changed values at the same total', async (t) => {
+  const records = Array.from({ length: 1001 }, (_, index) => ({
+    _id: index + 1, Code: 'before-' + (index + 1), Address: index === 0 ? '192.0.2.7' : '203.0.113.1'
+  }));
+  const redis = await redisFixture(t);
+  let page = 0;
+  const { request, reads } = await sourceReadFixture(t, {
+    redis, templates: { ChangedSource: sourceCacheParamSpec({}, 1100) },
+    cards: () => ++page === 3 ? [{ ...records[0], Code: 'changed-on-verification' }, ...records.slice(1)] : records
+  });
+  const run = () => request(sourceCacheRunPath('ChangedSource', cacheTestNetworkA, { json: '1' }), { token: 'editor' });
+  const rejected = await run();
+  assert.equal(assertSourceCacheTrace(rejected, 'bypass', 0).reason, 'source_changed_during_scan');
+  assert.deepEqual(rejected.json.tables[0].rows, [{ Code: 'before-1' }]);
+  assert.deepEqual(reads.map(({ start, limit }) => [start, limit]), [[0, 1000], [1000, 100], [0, 1000]]);
+  assert.equal(redis.sourceEntries.size, 0);
+  const retried = await run();
+  assertSourceCacheTrace(retried, 'miss', 0);
+  assert.equal(reads.length, 7, 'same params must not hit a derived result left by the unverified run');
+  assert.equal(redis.sourceEntries.size, 1);
+});
+
+test('Redis does not exceed the REST budget to verify a source or mask a verification access denial', async (t) => {
+  const records = Array.from({ length: 1001 }, (_, index) => ({
+    _id: index + 1, Code: 'asset-' + (index + 1), Address: index === 0 ? '192.0.2.7' : '203.0.113.1'
+  }));
+  for (const deny of [false, true]) {
+    const redis = await redisFixture(t);
+    let assetReads = 0;
+    const { request, reads } = await sourceReadFixture(t, {
+      redis, templates: { GuardedSource: sourceCacheParamSpec({}, 1100) }, cards: () => records,
+      readExtra: (url) => {
+        if (!deny && url.pathname.endsWith('/Cst_QueryToolConfig/cards')) {
+          return { data: [{ Code: ROOT, RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault: 3 } }) }] };
+        }
+        if (deny && url.pathname.endsWith('/classes/Asset/cards') && ++assetReads === 3) return { status: 403 };
+      }
+    });
+    const response = await request(sourceCacheRunPath('GuardedSource', cacheTestNetworkA, { json: '1' }), { token: 'editor' });
+    if (deny) assert.equal(response.status, 403, JSON.stringify(response.json));
+    else assert.equal(assertSourceCacheTrace(response, 'bypass', 0).reason, 'source_verification_unavailable');
+    assert.equal(reads.length, 2);
+    assert.equal(redis.sourceEntries.size, 0);
+  }
+});

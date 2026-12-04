@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { defaultRuntimeConfig, renderDynamicPagesShell } from '../../scripts/dev-proxy-server.mjs';
+import { defaultRuntimeConfig, executeExpandRelations, executeMatchRows, executeSelectCards, renderDynamicPagesShell } from '../../scripts/dev-proxy-server.mjs';
 
 const origin = 'https://designer-source-read.test';
 const api = '/cmdbuild/custom-api';
@@ -22,7 +22,7 @@ function template({ mode, parameterized = true, id, policy } = {}) {
   } };
 }
 
-async function withDesigner(viewport, locale, run) {
+async function withDesigner(viewport, locale, run, { catalog, attributes = {} } = {}) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/google-chrome' });
   try {
     const page = await browser.newPage({ viewport });
@@ -33,13 +33,14 @@ async function withDesigner(viewport, locale, run) {
     const generated = renderDynamicPagesShell({ mode: 'designer', session, root: 'Root_A' });
     assert.ok(generated.includes(startup));
     const html = generated.replace(startup, `
-      window.seedDesigner = (template, section, imported, config) => {
+      window.seedDesigner = (template, section, imported, config, catalog) => {
         state.config = { exists: true, runtimeConfig: config };
         state.selectedTemplate = template;
         state.objectGroupDraft = null;
         state.viewComposerDraft = null;
         state.relationDraft = null;
-        state.catalog = { classes: [{ name: 'Asset', attributes: [{ name: 'Owner', type: 'reference' }] }] };
+        state.catalog = catalog || { classes: [{ name: 'Asset', attributes: [{ name: 'Owner', type: 'reference' }] }] };
+        state.catalogAttributeLoaded = catalogLoadedAttributeKeys(state.catalog);
         state.designerSection = section;
         state.templateWriteAccess = true;
         hydrateDesignerStateFromTemplate({ replaceRunParams: true });
@@ -57,6 +58,12 @@ async function withDesigner(viewport, locale, run) {
       if (request.method() === 'GET' && pathname.startsWith(api + '/templates')) return route.fulfill({ json: { success: true, data: [] } });
       const body = request.postDataJSON();
       calls.push({ pathname, method: request.method(), body });
+      const attributeClass = pathname.match(/^\/cmdbuild\/custom-api\/model\/classes\/([^/]+)\/attributes$/)?.[1];
+      if (request.method() === 'GET' && Object.hasOwn(attributes, attributeClass)) {
+        const attributeSource = attributes[attributeClass];
+        const data = typeof attributeSource === 'function' ? await attributeSource() : attributeSource;
+        return route.fulfill({ json: { success: true, data } });
+      }
       if (pathname === api + '/draft/preview' && preview) return route.fulfill(preview);
       if (pathname.startsWith(api + '/templates') && ['POST', 'PUT'].includes(request.method())) {
         return route.fulfill({ json: { success: true, template: { ...body, id: 1 }, executionValidation: { executable: true } } });
@@ -64,10 +71,10 @@ async function withDesigner(viewport, locale, run) {
       unexpected.push(pathname);
       return route.abort();
     });
-    const seed = async (value, section = 'template', imported = false) => {
-      await page.goto(origin + '/?lang=' + locale);
-      await page.evaluate(([value, section, imported, config]) => window.seedDesigner(value, section, imported, config),
-        [value, section, imported, defaultRuntimeConfig()]);
+    const seed = async (value, section = 'template', imported = false, language = locale) => {
+      await page.goto(origin + '/?lang=' + language);
+      await page.evaluate(([value, section, imported, config, catalog]) => window.seedDesigner(value, section, imported, config, catalog),
+        [value, section, imported, defaultRuntimeConfig(), catalog ?? null]);
     };
     try {
       await run({ page, seed, calls, reply: (json, status = 200) => { preview = { json, status }; } });
@@ -156,6 +163,305 @@ test('Object groups round-trip explicit reference ID matching through visual rul
     assert.equal(await byId.isEnabled(), false);
     assert.equal(await byId.isChecked(), false);
   });
+});
+
+test('Designer materializes a preserved relation source path on the original card and matches its actual value', async () => {
+  const classes = [
+    { name: 'Asset', attributes: [{ name: 'Hub', type: 'reference', targetClass: 'Hub' }] },
+    { name: 'Room', attributes: [{ name: 'Hub', type: 'reference', targetClass: 'Hub' }] },
+    { name: 'Hub', attributes: [{ name: 'Tag', description: 'Site tag', type: 'string' }] },
+    { name: 'Target', attributes: [{ name: 'Tag', type: 'string' }] }
+  ];
+  const domains = [{ name: 'AssetRoom', source: 'Asset', destination: 'Room' }];
+  const selections = [
+    { id: 'selection:assets', alias: 'assets', name: 'Assets', className: 'Asset', limit: 10 },
+    { id: 'selection:targets', alias: 'targets', name: 'Targets', className: 'Target', limit: 10 }
+  ];
+  const projection = 'Origin_Hub.Tag';
+  const relation = { id: 'relation:rooms', type: 'relation', from: 'assets', as: 'rooms', domain: 'AssetRoom',
+    targetClass: 'Room', sourcePrefix: 'Origin_', direction: 'source', distinct: false };
+  const match = { id: 'match:matches', type: 'match', from: 'rooms', with: 'targets', as: 'matches', rightPrefix: 'Target_',
+    rules: [{ action: 'include', operator: 'equals', leftColumn: projection, rightColumn: 'Tag' }] };
+  const spec = {
+    version: 1,
+    visualModels: [{ mode: 'objectGroup', selections }, { mode: 'objectMatching', selections, operations: [relation, match], output: { alias: 'matches' } }],
+    steps: [
+      ...selections.map(({ alias: as, className }) => ({ type: 'selectCards', as, className })),
+      { ...relation, type: 'expandRelations', purpose: 'objectMatching', columns: [projection] },
+      { ...match, type: 'matchRows', purpose: 'objectMatching' }
+    ],
+    result: { tables: [{ name: 'matches', columns: [] }] }
+  };
+  const catalog = { classes, domains, limits: { includeAttributes: true } };
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    await seed({ id: 1, active: true, code: 'relation-origin', description: 'Relation origin', spec }, 'relations');
+    const rule = page.locator('[data-matching-rule-field="leftColumn"]');
+    const expandMatch = page.locator('[data-action="relation-operation-expand"][data-relation-operation-id="match:matches"]');
+    await expandMatch.click();
+    const picker = rule.locator('..');
+    await action(picker, 'catalog-field-picker-toggle').click();
+    await picker.getByRole('searchbox').fill('Site tag');
+    const choice = picker.locator('[role="option"][data-catalog-field-picker-value="' + projection + '"]');
+    await choice.waitFor();
+    await picker.getByRole('searchbox').fill(projection);
+    await choice.click();
+    await action(page, 'apply-relation-expansion').click();
+    await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
+    const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
+      new URL(response.url()).pathname === api + '/templates/relation-origin');
+    await action(page, 'save-template').click();
+    const { template: saved } = await (await saving).json();
+    await seed(saved, 'relations');
+    await expandMatch.click();
+    assert.equal(await rule.inputValue(), projection);
+    const step = (name) => saved.spec.steps.find(({ as }) => as === name);
+    assert.ok(step('assets').columns.some(({ path }) => path === 'Hub.Tag'));
+    assert.ok(!step('rooms').columns?.includes(projection));
+    assert.equal(step('rooms').sourcePrefix, 'Origin_');
+    assert.equal(step('rooms').distinct, false);
+
+    const cards = {
+      '/classes/Asset/cards': [{ _id: 1, Code: 'asset', Hub: 10 }],
+      '/classes/Target/cards': [{ _id: 2, Code: 'target', Tag: 'source-tag' }],
+      '/classes/Asset/cards/1/relations': [{ _id: 5, _sourceType: 'Asset', _sourceId: 1, _destinationType: 'Room', _destinationId: 3, _domain: 'AssetRoom' }],
+      '/classes/Room/cards/3': { _id: 3, Code: 'room', Hub: 11 },
+      '/classes/Hub/cards/10': { _id: 10, Tag: 'source-tag' },
+      '/classes/Hub/cards/11': { _id: 11, Tag: 'target-tag' }
+    };
+    const request = async (path) => {
+      const key = new URL(path, origin).pathname.replace('/cmdbuild/services/rest/v3', '');
+      const data = key === '/classes' ? classes : key.endsWith('/attributes')
+        ? classes.find(({ name }) => name === key.split('/')[2])?.attributes : cards[key];
+      assert.notEqual(data, undefined, key);
+      return { ok: true, statusCode: 200, json: { data, ...(Array.isArray(data) ? { meta: { total: data.length } } : {}) } };
+    };
+    const limits = { maxRows: 20, maxSelectionScanRows: 100, maxSelectionScanRowsMax: 100,
+      maxClasses: 100, maxClassesMax: 100, maxRestCalls: 100, maxRelationsPerCard: 20, maxRelationsPerCardMax: 20 };
+    const context = {};
+    context.assets = await executeSelectCards(request, step('assets'), {}, context, limits);
+    context.targets = await executeSelectCards(request, step('targets'), {}, context, limits);
+    context.rooms = await executeExpandRelations(request, step('rooms'), {}, context, limits);
+    assert.deepEqual(context.rooms.rows.map((row) => row[projection]), ['source-tag']);
+    const result = await executeMatchRows(step('matches'), {}, context, limits);
+    assert.deepEqual(result.rows.map((row) => String(row.SourceId)), ['1']);
+  }, { catalog });
+});
+
+test('Object matching searches named sources, pages readable fields and round-trips rule labels', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const leftName = 'North Assets';
+  const rightName = 'West Rooms';
+  const leftAlias = 'assets';
+  const rightAlias = 'rooms';
+  const largeFieldNames = Array.from({ length: 64 }, (_, index) => 'ProbeCode' + String(index + 1).padStart(2, '0'));
+  const site = { name: 'SiteTag', type: 'string', description: 'Site tag' };
+  const denied = { name: 'DeniedSite', type: 'string', permissions: { _can_read: false } };
+  const path = '{RoomZone:Zone}.SiteTag';
+  let zoneDelay;
+  const catalog = {
+    classes: [
+      { name: 'Asset', attributes: [
+        { ...site, inherited: true },
+        { name: 'Hub', type: 'reference', targetClass: 'Hub' },
+        ...largeFieldNames.map((name) => ({ name, type: 'string', description: 'Telemetry ' + name }))
+      ] },
+      { name: 'Hub', attributes: [site] },
+      { name: 'Room', attributes: [site, denied,
+        { name: 'DeniedRef', type: 'reference', targetClass: 'Zone', permissions: { _can_read: false } }
+      ] },
+      { name: 'Zone', attributes: [] }
+    ],
+    domains: [
+      { name: 'RoomZone', source: 'Room', destination: 'Zone', description: 'Assigned zone' },
+      { name: 'DeniedDomain', source: 'Room', destination: 'Zone', permissions: { _can_read: false } }
+    ],
+    limits: { includeAttributes: true },
+    warnings: { attributeErrors: [{ className: 'Zone' }] }
+  };
+  const selections = [
+    { id: 'selection:assets', alias: leftAlias, name: 'Selection 1', className: 'Asset', columns: ['Code'], limit: 10 },
+    { id: 'selection:rooms', alias: rightAlias, name: 'Selection 2', className: 'Room', columns: ['Code'], limit: 10 }
+  ];
+  const match = { id: 'match:joined', type: 'match', from: leftAlias, with: rightAlias, as: 'joined', rightPrefix: 'Selection2.',
+    rules: [{ action: 'include', operator: 'equals', leftColumn: 'Code', rightColumn: denied.name }] };
+  const savedTemplate = { id: 1, active: true, code: 'matching-fields', description: 'Matching field fixture', spec: {
+    version: 1, params: {},
+    visualModels: [
+      { version: 1, mode: 'objectGroup', selections },
+      { version: 1, mode: 'objectMatching', selections, operations: [match], output: { alias: 'joined' } }
+    ],
+    steps: [
+      ...selections.map(({ alias: as, className, limit }) => ({ type: 'selectCards', as, className, limit })),
+      { type: 'matchRows', purpose: 'objectMatching', from: match.from, with: match.with, as: match.as,
+        rightPrefix: match.rightPrefix, rules: [{ left: { column: 'Code' }, right: { column: denied.name }, operator: 'equals' }] }
+    ],
+    // Even a stale table declaration must not make a denied attribute selectable.
+    result: { tables: [{ name: leftAlias, columns: ['Code'] }, { name: rightAlias, columns: ['Code', denied.name] },
+      { name: 'joined', columns: ['Code'] }] }
+  } };
+
+  await withDesigner(viewport, 'en', async ({ page, seed, calls }) => {
+    await seed(savedTemplate, 'object-group');
+    const titles = page.locator('[data-object-selection-field="name"]');
+    await titles.fill(leftName);
+    await page.locator('[data-object-selection-id="selection:rooms"][data-action="object-selection-expand"]').click();
+    await titles.fill(rightName);
+    await action(page, 'apply-object-group').click();
+    await section(page, 'relations').click();
+    const field = (side) => page.locator('[data-matching-rule-field="' + side + 'Column"]');
+    const picker = (side) => page.locator('[data-catalog-field-picker-kind="flow"][data-catalog-field-picker-matching="true"]')
+      .filter({ has: field(side) });
+    const left = picker('left');
+    const right = picker('right');
+    const toggle = (host) => action(host, 'catalog-field-picker-toggle');
+    const search = (host) => host.locator('[data-catalog-field-picker-search]');
+    const group = (host, name) => host.getByRole('group', { name, exact: true });
+    const option = (host, value) => host.getByRole('option').and(host.locator(
+      `[data-catalog-field-picker-value=${JSON.stringify(value)}]`
+    ));
+    const values = (host) => host.getByRole('option').evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute('data-catalog-field-picker-value')));
+    const next = left.locator('[data-catalog-field-picker-page="next"]');
+    const selection = (side) => page.locator('[data-matching-block-field="' + side + '"] option:checked');
+    const assertRule = async (leftValue, rightValue, leftLabel, rightLabel) => {
+      await toggle(left).filter({ hasText: leftLabel }).waitFor();
+      await toggle(right).filter({ hasText: rightLabel }).waitFor();
+      assert.equal(await toggle(left).innerText(), leftLabel);
+      assert.equal(await toggle(right).innerText(), rightLabel);
+      assert.equal(await field('left').inputValue(), leftValue);
+      assert.equal(await field('right').inputValue(), rightValue);
+    };
+
+    assert.equal(await selection('from').innerText(), leftName);
+    assert.equal(await selection('with').innerText(), rightName);
+    await assertRule('Code', denied.name, 'Code', 'Unavailable: ' + denied.name);
+    await toggle(left).click();
+    await search(left).fill('  ');
+    await left.getByText('Enter at least 1 character to search.', { exact: true }).waitFor();
+    assert.deepEqual(await values(left), [], 'empty search must not enumerate the catalog');
+    assert.deepEqual(calls, [], 'do not load related attributes before the first query');
+
+    await search(left).fill('North Assets.SiteTag');
+    const leftDirect = group(left, 'Attributes');
+    const leftRelated = group(left, 'Related fields');
+    const siteOption = option(leftDirect, 'SiteTag');
+    await siteOption.getByText('Site tag', { exact: true }).waitFor();
+    await siteOption.getByText(leftName, { exact: true }).waitFor();
+    await option(leftRelated, 'Hub.SiteTag').waitFor();
+    assert.deepEqual((await values(left)).sort(), ['Hub.SiteTag', 'SiteTag']);
+    await search(left).fill('ProbeCode');
+    const range = (label) => left.getByRole('status').filter({ hasText: label });
+    await assertVisible(range(/^1\u201360 of 64$/), viewport.width);
+    const firstPage = await values(leftDirect);
+    assert.equal(firstPage.length, 60);
+    await next.click();
+    await assertVisible(range(/^61\u201364 of 64$/), viewport.width);
+    const secondPage = await values(leftDirect);
+    assert.deepEqual([...firstPage, ...secondPage].sort(), largeFieldNames);
+    assert.equal(await next.isDisabled(), true);
+    await left.locator('[data-catalog-field-picker-page="previous"]').click();
+    assert.deepEqual(await values(leftDirect), firstPage);
+    await next.click();
+    const leftValue = secondPage.at(-1);
+    const leftLabel = 'Telemetry ' + leftValue;
+    await option(leftDirect, leftValue).click();
+
+    await toggle(right).click();
+    await search(right).fill('West Roo');
+    await option(group(right, 'Attributes'), 'SiteTag').waitFor();
+    await option(group(right, 'Related fields'), path).waitFor();
+    assert.ok((await values(right)).every((value) => !/Denied|ProbeCode/.test(value)),
+      'right-side prefix search must exclude denied attributes, hops, and left fields');
+    assert.ok(calls.some(({ pathname }) => pathname === api + '/model/classes/Zone/attributes'),
+      'the first related search loads missing permitted metadata');
+    for (const query of [denied.name, 'DeniedRef.SiteTag', '{DeniedDomain:Zone}.SiteTag', 'North Assets.SiteTag']) {
+      await search(right).fill('');
+      await right.getByText('Enter at least 1 character to search.', { exact: true }).waitFor();
+      await search(right).fill(query);
+      await right.getByText('No matching fields.', { exact: true }).waitFor();
+      assert.deepEqual(await values(right), [], query);
+    }
+    await search(right).fill(rightName + '.' + path);
+    const rightLabel = 'Assigned zone -> Site tag';
+    const choice = option(group(right, 'Related fields'), path);
+    await choice.getByText(rightLabel, { exact: true }).waitFor();
+    await choice.getByText(rightName, { exact: true }).waitFor();
+    assert.deepEqual(await values(right), [path]);
+    assert.equal(await choice.getAttribute('title'), path);
+    assert.ok(!(await choice.innerText()).includes(path), 'technical path belongs only in the tooltip');
+    await choice.click();
+    await assertRule(leftValue, path, leftLabel, rightLabel);
+
+    await action(page, 'apply-relation-expansion').click();
+    await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
+    await assertRule(leftValue, path, leftLabel, rightLabel);
+    assert.equal(calls.filter(({ method }) => method !== 'GET').length, 0, 'Apply only updates the draft');
+
+    const save = page.waitForResponse((response) =>
+      response.request().method() === 'PUT' && new URL(response.url()).pathname === api + '/templates/' + savedTemplate.code);
+    await action(page, 'save-template').click();
+    const response = await save;
+    assert.equal(response.status(), 200);
+    const { template: reopened } = await response.json();
+    const { body: { spec } } = calls.find(({ method }) => method === 'PUT');
+    const step = spec.steps.find(({ as }) => as === match.as);
+    assert.deepEqual([step.from, step.with, step.rightPrefix], [leftAlias, rightAlias, match.rightPrefix]);
+    assert.deepEqual([step.rules[0].left.column, step.rules[0].right.column], [leftValue, path]);
+    const model = spec.visualModels.find(({ mode }) => mode === 'objectMatching');
+    assert.deepEqual(model.selections.map(({ name }) => name), [leftName, rightName]);
+    assert.deepEqual([model.operations[0].rules[0].leftColumn, model.operations[0].rules[0].rightColumn], [leftValue, path]);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await seed(reopened, 'relations', false, 'ru');
+    await assertRule(leftValue, path, leftLabel, rightLabel);
+    await toggle(right).click();
+    await search(right).fill('SiteTag');
+    await option(group(right, 'Атрибуты'), 'SiteTag').waitFor();
+    await option(group(right, 'Поля по связям'), path).waitFor();
+    await assertVisible(search(right), 390);
+    const unqualifiedDefault = [];
+    for (const prefix of ['вы', 'выбор']) {
+      await search(right).fill('');
+      await right.locator('[data-catalog-field-picker-results]').getByRole('option').first().waitFor({ state: 'detached' });
+      await search(right).fill(prefix);
+      await option(group(right, 'Атрибуты'), 'SiteTag').waitFor();
+      await option(group(right, 'Поля по связям'), path).waitFor();
+      unqualifiedDefault.push((await values(right)).sort());
+    }
+    assert.deepEqual(unqualifiedDefault[0], unqualifiedDefault[1], 'both prefixes constrain the same renamed selection without filtering its fields');
+
+    await search(right).press('Escape');
+    await page.locator('[data-matching-block-field="with"]').selectOption(leftAlias);
+    await assertRule(leftValue, path, leftLabel, 'Недоступно: ' + path);
+    await toggle(right).click();
+    await search(right).fill('SiteTag');
+    await option(group(right, 'Поля по связям'), 'Hub.SiteTag').waitFor();
+    assert.deepEqual((await values(right)).sort(), ['Hub.SiteTag', 'SiteTag'], 'changing source cannot offer the old path');
+
+    await seed(savedTemplate, 'relations');
+    let release;
+    zoneDelay = new Promise((resolve) => { release = resolve; });
+    const zoneLookup = (request) => new URL(request.url()).pathname === api + '/model/classes/Zone/attributes';
+    try {
+      await toggle(right).click();
+      const pending = page.waitForRequest(zoneLookup);
+      await search(right).fill('SiteTag');
+      await pending;
+      await search(right).press('Escape');
+      await page.locator('[data-matching-block-field="with"]').selectOption(leftAlias);
+      await toggle(right).click();
+      await search(right).fill('SiteTag');
+      await option(group(right, 'Related fields'), 'Hub.SiteTag').getByText(leftAlias, { exact: true }).waitFor();
+      const response = page.waitForResponse(zoneLookup);
+      release();
+      await (await response).finished();
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.deepEqual((await values(right)).sort(), ['Hub.SiteTag', 'SiteTag'], 'late Zone metadata cannot replace the new source results');
+    } finally {
+      release();
+      zoneDelay = null;
+    }
+  }, { catalog, attributes: { Zone: async () => { await zoneDelay; return [site, denied]; } } });
 });
 
 test('Extraction shows safe localized source reads and blocked reasons on desktop and mobile', async () => {

@@ -10456,6 +10456,10 @@ function dynamicPagesClientScript() {
       fieldPickerLoading: 'Loading fields...',
       fieldPickerSearching: 'Searching fields...',
       fieldPickerFoundSummary: 'Found {found}; showing the first {visible}. Refine the search.',
+      fieldPickerPage: '{first}–{last} of {total}',
+      fieldPickerPrevious: 'Previous page',
+      fieldPickerNext: 'Next page',
+      matchingFieldUnavailable: 'Unavailable: {field}',
       fieldPickerSearchTruncated: 'Search is limited to {limit} paths. Refine the query.',
       fieldPickerCatalogLimit: 'The path catalog reached the configured limit of {limit}. Increase it in General settings.',
       fieldPickerSafeLimit: 'Search is limited to a safe number of paths. Refine the query.',
@@ -12080,6 +12084,10 @@ function dynamicPagesClientScript() {
       fieldPickerLoading: 'Загрузка полей...',
       fieldPickerSearching: 'Поиск полей...',
       fieldPickerFoundSummary: 'Найдено {found}; показаны первые {visible}. Уточните поиск.',
+      fieldPickerPage: '{first}–{last} из {total}',
+      fieldPickerPrevious: 'Предыдущая страница',
+      fieldPickerNext: 'Следующая страница',
+      matchingFieldUnavailable: 'Недоступно: {field}',
       fieldPickerSearchTruncated: 'Поиск ограничен {limit} путями. Уточните запрос.',
       fieldPickerCatalogLimit: 'Каталог путей достиг настроенного предела {limit}. Увеличьте предел в «Общих настройках».',
       fieldPickerSafeLimit: 'Поиск ограничен безопасным числом путей. Уточните запрос.',
@@ -16427,7 +16435,16 @@ function dynamicPagesClientScript() {
     return base;
   }
 
-  function catalogScopePathOptions(className, searchQuery, forView) {
+  function catalogFieldReadable(item) {
+    return Boolean(item && item.active !== false && item._can_read !== false && item.permissions?._can_read !== false);
+  }
+
+  function catalogAttributeLabel(attribute) {
+    return attribute.description && attribute.description !== attribute.name
+      ? attribute.description + ' (' + attribute.name + ')' : attribute.name;
+  }
+
+  function catalogScopePathOptions(className, searchQuery, forView, matchingPaths) {
     var startedAt = performance.now();
     var maxDepth = Math.max(1, Math.min(5, Number(state.maxTraversalDepth) || 1));
     var maxOptions = Math.max(100, Math.min(50000, Number(state.maxCatalogPathCandidates) || 5000));
@@ -16442,17 +16459,19 @@ function dynamicPagesClientScript() {
     // configuration, but they must not eagerly traverse a depth-five model.
     // Traversal begins only from an explicit search query in a field picker.
     var traversalDepth = queryMode ? maxDepth : 0;
-    var resultLimit = queryMode ? 60 : Math.min(maxOptions, 250);
+    var resultLimit = matchingPaths ? searchCandidateLimit : queryMode ? 60 : Math.min(maxOptions, 250);
     var cache = state.catalogScopePathOptionsCache || (state.catalogScopePathOptionsCache = {});
-    var cacheKey = [Number(state.catalogRevision || 0), maxDepth, rootName.toLowerCase(), query, Boolean(forView)].join(':');
+    var cacheKey = JSON.stringify([Number(state.catalogRevision || 0), maxDepth, maxOptions, rootName.toLowerCase(), query, Boolean(forView), Boolean(matchingPaths)]);
     if (Object.prototype.hasOwnProperty.call(cache, cacheKey)) return cache[cacheKey];
     var result = [];
     var seen = {};
     var scanned = 0;
     var directCount = 0;
     var relatedCount = 0;
+    var missingClasses = new Set();
 
     function full() {
+      if (matchingPaths) return relatedCount >= resultLimit;
       return forView ? directCount >= resultLimit && relatedCount >= resultLimit : result.length >= resultLimit;
     }
 
@@ -16485,14 +16504,15 @@ function dynamicPagesClientScript() {
 
     function addDirectAttributes(owner, prefix, displayPrefix, depth, relation) {
       if (!owner || depth > maxDepth) return;
+      if (matchingPaths) {
+        if (!prefix) return;
+      }
       var attributes = forView ? (owner.attributes || []) : catalogAttributeOptions(owner.name);
       attributes.forEach(function (attribute) {
         if (!attribute || !attribute.name) return;
-        if (forView && (attribute.active === false || attribute.permissions?._can_read === false)) return;
+        if (forView && (attribute.active === false || attribute.permissions?._can_read === false || matchingPaths && attribute._can_read === false)) return;
         var path = prefix + attribute.name;
-        var attributeLabel = attribute.description && attribute.description !== attribute.name
-          ? attribute.description + ' (' + attribute.name + ')'
-          : attribute.name;
+        var attributeLabel = matchingPaths ? (attribute.description || attribute.name) : catalogAttributeLabel(attribute);
         if (forView) {
           add(path, (prefix && displayPrefix ? displayPrefix + ' -> ' : '') + attributeLabel, attribute.type, relation, Boolean(prefix));
           return;
@@ -16513,6 +16533,7 @@ function dynamicPagesClientScript() {
     }
 
     var root = catalogClassByName(rootName);
+    if (matchingPaths && !catalogFieldReadable(root)) return [];
     var queue = root ? [{
       owner: root,
       prefix: '',
@@ -16537,15 +16558,20 @@ function dynamicPagesClientScript() {
       visitedBranches += 1;
       var owner = current.owner;
       if (!owner || current.depth > traversalDepth) continue;
+      if (matchingPaths && !state.catalogAttributeLoaded[catalogAttributeLoadKey(owner.name)]) {
+        missingClasses.add(owner.name);
+        continue;
+      }
       addDirectAttributes(owner, current.prefix, current.displayPrefix, current.depth, current.relation);
       if (current.depth >= traversalDepth || full() || (queryMode && scanned >= searchCandidateLimit)) continue;
 
       (owner.attributes || []).forEach(function (attribute) {
         if (!isReferenceAttribute(attribute)) return;
-        if (forView && (attribute.active === false || attribute.permissions?._can_read === false)) return;
+        if (forView && (attribute.active === false || attribute.permissions?._can_read === false || matchingPaths && attribute._can_read === false)) return;
         var targetClass = attribute.targetClass || attribute.targetType || '';
         var target = catalogClassByName(targetClass);
-        if (!target) return;
+        if (matchingPaths && !target && targetClass && !state.catalogAttributeLoaded[catalogAttributeLoadKey(targetClass)]) missingClasses.add(targetClass);
+        if (!target || matchingPaths && !catalogFieldReadable(target)) return;
         var referenceHop = 'reference:' + String(owner.name || '') + ':' + String(attribute.name || '') + ':' + String(target.name || '');
         if (current.traversedHops && current.traversedHops[referenceHop]) return;
         var nextReferenceHops = Object.assign({}, current.traversedHops || {});
@@ -16561,10 +16587,10 @@ function dynamicPagesClientScript() {
       });
 
       catalogDomains().forEach(function (domain) {
-        if (forView && (domain.active === false || domain.permissions?._can_read === false)) return;
+        if (forView && (domain.active === false || domain.permissions?._can_read === false || matchingPaths && domain._can_read === false)) return;
         cachedDomainRelatedClasses(domain, owner.name).forEach(function (relatedClass) {
           var target = catalogClassByName(relatedClass);
-          if (!target) return;
+          if (!target || matchingPaths && !catalogFieldReadable(target)) return;
           var direction = domainDirectionForClass(domain, owner.name);
           var domainHop = 'domain:' + String(owner.name || '') + ':' + String(domain.name || '') + ':' + direction + ':' + String(relatedClass || '');
           if (current.traversedHops && current.traversedHops[domainHop]) return;
@@ -16595,6 +16621,7 @@ function dynamicPagesClientScript() {
     result.searchQuery = query;
     result.searchCandidateLimit = queryMode ? searchCandidateLimit : 0;
     result.searchTruncated = queryMode && result.limitReached;
+    if (matchingPaths) result.missingClasses = Array.from(missingClasses);
     cache[cacheKey] = result;
     var elapsedMs = Math.round(performance.now() - startedAt);
     if (elapsedMs >= 50) clientLog('ui-performance', 'catalog-scope-index ' + elapsedMs + 'ms depth=' + traversalDepth + ' candidates=' + result.length);
@@ -17184,7 +17211,9 @@ function dynamicPagesClientScript() {
       domain: value(['domain', 'domainName', 'domainCode'], ''),
       targetClass: value(['targetClass', 'className', 'target'], ''),
       direction: value(['direction'], 'both') || 'both',
-      distinct: operation.distinct !== false
+      distinct: operation.distinct !== false,
+      ...(typeof operation.sourcePrefix === 'string' ? { sourcePrefix: operation.sourcePrefix } : {}),
+      ...(operation.includeSource === false ? { includeSource: false } : {})
     };
   }
 
@@ -17390,12 +17419,15 @@ function dynamicPagesClientScript() {
     var operations = [];
     sourceOperations.forEach(function (operation, index) {
       var type = String(operation && (operation.type || operation.operation) || 'match').trim().toLowerCase();
+      var savedRelation = ['relation', 'expandrelation', 'expandrelations'].includes(type)
+        ? (spec.steps || []).find(function (step) { return step?.type === 'expandRelations' && step.as === (operation.as || operation.alias || operation.outputAlias); })
+        : null;
       var normalized = type === 'match'
         ? normalizeMatchingBlock(operation, index, selections, operations)
         : type === 'semijoin' || type === 'semijoinrows'
           ? normalizeSemiJoinOperation(operation, index, selections, operations)
         : type === 'relation' || type === 'expandrelation' || type === 'expandrelations'
-          ? normalizeRelationOperation(operation, index, selections, operations)
+          ? normalizeRelationOperation(Object.assign({}, savedRelation, operation), index, selections, operations)
           : type === 'existsrelated' || type === 'existsrelatedrows'
             ? normalizeExistsRelatedOperation(operation, index, selections, operations)
           : normalizeSetOperation(operation, index, selections, operations);
@@ -17478,7 +17510,9 @@ function dynamicPagesClientScript() {
               domain: step.domain,
               targetClass: step.targetClass,
               direction: step.direction,
-              distinct: step.distinct
+              distinct: step.distinct,
+              sourcePrefix: step.sourcePrefix,
+              includeSource: step.includeSource
             };
           }
           if (step.type === 'existsRelatedRows') {
@@ -17528,7 +17562,7 @@ function dynamicPagesClientScript() {
   function objectSelectionIndexFromAlias(alias) {
     var text = String(alias || '').trim();
     if (text === 'objects') return 0;
-    var match = /^objects(\d+)$/.exec(text);
+    var match = /^objects([0-9]+)$/.exec(text);
     if (!match) return -1;
     var number = Number(match[1]);
     return Number.isFinite(number) && number > 0 ? number - 1 : -1;
@@ -17858,7 +17892,12 @@ function dynamicPagesClientScript() {
   function objectSelectionLabel(selection, index, spec) {
     var alias = String(selection && (selection.alias || selection.as || selection.output && selection.output.alias) || objectSelectionAlias(index)).trim();
     if (assistantManagedObjectFlow(spec)) return userFacingResultLabel(alias, spec);
-    return String(selection && (selection.name || selection.title || selection.output && selection.output.title) || '').trim() || objectSelectionDisplayName(index || 0);
+    var title = String(selection && (selection.name || selection.title || selection.output && selection.output.title) || '').trim();
+    var generated = ['выборка', 'selection'].some(function (prefix) {
+      return viewColumnQueryText(title) === prefix + (index + 1);
+    });
+    if (title && !generated) return title;
+    return objectSelectionIndexFromAlias(alias) < 0 ? alias : objectSelectionDisplayName(index || 0);
   }
 
   function selectionOptionRows(spec, selectedName) {
@@ -17960,18 +17999,19 @@ function dynamicPagesClientScript() {
   function catalogFieldPickerMatches(options, selectedName, query) {
     var selected = String(selectedName || '');
     var needle = String(query || '').trim().toLowerCase();
-    var seen = {};
+    var seen = new Set();
+    var compare = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }).compare;
     var matches = (Array.isArray(options) ? options : []).filter(function (item) {
       var value = String(item && item.value || '').trim();
-      if (!value || seen[value]) return false;
-      seen[value] = true;
+      if (!value || seen.has(value)) return false;
+      seen.add(value);
       var haystack = (String(item && item.label || '') + ' ' + value).toLowerCase();
       return !needle || haystack.indexOf(needle) >= 0;
     }).sort(function (left, right) {
       var leftSelected = String(left && left.value || '') === selected;
       var rightSelected = String(right && right.value || '') === selected;
       if (leftSelected !== rightSelected) return leftSelected ? -1 : 1;
-      return String(left && left.label || left && left.value || '').localeCompare(String(right && right.label || right && right.value || ''), undefined, { numeric: true, sensitivity: 'base' });
+      return compare(String(left && left.label || left && left.value || ''), String(right && right.label || right && right.value || ''));
     });
     matches.limitReached = Boolean(options && options.limitReached);
     matches.configuredLimit = Number(options && options.configuredLimit || 0);
@@ -17981,18 +18021,15 @@ function dynamicPagesClientScript() {
   }
 
   function renderCatalogFieldPickerRows(options, selectedName, query) {
-    var viewColumns = Boolean(options.viewColumns);
-    var matches = catalogFieldPickerMatches(options, selectedName, viewColumns ? '' : query);
+    var matchingColumns = Boolean(options.matchingColumns);
+    var matches = catalogFieldPickerMatches(options, selectedName, matchingColumns ? '' : query);
     var visible = matches.slice(0, 60);
     var groups = [];
-    if (viewColumns) {
-      var direct = matches.filter(function (item) { return item.group === 'viewColumnAttributes'; });
-      var related = matches.filter(function (item) { return item.group === 'viewColumnRelatedFields'; });
+    if (matchingColumns) {
       groups = [
-        { name: 'viewColumnAttributes', fields: direct.slice(0, 60 - Math.min(30, related.length)) },
-        { name: 'viewColumnRelatedFields', fields: related.slice(0, 60 - Math.min(30, direct.length)) }
+        { name: 'viewColumnAttributes', fields: matches.filter(function (item) { return item.group !== 'viewColumnRelatedFields'; }) },
+        { name: 'viewColumnRelatedFields', fields: matches.filter(function (item) { return item.group === 'viewColumnRelatedFields'; }) }
       ];
-      visible = groups.flatMap(function (group) { return group.fields; });
     }
     var summaryParts = [];
     if (options.metadataIncomplete) summaryParts.push(t('viewColumnMetadataIncomplete'));
@@ -18004,11 +18041,13 @@ function dynamicPagesClientScript() {
       var value = String(item && item.value || '');
       return '<button type="button" role="option" data-action="catalog-field-picker-select" data-catalog-field-picker-value="' + escapeHtml(value) + '"' +
         (Array.isArray(item && item.path) ? ' data-catalog-field-picker-path="' + escapeHtml(JSON.stringify(item.path)) + '"' : '') +
-        (value === String(selectedName || '') ? ' aria-selected="true"' : '') + ' data-catalog-field-picker-index="' + escapeHtml(String(index)) + '"><span>' +
-        escapeHtml(String(item && item.label || value)) + '</span><span class="catalog-field-picker-path">' + escapeHtml(value) + '</span></button>';
+        (value === String(selectedName || '') ? ' aria-selected="true"' : '') + ' data-catalog-field-picker-index="' + escapeHtml(String(index)) + '"' +
+        (matchingColumns ? ' title="' + escapeHtml(value) + '"' : '') + '><span>' +
+        escapeHtml(String(item && item.label || value)) + '</span><span class="catalog-field-picker-path">' +
+        escapeHtml(matchingColumns ? (item.source || '') : value) + '</span></button>';
     }
     if (!visible.length) return summary + '<div class="catalog-field-picker-empty">' + escapeHtml(t('fieldPickerNoMatches')) + '</div>';
-    if (!viewColumns) return summary + visible.map(row).join('');
+    if (!matchingColumns) return summary + visible.map(row).join('');
     var index = 0;
     return summary + groups.filter(function (group) { return group.fields.length; }).map(function (group) {
       var groupLabel = escapeHtml(t(group.name));
@@ -18059,15 +18098,16 @@ function dynamicPagesClientScript() {
     var selected = String(selectedName || '');
     var label = catalogFieldPickerSelectedLabel(initialOptions, selected);
     var disabled = Boolean(context.disabled);
+    var paged = context.matching || ['view', 'viewLargeResult', 'viewLargeMatch', 'viewLargeAttribute'].includes(context.kind);
     var contextAttributes = Object.keys(context).map(function (key) {
       if (key === 'disabled' || key === 'labelledby' || key === 'describedby') return '';
       return ' data-catalog-field-picker-' + escapeHtml(key) + '="' + escapeHtml(String(context[key] || '')) + '"';
     }).join('');
-    return '<div class="catalog-field-picker" data-catalog-field-picker' + contextAttributes + '>' +
+    return '<div class="catalog-field-picker" data-catalog-field-picker' + (paged ? ' data-catalog-field-picker-paged' : '') + contextAttributes + '>' +
       '<input type="hidden" data-catalog-field-picker-value data-catalog-field-picker-selected-label="' + escapeHtml(label) + '" ' + fieldAttribute + ' value="' + escapeHtml(selected) + '"' + (disabled ? ' disabled' : '') + '>' +
       '<button type="button" class="catalog-field-picker-toggle" data-action="catalog-field-picker-toggle" aria-expanded="false"' + (context.labelledby ? ' id="' + escapeHtml(context.labelledby + '-value') + '" aria-labelledby="' + escapeHtml(context.labelledby + ' ' + context.labelledby + '-value') + '"' : '') + (context.describedby ? ' aria-describedby="' + escapeHtml(context.describedby) + '"' : '') + (disabled ? ' disabled' : '') + '>' + escapeHtml(label || t('fieldPickerChoose')) + '</button>' +
       '<div class="catalog-field-picker-menu" data-catalog-field-picker-menu hidden><input type="search" data-catalog-field-picker-search placeholder="' + escapeHtml(t('fieldPickerSearch')) + '" autocomplete="off" aria-label="' + escapeHtml(t('fieldPickerSearchAria')) + '"><div role="listbox" data-catalog-field-picker-results>' +
-        renderCatalogFieldPickerPrompt() + '</div></div></div>';
+      renderCatalogFieldPickerPrompt() + '</div>' + (paged ? '<div data-catalog-field-picker-pages></div>' : '') + '</div></div>';
   }
 
   function renderCatalogFieldMultiPicker(fieldAttribute, selectedNames, initialOptions, context) {
@@ -18128,6 +18168,22 @@ function dynamicPagesClientScript() {
     return String(value || '').trim().toLowerCase().replace(/(выборка|selection)[ ]+(?=[0-9])/g, '$1');
   }
 
+  function catalogPickerSearchQuery(query, sources) {
+    var needle = viewColumnQueryText(query);
+    var qualifiers = sources.flatMap(function (source) {
+      return source.qualifiers.map(function (value) { return { text: value, alias: source.alias }; });
+    }).sort(function (a, b) { return b.text.length - a.text.length; });
+    var exact = qualifiers.find(function (item) {
+      return needle === item.text || needle.startsWith(item.text + '.') || needle.startsWith(item.text + ' ');
+    });
+    var matches = exact ? qualifiers.filter(function (item) { return item.text === exact.text; })
+      : needle.length >= 2 ? qualifiers.filter(function (item) { return item.text.startsWith(needle); }) : [];
+    return {
+      needle: exact ? needle.slice(exact.text.length).trimStart().replace(/^[.]/, '').trim() : matches.length ? '' : needle,
+      aliases: new Set(matches.map(function (item) { return item.alias; }))
+    };
+  }
+
   function viewColumnSearchContext(spec, alias, query) {
     var steps = new Map((spec.steps || []).filter(Boolean).map(function (step) { return [step.as, step]; }));
     var selectionRows = objectSelectionsFromModel(inferObjectGroupModel(spec));
@@ -18145,59 +18201,91 @@ function dynamicPagesClientScript() {
       visited.add(name);
       var step = steps.get(name);
       if (!step) return;
-      if (step.type === 'selectCards' || step.type === 'expandRelations' && step.fetchRelated !== false) {
-        sources.push(source(name, viewLargeSelectionClassNames(spec, step)));
+      if (step.type === 'selectCards' || step.type === 'expandRelations') {
+        sources.push(source(name, step.type === 'expandRelations' && step.fetchRelated === false ? [] : viewLargeSelectionClassNames(spec, step)));
+        if (step.includeSource !== false) visit(step.from);
       } else if (['filterRows', 'semiJoinRows', 'existsRelatedRows', 'intersectRows', 'differenceRows', 'unionRows', 'enrichRows', 'matchRows', 'joinRows'].includes(step.type)) {
+        if (name !== alias) sources.push(source(name, []));
         visit(step.from);
-        if (step.type === 'unionRows') visit(step.with);
+        if (['unionRows', 'matchRows', 'joinRows'].includes(step.type)) visit(step.with);
+      } else if (step.type === 'composeRows' || step.type === 'compose') {
+        if (name !== alias) sources.push(source(name, []));
+        visit(step.from);
+        visit(composeRightAlias(step));
       }
     }
     visit(alias);
     var output = source(alias, []);
-    var needle = viewColumnQueryText(query);
-    var qualifiers = [output].concat(sources).flatMap(function (item) {
-      return item.qualifiers.map(function (text) { return { text: text, alias: item.alias }; });
-    }).sort(function (left, right) { return right.text.length - left.text.length; });
-    var qualifier = qualifiers.find(function (item) { return needle === item.text || needle.startsWith(item.text + '.'); });
-    if (qualifier) needle = needle.slice(qualifier.text.length).replace(/^[.]/, '').trim();
-    var scopedAlias = qualifier && qualifier.alias !== alias ? qualifier.alias : '';
-    var scopedSources = scopedAlias ? sources.filter(function (item) { return item.alias === scopedAlias; }) : sources;
-    return { needle: needle, output: output, scopedAlias: scopedAlias, sources: scopedSources,
+    var search = catalogPickerSearchQuery(query, [output].concat(sources));
+    var scoped = search.aliases.size && !search.aliases.has(alias);
+    var scopedSources = scoped ? sources.filter(function (item) { return search.aliases.has(item.alias); }) : sources;
+    return { needle: search.needle, output: output, scoped: scoped, sources: scopedSources,
       classNames: uniqueList(scopedSources.flatMap(function (item) { return item.classes; })
-        .concat(viewLargeFieldMetadata(spec, scopedAlias || alias).missing)) };
+        .concat(viewLargeFieldMetadata(spec, alias).missing)).filter(function (name) {
+          var owner = catalogClassByName(name);
+          return !owner || catalogFieldReadable(owner);
+        }) };
   }
 
-  function viewColumnSearchOptions(spec, alias, query) {
+  function viewColumnSearchOptions(spec, alias, query, exact, kind) {
     var options = [];
-    options.viewColumns = true;
-    if (!String(query || '').trim() || !alias) return options;
+    options.missingClasses = new Set();
+    if (!alias) return options;
     var context = viewColumnSearchContext(spec, alias, query);
     var seen = new Set();
     var projected = reportClosedOutputFields(spec, alias);
-    var fields = viewLargeSourceFields(spec, alias);
-    var scopedFields = context.scopedAlias ? viewLargeSourceFields(spec, context.scopedAlias) : null;
+    var fields = viewLargeSourceFields(spec, alias, options.missingClasses);
+    var sourcesByAlias = new Map(context.sources.map(function (source) { return [source.alias, source]; }));
     function add(item, source, group) {
-      if (seen.has(item.value) || projected && !projected.has(item.value)) return;
+      if (seen.has(item.value) || projected && !projected.has(item.value) || exact !== undefined && exact !== item.value) return;
       seen.add(item.value);
-      options.push({ value: item.value, label: source.label ? source.label + ' / ' + item.label : item.label, group: group });
+      options.push({ value: item.value, label: item.label, source: source.label, group: group });
     }
-    if (!projected) context.sources.forEach(function (source) {
+    var step = (spec.steps || []).find(function (item) { return item && item.as === alias; });
+    // New paths without a projection can only be read from the primary card.
+    // The joined side contributes its already materialized fields instead.
+    var byAlias = new Map((spec.steps || []).filter(Boolean).map(function (item) { return [item.as, item]; }));
+    function primarySources(name, visited) {
+      if (!name || visited.has(name)) return [];
+      visited.add(name);
+      var current = byAlias.get(name);
+      if (!current || current.type === 'composeRows' || current.type === 'compose') return [];
+      if (current.type === 'selectCards' || current.type === 'expandRelations') return [name];
+      return primarySources(current.from, visited).concat(current.type === 'unionRows' ? primarySources(current.with, visited) : []);
+    }
+    var primary = new Set(primarySources(alias, new Set()));
+    var pathSources = context.sources.filter(function (source) { return primary.has(source.alias); });
+    if (kind === 'viewLargeResult' && step?.type !== 'selectCards') pathSources = [];
+    if (kind === 'viewLargeMatch' && step?.type !== 'selectCards') {
+      pathSources = pathSources.filter(function (source) { return source.classes.includes(sourceClassForAlias(spec, alias)); });
+    }
+    if (!projected) pathSources.forEach(function (source) {
       source.classes.forEach(function (className) {
-        var paths = catalogScopePathOptions(className, context.needle, true);
+        if (exact !== undefined) {
+          if (exact.includes('.')) {
+            var label = matchingExactCatalogField(catalogClassByName(className), exact, [], { missing: options.missingClasses });
+            if (label && !fields.has(exact)) add({ value: exact, label: label }, source, 'viewColumnRelatedFields');
+          }
+          return;
+        }
+        var paths = catalogScopePathOptions(className, context.needle, true, true);
+        (paths.missingClasses || []).forEach(function (name) { options.missingClasses.add(name); });
         options.limitReached = options.limitReached || paths.limitReached;
         options.searchTruncated = options.searchTruncated || paths.searchTruncated;
         options.searchCandidateLimit = paths.searchCandidateLimit;
-        paths.forEach(function (item) { add(item, source, item.group); });
+        paths.forEach(function (item) { if (!fields.has(item.value)) add(item, source, item.group); });
       });
     });
     fields.forEach(function (item) {
-      if (scopedFields && !scopedFields.has(item.value)) return;
-      if (context.needle && !viewColumnQueryText(item.label + ' ' + item.value).includes(context.needle)) return;
-      add(item, context.sources.length === 1 ? context.sources[0] : context.output, 'viewColumnAttributes');
+      var origin = (item.origins || []).map(function (name) { return sourcesByAlias.get(name); }).find(Boolean);
+      if (context.scoped && !origin) return;
+      if (context.needle && !viewColumnQueryText((item.pathLabel || item.label) + ' ' + item.value).includes(context.needle)) return;
+      add({ ...item, label: item.pathLabel || item.label }, origin || context.output, item.related ? 'viewColumnRelatedFields' : 'viewColumnAttributes');
     });
-    options.metadataIncomplete = context.classNames.some(function (name) {
-      return state.catalogAttributeLoaded[catalogAttributeLoadKey(name)] !== true;
+    context.classNames.forEach(function (name) {
+      if (!state.catalogAttributeLoaded[catalogAttributeLoadKey(name)]) options.missingClasses.add(name);
     });
+    options.metadataIncomplete = options.missingClasses.size > 0;
     return options;
   }
 
@@ -18207,12 +18295,6 @@ function dynamicPagesClientScript() {
     if (kind === 'viewLargeClass') return catalogClassOptionRows('').map(function (item) {
       return { value: item.name, label: item.label || item.name };
     });
-    if (kind === 'viewLargeAttribute') return viewLargeClassFieldOptions(picker.getAttribute('data-catalog-field-picker-class'));
-    if (kind === 'viewLargeMatch' || kind === 'viewLargeResult') {
-      var spec = readCurrentSpec();
-      var alias = picker.getAttribute('data-catalog-field-picker-source');
-      return viewLargeAdvancedResultFields(spec, alias, query, kind === 'viewLargeMatch');
-    }
     if (kind === 'scope') return catalogScopePathOptions(picker.getAttribute('data-catalog-field-picker-class') || '', query);
     if (kind === 'related') return relatedTargetColumnOptions(picker.getAttribute('data-catalog-field-picker-class') || '', '', query);
     if (kind === 'objectGroupSource') {
@@ -18222,9 +18304,6 @@ function dynamicPagesClientScript() {
       var groupSelections = groupDraft && Array.isArray(groupDraft.selections) ? groupDraft.selections : [];
       var sourceAlias = String(groupSelection && groupSelection.querySelector('[data-object-selection-field="from"]') && groupSelection.querySelector('[data-object-selection-field="from"]').value || '').trim();
       return objectGroupSourceColumnOptions(groupSelections, groupSelectionIndex, sourceAlias, query, readCurrentSpec());
-    }
-    if (kind === 'view') {
-      return viewColumnSearchOptions(readCurrentSpec(), picker.getAttribute('data-catalog-field-picker-source') || '', query);
     }
     if (kind === 'diagram') {
       return diagramColumnOptionRowsForSource(readCurrentSpec(), picker.getAttribute('data-catalog-field-picker-source') || '', query);
@@ -18392,6 +18471,168 @@ function dynamicPagesClientScript() {
     closeFieldPickers(except);
   }
 
+  function matchingPickerRows(picker, model, spec, text, exact) {
+    var node = picker.closest('[data-flow-operation]');
+    var operationIndex = Number(node && node.getAttribute('data-flow-operation-index') || 0);
+    var alias = picker.getAttribute('data-catalog-field-picker-source') || '';
+    var query = matchingPickerQuery(model, spec, alias, operationIndex, text);
+    var rows = flowColumnOptionRows(model, spec, alias, operationIndex, {}, true, '', query, exact);
+    return { rows: rows, query: query };
+  }
+
+  function pagedCatalogPickerRows(picker, spec, text, exact) {
+    if (picker.hasAttribute('data-catalog-field-picker-matching')) {
+      return matchingPickerRows(picker, captureRelationDraftFromDom(), spec, text, exact);
+    }
+    var kind = picker.getAttribute('data-catalog-field-picker-kind');
+    var alias = picker.getAttribute('data-catalog-field-picker-source');
+    var rows;
+    if (kind === 'viewLargeAttribute') {
+      var className = picker.getAttribute('data-catalog-field-picker-class');
+      var owner = catalogClassByName(className);
+      var loaded = state.catalogAttributeLoaded[catalogAttributeLoadKey(className)];
+      rows = (loaded ? viewLargeClassFieldOptions(className) : []).filter(function (item) {
+        return exact !== undefined ? item.value === exact : !text || viewColumnQueryText(item.label + ' ' + item.value).includes(viewColumnQueryText(text));
+      }).map(function (item) { return { ...item, source: owner?.description || className }; });
+      rows.missingClasses = new Set(className && (!owner || catalogFieldReadable(owner)) && !loaded ? [className] : []);
+    } else {
+      rows = viewColumnSearchOptions(spec, alias, text, exact, kind);
+    }
+    return { rows: rows, query: { missing: rows.missingClasses, searchTruncated: rows.searchTruncated, searchCandidateLimit: rows.searchCandidateLimit } };
+  }
+
+  function matchingPickerMissingBatch(missing, attempts) {
+    // Keep lazy catalog reads bounded even when a domain exposes many classes.
+    return Array.from(missing).filter(function (className) {
+      var key = catalogAttributeLoadKey(className);
+      var failedAt = Number(state.catalogAttributeFailedAt[key] || 0);
+      return !state.catalogAttributeLoaded[key] && !attempts.has(key) && (!failedAt || Date.now() - failedAt >= 5000);
+    }).slice(0, Math.max(0, Math.min(4, 16 - attempts.size)));
+  }
+
+  function loadMatchingPickerFields(missing, attempts) {
+    var batch = matchingPickerMissingBatch(missing, attempts);
+    if (!batch.length) return null;
+    batch.forEach(function (className) { attempts.add(catalogAttributeLoadKey(className)); });
+    return Promise.all(batch.map(function (name) { return ensureCatalogAttributesForClass(name, true); }));
+  }
+
+  function hydrateMatchingFieldLabels(container) {
+    if (!container) return;
+    var pickers = Array.from(container.querySelectorAll('[data-catalog-field-picker-paged]')).filter(function (picker) {
+      return Boolean(picker.querySelector('[data-catalog-field-picker-value]')?.value);
+    });
+    if (!pickers.length) return;
+    var spec = readCurrentSpec();
+    var sessionInstance = state.sessionInstance;
+    pickers.forEach(function (picker) {
+      var field = picker.querySelector('[data-catalog-field-picker-value]');
+      var toggle = fieldPickerToggle(picker);
+      var selected = field.value;
+      var attempts = new Set();
+      function hydrate() {
+        if (!picker.isConnected || state.sessionInstance !== sessionInstance || field.value !== selected || !toggle) return;
+        var result = pagedCatalogPickerRows(picker, spec, '', selected);
+        var option = result.rows.find(function (row) { return row.value === selected; });
+        var load = loadMatchingPickerFields(result.query.missing, attempts);
+        var label = load ? t('fieldPickerLoading') : option?.label || t('matchingFieldUnavailable', { field: selected });
+        field.setAttribute('data-catalog-field-picker-selected-label', label);
+        toggle.textContent = label;
+        toggle.title = !load && option ? option.label + ' (' + selected + ')' : label;
+        if (load) load.then(hydrate);
+      }
+      hydrate();
+    });
+  }
+
+  function renderMatchingFieldPage(picker, results, rows, query, selected, search) {
+    var pageSize = 60;
+    var ordered = search.ordered;
+    if (!ordered) {
+      var matches = catalogFieldPickerMatches(rows, selected, '');
+      var direct = matches.filter(function (item) { return item.group !== 'viewColumnRelatedFields'; });
+      var related = matches.filter(function (item) { return item.group === 'viewColumnRelatedFields'; });
+      ordered = search.ordered = [];
+      var directIndex = 0;
+      var relatedIndex = 0;
+      // Keep both groups visible without leaving unused slots on a page.
+      while (directIndex < direct.length || relatedIndex < related.length) {
+        var directCount = Math.min(direct.length - directIndex, Math.max(30, pageSize - (related.length - relatedIndex)));
+        var relatedCount = Math.min(related.length - relatedIndex, pageSize - directCount);
+        ordered.push(...direct.slice(directIndex, directIndex + directCount), ...related.slice(relatedIndex, relatedIndex + relatedCount));
+        directIndex += directCount;
+        relatedIndex += relatedCount;
+      }
+    }
+    var last = Math.max(0, Math.ceil(ordered.length / pageSize) - 1);
+    var page = search.page = Math.min(search.page, last);
+    var first = page * pageSize;
+    var visible = ordered.slice(first, first + pageSize);
+    visible.matchingColumns = true;
+    visible.metadataIncomplete = query.missing.size > 0;
+    visible.searchTruncated = query.searchTruncated;
+    visible.searchCandidateLimit = query.searchCandidateLimit;
+    results.innerHTML = renderCatalogFieldPickerRows(visible, selected, '');
+    var nav = picker.querySelector('[data-catalog-field-picker-pages]');
+    nav.innerHTML = last ? '<div class="toolbar"><button type="button" data-action="catalog-field-picker-page" data-catalog-field-picker-page="previous"' +
+      (page ? '' : ' disabled') + '>' + escapeHtml(t('fieldPickerPrevious')) + '</button><span role="status">' +
+      escapeHtml(t('fieldPickerPage', { first: first + 1, last: first + visible.length, total: ordered.length })) + '</span><button type="button" data-action="catalog-field-picker-page" data-catalog-field-picker-page="next"' +
+      (page === last ? ' disabled' : '') + '>' + escapeHtml(t('fieldPickerNext')) + '</button></div>' : '';
+    picker.removeAttribute('data-catalog-field-picker-active-index');
+    picker._catalogFieldPickerOptions = visible;
+  }
+
+  function refreshMatchingFieldPicker(picker, input, field, results, text) {
+    var search = picker._matchingFieldSearch;
+    if (!search || search.text !== text || search.sessionInstance !== state.sessionInstance) {
+      search = picker._matchingFieldSearch = { text: text, attempts: new Set(), page: 0, pending: false, sessionInstance: state.sessionInstance };
+    }
+    if (!text) {
+      results.innerHTML = renderCatalogFieldPickerPrompt();
+      picker.querySelector('[data-catalog-field-picker-pages]').replaceChildren();
+      picker._catalogFieldPickerOptions = [];
+      return;
+    }
+    if (search.pending) return;
+    if (search.result) {
+      renderMatchingFieldPage(picker, results, search.result.rows, search.result.query, field.value, search);
+      scheduleFieldPickerMenuPosition(picker);
+      return;
+    }
+    var result = pagedCatalogPickerRows(picker, readCurrentSpec(), text);
+    var load = loadMatchingPickerFields(result.query.missing, search.attempts);
+    if (load) {
+      search.pending = true;
+      picker.removeAttribute('data-catalog-field-picker-active-index');
+      picker._catalogFieldPickerOptions = [];
+      picker.querySelector('[data-catalog-field-picker-pages]').replaceChildren();
+      results.innerHTML = '<div class="catalog-field-picker-empty" role="status">' + escapeHtml(t('fieldPickerLoading')) + '</div>';
+      load.then(function () {
+        search.pending = false;
+        if (picker.isConnected && picker._matchingFieldSearch === search && input.value.trim() === text && !fieldPickerMenu(picker).hidden) {
+          refreshCatalogFieldPickerResults(input);
+        }
+      });
+    } else {
+      search.result = result;
+      renderMatchingFieldPage(picker, results, result.rows, result.query, field.value, search);
+    }
+    scheduleFieldPickerMenuPosition(picker);
+  }
+
+  function changeMatchingFieldPage(button) {
+    var picker = button.closest('[data-catalog-field-picker-paged]');
+    if (!picker?._matchingFieldSearch?.result) return;
+    var direction = button.getAttribute('data-catalog-field-picker-page');
+    var input = picker.querySelector('[data-catalog-field-picker-search]');
+    if (input.value.trim() !== picker._matchingFieldSearch.text) return;
+    picker._matchingFieldSearch.page = Math.max(0, picker._matchingFieldSearch.page + (direction === 'next' ? 1 : -1));
+    refreshCatalogFieldPickerResults(input);
+    picker.querySelector('[data-catalog-field-picker-results]').scrollTop = 0;
+    var nextFocus = picker.querySelector('[data-catalog-field-picker-page="' + direction + '"]:not(:disabled)');
+    (nextFocus || input).focus({ preventScroll: true });
+  }
+
   function refreshCatalogFieldPickerResults(input) {
     var picker = input && input.closest ? input.closest('[data-catalog-field-picker]') : null;
     if (!picker) return;
@@ -18399,6 +18640,10 @@ function dynamicPagesClientScript() {
     var results = picker.querySelector('[data-catalog-field-picker-results]');
     if (!hidden || !results) return;
     var query = String(input.value || '').trim();
+    if (picker.hasAttribute('data-catalog-field-picker-paged')) {
+      refreshMatchingFieldPicker(picker, input, hidden, results, query);
+      return;
+    }
     if (!query) {
       results.innerHTML = renderCatalogFieldPickerPrompt();
       return;
@@ -18427,6 +18672,14 @@ function dynamicPagesClientScript() {
 
   function scheduleCatalogFieldPickerResults(input) {
     if (!input) return;
+    var picker = input.closest('[data-catalog-field-picker-paged]');
+    if (picker?._matchingFieldSearch && picker._matchingFieldSearch.text !== input.value.trim()) {
+      picker._matchingFieldSearch = null;
+      picker._catalogFieldPickerOptions = [];
+      picker.removeAttribute('data-catalog-field-picker-active-index');
+      picker.querySelector('[data-catalog-field-picker-results]').replaceChildren();
+      picker.querySelector('[data-catalog-field-picker-pages]').replaceChildren();
+    }
     if (input._catalogFieldPickerRefreshTimer) window.clearTimeout(input._catalogFieldPickerRefreshTimer);
     input._catalogFieldPickerRefreshTimer = window.setTimeout(function () {
       input._catalogFieldPickerRefreshTimer = null;
@@ -18447,6 +18700,9 @@ function dynamicPagesClientScript() {
     if (open && input) {
       positionFieldPickerMenu(picker);
       input.value = '';
+      picker._matchingFieldSearch = null;
+      var pages = picker.querySelector('[data-catalog-field-picker-pages]');
+      if (pages) pages.replaceChildren();
       var results = picker.querySelector('[data-catalog-field-picker-results]');
       if (results) results.innerHTML = renderCatalogFieldPickerPrompt();
       scheduleFieldPickerMenuPosition(picker);
@@ -18609,6 +18865,7 @@ function dynamicPagesClientScript() {
     var selectedLabel = String(target.querySelector('span') && target.querySelector('span').textContent || hidden.value || t('fieldPickerChoose')).trim();
     hidden.setAttribute('data-catalog-field-picker-selected-label', selectedLabel);
     toggle.textContent = selectedLabel;
+    if (picker.hasAttribute('data-catalog-field-picker-paged')) toggle.title = selectedLabel + ' (' + value + ')';
     closeCatalogFieldPickers();
     clearDraftExecutionState({ clearExtractionSource: true });
     hidden.dispatchEvent(new Event('change', { bubbles: true }));
@@ -18636,7 +18893,10 @@ function dynamicPagesClientScript() {
       hidden.value = '';
       hidden.setAttribute('data-catalog-field-picker-selected-label', '');
     }
-    if (toggle) toggle.textContent = t('fieldPickerChoose');
+    if (toggle) {
+      toggle.textContent = t('fieldPickerChoose');
+      toggle.removeAttribute('title');
+    }
   }
 
   function matchingLeftColumnOptions(spec, model, blockIndex, block, includeCatalogPaths) {
@@ -19106,6 +19366,12 @@ function dynamicPagesClientScript() {
     ].join('');
   }
 
+  function renderMatchingOutputRule(rule, operation) {
+    return renderMatchingRuleRow(rule, [], [],
+      { kind: 'flow', matching: true, source: operation.from || '' },
+      { kind: 'flow', matching: true, source: operation.with || '' });
+  }
+
   function flowOperations(model) {
     return model && Array.isArray(model.operations) ? model.operations : [];
   }
@@ -19142,23 +19408,144 @@ function dynamicPagesClientScript() {
     }).join('');
   }
 
-  function flowColumnOptionRows(model, spec, alias, operationIndex, seenAliases, includeCatalogPaths, searchQuery) {
+  function matchingDirectField(owner, name) {
+    var attribute = (owner.attributes || []).find(function (item) { return item && item.name === name; });
+    if (attribute) return catalogFieldReadable(attribute) ? attribute : null;
+    return ['Class', '_id', 'Code', 'Description'].includes(name) ? { name: name } : null;
+  }
+
+  function matchingExactCatalogField(owner, value, parts, query) {
+    if (!catalogFieldReadable(owner)) return '';
+    if (!state.catalogAttributeLoaded[catalogAttributeLoadKey(owner.name)]) {
+      query.missing.add(owner.name);
+      return '';
+    }
+    var segments = value.split('.');
+    var terminal = segments.pop();
+    var maxDepth = Math.max(1, Math.min(5, Number(state.maxTraversalDepth) || 1));
+    if (!terminal || segments.length > maxDepth) return '';
+    for (var index = 0; index < segments.length; index += 1) {
+      var segment = segments[index];
+      var domainSegment = /^[{]([^{}:]+):([^{}:]+)[}]$/.exec(segment);
+      var next;
+      if (domainSegment) {
+        var domain = catalogDomains().find(function (item) { return item.name === domainSegment[1]; });
+        if (!catalogFieldReadable(domain) || !cachedDomainRelatedClasses(domain, owner.name).includes(domainSegment[2])) return '';
+        parts.push(domain.description || domain.name);
+        next = domainSegment[2];
+      } else {
+        var attribute = matchingDirectField(owner, segment);
+        if (!attribute || !isReferenceAttribute(attribute)) return '';
+        parts.push(attribute.description || attribute.name);
+        next = attribute.targetClass || attribute.targetType || '';
+      }
+      owner = catalogClassByName(next);
+      if (!owner && next && !state.catalogAttributeLoaded[catalogAttributeLoadKey(next)]) query.missing.add(next);
+      if (!catalogFieldReadable(owner)) return '';
+      if (!state.catalogAttributeLoaded[catalogAttributeLoadKey(owner.name)]) {
+        query.missing.add(owner.name);
+        return '';
+      }
+    }
+    var item = matchingDirectField(owner, terminal);
+    if (!item) return '';
+    parts.push(item.description || item.name);
+    return parts.join(' -> ');
+  }
+
+  function matchingPathNeedle(needle, prefix) {
+    var technical = viewColumnQueryText(prefix);
+    if (!needle || !technical) return needle;
+    if (technical.includes(needle)) return '';
+    for (var index = 0; index < technical.length - 1; index += 1) {
+      var suffix = technical.slice(index);
+      if (needle.startsWith(suffix)) return needle.slice(suffix.length);
+    }
+    return needle;
+  }
+
+  function matchingCatalogFieldRows(className, alias, query, exact, prefix) {
+    var owner = catalogClassByName(className);
+    if ((!owner || catalogFieldReadable(owner)) && className && !state.catalogAttributeLoaded[catalogAttributeLoadKey(className)]) {
+      query.missing.add(className);
+      return [];
+    }
+    if (!catalogFieldReadable(owner)) return [];
+    var caption = query.labels.get(alias) || alias;
+    function row(value, label, group) {
+      return { value: value, label: label, source: caption, group: group };
+    }
+    if (exact !== undefined) {
+      if (!exact) return [];
+      var label = matchingExactCatalogField(owner, exact, [], query);
+      return label ? [row(exact, label, exact.includes('.') ? 'viewColumnRelatedFields' : 'viewColumnAttributes')] : [];
+    }
+    var fields = [];
+    var needle = matchingPathNeedle(query.needle, prefix);
+    var sourceFields = { Class: 'SourceClass', _id: 'SourceId', Code: 'SourceCode', Description: 'SourceDescription' };
+    function matches(value, label, technical) {
+      return !query.needle || viewColumnQueryText(value + ' ' + label + ' ' + technical).includes(query.needle);
+    }
+    var attributes = new Map(['Class', '_id', 'Code', 'Description'].map(function (name) { return [name, { name: name }]; }));
+    (owner.attributes || []).forEach(function (item) { if (item?.name) attributes.set(item.name, item); });
+    attributes.forEach(function (item, name) {
+      if (!catalogFieldReadable(item)) return;
+      var label = item.description || item.name;
+      var technical = prefix && prefix.endsWith('Source_') && Object.hasOwn(sourceFields, name)
+        ? prefix.slice(0, -7) + sourceFields[name] : (prefix || '') + name;
+      if (matches(name, label, technical)) {
+        fields.push(row(name, label, 'viewColumnAttributes'));
+      }
+    });
+    var paths = catalogScopePathOptions(className, needle, true, true);
+    (paths.missingClasses || []).forEach(function (name) { query.missing.add(name); });
+    query.searchTruncated = query.searchTruncated || paths.searchTruncated;
+    query.searchCandidateLimit = paths.searchCandidateLimit;
+    return fields.concat(paths.filter(function (item) {
+      return matches(item.value, item.label, (prefix || '') + item.value);
+    }).map(function (item) { return row(item.value, item.label, item.group); }));
+  }
+
+  function matchingPickerQuery(model, spec, alias, operationIndex, query) {
+    var labels = new Map(priorMaterializedAliasRows(model, operationIndex, spec).map(function (row) { return [row.alias, row.label]; }));
+    var index = objectSelectionIndexFromList(model.selections, alias);
+    var defaultLabel = index < 0 ? '' : objectSelectionDisplayName(index);
+    var qualifiers = uniqueList([labels.get(alias), defaultLabel, alias]).map(viewColumnQueryText);
+    return { labels: labels, needle: catalogPickerSearchQuery(query, [{ alias: alias, qualifiers: qualifiers }]).needle, missing: new Set() };
+  }
+
+  function flowColumnOptionRows(model, spec, alias, operationIndex, seenAliases, includeCatalogPaths, searchQuery, matching, exact, technicalPrefix) {
     seenAliases = seenAliases || {};
     var name = String(alias || '').trim();
-    if (!name || seenAliases[name]) return [];
-    seenAliases[name] = true;
+    if (!name || Object.hasOwn(seenAliases, name)) return [];
+    if (matching) seenAliases = { ...seenAliases, [name]: true };
+    else seenAliases[name] = true;
     var selection = (model.selections || []).find(function (item, index) { return (item.alias || objectSelectionAlias(index)) === name; });
-    if (selection) return matchingColumnOptionRowsForSelection(spec, name, false, undefined, includeCatalogPaths, searchQuery);
+    if (selection) return matching
+      ? matchingCatalogFieldRows(selection.className || sourceClassForAlias(spec, name), name, matching, exact, technicalPrefix)
+      : matchingColumnOptionRowsForSelection(spec, name, false, undefined, includeCatalogPaths, searchQuery);
     var operation = flowOperations(model).slice(0, operationIndex).find(function (item) { return item && item.as === name; });
-    if (!operation) return matchingColumnOptionRowsForOutput(spec, name, undefined, includeCatalogPaths, searchQuery);
-    var left = flowColumnOptionRows(model, spec, operation.from, operationIndex, seenAliases, includeCatalogPaths, searchQuery);
-    if (operation.type === 'relation') {
-      var relationColumns = ['SourceClass', 'SourceId', 'SourceCode', 'SourceDescription', 'Domain', 'RelationId', 'RelationDirection', 'RelationSourceSide', 'RelatedClass', 'RelatedId', 'Class', '_id', 'Code', 'Description'].map(function (column) {
+    if (!operation) return matching
+      ? matchingCatalogFieldRows(sourceClassForAlias(spec, name), name, matching, exact, technicalPrefix)
+      : matchingColumnOptionRowsForOutput(spec, name, undefined, includeCatalogPaths, searchQuery);
+    var sourceFields = { SourceClass: 'Class', SourceId: '_id', SourceCode: 'Code', SourceDescription: 'Description' };
+    var relation = operation.type === 'relation';
+    var relationPrefix = relation ? (operation.sourcePrefix === undefined ? 'Source_' : operation.sourcePrefix) : '';
+    var derivedSource = relation && operation.includeSource !== false && Boolean(relationPrefix);
+    var leftKey = matching && exact !== undefined && relation
+      ? (Object.hasOwn(sourceFields, exact) ? sourceFields[exact]
+        : derivedSource && exact.startsWith(relationPrefix) ? exact.slice(relationPrefix.length) : '') : exact;
+    var prefixSoFar = technicalPrefix || '';
+    var left = matching && leftKey === '' || relation && !derivedSource ? []
+      : flowColumnOptionRows(model, spec, operation.from, operationIndex, seenAliases, includeCatalogPaths, searchQuery, matching, leftKey,
+        prefixSoFar + relationPrefix);
+    if (relation) {
+      var relationColumns = ['Domain', 'RelationId', 'RelationDirection', 'RelationSourceSide', 'RelatedClass', 'RelatedId']
+        .concat(matching ? [] : ['Class', '_id', 'Code', 'Description']).map(function (column) {
         return { value: column, label: column };
       });
-      // A relation retains its related card as the current row and the full
-      // source row under Source*/Source_* provenance. Expose both semantic
-      // card sources; declared runtime columns are only a projection, not this list.
+      // The related card is the current row. Source paths are distinct only
+      // when source materialization has a nonempty prefix.
       left.forEach(function (item) {
         var value = String(item && item.value || '');
         if (!value) return;
@@ -19166,11 +19553,26 @@ function dynamicPagesClientScript() {
           : value === '_id' ? 'SourceId'
             : value === 'Code' ? 'SourceCode'
               : value === 'Description' ? 'SourceDescription'
-                : 'Source_' + value;
+                : relationPrefix + value;
         if (!relationColumns.some(function (candidate) { return candidate.value === target; })) {
-          relationColumns.push({ value: target, label: t('sourceCardFieldLabel', { field: String(item.label || value) }) });
+          relationColumns.push({ value: target, label: t('sourceCardFieldLabel', { field: String(item.label || value) }), group: item.group, source: item.source });
         }
       });
+      Object.keys(sourceFields).forEach(function (column) {
+        if (!relationColumns.some(function (candidate) { return candidate.value === column; })) {
+          relationColumns.push({ value: column, label: t('sourceCardFieldLabel', { field: sourceFields[column] }),
+            source: matching?.labels.get(operation.from) || operation.from });
+        }
+      });
+      if (matching) {
+        if (exact === undefined || !leftKey) matchingCatalogFieldRows(operation.targetClass || sourceClassForAlias(spec, name), name, matching, exact, technicalPrefix).forEach(function (item) {
+          if (!relationColumns.some(function (candidate) { return candidate.value === item.value; })) relationColumns.push(item);
+        });
+        return relationColumns.filter(function (item) {
+          var needle = matchingPathNeedle(matching.needle, technicalPrefix);
+          return exact === undefined ? !!item.group || !needle || viewColumnQueryText(item.label + ' ' + item.value).includes(needle) : item.value === exact;
+        });
+      }
       if (includeCatalogPaths) {
         catalogScopePathOptions(operation.targetClass || sourceClassForAlias(spec || {}, name), searchQuery).forEach(function (item) {
           if (!item || !item.value || relationColumns.some(function (candidate) { return candidate.value === item.value; })) return;
@@ -19181,15 +19583,16 @@ function dynamicPagesClientScript() {
     }
     if (operation.type === 'match') {
       var prefix = operation.rightPrefix || objectSelectionOutputPrefix(spec || defaultSpec(), operation.with);
-      flowColumnOptionRows(model, spec, operation.with, operationIndex, seenAliases, includeCatalogPaths, searchQuery).forEach(function (item) {
+      if (matching && exact !== undefined && !exact.startsWith(prefix)) return left;
+      flowColumnOptionRows(model, spec, operation.with, operationIndex, seenAliases, includeCatalogPaths, searchQuery, matching, exact === undefined ? undefined : exact.slice(prefix.length), prefixSoFar + prefix).forEach(function (item) {
         var value = prefix + item.value;
-        if (!left.some(function (existing) { return existing.value === value; })) left.push({ value: value, label: prefix + item.label });
+        if (!left.some(function (existing) { return existing.value === value; })) left.push({ value: value, label: matching ? item.label : prefix + item.label, group: item.group, source: item.source });
       });
       return left;
     }
     if (operation.type === 'existsRelated' || operation.type === 'semiJoin') return left;
     if (operation.type === 'union') {
-      flowColumnOptionRows(model, spec, operation.with, operationIndex, seenAliases, includeCatalogPaths, searchQuery).forEach(function (item) {
+      flowColumnOptionRows(model, spec, operation.with, operationIndex, seenAliases, includeCatalogPaths, searchQuery, matching, exact, technicalPrefix).forEach(function (item) {
         if (!left.some(function (existing) { return existing.value === item.value; })) left.push(item);
       });
     }
@@ -19235,12 +19638,8 @@ function dynamicPagesClientScript() {
     block = isSemiJoin
       ? normalizeSemiJoinOperation(block, operationIndex, model.selections, flowOperations(model).slice(0, operationIndex))
       : normalizeMatchingBlock(block, operationIndex, model.selections, flowOperations(model).slice(0, operationIndex));
-    var leftOptions = flowColumnOptionRows(model, spec, block.from, operationIndex);
-    var rightOptions = flowColumnOptionRows(model, spec, block.with, operationIndex);
-    var leftContext = { kind: 'flow', source: block.from || '' };
-    var rightContext = { kind: 'flow', source: block.with || '' };
     var rows = (block.rules && block.rules.length ? block.rules : [defaultMatchingRule()]).map(function (rule) {
-      return renderMatchingRuleRow(rule, leftOptions, rightOptions, leftContext, rightContext);
+      return renderMatchingOutputRule(rule, block);
     }).join('');
     return [
       '<div class="matching-block" data-flow-operation="' + (isSemiJoin ? 'semiJoin' : 'match') + '" data-flow-operation-index="' + operationIndex + '" data-matching-block data-matching-block-id="' + escapeHtml(block.id || ((isSemiJoin ? 'semiJoin:' : 'match:') + block.as)) + '">',
@@ -21269,6 +21668,7 @@ function dynamicPagesClientScript() {
     restoreDiagramImportStructureViewport(structureViewportSnapshot);
     bindDiagramImportStructureViewport(structureViewportSnapshot);
     ensureCatalogAttributesForDesignerSection();
+    hydrateMatchingFieldLabels(app);
   }
 
   function hydrateVisualizationRowGroupOptions(container) {
@@ -21442,12 +21842,9 @@ function dynamicPagesClientScript() {
     var selection = selections.find(function (item) {
       return item && (item.alias === name || item.as === name || item.output && item.output.alias === name);
     });
-    if (selection) return selection.name || selection.title || selection.output && selection.output.title || name;
-    var objectAliasMatch = /^objects(\d+)?$/.exec(name);
-    if (objectAliasMatch) {
-      var number = objectAliasMatch[1] ? Number(objectAliasMatch[1]) : 1;
-      return defaultObjectSelectionName(Number.isFinite(number) && number > 0 ? number - 1 : 0);
-    }
+    if (selection) return objectSelectionLabel(selection, selections.indexOf(selection));
+    var selectionIndex = objectSelectionIndexFromAlias(name);
+    if (selectionIndex >= 0) return defaultObjectSelectionName(selectionIndex);
     var outputAlias = visual && visual.output && visual.output.alias;
     if (outputAlias && outputAlias === name) return t('viewComposerObjectsAlias');
     var objectMatching = getStoredVisualModel(spec || {}, 'objectMatching');
@@ -22043,7 +22440,7 @@ function dynamicPagesClientScript() {
     var selections = objectVisual && Array.isArray(objectVisual.selections) ? objectVisual.selections : [];
     selections.forEach(function (selection, index) {
       var alias = selection.alias || selection.as || objectSelectionAlias(index);
-      add(alias, selection.name || selection.title || defaultObjectSelectionName(index));
+      add(alias, objectSelectionLabel(selection, index, spec));
     });
     return result;
   }
@@ -26788,11 +27185,13 @@ function dynamicPagesClientScript() {
   }
 
   function viewLargeClassFieldOptions(className) {
-    return className ? catalogAttributeOptions(className).filter(function (attribute) {
-      return attribute.active !== false && (!attribute.permissions || attribute.permissions._can_read !== false);
-    }).map(function (attribute) {
+    var owner = catalogClassByName(className);
+    if (!catalogFieldReadable(owner)) return [];
+    var attributes = new Map(catalogAttributeOptions(className).map(function (attribute) { return [attribute.name, attribute]; }));
+    (owner.attributes || []).forEach(function (attribute) { if (attribute?.name) attributes.set(attribute.name, attribute); });
+    return Array.from(attributes.values()).filter(catalogFieldReadable).map(function (attribute) {
       return { value: attribute.name, label: attribute.description || attribute.name };
-    }) : [];
+    });
   }
 
   function viewLargeResultOptions(spec) {
@@ -26862,12 +27261,13 @@ function dynamicPagesClientScript() {
     }
     visit(alias);
     return { missing: Array.from(classes).filter(function (name) {
-      return state.catalogAttributeLoaded[catalogAttributeLoadKey(name)] !== true;
+      var owner = catalogClassByName(name);
+      return (!owner || catalogFieldReadable(owner)) && state.catalogAttributeLoaded[catalogAttributeLoadKey(name)] !== true;
     }), dynamic: dynamic };
   }
 
-  function viewLargeSourceFields(spec, sourceAlias) {
-    return viewLargeMaterializedFields(spec, sourceAlias);
+  function viewLargeSourceFields(spec, sourceAlias, missing) {
+    return viewLargeMaterializedFields(spec, sourceAlias, missing);
   }
 
   function viewLargeMaterializedFields(spec, sourceAlias, missing) {
@@ -26882,7 +27282,12 @@ function dynamicPagesClientScript() {
       var key = catalogAttributeLoadKey(className);
       if (!attributesByClass.has(key)) {
         var owner = catalogClassByName(className);
-        var attributes = new Map(catalogAttributeOptions(className).map(function (item) { return [item.name, item]; }));
+        var attributes = new Map();
+        if (!catalogFieldReadable(owner) || !state.catalogAttributeLoaded[key]) {
+          attributesByClass.set(key, attributes);
+          return attributes;
+        }
+        catalogAttributeOptions(className).forEach(function (item) { attributes.set(item.name, item); });
         // The generic catalog options supply built-ins before class-specific metadata.
         (owner && owner.attributes || []).forEach(function (item) {
           if (item && item.name) attributes.set(item.name, item);
@@ -26892,30 +27297,42 @@ function dynamicPagesClientScript() {
       return attributesByClass.get(key);
     }
     function readable(attribute) {
-      return attribute && attribute.active !== false && (!attribute.permissions || attribute.permissions._can_read !== false);
+      return catalogFieldReadable(attribute);
     }
     function nonScalar(attribute) {
       return viewLargeAttributeIsMultiple(attribute) || /^(jsonb?|object|geometry|geopoint|geoline|geopolygon)$/i.test(attribute.type);
     }
     function standardAttribute(className, field) {
+      if (!catalogFieldReadable(catalogClassByName(className)) || !state.catalogAttributeLoaded[catalogAttributeLoadKey(className)]) return null;
       return attributesFor(className).get(field) || { name: field };
     }
     function pathField(path, className, multiple) {
       if (!className) return null;
+      var owner = catalogClassByName(className);
+      if (owner && !catalogFieldReadable(owner)) return null;
       var key = catalogAttributeLoadKey(className);
       if (state.catalogAttributeLoaded[key] !== true) {
         if (missing) missing.add(className);
         return null;
       }
-      var domain = /^\{[^:}]+:([^}]+)\}(?:\.(.*))?$/.exec(path);
-      if (domain) return pathField(domain[2] || 'Code', domain[1], true);
+      if (!owner) return null;
+      var segment = /^[{]([^{}:]+):([^{}:]+)[}](?:[.](.*))?$/.exec(path);
+      if (segment) {
+        var domain = catalogDomains().find(function (item) { return item.name === segment[1]; });
+        if (!catalogFieldReadable(domain) || !cachedDomainRelatedClasses(domain, className).includes(segment[2])) return null;
+        var related = pathField(segment[3] || 'Code', segment[2], true);
+        return related && { ...related, pathLabel: (domain.description || domain.name) + ' -> ' + (related.pathLabel || related.label), related: true };
+      }
       var dot = path.indexOf('.');
       var name = dot === -1 ? path : path.slice(0, dot);
       var attribute = standard.includes(name) ? standardAttribute(className, name) : attributesFor(className).get(name);
       if (!readable(attribute)) return null;
       multiple = multiple || nonScalar(attribute);
-      return dot === -1 ? { label: attribute.description || name, multiple: multiple }
-        : pathField(path.slice(dot + 1), attribute.targetClass || attribute.targetType, multiple);
+      var label = attribute.description || name;
+      if (dot === -1) return { label: label, multiple: multiple };
+      if (!isReferenceAttribute(attribute)) return null;
+      var terminal = pathField(path.slice(dot + 1), attribute.targetClass || attribute.targetType, multiple);
+      return terminal && { ...terminal, pathLabel: label + ' -> ' + (terminal.pathLabel || terminal.label), related: true };
     }
     function copiedCardField(alias, field, records) {
       var origin = cardFieldsByAlias.get(alias)?.get(field);
@@ -26932,13 +27349,14 @@ function dynamicPagesClientScript() {
       var cardFields = new Map();
       fieldsByAlias.set(alias, fields);
       cardFieldsByAlias.set(alias, cardFields);
-      function add(name, multiple, label, technical, cardField) {
+      function add(name, multiple, label, technical, cardField, origins, related, pathLabel) {
         if (!name) return;
-        fields.set(name, { value: name, label: label || name, multiple: Boolean(multiple), technical: Boolean(technical) });
+        fields.set(name, { value: name, label: label || name, multiple: Boolean(multiple), technical: Boolean(technical),
+          origins: origins ? uniqueList(origins.concat(alias)) : [alias], related: Boolean(related), pathLabel: pathLabel });
         if (cardField && !multiple) cardFields.set(name, cardField);
         else cardFields.delete(name);
       }
-      function project(columns, classes) {
+      function project(columns, classes, projectionOrigins) {
         // Enrichment reads the input row; selection applies projections in place.
         var inputCardFields = step.type === 'enrichRows' ? new Map(cardFields) : cardFields;
         normalizePathColumnSpecs(columns).forEach(function (column) {
@@ -26947,15 +27365,20 @@ function dynamicPagesClientScript() {
             var prefix = candidate.classColumn.endsWith('Class') ? candidate.classColumn.slice(0, -5) : '';
             var path = column.path === candidate.idColumn ? '_id' : column.path === candidate.classColumn ? 'Class'
               : prefix && column.path.startsWith(prefix) ? column.path.slice(prefix.length) : column.path;
-            return pathField(path, candidate.className);
+            var projected = pathField(path, candidate.className);
+            return projected && { ...projected, origins: fields.get(candidate.classColumn).origins };
           }) : fields.has(column.path) ? [fields.get(column.path)] : classes.map(function (name) { return pathField(column.path, name); });
           origins = origins.filter(Boolean);
           if (!origins.length) {
+            fields.delete(column.as);
             cardFields.delete(column.as);
             return;
           }
           var cardField = !column.sourceCandidates.length && !column.correlationKey && inputCardFields.get(column.path);
-          add(column.as, origins.some(function (origin) { return origin.multiple; }), origins[0].label, origins[0].technical, cardField);
+          var provenance = uniqueList(origins.flatMap(function (origin) { return origin.origins || []; }));
+          add(column.as, origins.some(function (origin) { return origin.multiple; }), origins[0].label, origins[0].technical, cardField,
+            provenance.length ? provenance : projectionOrigins || [alias],
+            origins.some(function (origin) { return origin.related; }), origins[0].pathLabel);
         });
       }
       if (step.type === 'selectCards' || step.type === 'expandRelations') {
@@ -26982,7 +27405,7 @@ function dynamicPagesClientScript() {
           var sourceRecords = new Map();
           fieldsFor(step.from).forEach(function (item, name) {
             if (!name.startsWith('__') && (!relation || !standard.includes(name))) {
-              add(prefix + name, item.multiple, item.label, item.technical, copiedCardField(step.from, name, sourceRecords));
+              add(prefix + name, item.multiple, item.label, item.technical, copiedCardField(step.from, name, sourceRecords), item.origins, item.related, item.pathLabel);
             }
           });
         }
@@ -27012,14 +27435,16 @@ function dynamicPagesClientScript() {
           if (column.valueParam || column.template) add(column.name);
           else if (column.hasValue) add(column.name, column.value !== null && typeof column.value === 'object');
           else if (origin) add(column.name, origin.multiple, origin.label, origin.technical,
-            copiedCardField(fromRight ? rightAlias : step.from, column.column, fromRight ? rightRecords : leftRecords));
+            copiedCardField(fromRight ? rightAlias : step.from, column.column, fromRight ? rightRecords : leftRecords), origin.origins, origin.related, origin.pathLabel);
           else {
             fields.delete(column.name);
             cardFields.delete(column.name);
           }
         });
       } else if (['filterRows', 'semiJoinRows', 'existsRelatedRows', 'intersectRows', 'differenceRows', 'unionRows', 'enrichRows', 'matchRows', 'joinRows'].includes(step.type)) {
-        fieldsFor(step.from).forEach(function (item, name) { fields.set(name, item); });
+        fieldsFor(step.from).forEach(function (item, name) {
+          fields.set(name, { ...item, origins: uniqueList(item.origins.concat(alias)) });
+        });
         (cardFieldsByAlias.get(step.from) || new Map()).forEach(function (origin, name) { cardFields.set(name, origin); });
         if (composedAliases.has(step.from)) composedAliases.add(alias);
         var rowClasses = classesByAlias.get(step.from) || [];
@@ -27042,7 +27467,8 @@ function dynamicPagesClientScript() {
               unionOrigin = { part: leftOrigin.part, record: alternatives.get(rightOrigin.record) };
             }
             add(name, item.multiple || current && current.multiple, current && current.label || item.label,
-              item.technical && (!current || current.technical), unionOrigin);
+              item.technical && (!current || current.technical), unionOrigin,
+              uniqueList((current?.origins || []).concat(item.origins)), item.related || current?.related, current?.pathLabel || item.pathLabel);
           });
           if (composedAliases.has(step.with)) composedAliases.add(alias);
           rowClasses = uniqueList(rowClasses.concat(classesByAlias.get(step.with) || []));
@@ -27065,8 +27491,11 @@ function dynamicPagesClientScript() {
           var mappedRecords = new Map();
           mapping.mapping.forEach(function (item) {
             var origin = rightFields.get(item.source);
-            if (origin) add(item.target, origin.multiple, origin.label, origin.technical, copiedCardField(step.with, item.source, mappedRecords));
-            else cardFields.delete(item.target);
+            if (origin) add(item.target, origin.multiple, origin.label, origin.technical, copiedCardField(step.with, item.source, mappedRecords), origin.origins, origin.related, origin.pathLabel);
+            else {
+              fields.delete(item.target);
+              cardFields.delete(item.target);
+            }
           });
         }
         if (step.type === 'enrichRows') {
@@ -27077,7 +27506,7 @@ function dynamicPagesClientScript() {
           var provenPair = classOrigin?.part === 'class' && idOrigin?.part === 'id' && classOrigin.record === idOrigin.record;
           var enrichClasses = composedAliases.has(alias) ? (provenPair ? classOrigin.record.classes : [])
             : fields.has(classColumn) && fields.has(idColumn) ? rowClasses : [];
-          project(step.columns || step.fields, enrichClasses);
+          project(step.columns || step.fields, enrichClasses, fields.get(classColumn)?.origins);
         }
       }
       return fields;
@@ -27093,19 +27522,7 @@ function dynamicPagesClientScript() {
   }
 
   function viewLargeAdvancedResultFields(spec, alias, query, matching) {
-    var fields = Array.from(viewLargeSourceFields(spec, alias).values());
-    var projection = reportClosedOutputFields(spec, alias);
-    if (projection) return fields.filter(function (item) { return projection.has(item.value); });
-    var step = (spec.steps || []).find(function (item) { return item && item.as === alias; });
-    if (query && step && (matching || step.type === 'selectCards')) {
-      var classNames = step.type === 'selectCards' ? viewLargeSelectionClassNames(spec, step) : [sourceClassForAlias(spec, alias)];
-      fields = fields.concat(classNames.filter(Boolean).flatMap(function (className) {
-        return catalogScopePathOptions(className, query);
-      }).filter(function (item) {
-        return /[.{]/.test(item.value);
-      }));
-    }
-    return fields;
+    return viewColumnSearchOptions(spec, alias, '', query || undefined, matching ? 'viewLargeMatch' : 'viewLargeResult');
   }
 
   function viewLargeSimpleFieldOptions(spec, sourceAlias, missing) {
@@ -27116,10 +27533,11 @@ function dynamicPagesClientScript() {
   function viewLargeResultFieldAvailable(spec, alias, field, matching) {
     if (!field) return false;
     var projection = reportClosedOutputFields(spec, alias);
-    if (projection) return projection.has(field);
-    if (viewLargeAdvancedResultFields(spec, alias, field, matching).some(function (item) { return item.value === field; })) return true;
+    if (projection && !projection.has(field)) return false;
+    var options = viewLargeAdvancedResultFields(spec, alias, field, matching);
+    if (options.some(function (item) { return item.value === field; })) return true;
     var metadata = viewLargeFieldMetadata(spec, alias);
-    return metadata.missing.length > 0 || metadata.dynamic;
+    return Boolean(options.missingClasses?.size || !projection && metadata.dynamic);
   }
 
   function viewLargeSimpleFieldModel(spec, sourceAlias, selected) {
@@ -29728,6 +30146,7 @@ function dynamicPagesClientScript() {
         return;
       }
       if (type === 'relation') {
+        var existingRelation = operations[index];
         var relationFromField = operationNode.querySelector('[data-relation-operation-field="from"]');
         var relationAsField = operationNode.querySelector('[data-relation-operation-field="as"]');
         var domainField = operationNode.querySelector('[data-relation-operation-field="domain"]');
@@ -29740,7 +30159,10 @@ function dynamicPagesClientScript() {
           as: String(relationAsField && relationAsField.value || '').trim(),
           domain: String(domainField && domainField.value || '').trim(),
           targetClass: String(targetClassField && targetClassField.value || '').trim(),
-          direction: String(directionField && directionField.value || '').trim()
+          direction: String(directionField && directionField.value || '').trim(),
+          distinct: existingRelation?.distinct,
+          sourcePrefix: existingRelation?.sourcePrefix,
+          includeSource: existingRelation?.includeSource
         }, index, selections, operations);
         return;
       }
@@ -29916,6 +30338,11 @@ function dynamicPagesClientScript() {
       if (!operation) return;
       if (operation.type === 'relation') {
         if (!isDerivedRelationPathColumn(field)) return;
+        var sourcePrefix = operation.sourcePrefix === undefined ? 'Source_' : operation.sourcePrefix;
+        if (operation.includeSource !== false && sourcePrefix && field.startsWith(sourcePrefix)) {
+          add(operation.from, field.slice(sourcePrefix.length), seen);
+          return;
+        }
         if (!relationColumns[targetAlias]) relationColumns[targetAlias] = [];
         if (relationColumns[targetAlias].indexOf(field) === -1) relationColumns[targetAlias].push(field);
         return;
@@ -29937,6 +30364,12 @@ function dynamicPagesClientScript() {
     }
 
     flowOperations(model).forEach(function (operation) {
+      if (['union', 'difference', 'intersect'].includes(operation.type)) {
+        (operation.on || []).forEach(function (key) {
+          add(operation.from, key.left);
+          add(operation.with, key.right);
+        });
+      }
       if (operation.type !== 'match' && operation.type !== 'semiJoin' && operation.type !== 'existsRelated') return;
       (operation.rules || []).forEach(function (rule) {
         if (operation.type === 'existsRelated') {
@@ -30020,6 +30453,8 @@ function dynamicPagesClientScript() {
           targetClass: operation.targetClass,
           direction: operation.direction,
           distinct: operation.distinct !== false,
+          ...(operation.sourcePrefix !== undefined ? { sourcePrefix: operation.sourcePrefix } : {}),
+          ...(operation.includeSource === false ? { includeSource: false } : {}),
           as: operation.as
         };
         var relationColumns = materializedColumns.relationColumns[operation.as] || [];
@@ -30764,11 +31199,11 @@ function dynamicPagesClientScript() {
     var operationIndex = Number(blockNode.getAttribute('data-flow-operation-index') || -1);
     var draft = captureRelationDraftFromDom();
     var block = draft.operations && draft.operations[operationIndex] || {};
-    var spec = readCurrentSpec();
-    var leftOptions = flowColumnOptionRows(draft, spec, block.from, operationIndex);
-    var rightOptions = flowColumnOptionRows(draft, spec, block.with, operationIndex);
     clearDraftExecutionState({ clearExtractionSource: true });
-    if (body) body.insertAdjacentHTML('beforeend', renderMatchingRuleRow(defaultMatchingRule(), leftOptions, rightOptions, { kind: 'flow', source: block.from || '' }, { kind: 'flow', source: block.with || '' }));
+    if (body) {
+      body.insertAdjacentHTML('beforeend', renderMatchingOutputRule(defaultMatchingRule(), block));
+      hydrateMatchingFieldLabels(body.lastElementChild);
+    }
   }
 
   function addExistsRelatedRuleRow(button) {
@@ -31004,14 +31439,14 @@ function dynamicPagesClientScript() {
     clearDraftExecutionState({ clearExtractionSource: true });
     var operation = state.relationDraft.operations[operationIndex] || {};
     if (operation.type !== 'match' && operation.type !== 'semiJoin') return;
-    var spec = readCurrentSpec();
-    var leftOptions = flowColumnOptionRows(state.relationDraft, spec, operation.from, operationIndex);
-    var rightOptions = flowColumnOptionRows(state.relationDraft, spec, operation.with, operationIndex);
     var rows = (operation.rules && operation.rules.length ? operation.rules : [defaultMatchingRule()]).map(function (rule) {
-      return renderMatchingRuleRow(rule, leftOptions, rightOptions, { kind: 'flow', source: operation.from || '' }, { kind: 'flow', source: operation.with || '' });
+      return renderMatchingOutputRule(rule, operation);
     }).join('');
     var list = node.querySelector('[data-matching-rule-list]');
-    if (list) list.innerHTML = rows;
+    if (list) {
+      list.innerHTML = rows;
+      hydrateMatchingFieldLabels(list);
+    }
     var elapsedMs = Math.round(performance.now() - startedAt);
     if (elapsedMs >= 20) clientLog('ui-performance', 'relation-source-refresh ' + elapsedMs + 'ms operation=' + operationIndex);
   }
@@ -31074,7 +31509,7 @@ function dynamicPagesClientScript() {
   function addViewComposerColumnRow() {
     var body = document.getElementById('cmdp-view-column-rows');
     var spec = state.selectedTemplate && state.selectedTemplate.spec ? state.selectedTemplate.spec : defaultSpec();
-    var sourceAlias = finalBaseResultAlias(spec) || readValue('cmdp-view-source') || (state.viewComposerDraft && state.viewComposerDraft.sourceAlias) || '';
+    var sourceAlias = readValue('cmdp-view-source') || (state.viewComposerDraft && state.viewComposerDraft.sourceAlias) || finalBaseResultAlias(spec) || '';
     if (body) body.insertAdjacentHTML('beforeend', renderViewComposerColumnRow({}, spec, sourceAlias));
   }
 
@@ -31229,6 +31664,8 @@ function dynamicPagesClientScript() {
       }
     }
     state.viewComposerDraft = draft;
+    if (target.id === 'cmdp-view-large-mode' || target.id === 'cmdp-view-large-selector-mode' ||
+        field === 'kind' || field === 'source') hydrateMatchingFieldLabels(host);
     if (target.id === 'cmdp-view-large-mode' || target.id === 'cmdp-view-large-selector-mode' ||
         target.id === 'cmdp-view-large-simple-field') hydrateViewLargeSimpleFields();
   }
@@ -36298,20 +36735,37 @@ function dynamicPagesClientScript() {
       result.downloadMode = 'template';
       state.runtimeRefreshInProgress = false;
       var cache = result.json?.cache;
-      if (refresh && result.ok && cache?.status === 'refresh-wait') {
+      var accessDenied = result.status === 401 || result.status === 403 || result.json?.permissionDenied === true ||
+        [401, 403].includes(result.json?.cmdbuildStatus) ||
+        ['cmdbuild_session_invalid', 'technical_schema_access_denied', 'data_access_denied'].includes(result.json?.reason);
+      if (accessDenied) {
+        renderRuntimeIntoApp(Object.assign({}, result, { ok: false,
+          json: Object.assign({}, result.json, { result: null, cache: null, tableView: null }) }));
+        startRuntimeCountdown();
+        return;
+      }
+      if (refresh && result.ok && result.json?.success === true && cache?.status === 'refresh-wait' &&
+          Date.parse(cache.nextRefreshAllowedAt) > Date.now()) {
         app.querySelector('[data-runtime-cache]')?.setAttribute('data-next-refresh', cache.nextRefreshAllowedAt || '');
         keepDisplayedResult(t('runtimeCacheRefreshWait', { time: formatRuntimeDuration(Date.parse(cache.nextRefreshAllowedAt) - Date.now()) }));
         return;
       }
-      if (refresh && !result.ok && result.json?.reason === 'runtime_cache_unavailable') {
+      var body = result.json?.result;
+      var hasResult = body && (Array.isArray(body.tables) || Array.isArray(body.diagrams) ||
+        body.kind === 'html' && body.htmlTrusted === true && typeof body.html === 'string');
+      if (refresh && ![404, 410].includes(result.status) &&
+          (!result.ok || result.json?.success !== true || cache?.status !== 'refresh' || !hasResult)) {
         keepDisplayedResult(t('runtimeCacheRefreshUnavailable') + (result.requestId ? ' ' + t('runtimeRequestId') + ': ' + result.requestId : ''), true);
         return;
       }
-      renderRuntimeIntoApp(result);
+      renderRuntimeIntoApp(result, Boolean(refresh && result.ok));
       startRuntimeCountdown();
     }).catch(function (error) {
       state.runtimeRefreshInProgress = false;
-      if (refresh) return keepDisplayedResult(t('runtimeCacheRefreshUnavailable'), true);
+      if (refresh) {
+        var requestId = error.diagnostic?.serverRequestId || error.diagnostic?.clientRequestId;
+        return keepDisplayedResult(t('runtimeCacheRefreshUnavailable') + (requestId ? ' ' + t('runtimeRequestId') + ': ' + requestId : ''), true);
+      }
       app.innerHTML = '<div class="notice error">' + escapeHtml(error.message || String(error)) + '</div>';
     });
   }
@@ -36446,6 +36900,10 @@ function dynamicPagesClientScript() {
     }
     if (action === 'catalog-field-picker-select') {
       selectCatalogFieldPickerField(target);
+      return;
+    }
+    if (action === 'catalog-field-picker-page') {
+      changeMatchingFieldPage(target);
       return;
     }
     if (action === 'catalog-field-picker-remove') {
@@ -40614,6 +41072,7 @@ function runtimeUserCacheScope(sessionData) {
 }
 
 const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
+const REPORT_SOURCE_CACHE_PROOF = 2;
 const REPORT_SOURCE_CACHE_EPOCH = `
 local current = redis.call('GET', KEYS[1])
 local last = tonumber(string.match(current or '', '^(%d+):')) or 0
@@ -41078,6 +41537,9 @@ function runtimeCacheKeyParts(root, template, params, sessionData, executionOpti
     visibilityHash: accessProbe && accessProbe.visibilityHash || '',
     contextHash
   };
+  if (normalizeTemplateCacheConfig(template.spec, runtimeCacheConfig).scopeMode !== 'visibilityHash') {
+    keyPayload.sourceCacheProof = REPORT_SOURCE_CACHE_PROOF;
+  }
   if (dependencyMap?.relationSensitive) keyPayload.relationFence = 1;
   if (keyPayload.scopeMode === 'visibilityHash' || visibilityFallback ||
     normalizeTemplateCacheConfig(template.spec, runtimeCacheConfig).scopeMode === 'visibilityHash') keyPayload.visibilityProof = 2;
@@ -41410,6 +41872,17 @@ async function probeTemplateAccess(authToken, spec, params, executionOptions, de
   };
 }
 
+async function acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh) {
+  if (!refresh || !reportSourceCache || !REDIS_ENABLED) return null;
+  if (!await reportSourceCache.epoch() || !['refresh', 'refresh-wait'].includes(reportSourceCache.refreshStatus)) {
+    throw snapshotStoreError('runtime_cache_unavailable', 'Could not confirm the report source refresh.', 503);
+  }
+  return {
+    status: reportSourceCache.refreshStatus,
+    ...(reportSourceCache.nextRefreshAllowedAt ? { nextRefreshAllowedAt: reportSourceCache.nextRefreshAllowedAt } : {})
+  };
+}
+
 async function executeTemplateRunWithCache(authToken, root, template, params, sessionData, executionOptions, options = {}) {
   const assertDeadline = () => assertExecutionDeadline(executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
   assertDeadline();
@@ -41425,14 +41898,20 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     }
     : template.spec;
   assertReportSourceParameters(executionSpec, reportExecutableSteps(executionSpec, executionOptions), applyTemplateParamDefaults(executionSpec, params));
+  const refreshRequested = Boolean(options.refreshRequested);
+  const forceRefreshRequested = Boolean(options.forceRefreshRequested);
+  const refresh = forceRefreshRequested || refreshRequested && configuredCache.allowManualRefresh;
+  const refreshCooldownMs = runtimeCacheConfig.refreshCooldownSec * 1000;
+  const reportSourceCache = createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
+    refresh, forceRefresh: forceRefreshRequested, cooldownMs: refreshCooldownMs, deadlineAt: executionOptions.executionDeadlineAt
+  });
+  const waitResult = (ack) => ({ result: null, cache: { enabled: true, allowManualRefresh: true, ...ack } });
+  const refreshStatus = forceRefreshRequested ? 'force-refresh' : 'refresh';
   const restricted = template.spec.execution?.requireSourceRestriction === true;
   // The result cache currently verifies access by reading an unfiltered sample.
   if (!configuredCache.enabled || restricted) {
-    const reportSourceCache = createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
-      refresh: options.forceRefreshRequested || options.refreshRequested && configuredCache.allowManualRefresh,
-      cooldownMs: options.forceRefreshRequested ? 0 : runtimeCacheConfig.refreshCooldownSec * 1000,
-      deadlineAt: executionOptions.executionDeadlineAt
-    });
+    const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh);
+    if (ack?.status === 'refresh-wait') return waitResult(ack);
     return {
       result: await executeTemplateSpec(authToken, template.spec, params, {
         ...executionOptions, reportSourceCache
@@ -41441,7 +41920,9 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
         enabled: restricted && configuredCache.enabled,
         scope: 'disabled',
         scopeMode: 'disabled',
-        status: restricted && configuredCache.enabled ? 'bypass' : 'disabled',
+        status: restricted && configuredCache.enabled ? (refresh ? refreshStatus : 'bypass') : 'disabled',
+        allowManualRefresh: configuredCache.allowManualRefresh,
+        ...(ack?.nextRefreshAllowedAt ? { nextRefreshAllowedAt: ack.nextRefreshAllowedAt } : {}),
         ...(restricted && configuredCache.enabled ? { reason: 'source_restriction_policy' } : {})
       }
     };
@@ -41487,16 +41968,16 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       reason: accessProbe.reason || 'probe_incomplete',
       cmdbuildStatus: accessProbe.cmdbuildStatus || undefined
     });
+    const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh);
+    if (ack?.status === 'refresh-wait') return waitResult(ack);
     return {
       result: await executeTemplateSpec(authToken, template.spec, params, executionOptions),
-      cache: { enabled: false, status: 'bypass', reason: 'access_probe_unconfirmed' }
+      cache: { enabled: false, status: refresh ? refreshStatus : 'bypass', reason: 'access_probe_unconfirmed',
+        ...(ack?.nextRefreshAllowedAt ? { nextRefreshAllowedAt: ack.nextRefreshAllowedAt } : {}) }
     };
   }
   const resultTtlMs = templateCacheConfig.ttlSeconds * 1000;
-  const refreshCooldownMs = runtimeCacheConfig.refreshCooldownSec * 1000;
   const keyParts = runtimeCacheKeyParts(root, template, params, sessionData, executionOptions, runtimeCacheConfig, templateCacheConfig, dependencyMap, accessProbe, options.cacheContext || {});
-  const refreshRequested = Boolean(options.refreshRequested);
-  const forceRefreshRequested = Boolean(options.forceRefreshRequested);
   const cached = await cacheGetJson('runtime', keyParts.key, runtimeResultCache).catch((error) => {
     if (relationSensitive && error.redisRequired) throw runtimeRelationCacheUnavailable();
     throw error;
@@ -41507,10 +41988,18 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   }
   const now = Date.now();
   let entry = cached.value?.expiresAt > now ? cached.value : null;
+  const sourceOwnsCooldown = Boolean(reportSourceCache && REDIS_ENABLED);
+  const cacheMeta = (entry, status, at, backend) => {
+    const next = entry.sourceRefresh?.scope === reportSourceCache?.scope ? entry.sourceRefresh?.nextRefreshAllowedAt : null;
+    return runtimeCacheMeta(entry, status, at, {
+      backend,
+      ...(sourceOwnsCooldown ? { nextRefreshAllowedAt: next || null, refreshAllowed: !(Date.parse(next) > at) } : {})
+    });
+  };
   const serveHit = async () => {
-    // Private relation hits do not rewrite the entry: a concurrent refresh
-    // can replace or remove it, and a hit must not restore the old result.
-    if (!relationSensitive) {
+    // Updating the last-read cooldown is unnecessary when the source owns it.
+    // A private relation hit must never restore a concurrent refresh's old entry.
+    if (!relationSensitive && !sourceOwnsCooldown) {
       entry.lastServedAt = now;
       const remainingTtlMs = Math.max(1, entry.expiresAt - Date.now());
       await cacheSetJson('runtime', keyParts.key, entry, remainingTtlMs, runtimeResultCache);
@@ -41521,16 +42010,16 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     await serveHit();
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
-      cache: runtimeCacheMeta(entry, 'hit', now, {
-        backend: cached.backend,
+      cache: {
+        ...cacheMeta(entry, 'hit', now, cached.backend),
         message: 'Manual refresh is disabled for this template cache.'
-      })
+      }
     };
   }
 
-  if (entry && refreshRequested && !forceRefreshRequested && now < (entry.lastServedAt || entry.createdAt) + refreshCooldownMs) {
+  if (entry && refresh && !forceRefreshRequested && !sourceOwnsCooldown && now < (entry.lastServedAt || entry.createdAt) + refreshCooldownMs) {
     return {
-      result: cloneJsonValueServer(entry.result, { tables: [] }),
+      result: null,
       cache: runtimeCacheMeta(entry, 'refresh-wait', now, {
         backend: cached.backend,
         message: 'Refresh is not allowed yet for this user cache key.'
@@ -41538,25 +42027,28 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     };
   }
 
-  if (entry && !refreshRequested) {
+  if (entry && !refresh) {
     await serveHit();
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
-      cache: runtimeCacheMeta(entry, 'hit', now, { backend: cached.backend })
+      cache: cacheMeta(entry, 'hit', now, cached.backend)
     };
   }
 
-  if (!relationSensitive && !refreshRequested && runtimeResultInFlight.has(keyParts.key)) {
+  if (!relationSensitive && !refresh && runtimeResultInFlight.has(keyParts.key)) {
     entry = await runtimeResultInFlight.get(keyParts.key);
     entry.lastServedAt = Date.now();
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
-      cache: runtimeCacheMeta(entry, 'joined', Date.now(), { backend: entry.cacheBackend || 'memory' })
+      cache: cacheMeta(entry, 'joined', Date.now(), entry.cacheBackend || 'memory')
     };
   }
 
-  // An explicit refresh must not join an older build or let that build replace it.
-  while (!relationSensitive && refreshRequested && runtimeResultInFlight.has(keyParts.key)) {
+  const ack = sourceOwnsCooldown && refresh ? await acknowledgeRuntimeSourceRefresh(reportSourceCache, true) : null;
+  assertDeadline();
+  if (ack?.status === 'refresh-wait') return waitResult(ack);
+  // Check after the async ACK so an intervening build cannot replace this refresh.
+  while (!relationSensitive && refresh && runtimeResultInFlight.has(keyParts.key)) {
     await waitForExecutionDeadline(runtimeResultInFlight.get(keyParts.key).catch(() => null),
       executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
     assertDeadline();
@@ -41567,10 +42059,6 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const generation = relationSensitive
       ? await beginRuntimeRelationCacheBuild(keyParts.key, Math.max(resultTtlMs, 5 * 60_000)) : null;
     const buildStartedAt = Date.now();
-    const reportSourceCache = createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
-      refresh: forceRefreshRequested || refreshRequested && templateCacheConfig.allowManualRefresh,
-      deadlineAt: executionOptions.executionDeadlineAt
-    });
     let result;
     try {
       result = await executeTemplateSpec(authToken, template.spec, params, { ...executionOptions, dependencyMap, reportSourceCache });
@@ -41609,12 +42097,13 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       createdAt,
       lastServedAt: createdAt,
       expiresAt,
+      ...(ack?.nextRefreshAllowedAt ? { sourceRefresh: { scope: reportSourceCache.scope, nextRefreshAllowedAt: ack.nextRefreshAllowedAt } } : {}),
       refreshCooldownMs,
       resultTtlMs,
       allowManualRefresh: templateCacheConfig.allowManualRefresh
     };
     const storageTtlMs = expiresAt - Date.now();
-    if (storageTtlMs <= 0) {
+    if (storageTtlMs <= 0 || reportSourceCache?.skipResultCache === true) {
       newEntry.cacheBackend = cached.backend;
       if (relationSensitive) {
         const current = REDIS_ENABLED ? await runtimeRelationCacheCommand('read', "return redis.call('GET', KEYS[1])",
@@ -41638,10 +42127,10 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     entry = await promise;
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
-      cache: runtimeCacheMeta(entry, forceRefreshRequested ? 'force-refresh' : (refreshRequested ? 'refresh' : 'miss'), Date.now(), { backend: entry.cacheBackend || 'memory' })
+      cache: cacheMeta(entry, refresh ? refreshStatus : 'miss', Date.now(), entry.cacheBackend || 'memory')
     };
   } finally {
-    if (!relationSensitive) runtimeResultInFlight.delete(keyParts.key);
+    if (!relationSensitive && runtimeResultInFlight.get(keyParts.key) === promise) runtimeResultInFlight.delete(keyParts.key);
   }
 }
 
@@ -57411,7 +57900,13 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       const index = buildLargeTableIndex(emptyTable, available.rows, { maxRows: limits.maxPagedRows });
       assertExecutionDeadline(options.executionDeadlineAt, limits.executionTimeoutMs);
       const result = tablePageResult(index, query);
-      if (config.mode === 'key') storeReportTableView(optionViewId, { available }, undefined, reportSourceCache?.expiresAt);
+      if (config.mode === 'key') {
+        const expiresAt = reportSourceCache?.expiresAt ?? Infinity;
+        if (expiresAt <= Date.now()) {
+          throw createSelectorKeyExpiredError({ table: table.name, parameter: config.selector.parameter });
+        }
+        storeReportTableView(optionViewId, { available }, undefined, expiresAt);
+      }
       logInfo('report.table_options_prepared', { ...context, table: table.name, sourceReads: available.evidence.sourceReads });
       sendJson(res, 200, result);
       return;
@@ -63376,7 +63871,7 @@ async function requestCardsForSelectionScan(cmdbuildExecRequest, className, scan
     const metaTotal = executionPageTotal(response, true);
     if (metaTotal !== null) knownTotal = metaTotal >= rows.length + pageRows.length ? metaTotal : null;
     rows.push.apply(rows, pageRows);
-    if (pageRows.length < pageLimit) break;
+    if (pageRows.length < pageLimit || confirmedPages && confirmedTotal === rows.length) break;
     start += pageRows.length;
   }
   const exceeded = rows.length > limit || knownTotal !== null && knownTotal > limit;
@@ -63394,15 +63889,39 @@ async function requestCardsForSelectionScan(cmdbuildExecRequest, className, scan
   };
 }
 
+async function verifyReportSourcePages(request, pages, maxRestCalls) {
+  if (!request.getRestCalls || request.getRestCalls() + pages.length > maxRestCalls) {
+    return 'source_verification_unavailable';
+  }
+  for (const { path, response: initial } of pages) {
+    let response;
+    try {
+      response = await request(path, { sourceVerification: true });
+    } catch (error) {
+      request.assertAccess?.();
+      if (error.statusCode === 504 || errorLooksPermissionDenied(error)) throw error;
+      return 'source_verification_unavailable';
+    }
+    if (!response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) {
+      return 'source_verification_unavailable';
+    }
+    if (executionPageTotal(response) !== executionPageTotal(initial) ||
+        hashJson(response.json.data) !== hashJson(initial.json.data)) {
+      return 'source_changed_during_scan';
+    }
+  }
+  return '';
+}
+
 async function readReportSelectionSource(request, sourceCache, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe) {
-  const fetchSource = () => requestCardsForSelectionScan(request, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe);
+  const fetchSource = (reader = request) => requestCardsForSelectionScan(reader, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe);
   if (!sourceCache) return { cards: await fetchSource() };
   const bypass = (reason) => ({ status: 'bypass', reason, savedRestCalls: 0 });
   if (sourceCache.unavailable) return { cards: await fetchSource(), cache: bypass('redis_unavailable') };
   const epoch = await sourceCache.epoch();
   request.assertAccess?.();
   if (!epoch) return { cards: await fetchSource(), cache: bypass('redis_unavailable') };
-  const key = hashJson([sourceCache.scope, epoch, className, filter || null, fields]);
+  const key = hashJson([REPORT_SOURCE_CACHE_PROOF, sourceCache.scope, epoch, className, filter || null, fields]);
   try {
     const entry = await getReportSource(sourceCache.command, sourceCache.namespace, key);
     if (entry && Array.isArray(entry.rows) && entry.rows.length <= limit && entry.rows.length <= REPORT_SOURCE_CACHE_MAX_ROWS &&
@@ -63418,12 +63937,29 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
   }
   const startedAt = Date.now();
   const before = request.getRestCallBreakdown?.().lists || 0;
-  const cards = await fetchSource();
+  const pages = [];
+  const readFresh = Object.assign(async (path, options) => {
+    const response = await request(path, { ...options, bypassSourceMemo: true });
+    if (response.ok && response.json?.success !== false && Array.isArray(response.json?.data)) pages.push({ path, response });
+    return response;
+  }, request, { hasCachedSourceRead: () => false });
+  const cards = await fetchSource(readFresh);
   const expiresAt = startedAt + sourceCache.ttlMs;
   const rows = cards.json?.data;
   const restLists = (request.getRestCallBreakdown?.().lists || 0) - before;
-  if (!cards.sourceComplete || !Array.isArray(rows) || restLists < 1) return { cards, cache: bypass('incomplete_source') };
+  const multiPage = pages.filter(({ response }) => response.json.data.length > 0).length > 1;
+  if (!cards.sourceComplete || !Array.isArray(rows) || restLists < 1) {
+    if (multiPage) sourceCache.skipResultCache = true;
+    return { cards, cache: bypass('incomplete_source') };
+  }
   if (rows.length > REPORT_SOURCE_CACHE_MAX_ROWS) return { cards, cache: bypass('row_budget') };
+  if (multiPage) {
+    const reason = await verifyReportSourcePages(request, pages, maxRestCalls);
+    if (reason) {
+      sourceCache.skipResultCache = true;
+      return { cards, cache: bypass(reason) };
+    }
+  }
   try {
     const stored = await putReportSource(sourceCache.command, sourceCache.namespace, key,
       { rows, startedAt, expiresAt, savedRestCalls: restLists }, expiresAt);
@@ -64956,11 +65492,11 @@ function createExecutionRequest(authToken, limits, options = {}) {
   const deadlineAt = Number(options.deadlineAt || 0);
   const deadlineTimeoutMs = Number(options.deadlineTimeoutMs || DRAFT_PREVIEW_TIMEOUT_MS);
   const memo = options.sourceReadMemo;
-  const request = async (path, { optionalMissing = false, catalogPage = false } = {}) => {
+  const request = async (path, { optionalMissing = false, catalogPage = false, bypassSourceMemo = false, sourceVerification = false } = {}) => {
     assertAccess();
     assertExecutionDeadline(deadlineAt, deadlineTimeoutMs);
     const operation = executionRestOperation(path);
-    const reusable = memo && (operation === 'lists' && /[?&]filter=/.test(path) ||
+    const reusable = !bypassSourceMemo && !sourceVerification && memo && (operation === 'lists' && /[?&]filter=/.test(path) ||
       operation === 'relations' || operation === 'cards');
     if (reusable && memo.responses.has(path)) return structuredClone(memo.responses.get(path));
     if (restBudget.calls >= limits.maxRestCalls) {
@@ -64976,14 +65512,14 @@ function createExecutionRequest(authToken, limits, options = {}) {
     breakdown[operation] = (breakdown[operation] || 0) + 1;
     try {
       const response = await cmdbuildRequest(path, authToken, { deadlineAt, deadlineTimeoutMs });
-      if ((options.relationSensitive || options.strictDataReads) && isPermissionDeniedStatus(response.statusCode)) {
+      if ((sourceVerification || options.relationSensitive || options.strictDataReads) && isPermissionDeniedStatus(response.statusCode)) {
         readError = Object.assign(new Error(`CMDBuild data request failed with status ${response.statusCode}.`), {
           cmdbuildStatus: response.statusCode
         });
         assertAccess();
       }
       if (optionalMissing && response.statusCode === 404) return response;
-      if (options.strictDataReads && (!response.ok || !(catalogPage && options.reportLimitContext) &&
+      if (!sourceVerification && options.strictDataReads && (!response.ok || !(catalogPage && options.reportLimitContext) &&
         (response.json?.success === false || !response.json?.data || typeof response.json.data !== 'object'))) {
         throw Object.assign(snapshotStoreError('snapshot_refresh_data_unavailable', 'CMDBuild did not complete a data read.', 502),
           { cmdbuildStatus: response.statusCode });
@@ -65002,7 +65538,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
       const failure = executionDeadlineRemainingMs(deadlineAt) <= 0 ? executionDeadlineTimeoutError(deadlineTimeoutMs) : error;
       // Some readers treat auxiliary fetch failures as missing data. Do not
       // allow such a partial result to replace an existing publication.
-      if (options.strictDataReads && !readError) readError = failure;
+      if (options.strictDataReads && !sourceVerification && !readError) readError = failure;
       throw failure;
     }
   };
@@ -69732,7 +70268,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           executionLimits = normalizeExecutionLimitConfig(strictConfig);
           executionOptions = executionOptionsFor(executionLimits);
           const cacheConfig = normalizeTemplateCacheConfig(template.spec, strictConfig);
-          const refreshSource = forceRefreshRequested || refreshRequested && cacheConfig.allowManualRefresh;
+          const refreshSource = !cacheDisabled && (forceRefreshRequested || refreshRequested && cacheConfig.allowManualRefresh);
           const reportSourceCache = !cacheDisabled ? createReportSourceCache(authToken, root, template, session.data, cacheConfig, {
             deadlineAt: executionOptions.executionDeadlineAt, refresh: refreshSource,
             forceRefresh: forceRefreshRequested, cooldownMs: normalizeRuntimeCacheConfig(strictConfig).refreshCooldownSec * 1000
@@ -69751,13 +70287,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             plan.diagrams = plan.diagrams.filter(({ index }) => index === update.diagramIndex);
           }
           if (!update) {
-            if (refreshSource && reportSourceCache && REDIS_ENABLED && !await reportSourceCache.epoch()) {
-              throw snapshotStoreError('runtime_cache_unavailable', 'Could not confirm the report source refresh.', 503);
-            }
+            const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refreshSource);
             cache = {
               enabled: true, allowManualRefresh: cacheConfig.allowManualRefresh,
-              status: reportSourceCache?.refreshStatus || (refreshSource ? 'refresh' : 'ready'),
-              ...(reportSourceCache?.nextRefreshAllowedAt ? { nextRefreshAllowedAt: reportSourceCache.nextRefreshAllowedAt } : {})
+              status: refreshSource ? 'refresh' : 'ready', ...ack
             };
             if (refreshSource) logInfo('runtime.source_refresh', { ...runtimeLogContext, stage: 'source_cache', status: cache.status });
           }
@@ -69777,6 +70310,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           });
           result = cached.result;
           cache = cached.cache;
+          if (cache?.status === 'refresh-wait') {
+            sendJson(res, 200, { success: true, action: templateAction, cache });
+            return;
+          }
           logInfo('runtime.cache_result', {
             requestId: req.cmdpRequestId || '',
             templateCode: template.code,
@@ -70659,6 +71196,7 @@ export {
   executionValidationForSpec,
   executeFilterRows,
   executeSelectCards,
+  executeExpandRelations,
   executeTemplateRunWithCache,
   executeMatchRows,
   executeEnrichRows,

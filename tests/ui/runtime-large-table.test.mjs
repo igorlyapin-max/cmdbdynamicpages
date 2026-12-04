@@ -211,17 +211,23 @@ test('report limit controls and remediation use deployment values in both locale
   }
 });
 
-test('paged refresh keeps displayed rows on wait or failure and replaces them after confirmation', async () => {
+for (const paged of [false, true]) test(`${paged ? 'paged' : 'ordinary'} refresh retains rows without an ACK and removes them on denied access`, async () => {
   let actionResult = 'fail';
   let version = 'old-view';
   await withViewer({ kind: 'dynamic', respond(call) {
     if (call.query) return rowPage(call.query, [version], { viewId: version });
     if (call.params.refresh === '1') {
-      if (actionResult === 'fail') return { status: 503, body: { reason: 'runtime_cache_unavailable' } };
+      if (actionResult === 'fail') return { status: 502, body: { success: false } };
+      if (actionResult === 'incomplete') return { status: 422, body: { success: false, code: 'table_result_incomplete' } };
+      if (actionResult === 'malformed') return { success: true, cache: { status: 'refresh' }, result: {} };
+      if (actionResult === 'denied') return paged
+        ? { status: 403, body: { success: false, reason: 'data_access_denied' } }
+        : { status: 401, body: { success: false, reason: 'cmdbuild_session_invalid' } };
       if (actionResult === 'wait') return { success: true, cache: { status: 'refresh-wait', nextRefreshAllowedAt: new Date(Date.now() + 60_000).toISOString() } };
       version = 'new-view';
     }
-    return shellPayload({ kind: 'dynamic' }, [all], { cache: { enabled: true, status: version === 'old-view' ? 'ready' : 'refresh' } });
+    return shellPayload(paged ? { kind: 'dynamic' } : undefined, paged ? [all] : [{ ...ordinary, rows: [{ value: version }] }],
+      { cache: { enabled: true, status: version === 'old-view' ? 'ready' : 'refresh' } });
   } }, async (page, calls) => {
     const oldRow = page.getByText('old-view', { exact: true });
     const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
@@ -229,18 +235,32 @@ test('paged refresh keeps displayed rows on wait or failure and replaces them af
     await refresh.click();
     await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not confirm the refresh' }), 1280);
     assert.equal(await oldRow.isVisible(), true);
+    actionResult = 'incomplete';
+    await refresh.click();
+    await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not confirm the refresh' }), 1280);
+    assert.equal(await oldRow.isVisible(), true);
+    actionResult = 'malformed';
+    await refresh.click();
+    await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not confirm the refresh' }), 1280);
+    assert.equal(await oldRow.isVisible(), true);
     actionResult = 'wait';
     await refresh.click();
     await assertVisibleInWidth(page.locator('[data-runtime-refresh-notice="wait"]'), 1280);
     assert.equal(await oldRow.isVisible(), true);
-    assert.equal(calls.filter(({ query }) => query?.op === 'rows').length, 1);
+    assert.equal(calls.filter(({ query }) => query?.op === 'rows').length, Number(paged));
     await page.locator('[data-runtime-cache]').evaluate((bar) => bar.setAttribute('data-next-refresh', ''));
     await page.locator('[data-runtime-refresh-notice="wait"]').waitFor({ state: 'detached' });
     actionResult = 'refresh';
     await refresh.click();
     await assertVisibleInWidth(page.getByText('new-view', { exact: true }), 1280);
     assert.equal(await oldRow.count(), 0);
-    assert.equal(calls.filter(({ query }) => query?.op === 'rows').at(-1).query.viewId, undefined);
+    if (paged) assert.equal(calls.filter(({ query }) => query?.op === 'rows').at(-1).query.viewId, undefined);
+    actionResult = 'denied';
+    await refresh.click();
+    await assertVisibleInWidth(page.getByRole('alert'), 1280);
+    assert.equal(await page.getByText('new-view', { exact: true }).count(), 0);
+    assert.equal(await refresh.count(), 0);
+    assert.equal(calls.filter(({ params }) => params.refresh === '1').length, 6, 'manual Refresh must not retry automatically');
   });
 });
 
@@ -1047,7 +1067,7 @@ test('shared refresh keeps Rows mode and changes the row and detail page size bu
     await action(region, 'details').click();
     await region.getByText('Detail page 2', { exact: true }).waitFor();
     await trigger.click();
-    await region.getByRole('button', { name: 'Item', exact: true }).waitFor();
+    await action(region, 'option').and(region.getByRole('button', { name: 'Item', exact: true })).waitFor();
     const requests = calls.filter(({ query }) => query).map(({ query }) => [query.snapshotRevision, query.op, query.limit, query.view]);
     assert.deepEqual(requests, [
       [before, 'options', 10, undefined], [before, 'rows', 3, undefined], [before, 'details', 3, undefined], [before, 'rows', 3, 'rows'],

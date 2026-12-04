@@ -216,7 +216,8 @@ function verifyRun(reply, phase, code, cidr, expected, savedCalls) {
     expires > Date.now() && lifetime > 0 && lifetime <= ttlSeconds * 1000,
     `Saved ${phase} run did not create a fresh private Redis result bounded by the configured TTL.`);
   const sourceCache = json.sourceCache?.find(({ alias }) => alias === 'items');
-  const reason = ['redis_unavailable', 'incomplete_source', 'row_budget', 'entry_too_large', 'capacity', 'superseded', 'expired']
+  const reason = ['redis_unavailable', 'incomplete_source', 'source_changed_during_scan', 'source_verification_unavailable',
+    'row_budget', 'entry_too_large', 'capacity', 'superseded', 'expired']
     .includes(sourceCache?.reason) ? ` (${sourceCache.reason})` : '';
   check(sourceCache?.status === (savedCalls ? 'hit' : 'miss') && sourceCache.savedRestCalls === savedCalls,
     `Saved ${phase} source cache diagnostics did not match the relay${reason}.`);
@@ -235,7 +236,7 @@ Required: CMDBUILD_COOKIE_HEADER for an existing local session with create/delet
 to the technical template class and read access to CmdpIpv4Benchmark.
 Optional: CMDBDYNAMIC_ROOT, CMDBDYNAMIC_REDIS_URL, CMDBDYNAMIC_REDIS_PASSWORD[_FILE].
 The fixed stand ports are unchanged. Only the ephemeral BFF uses a fresh Redis prefix.
-The cold run reads all 10,000 authorized benchmark cards; the warm /32 must read none.
+The cold run reads all 10,000 authorized benchmark cards twice; the warm /32 must read none.
 No schema, benchmark data, or existing templates are modified. No Redis flush or scan.`);
     return;
   }
@@ -316,7 +317,11 @@ No schema, benchmark data, or existing templates are modified. No Redis flush or
     const cold = await run(cidrs[0]);
     success(cold, 'Saved cold run');
     const coldReads = businessReads.length;
-    const raw = completeSource(businessReads);
+    const verificationStart = businessReads.findIndex(({ start }, index) => index > 0 && start === 0);
+    check(verificationStart > 0, 'The cold run made no independent verification pass.');
+    const raw = completeSource(businessReads.slice(0, verificationStart));
+    const repeated = completeSource(businessReads.slice(verificationStart));
+    check(isDeepStrictEqual(raw, repeated), 'The two cold reads did not agree.');
     check(isDeepStrictEqual(cidrs.map((cidr) => inSubnet(raw, cidr)), expected),
       'The two known /32 operands did not each match the expected card in the observed raw source.');
     const coldEvidence = verifyRun(cold, 'cold', code, cidrs[0], expected[0], 0);
@@ -329,7 +334,7 @@ No schema, benchmark data, or existing templates are modified. No Redis flush or
     const warm = await run(cidrs[1]);
     const warmReads = businessReads.length - coldReads;
     check(warmReads === 0, `Second CIDR made ${warmReads} business card-list reads; expected zero.`);
-    const warmEvidence = verifyRun(warm, 'warm', code, cidrs[1], expected[1], coldReads);
+    const warmEvidence = verifyRun(warm, 'warm', code, cidrs[1], expected[1], verificationStart);
     check(warmEvidence.expiresAt === coldEvidence.expiresAt, 'The second CIDR did not retain the expiry of the cached source.');
     emit({ ...warmEvidence, upstreamCardLists: warmReads, restartedBff: true });
     check(!interrupted, 'Smoke interrupted.');

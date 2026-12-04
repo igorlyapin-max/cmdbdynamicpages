@@ -3883,7 +3883,7 @@ components:
               status: { type: string, enum: [hit, miss, bypass] }
               reason:
                 type: string
-                enum: [redis_unavailable, incomplete_source, row_budget, entry_too_large, capacity, superseded, expired]
+                enum: [redis_unavailable, incomplete_source, source_changed_during_scan, source_verification_unavailable, row_budget, entry_too_large, capacity, superseded, expired]
               savedRestCalls: { type: integer, minimum: 0 }
         cache:
           type: object
@@ -3893,7 +3893,9 @@ components:
             status:
               type: string
               description: >
-                bypass означает расчёт без чтения или записи кэша. Для успешного
+                bypass означает расчёт без повторного использования исходных данных из Redis.
+                При расхождении двух многостраничных чтений или невозможности проверки
+                исходные строки и производный результат не сохраняются. Для успешного
                 запроса Refresh динамической постраничной оболочки статус равен
                 refresh или refresh-wait. refresh-wait не обновляет данные и
                 не возвращает новый результат: сохраняйте текущую выдачу.

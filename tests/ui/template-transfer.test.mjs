@@ -38,6 +38,8 @@ const names = [
   'renderColumnSelectOptions', 'normalizeColumnOption', 'columnOptionLabel', 'uniqueList', 'renderCatalogFieldPicker',
   'catalogFieldPickerSelectedLabel', 'renderCatalogFieldPickerPrompt', 'renderCompactMultiSelect', 'compactMultiSelectSummary',
   'catalogFieldPickerOptions', 'catalogFieldPickerMatches', 'renderCatalogFieldPickerRows', 'selectCatalogFieldPickerField',
+  'catalogFieldReadable', 'viewColumnQueryText', 'catalogPickerSearchQuery', 'viewColumnSearchContext',
+  'viewColumnSearchOptions', 'pagedCatalogPickerRows', 'renderMatchingFieldPage', 'matchingDirectField', 'matchingExactCatalogField',
   'syncCompactMultiSelectOption', 'handleViewLargeTableChange', 'markViewLargeTableEdited', 'readViewLargeTableDraft',
   'readViewLargeSelectorDraft', 'captureViewLargeSelectorDrafts', 'rebindViewLargeTableSource',
   'captureViewComposerDraftFromDom', 'readViewComposerColumnRows', 'readViewComposerFields', 'validateViewComposerDraft',
@@ -75,7 +77,7 @@ var boot = { templateTransferMaxBytes: 131072, snapshotRefreshTimeoutMs: 70000,
   reportRowLimits: { ordinary: 1800, paged: 8000, recommendedOrdinary: 2000, recommendedPaged: 10000 } };
 var CMDB_BUILD_VIEW_KIND = 'cmdb-build-view';
 var state = { root: 'Root_A', session: 'session-A', sessionInstance: 1, templateEditorInstance: 1, templates: [], selectedTemplate: null, designerSection: 'template', templateVersions: [], uiDiagnosticRevision: 0,
-  catalogAttributeLoaded: { item: true, service: true, rightcard: true },
+  catalogAttributeLoaded: { item: true, service: true, rightcard: true, parent: true },
   pendingTemplateWrites: new Map(), templatePublicationNotices: new Map(), get savingTemplate() { return templateWritePending(readTemplateCode()); } };
 window.evidence = { requests: [], downloads: [], captures: [], errors: [] };
 window.lang = 'en';
@@ -134,8 +136,17 @@ function catalogAttributeOptions(className) {
     RightCard: [{name:'TagSet',type:'lookupArray'},{name:'Region',type:'string'},{name:'Segment',type:'string'}]
   }[className] || []);
 }
-function catalogClassByName(name) { return { description: name }; }
+function catalogClassByName(name) {
+  return { name, description: name, attributes: catalogAttributeOptions(name).concat(
+    name === 'Service' ? [{name:'Owner',type:'reference',targetClass:'Parent'}] : []
+  ) };
+}
 function catalogClassOptionRows() { return [{name:'Parent',label:'Parent'}]; }
+function isReferenceAttribute(attribute) { return attribute.type === 'reference'; }
+function inferObjectGroupModel() { return {}; }
+function objectSelectionsFromModel() { return []; }
+function objectSelectionIndexFromList() { return -1; }
+function hydrateMatchingFieldLabels() {}
 function closeCatalogFieldPickers() { document.querySelectorAll('[data-catalog-field-picker-menu]').forEach(menu => { menu.hidden = true; }); }
 function getParamRows(spec) { return Object.keys(spec.params || {}).map(name => ({name})); }
 function userFacingResultLabel(name) { return name; }
@@ -213,7 +224,12 @@ document.addEventListener('input', function(event) {
  if (!event.target.matches('[data-catalog-field-picker-search]')) return;
  var picker = event.target.closest('[data-catalog-field-picker]');
  var results = picker.querySelector('[data-catalog-field-picker-results]');
- results.innerHTML = event.target.value.trim() ? renderCatalogFieldPickerRows(catalogFieldPickerOptions(picker, event.target.value), '', event.target.value) : renderCatalogFieldPickerPrompt();
+ if (event.target.value.trim() && picker.hasAttribute('data-catalog-field-picker-paged')) {
+   const { rows, query } = pagedCatalogPickerRows(picker, readCurrentSpec(), event.target.value);
+   renderMatchingFieldPage(picker, results, rows, query, '', {page: 0});
+ } else {
+   results.innerHTML = event.target.value.trim() ? renderCatalogFieldPickerRows(catalogFieldPickerOptions(picker, event.target.value), '', event.target.value) : renderCatalogFieldPickerPrompt();
+ }
 });
 document.addEventListener('click', function(event) {
  var target=event.target.closest('[data-action]'); if (!target) return;
@@ -1052,12 +1068,18 @@ test('Designer ignores late metadata from the previous filter source and can ret
       await page.locator('a[data-designer-section="final-view"]').click();
       await status.filter({ hasText: 'Loading source fields…' }).waitFor();
       assert.equal(await source.inputValue(), 'software');
-      assert.equal(await field.inputValue(), 'Code');
+      assert.equal(await field.isDisabled(), true);
+      assert.equal(await field.getAttribute('data-view-large-saved-field'), 'Code');
+      assert.equal(await field.locator('option[value="Code"]').count(), 0);
       await source.selectOption('services');
       await status.filter({ hasText: 'Could not load source fields.' }).waitFor();
       assert.equal(await field.isDisabled(), true);
-      assert.equal(await field.inputValue(), 'Code');
+      assert.equal(await field.getAttribute('data-view-large-saved-field'), 'Code');
+      assert.equal(await field.locator('option[value="Code"]').count(), 0);
       await page.getByRole('button', { name: 'Retry', exact: true }).click();
+      await field.locator('option[value="Department"]').waitFor({ state: 'attached' });
+      assert.equal(await field.inputValue(), 'Code');
+      assert.equal(await field.getAttribute('data-view-large-saved-field'), null);
       await field.selectOption('Department');
       const late = page.waitForResponse(response => response.url().includes('/Software/attributes'));
       finishOld();
@@ -1302,6 +1324,61 @@ test('Designer Big Table simple filter keeps an unavailable binding through a cl
     assert.equal(await field.getAttribute('aria-invalid'), null);
     await saveRelationFilter(page);
     assert.equal(writes[1].body.spec.result.tables[0].presentation.largeTable.selector.matchField, 'PublicCode');
+  });
+});
+
+test('Designer final data qualifies materialized fields by both match inputs without exposing denied projections', async () => {
+  const spec = {
+    version: 1,
+    steps: [
+      { type: 'selectCards', as: 'leftCards', className: 'Inventory' },
+      { type: 'selectCards', as: 'rightCards', className: 'Service', columns: [
+        { path: 'Owner.Code', as: 'OwnerCode' },
+        { path: 'BlockedOwner.Code', as: 'BlockedCode' },
+        { path: 'NotAReference.Code', as: 'InvalidCode' },
+        { path: '{UnknownDomain:Person}.Code', as: 'DomainCode' }
+      ] },
+      { type: 'matchRows', as: 'matched', from: 'leftCards', with: 'rightCards', rightPrefix: 'Partner_',
+        rules: [{ leftColumn: 'Code', rightColumn: 'Code' }] }
+    ],
+    result: { tables: [{ name: 'matched', columns: ['Code', 'Partner_OwnerCode', 'Partner_BlockedCode'] }] }
+  };
+  const catalog = {
+    Inventory: [{ name: 'Code', description: 'Inventory number', type: 'string' }],
+    Service: [
+      { name: 'Code', description: 'Service number', type: 'string' },
+      { name: 'Owner', description: 'Owner reference', type: 'reference', targetClass: 'Person' },
+      { name: 'BlockedOwner', type: 'reference', targetClass: 'Person', _can_read: false },
+      { name: 'NotAReference', type: 'string' }
+    ],
+    Person: [{ name: 'Code', description: 'Person number', type: 'string' }]
+  };
+  await withFullDesigner({ locale: 'en', section: 'templates', runtimeConfig: defaultRuntimeConfig(), spec,
+    attributes: (name) => ({ json: { data: catalog[name] || [] } })
+  }, async (page, writes) => {
+    await page.locator('[data-action="select-template"][data-code="existing"]').click();
+    await page.locator('a[data-designer-section="final-view"]').click();
+    const rows = page.locator('#cmdp-view-column-rows [data-view-column-row]');
+    const picker = rows.last().locator('[data-catalog-field-picker]');
+    const selectedPicker = (value) => rows.filter({ has: page.locator(`[data-catalog-field-picker-value][value="${value}"]`) });
+    await selectedPicker('Partner_OwnerCode').getByRole('button', { name: 'Owner reference -> Person number', exact: true }).waitFor();
+    await selectedPicker('Partner_BlockedCode').getByRole('button', { name: 'Unavailable: Partner_BlockedCode', exact: true }).waitFor();
+    await picker.locator('[data-action="catalog-field-picker-toggle"]').click();
+    const search = picker.getByRole('searchbox');
+    const options = picker.getByRole('option');
+    const values = () => options.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-catalog-field-picker-value')));
+    await search.fill('rightCards');
+    await options.filter({ hasText: 'Service number' }).waitFor();
+    const right = await values();
+    assert.ok(right.includes('Partner_Code') && right.includes('Partner_OwnerCode'));
+    assert.ok(right.every((name) => name.startsWith('Partner_')));
+    for (const value of ['Partner_BlockedCode', 'Partner_InvalidCode', 'Partner_DomainCode', 'Partner_Owner.Code']) {
+      assert.ok(!right.includes(value), value);
+    }
+    await search.fill('leftCards.Code');
+    await options.filter({ hasText: 'Inventory number' }).waitFor();
+    assert.deepEqual(await values(), ['Code']);
+    assert.deepEqual(writes, []);
   });
 });
 

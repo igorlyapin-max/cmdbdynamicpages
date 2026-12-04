@@ -2512,7 +2512,7 @@ test('Assistant-managed Object Flow aliases stay internal across deterministic a
 
 test('Relations Apply preserves explicit operation order and source-driven columns', () => {
   const operationsStart = proxySource.indexOf('function flowOperations(model)');
-  const columnsStart = proxySource.indexOf('function flowColumnOptionRows(model, spec, alias, operationIndex, seenAliases, includeCatalogPaths, searchQuery)', operationsStart);
+  const columnsStart = proxySource.indexOf('function flowColumnOptionRows(', operationsStart);
   const buildStart = proxySource.indexOf('function buildRelationExpansionSpec(model, previousSpec)', columnsStart);
   const captureStart = proxySource.indexOf('function captureRelationDraftFromDom()', buildStart);
   assert.ok(operationsStart > -1);
@@ -2530,11 +2530,12 @@ test('Relations Apply preserves explicit operation order and source-driven colum
   assert.match(buildSource, /orderedRelationFlowStages\(selectionSteps, operationSteps\)/);
   assert.match(buildSource, /var steps = orderedStages\.ordered\.map/);
   assert.doesNotMatch(buildSource, /deduplicateCards/);
-  assert.doesNotMatch(buildSource, /includeSource/);
+  assert.match(buildSource, /operation\.sourcePrefix !== undefined \? \{ sourcePrefix: operation\.sourcePrefix \}/);
+  assert.match(buildSource, /operation\.includeSource === false \? \{ includeSource: false \}/);
 });
 
 test('deep catalog fields are query-first, cached, and locally refreshed in the relation editor', () => {
-  const scopeStart = proxySource.indexOf('function catalogScopePathOptions(className, searchQuery, forView)');
+  const scopeStart = proxySource.indexOf('function catalogScopePathOptions(');
   const relationStart = proxySource.indexOf('function catalogRelationPathOptions(className, searchQuery)');
   const pickerRowsStart = proxySource.indexOf('function renderCatalogFieldPickerRows(options, selectedName, query)');
   const pickerStart = proxySource.indexOf('function renderCatalogFieldPicker(fieldAttribute, selectedName, initialOptions, context)');
