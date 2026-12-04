@@ -208,14 +208,22 @@ runtime revision: остальные настройки сравниваются
 детерминированном редакторе. Директивы ниже являются дополнительным способом
 зафиксировать однозначный замысел, а не обязательным пользовательским метаязыком.
 Placement Notes уточняют конкретную копию роли; Role Notes задают общий смысл.
+В исходнике D2 поместите Notes внутрь определения соответствующего узла,
+контейнера или класса, используя многострочный комментарий.
 
-```text
-binding-result: Выбранные здания
-card-source: relation-source
-membership-card-source: current
-parent-membership-card-source: current
-required-membership: _id equals parent._id
-label-template: ${Description}
+```d2
+building: Здание {
+  """
+  Notes: |md
+    binding-result: Выбранные здания
+    card-source: relation-source
+    membership-card-source: current
+    parent-membership-card-source: current
+    required-membership: _id equals parent._id
+    label-template: ${Description}
+  |
+  """
+}
 ```
 
 Это пример уже подтвержденной строки-пары: отображается здание, а с родителем
@@ -226,7 +234,8 @@ terminal contract; без такой стороны директива не ис
 true`. Отсутствующее значение не становится `false`. Machine directives не
 заменяют проверки существования полей и исполнимости операторов.
 
-Для типа стрелок, который должен оставаться внутри выбранной ветви:
+Для типа стрелок, который должен оставаться внутри выбранной ветви, добавьте
+в комментарий Notes класса стрелок строку:
 
 ```text
 endpoint-scope: city_area

@@ -6,14 +6,18 @@ import { buildPilotDraft } from '../../scripts/assistant-quality-pilot-artifacts
 
 const d2Source = `classes: {
   item: {
+    """
     Notes: |md
       Keep this author note.
     |
+    """
   }
   link: {
+    """
     Notes: |md
       binding-result: edges
     |
+    """
   }
 }
 parent: {
@@ -162,7 +166,7 @@ test('C retains the four existing typed Notes directives verbatim', () => {
     ['membership-card-source', 'current'],
     ['parent-membership-card-source', 'Related_current']
   ]);
-  const addedPlacementNotes = d2Source.replace('    class: item', '    class: item\n    Notes: |md\n      binding-result: items\n    |');
+  const addedPlacementNotes = d2Source.replace('    class: item', '    class: item\n    """\n    Notes: |md\n      binding-result: items\n    |\n    """');
   assert.equal(buildPilotDraft(args(specFixture(), { variant: 'C', authoredD2Source: addedPlacementNotes })).authoring.d2.source, addedPlacementNotes);
   const cardOnly = d2Source.replace('      Keep this author note.', '      Keep this author note.\n      card-source: current');
   assert.equal(buildPilotDraft(args(specFixture(), { variant: 'C', authoredD2Source: cardOnly })).authoring.d2.source, cardOnly);
@@ -170,9 +174,25 @@ test('C retains the four existing typed Notes directives verbatim', () => {
 
 test('C accepts placement Notes under a quoted D2 map with non-structural indentation', () => {
   const baseline = d2Source.replace('}\nparent: {\n  child: {', '  }\n  parent: {\n  child: "Item #1 {example}" {');
-  const authored = baseline.replace('    class: item', '    Notes: |md\n      binding-result: items\n      card-source: current\n    |\n    class: item');
+  const authored = baseline.replace('    class: item', '    """\n    Notes: |md\n      binding-result: items\n      card-source: current\n    |\n    """\n    class: item');
   const draft = buildPilotDraft(args(specFixture(), { variant: 'C', d2Source: baseline, authoredD2Source: authored }));
   assert.equal(draft.authoring.d2.source, authored);
+});
+
+test('C rejects exact Notes directives in arrow declarations and nested selectors', () => {
+  for (const arrow of ['left -> right', 'left <- right', 'left -- right', '(left -> right)[0]']) {
+    for (const child of ['', '  source-arrowhead: {\n']) {
+      const baseline = d2Source + `\nleft -> right\n${arrow}: {\n${child}${child ? '  }\n' : ''}}\n`;
+      const authored = baseline.replace(`${arrow}: {\n${child}`, `${arrow}: {\n${child}    """\n    Notes: |md\n      binding-result: items\n    |\n    """\n`);
+      assert.throws(() => buildPilotDraft(args(specFixture(), {
+        variant: 'C', d2Source: baseline, authoredD2Source: authored
+      })), /not on an arrow/);
+    }
+  }
+  const inlineArrow = '\nframe: { sourceNode -> targetNode: {\n    """\n    Notes: |md\n      binding-result: items\n    |\n    """\n} }\n';
+  assert.throws(() => buildPilotDraft(args(specFixture(), {
+    variant: 'C', d2Source: d2Source + inlineArrow, authoredD2Source: authoredD2Source + inlineArrow
+  })), /not on an arrow/);
 });
 
 test('C rejects missing, ambiguous, conflicting or non-Notes changes without echoing values', () => {
@@ -185,10 +205,10 @@ test('C rejects missing, ambiguous, conflicting or non-Notes changes without ech
   assert.throws(() => build(authoredD2Source.replace('Keep this author note.', 'Different author prose.')), /may change only/);
   assert.throws(() => build(authoredD2Source.replace('card-source: relation-source', 'card-source: private value')), /exact card-source ID/);
   assert.throws(() => build(authoredD2Source.replace('card-source: relation-source', 'card-source: current\n      card-source: relation-source')), /one non-empty value/);
-  const rootNotes = 'Notes: |md\n  binding-result: items\n|\n';
+  const rootNotes = '"""\nNotes: |md\n  binding-result: items\n|\n"""\n';
   assert.throws(() => build(d2Source + rootNotes), /may change only/);
   const vars = 'vars: {\n}\n';
-  const varsNotes = 'vars: {\n  Notes: |md\n    binding-result: items\n  |\n}\n';
+  const varsNotes = 'vars: {\n  """\n  Notes: |md\n    binding-result: items\n  |\n  """\n}\n';
   assert.throws(() => buildPilotDraft(args(spec, { variant: 'C', d2Source: d2Source + vars, authoredD2Source: d2Source + varsNotes })), /may change only/);
   assert.throws(() => build(authoredD2Source.replace('binding-result: Selected items', 'binding-result: private-value')), (error) => {
     assert.match(error.message, /one exact block ID or name/);
@@ -196,7 +216,7 @@ test('C rejects missing, ambiguous, conflicting or non-Notes changes without ech
   });
   spec.authoring.assistant.objectFlowIntent.blocks[1].name = 'Selected items';
   assert.throws(() => build(authoredD2Source), /one exact block ID or name/);
-  assert.throws(() => build(d2Source.replace('parent: {', 'fake: |md\n  Notes: |md\n    binding-result: items\n|\nparent: {')), /may change only/);
+  assert.throws(() => build(d2Source.replace('parent: {', 'fake: ||md\n  """\n  Notes: |md\n    binding-result: items\n  |\n  """\n||\nparent: {')), /may change only/);
 });
 
 test('knowledge rejects unknown blocks, malformed or conflicting facts, and over-budget additions', () => {

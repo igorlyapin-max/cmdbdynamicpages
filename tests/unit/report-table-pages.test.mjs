@@ -137,7 +137,7 @@ test('prebuilds scoped groups, keeps tuple associations and paginates original d
   source.cellMeta = { 0: { Port: { attribute: 'Port', sourceId: 'hidden source ID' } } };
   const index = buildLargeTableIndex(source, [{ identity: 1, title: 'One' }, { identity: 2, title: 'Two' }],
     { matchValues: [1, 1, [1, 2], 1, 2, 1],
-      resolveCellLinks: (_row, index) => ({ Port: { href: '/card/' + index, text: 'Open', target: 'self' } }) });
+      resolveCellLinks: (_row, index) => index === null ? {} : { Port: { href: '/card/' + index, text: 'Open', target: 'self' } } });
   const key = encodeLargeTableKey(1);
   const secondKey = encodeLargeTableKey(2);
   const page = queryLargeTablePage(index, { key, sort: 'IP', limit: 1 });
@@ -274,6 +274,53 @@ test('legacy public pages use saved params and visible columns without reconstru
   assert.equal(renderCellTemplate('/cards/${row._id}', { row: { _id: '' } }, true), '');
   const resolved = buildLargeTableIndex(legacy, [], { resolveCellLinks: () => ({}) });
   assert.deepEqual(tablePageResult(resolved, query, params).table.cellLinks, {}, 'never retry a resolved index');
+});
+
+test('grouped pages resolve explicit links against their own row and never inherit member links in Summary', () => {
+  const source = table({ ...allConfig, groupKeys: ['Site'] }, ['Site', 'Card', 'Unsafe', 'HiddenField', 'Auto'], [
+    { Site: 'West', Card: 'Second', Unsafe: 'x', HiddenField: 'y', Auto: 'z', Secret: 'hidden' },
+    { Site: 'East', Card: 'Third', Unsafe: 'x', HiddenField: 'y', Auto: 'z' },
+    { Site: 'West', Card: 'First', Unsafe: 'x', HiddenField: 'y', Auto: 'z' }
+  ]);
+  source.presentation.columnLinks = {
+    Site: { mode: 'link', urlTemplate: '/search?site=${row.Site}&region=${param.region}' },
+    Card: { mode: 'link', urlTemplate: '/cards/${mysource.sourceId}' },
+    Unsafe: { mode: 'link', urlTemplate: 'javascript:${mysource.value}' },
+    HiddenField: { mode: 'link', urlTemplate: '/search?q=${row.Secret}' },
+    Auto: { mode: 'auto' }
+  };
+  source.cellMeta = { 0: { Card: { sourceId: '99' }, Auto: { autoHref: '/cards/99' } } };
+  const params = { region: 0 };
+  const siteLink = { href: '/search?site=West&region=0', text: 'West', target: 'self' };
+  const old = JSON.parse(JSON.stringify(buildLargeTableIndex(source)));
+  const summaryQuery = { sort: 'Site', offset: 1, limit: 1 };
+  const summary = tablePageResult(old, summaryQuery, params);
+  assert.deepEqual(summary.table.cellLinks, { 0: { Site: siteLink } });
+  assert.deepEqual(summary.table.cellMeta, {});
+  const detailsQuery = { op: 'details', group: summary.groupIds[0], sort: 'Card', offset: 1, limit: 1 };
+  for (const query of [detailsQuery, { view: 'rows', sort: 'Card', offset: 1, limit: 1 }]) {
+    const page = tablePageResult(old, query, params);
+    assert.equal(page.table.rows[0].Card, 'Second');
+    assert.deepEqual(page.table.cellLinks, { 0: { Site: siteLink } });
+  }
+
+  const resolved = JSON.parse(JSON.stringify(buildLargeTableIndex(source, [], {
+    resolveCellLinks: (row, index) => ({
+      Site: { ...siteLink, href: '/search?site=' + row.Site + '&region=0', text: row.Site },
+      ...(index === 0 ? { Card: { href: '/cards/99', text: row.Card, target: 'self' } } : {})
+    })
+  })));
+  assert.deepEqual(tablePageResult(resolved, summaryQuery, params).table.cellLinks, { 0: { Site: siteLink } });
+  for (const query of [detailsQuery, { view: 'rows', sort: 'Card', offset: 1, limit: 1 }]) {
+    assert.deepEqual(tablePageResult(resolved, query, params).table.cellLinks,
+      { 0: { Site: siteLink, Card: { href: '/cards/99', text: 'Second', target: 'self' } } });
+  }
+
+  const resolvedWithoutLinks = JSON.parse(JSON.stringify(buildLargeTableIndex(source, [], { resolveCellLinks: () => ({}) })));
+  assert.deepEqual(tablePageResult(resolvedWithoutLinks, summaryQuery, params).table.cellLinks, {});
+  delete resolvedWithoutLinks.summaryCellLinksResolved;
+  assert.deepEqual(tablePageResult(resolvedWithoutLinks, summaryQuery, params).table.cellLinks, { 0: { Site: siteLink } });
+  assert.deepEqual(tablePageResult(resolvedWithoutLinks, detailsQuery, params).table.cellLinks, {}, 'do not retry resolved members');
 });
 
 test('sets incomplete on every operation and rejects malformed pagination and keys', () => {

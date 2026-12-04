@@ -7,6 +7,7 @@ import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostic
 import { DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS } from '../../scripts/dev-proxy-server.mjs';
 import { resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
+import { initializeCmdbModelView } from '../../src/special-renderers/cmdb-model-view-client.mjs';
 
 const launcherSource = fs.readFileSync('src/CmdbDynamicPages.js', 'utf8');
 const proxySource = fs.readFileSync('scripts/dev-proxy-server.mjs', 'utf8');
@@ -142,6 +143,7 @@ function generatedDynamicPagesClientScript() {
     .slice(start, end)
     .replace('function dynamicPagesClientScript()', 'return function dynamicPagesClientScript()');
   const factory = new Function(
+    'initializeCmdbModelView',
     'createUiRequestDiagnostics',
     'createAssistantDiagnosticsUi',
     'resolveTemplateParameters',
@@ -175,7 +177,7 @@ function generatedDynamicPagesClientScript() {
     assert.ok(match, name);
     return Number(match[1]);
   });
-  return factory(createUiRequestDiagnostics, createAssistantDiagnosticsUi, resolveTemplateParameters, staticSnapshotParamPairs,
+  return factory(initializeCmdbModelView, createUiRequestDiagnostics, createAssistantDiagnosticsUi, resolveTemplateParameters, staticSnapshotParamPairs,
     bindViewLargeExecutionHelpers(proxySource), 'empty result', 'permission denied', DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS, ...versions, 'assistant system prompt',
     'object flow prompt', 'semantic plan prompt', 'diagram semantics prompt', 'diagram binding intent prompt', 'diagram placement prompt',
     'diagram connections prompt', 'diagram critique prompt')();
@@ -2623,6 +2625,7 @@ test('shared relation limit controls explicit and deep relation reads', () => {
   const runtimeEnd = proxySource.indexOf('function normalizeRuntimeCacheConfig(runtimeConfig)', runtimeStart);
   const relationStart = proxySource.indexOf('async function executeExpandRelations(');
   const relationEnd = proxySource.indexOf('async function executeExistsRelatedRows(', relationStart);
+  const requestStart = proxySource.indexOf('async function readExecutionRelations(');
   const pathStart = proxySource.indexOf('async function readRelationsForPath(');
   const pathEnd = proxySource.indexOf('async function resolveCardPathValues(', pathStart);
   assert.ok(editorLimitsStart >= 0 && editorLimitsEnd > editorLimitsStart, 'Runtime limit editor is missing.');
@@ -2642,7 +2645,9 @@ test('shared relation limit controls explicit and deep relation reads', () => {
   assert.doesNotMatch(relationSource, /step\.limit/);
   assert.match(pathSource, /pathCache\.maxRelationsPerCard/);
   assert.match(pathSource, /pathCache\.relationLimitReached = true/);
-  assert.match(pathSource, /relations\?limit=\$\{readLimit\}/);
+  assert.match(pathSource, /readExecutionRelations\([^\n]+relationLimit, readLimit\)/);
+  assert.match(relationSource, /readExecutionRelations\([^\n]+perCardLimit, relationReadLimit\)/);
+  assert.match(proxySource.slice(requestStart, pathStart), /relations\?limit=\$\{readLimit\}/);
 });
 
 test('operation aliases immediately become available to later operations without a publication selector', () => {

@@ -3,7 +3,10 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { getReportSource, putReportSource } from '../../scripts/report-source-redis.mjs';
+import {
+  areReportSourceVersionsCurrent, getReportSource, getReportSourceVersion, putReportSource,
+  releaseReportSourceLease, takeReportSourceLease
+} from '../../scripts/report-source-redis.mjs';
 
 const ENTRY_LIMIT = 8 * 1024 * 1024;
 const makeEntry = (startedAt, text = 'row') => ({ startedAt, rows: [text], savedRestCalls: 1 });
@@ -68,6 +71,72 @@ test('Redis errors propagate without fallback; malformed replies do not expose t
   });
   await assert.rejects(putReportSource(async () => 1, 'test', 'key', makeEntry(100), 300), /invalid redis report source write/i);
   await assert.rejects(putReportSource(unavailable, 'test', 'key', makeEntry('100'), 300), /integer Unix milliseconds/);
+});
+
+test('normalizes retained writes and rejects invalid durations before contacting Redis', async () => {
+  const entry = { ...makeEntry(100), freshUntil: 999, retainUntil: 999, version: 'caller-version' };
+  let calls = 0;
+  const command = async (args) => {
+    calls += 1;
+    const [, , , , , startedAt, freshUntil, data, retainUntil, metadata] = args;
+    assert.deepEqual([startedAt, freshUntil, retainUntil], [100, 300, 400]);
+    const record = JSON.parse(data);
+    assert.match(record.version, /^[a-f\d-]{36}$/);
+    assert.deepEqual(record, {
+      ...makeEntry(100), freshUntil: 300, expiresAt: 300, retentionCap: 500, version: record.version
+    });
+    assert.equal(metadata, `100:300:500:${record.version}`);
+    return 'stored';
+  };
+  assert.equal(await putReportSource(command, 'ns', 'key', entry, 300, { retainUntil: 400, retentionCap: 500 }), 'stored');
+  await assert.rejects(putReportSource(command, 'ns', 'key', entry, 300, { retainUntil: 299 }), /retention must satisfy/);
+  await assert.rejects(putReportSource(command, 'ns', 'key', entry, 300, { retainUntil: 400, retentionCap: 399 }), /retention must satisfy/);
+  await assert.rejects(putReportSource(command, 'ns', 'key', entry, 300, { version: 'not-uuid' }), /version must be a UUID/);
+  await assert.rejects(putReportSource(command, 'ns', 'key', entry, 300, { leaseToken: '' }), /requires a token/);
+  await assert.rejects(getReportSource(command, 'ns', 'key', { retainForMs: -1 }), /retention duration/);
+  await assert.rejects(takeReportSourceLease(command, 'ns', 'key', 'owner', 0), /positive integer duration/);
+  await assert.rejects(releaseReportSourceLease(command, 'ns', 'key', ''), /requires a token/);
+  assert.equal(calls, 1);
+  assert.equal(entry.version, 'caller-version');
+});
+
+test('validates up to 1024 source version references in one metadata-only call', async () => {
+  const version = randomUUID();
+  const ref = ['entry', version];
+  let calls = 0;
+  const command = async (args) => {
+    calls += 1;
+    assert.equal(args[0], 'EVAL');
+    assert.equal(args[2], 1);
+    assert.equal(args.length, 4 + 2 * 1024);
+    assert.match(args[4], /^[a-f0-9]{64}$/);
+    assert.equal(args[5], version);
+    assert.equal(args.at(-1), version);
+    assert.match(args[1], /HGET', key, metaField/);
+    assert.doesNotMatch(args[1], /HGET', key, dataField/);
+    return 1;
+  };
+  assert.equal(await areReportSourceVersionsCurrent(command, 'ns', []), true);
+  assert.equal(await areReportSourceVersionsCurrent(command, 'ns', Array(1024).fill(ref)), true);
+  await assert.rejects(areReportSourceVersionsCurrent(command, 'ns', Array(1025).fill(ref)), /at most 1024/);
+  await assert.rejects(areReportSourceVersionsCurrent(command, 'ns', [['entry', 'not-uuid']]), /UUID/);
+  assert.equal(calls, 1);
+});
+
+test('waits by scan start and reads only the exact selected version', async () => {
+  const version = randomUUID();
+  const boundary = 200;
+  await getReportSourceVersion(async ([, script, , , , start]) => {
+    assert.equal(start, boundary);
+    assert.match(script, /startedAt < tonumber\(ARGV\[2\]\)/);
+    assert.doesNotMatch(script, /HGET', key, dataField/);
+    return version;
+  }, 'ns', 'key', { startedAfter: boundary });
+  assert.equal(await getReportSource(async ([, script, , , , retain, expected, start]) => {
+    assert.deepEqual([retain, expected, start], [500, version, boundary]);
+    assert.match(script, /version ~= ARGV\[3\][\s\S]*startedAt < tonumber\(ARGV\[4\]\)[\s\S]*HGET', key, dataField/);
+    return null;
+  }, 'ns', 'key', { retainForMs: 500, expectedVersion: version, startedAfter: boundary }), null);
 });
 
 const container = process.env.CMDP_REPORT_SOURCE_REDIS_TEST_CONTAINER;
@@ -180,6 +249,105 @@ test('real Redis: source quota, freshness, namespace isolation and absolute expi
     assert.equal(await redisCli(['HEXISTS', hash, 'd:1']), 0);
     assert.equal(await redisCli(['HLEN', hash]), 2048);
   });
+});
+
+test('real Redis: concurrent reads extend retention, preserve versions and never serve stale sources', {
+  skip: !container, timeout: 15_000
+}, async (t) => {
+  const namespace = `test-report-source-${randomUUID()}:retention`;
+  let hash;
+  let id;
+  const command = (parts) => { [, , , hash, id] = parts; return redisCli(parts); };
+  t.after(async () => { if (hash) await redisCli(['DEL', hash]); });
+  const startedAt = Date.now();
+  const freshUntil = startedAt + 2_000;
+  const retainUntil = freshUntil + 400;
+  const retentionCap = freshUntil + 2_500;
+  const entry = makeEntry(startedAt);
+
+  assert.equal(await putReportSource(command, namespace, 'entry', entry, freshUntil, { retainUntil, retentionCap }), 'stored');
+  const first = await getReportSource(command, namespace, 'entry');
+  assert.deepEqual(first, { ...entry, expiresAt: freshUntil, freshUntil, retainUntil, retentionCap, version: first.version });
+  assert.equal(await getReportSourceVersion(command, namespace, 'entry'), first.version);
+  const [long, short] = await Promise.all([
+    getReportSource(command, namespace, 'entry', { retainForMs: 60_000 }),
+    getReportSource(command, namespace, 'entry', { retainForMs: 1 })
+  ]);
+  assert.deepEqual(long, { ...first, retainUntil: retentionCap });
+  assert.equal(short.version, first.version);
+  assert.ok(short.retainUntil === retainUntil || short.retainUntil === retentionCap);
+  assert.equal((await getReportSource(command, namespace, 'entry', { retainForMs: 1 })).retainUntil, retentionCap);
+  const entryId = id;
+  const expiry = () => redisCli(['HPEXPIRETIME', hash, 'FIELDS', 2, `d:${entryId}`, `m:${entryId}`]);
+  assert.deepEqual(await expiry(), [retentionCap, retentionCap]);
+  assert.equal(await redisCli(['PEXPIRETIME', hash]), retentionCap);
+  assert.equal(await putReportSource(command, namespace, 'keeper', makeEntry(startedAt), retentionCap + 20_000), 'stored');
+  assert.equal(await getReportSourceVersion(command, namespace, 'keeper'), null);
+
+  await delay(Math.max(0, freshUntil - Date.now() + 25));
+  assert.equal(await getReportSource(command, namespace, 'entry', { retainForMs: 60_000 }), null);
+  assert.equal(await getReportSource(command, namespace, 'entry'), null);
+  assert.equal(await getReportSourceVersion(command, namespace, 'entry'), null);
+  assert.equal(await areReportSourceVersionsCurrent(command, namespace, [['entry', first.version]]), false);
+  assert.deepEqual(await expiry(), [retentionCap, retentionCap]);
+  await delay(Math.max(0, retentionCap - Date.now() + 25));
+  assert.equal(await getReportSourceVersion(command, namespace, 'entry'), null);
+  assert.equal(await areReportSourceVersionsCurrent(command, namespace, [['entry', first.version]]), false);
+  assert.deepEqual(await expiry(), [-2, -2]);
+
+  const newExpiry = Date.now() + 10_000;
+  assert.equal(await putReportSource(command, namespace, 'entry', entry, newExpiry, {}), 'stored');
+  const replacement = await getReportSource(command, namespace, 'entry', { retainForMs: 60_000 });
+  assert.notEqual(replacement.version, first.version);
+  assert.equal(replacement.retainUntil, newExpiry);
+  assert.equal(await redisCli(['PEXPIRETIME', hash]), retentionCap + 20_000);
+});
+
+test('real Redis: leases admit one owner and a late release cannot delete a successor', {
+  skip: !container, timeout: 15_000
+}, async (t) => {
+  const namespace = `test-report-source-${randomUUID()}:lease`;
+  const keys = new Set();
+  const command = (parts) => {
+    if (parts[0] === 'SET') keys.add(parts[1]);
+    else for (const key of parts.slice(3, 3 + parts[2])) keys.add(key);
+    return redisCli(parts);
+  };
+  t.after(async () => { if (keys.size) await redisCli(['DEL', ...keys]); });
+  const leaseMs = 1_500;
+  const attempts = await Promise.all(['first', 'second'].map((token) =>
+    takeReportSourceLease(command, namespace, 'entry', token, leaseMs)));
+  assert.equal(attempts.filter(Boolean).length, 1);
+  const winner = attempts[0] ? 'first' : 'second';
+  const loser = attempts[0] ? 'second' : 'first';
+  assert.equal(await releaseReportSourceLease(command, namespace, 'entry', loser), false);
+  const [leaseKey] = keys;
+  const ttl = await redisCli(['PTTL', leaseKey]);
+  assert.ok(ttl > 0 && ttl <= leaseMs);
+  await delay(ttl + 25);
+  assert.equal(await takeReportSourceLease(command, namespace, 'entry', 'successor', 5_000), true);
+  assert.equal(await releaseReportSourceLease(command, namespace, 'entry', winner), false);
+  assert.equal(await takeReportSourceLease(command, namespace, 'entry', loser, 5_000), false);
+  const startedAt = Date.now();
+  const freshUntil = startedAt + 10_000;
+  const version = randomUUID();
+  assert.equal(await putReportSource(command, namespace, 'entry', { ...makeEntry(startedAt), completedAt: startedAt + 2 }, freshUntil,
+    { version, leaseToken: 'successor' }), 'stored');
+  assert.equal(await putReportSource(command, namespace, 'entry', makeEntry(startedAt + 1), freshUntil,
+    { leaseToken: winner }), 'superseded');
+  assert.equal(await getReportSourceVersion(command, namespace, 'entry'), version);
+  assert.equal(await getReportSourceVersion(command, namespace, 'entry', { startedAfter: startedAt + 1 }), null);
+  assert.equal(await getReportSource(command, namespace, 'entry', { startedAfter: startedAt + 1 }), null);
+  assert.equal(await getReportSource(command, namespace, 'entry', { expectedVersion: randomUUID() }), null);
+  assert.equal((await getReportSource(command, namespace, 'entry', { expectedVersion: version, startedAfter: startedAt })).version, version);
+  const otherVersion = randomUUID();
+  assert.equal(await putReportSource(command, namespace, 'other', makeEntry(startedAt), freshUntil, { version: otherVersion }), 'stored');
+  assert.equal(await areReportSourceVersionsCurrent(command, namespace, [['entry', version], ['other', otherVersion]]), true);
+  assert.equal(await areReportSourceVersionsCurrent(command, namespace, [['entry', version], ['other', version]]), false);
+  assert.equal(await releaseReportSourceLease(command, namespace, 'entry', 'successor'), true);
+  assert.equal(await releaseReportSourceLease(command, namespace, 'entry', 'successor'), false);
+  assert.equal(await putReportSource(command, namespace, 'entry', makeEntry(startedAt + 1), freshUntil,
+    { leaseToken: 'successor' }), 'superseded');
 });
 
 // Use Redis < 7.4 or a disposable Redis with both hash-expiry commands disabled.

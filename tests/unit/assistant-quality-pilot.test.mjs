@@ -4,7 +4,7 @@ import { createLocalPilotRequest, createPilotPlan, runPilot } from '../../script
 import { runPilotPipeline } from '../../scripts/assistant-quality-pilot-pipeline.mjs';
 import { pilotGraphSnapshot } from '../../scripts/assistant-quality-pilot-graph.mjs';
 
-const source = 'classes: { object: { shape: rectangle } }\nobject: Example {\n  class: object\n  Notes: |md\n    A card.\n  |\n}\n';
+const source = 'classes: { object: { shape: rectangle } }\nobject: Example {\n  class: object\n  """\n  Notes: |md\n    A card.\n  |\n  """\n}\n';
 const spec = { version: 1, params: {}, steps: [], authoring: { version: 1,
   assistant: { promptContractVersion: 4, objectFlowIntent: { blocks: [{ id: 'example', name: 'Objects', description: 'Select objects.' }] },
     diagramIntentPrompt: 'Show objects.' }, d2: { source } } };

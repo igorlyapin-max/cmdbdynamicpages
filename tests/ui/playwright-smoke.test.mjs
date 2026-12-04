@@ -3957,9 +3957,12 @@ test('Designer renders D2 import preview before structure interpretation', { ski
       'direction: right',
       'classes: {',
       '  network_device: {',
+      '    shape: rectangle',
+      '    """',
       '    Notes: |md',
       '      CMDB network endpoint used for topology mapping.',
       '    |',
+      '    """',
       '  }',
       '}',
       'router: Router { class: network_device }',
@@ -3970,7 +3973,11 @@ test('Designer renders D2 import preview before structure interpretation', { ski
       'router -> switch: uplink',
       'switch -> gateway',
       'gateway -> database',
-      'database -> service'
+      'database -> service',
+      '#vars.data.cmdp.import.static.legend: true',
+      'legend: Legend {',
+      '  sample: Example uplink',
+      '}'
     ].join('\n'));
 
     const analyzeResponsePromise = page.waitForResponse((response) => response.url().includes('/draft/diagram-import/analyze'));
@@ -3979,6 +3986,10 @@ test('Designer renders D2 import preview before structure interpretation', { ski
     const analyzeBody = await analyzeResponse.json();
     assert.equal(analyzeResponse.status(), 200, `D2 preview analysis failed: ${JSON.stringify(analyzeBody)}`);
     assert.equal(analyzeBody.preview?.rendered, true, `D2 preview was not rendered: ${JSON.stringify(analyzeBody.preview)}`);
+    for (const key of ['legend', 'legend.sample']) {
+      const item = analyzeBody.proposal?.structureTree?.items?.find((item) => item.templateElementKey === key);
+      assert.equal(item?.templateStatic, true, `D2 analysis must preserve ${key} as static template content.`);
+    }
     await page.waitForFunction(() => document.querySelector('[data-diagram-import-preview]')?.getAttribute('aria-busy') === 'false');
     assert.equal(await page.locator('.diagram-import-shell').getAttribute('aria-busy'), 'false');
     assert.equal(await page.locator('button[data-action="diagram-import-analyze"]').isEnabled(), true);
@@ -3988,6 +3999,7 @@ test('Designer renders D2 import preview before structure interpretation', { ski
     assert.equal(await importPreview.locator('[data-d2-rendered-svg]').count(), 1);
     assert.equal(await importPreview.locator('[data-d2-rendered-svg]').isVisible(), true);
     assert.ok((await importPreview.locator('[data-d2-rendered-svg]').boundingBox())?.height >= 220, 'Rendered D2 SVG has no visible height.');
+    await importPreview.getByText('Example uplink', { exact: true }).waitFor({ state: 'visible', timeout: 10_000 });
     const notesRoles = page.locator('[data-diagram-notes-role]');
     assert.equal(await notesRoles.count(), 1);
     assert.match(await notesRoles.first().innerText(), /network_device/);

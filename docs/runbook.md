@@ -332,13 +332,30 @@ Identical successful restricted REST reads can be reused in memory within one ca
 node --test --test-name-pattern='source read' tests/api/report-publication-review.test.mjs
 ```
 
-Dynamic reports with caching enabled can also reuse a **proven complete** `selectCards` source in Redis across requests with the same upstream filter, projection and CMDBuild session. A parameter used only by a local predicate, such as a CIDR, does not split that source cache. The source restriction policy is checked before lookup. Drafts, publication and static snapshots do not use this cache.
+Dynamic reports with caching enabled can also reuse a **proven complete** `selectCards` source in Redis across requests with the same upstream filter, projection and CMDBuild session. A parameter used only by a local predicate, such as a CIDR, does not split that source cache. The source restriction policy is checked before lookup. Drafts and public snapshot reads do not use it; publication and snapshot refresh may use only the explicitly enabled shared source cache.
 
 Designer shows the dynamic cache TTL in hours. The default and maximum are **600 hours (25 days)**. The Spec still stores whole seconds as `cache.ttlSeconds`; saved values are not converted in storage. `CMDBDYNAMIC_TEMPLATE_CACHE_TTL_HOURS` sets the default for templates without an explicit TTL. Cached data or the effects of previous permissions can persist until refresh or expiry. This setting does not expire published static snapshots.
 
-The source cache requires Redis 7.4+ and uses the report's effective `ttlSeconds`. A hit does not renew expiry; a result built from a cached source cannot outlive it. A complete multi-page source is stored only after two independent reads agree on every page's rows, order, and values. This is a consistency check, not a CMDBuild snapshot guarantee. Both passes count against the same REST and execution budgets. On `source_changed_during_scan` or `source_verification_unavailable`, neither the source nor its derived result is cached. An explicit access denial fails the run.
+The source cache requires Redis 7.4+. The personal source cache uses the report's effective `ttlSeconds`. A hit does not renew expiry; a result built from a cached source cannot outlive it. A complete multi-page source is stored only after two independent reads agree on every page's rows, order, and values. This is a consistency check, not a CMDBuild snapshot guarantee. Both passes count against the same REST and execution budgets. On `source_changed_during_scan` or `source_verification_unavailable`, neither the source nor its derived result is cached. An explicit access denial fails the run.
 
 An accepted manual refresh changes the source generation for that session. Ordinary and paged runs return `503 runtime_cache_unavailable` when Redis does not confirm the generation change. The limits are 20,000 cards and 8 MiB per entry, and 64 MiB per BFF namespace. When the optional source cache is unavailable, ordinary reads continue without it. `sourceCache` in the dynamic JSON response describes `hit`, `miss` or `bypass` and saved REST requests for one ordinary pass.
+
+**Opt-in shared source cache.**
+
+Source caching is personal by default. Configure these optional variables in the production environment passed to `docker-compose.runtime.yml`:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES` | empty | Comma-separated CMDBuild class technical names eligible for sharing. Empty disables shared class sources. |
+| `CMDBDYNAMIC_SHARED_REPORT_SOURCE_DOMAINS` | empty | Comma-separated CMDBuild domain technical names eligible for sharing. Empty disables shared relation sources. |
+| `CMDBDYNAMIC_SHARED_REPORT_SOURCE_FRESHNESS_SEC` | `3600` | Maximum age in seconds for reuse as a fresh shared source. |
+| `CMDBDYNAMIC_SHARED_REPORT_SOURCE_RETENTION_SEC` | `86400` | Redis retention in seconds for shared source entries. A retained entry is not necessarily fresh; a hit does not renew its age. |
+
+Use exact names only, never wildcards. For each listed domain, also list both endpoint classes and all their subclasses in `CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES`. Inclusion is an operational assertion that users in the same CMDBuild group and tenant see the same rows, fields and relations for those sources. Compare visibility with representative user sessions, including user-specific restrictions, before enabling sharing and after permission or schema changes. If equivalence cannot be verified, leave the source personal. For `permissionOnly` templates, opting in permits sharing source data without granting access; the finished dynamic result is cached per user (`privateUser`).
+
+The Redis 7.4+ requirement and the source cache limits above still apply. A cache miss, bypass, stale entry or Redis failure is not a reason to fall back to an unfiltered scan: any upstream read must retain the original filters or anchors and run under the current session and existing execution limits. Inspect `sourceCache` (`status`, `reason` when present, `savedRestCalls`) separately from `cache.status` and `cache.scopeMode`. An ordinary run served from the result cache may show diagnostics from the calculation that built it. Use a result-cache miss to verify source reuse, and correlate failures by `X-Request-ID` without logging Redis keys or source payloads.
+
+With shared source caching enabled, personal result keys do not replace live class and field checks. Relation-dependent reports rebuild the result under the current session rather than reusing a finished result. Strictly restricted sources never make an unfiltered card probe to establish cache eligibility.
 
 Templates configured for `visibilityHash` never reuse cached source rows, even when the result falls back to a private cache. A paged refresh returns `cache.status=refresh-wait` with `nextRefreshAllowedAt` during cooldown; no new result is returned. `503 runtime_cache_unavailable` means the generation change was not confirmed. Keep the displayed rows and retry explicitly. A read does not start a cooldown.
 

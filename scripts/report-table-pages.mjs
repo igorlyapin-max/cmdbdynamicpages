@@ -331,13 +331,14 @@ export function buildLargeTableIndex(table, optionRows = [], {
     };
     const scopes = selector ? Object.entries(byKey) : [['all', indexedRows.map((_, index) => index)]];
     for (const [key, indexes] of scopes) {
-      if (indexes.length) groupsByScope[key] = buildGroups(indexedRows, indexes, columns, config, accountReduction);
+      if (indexes.length) groupsByScope[key] = buildGroups(indexedRows, indexes, columns, config, accountReduction, resolveCellLinks);
     }
   }
 
   return freezeTree({
     version: 1,
     ...(resolveCellLinks ? { cellLinksResolved: true } : {}),
+    ...(resolveCellLinks && config.groupKeys.length ? { summaryCellLinksResolved: true } : {}),
     table: tableHeader(table, columns, config),
     options: [...options.values()].sort((a, b) => compare(a.label, b.label) || compare(a.key, b.key)),
     byKey,
@@ -425,7 +426,7 @@ function reduceValues(rows, { kind, column, fields, separator }) {
   return boundedText(joinedText(values, separator ?? ', '));
 }
 
-function buildGroups(rows, indexes, columns, config, accountReduction) {
+function buildGroups(rows, indexes, columns, config, accountReduction, resolveCellLinks) {
   const membersByGroup = {};
   for (const index of indexes) {
     const group = rows[index].group;
@@ -435,14 +436,14 @@ function buildGroups(rows, indexes, columns, config, accountReduction) {
   const reductions = new Map(config.reductions.map((item) => [item.column, item]));
   const summaries = Object.entries(membersByGroup).map(([group, members]) => {
     const source = members.map((index) => rows[index]);
-    return {
-      group,
-      visible: Object.fromEntries(columns.map((column) => [
-        column,
-        keys.has(column) ? source[0].visible[column]
-          : accountReduction(reduceValues(source, reductions.get(column) ?? { kind: 'unique', column }))
-      ]))
-    };
+    const visible = Object.fromEntries(columns.map((column) => [
+      column,
+      keys.has(column) ? source[0].visible[column]
+        : accountReduction(reduceValues(source, reductions.get(column) ?? { kind: 'unique', column }))
+    ]));
+    // No source row index: a summary may use its visible values, not member card metadata.
+    const links = resolveCellLinks?.(visible, null, columns);
+    return { group, visible, ...(links && Object.keys(links).length ? { links } : {}) };
   });
   return { summaries, membersByGroup };
 }

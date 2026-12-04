@@ -8,6 +8,7 @@ import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostic
 import { defaultRuntimeConfig, DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS, renderDynamicPagesShell } from '../../scripts/dev-proxy-server.mjs';
 import { resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
+import { initializeCmdbModelView } from '../../src/special-renderers/cmdb-model-view-client.mjs';
 
 function clientVersionConstants(source) {
   return Object.fromEntries(['D2_IMPORT_SEMANTIC_MODEL_REVISION', 'D2_IMPORT_ENDPOINT_PROFILE_VERSION',
@@ -25,6 +26,7 @@ function clientScript() {
   const end = source.indexOf('\nfunction isCollectionLimitedAuthoringRequest', start);
   assert.ok(start >= 0 && end > start, 'generated client boundaries must exist');
   const constants = {
+    initializeCmdbModelView,
     createUiRequestDiagnostics, createAssistantDiagnosticsUi, resolveTemplateParameters, staticSnapshotParamPairs,
     renderViewLargeExecutionHelpers: bindViewLargeExecutionHelpers(source),
     DEFAULT_EMPTY_RESULT_TEXT: 'empty', DEFAULT_PERMISSION_DENIED_TEXT: 'denied', DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS,

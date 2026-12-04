@@ -1,0 +1,147 @@
+export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
+  if (root.dataset.cmdpModelReady === 'true') return;
+  root.dataset.cmdpModelReady = 'true';
+  const doc = root.ownerDocument;
+  const panelSelector = 'details[data-result-row]';
+  const allowed = new Set(['table', 'caption', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+    'p', 'br', 'div', 'span', 'ul', 'ol', 'li', 'strong', 'b', 'em', 'i', 'u', 's', 'code', 'pre', 'blockquote']);
+  const discard = new Set(['script', 'style', 'iframe', 'object', 'embed', 'form', 'input',
+    'button', 'textarea', 'template', 'audio', 'video']);
+  const htmlNamespace = 'http://www.w3.org/1999/xhtml';
+
+  function renderHelp(container) {
+    const encoded = container.querySelector('template');
+    if (!encoded) return;
+    const parser = doc.createElement('template');
+    parser.innerHTML = encoded.content.textContent;
+    // Never adopt parsed nodes into the live document. Rebuild only harmless markup.
+    const fragment = doc.createDocumentFragment();
+    const stack = [];
+    const enqueue = (input, output) => {
+      for (let index = input.childNodes.length - 1; index >= 0; index--) {
+        stack.push([input.childNodes[index], output]);
+      }
+    };
+    enqueue(parser.content, fragment);
+    while (stack.length) {
+      const [node, output] = stack.pop();
+      if (node.nodeType === 3) {
+        output.appendChild(doc.createTextNode(node.data));
+        continue;
+      }
+      if (node.nodeType !== 1 || node.namespaceURI !== htmlNamespace || discard.has(node.localName)) continue;
+      let parent = output;
+      if (allowed.has(node.localName)) {
+        parent = doc.createElement(node.localName);
+        if (node.localName === 'td' || node.localName === 'th') {
+          for (const name of ['colspan', 'rowspan']) {
+            const value = node.getAttribute(name);
+            if (value && /^[1-9][0-9]{0,2}$/.test(value)) parent.setAttribute(name, value);
+          }
+        }
+        output.appendChild(parent);
+      }
+      enqueue(node, parent);
+    }
+    container.replaceChildren(fragment);
+  }
+
+  root.querySelectorAll('[data-cmdp-model-help]').forEach(renderHelp);
+  const search = root.querySelector('[data-result-filter]');
+  const inherited = root.querySelector('[data-cmdp-model-inherited-toggle]');
+  const label = (element) => (element?.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const panels = [...root.querySelectorAll(panelSelector)];
+  const panelsInfo = new Map(panels.map((panel) => [panel, {
+    parent: panel.parentElement.closest(panelSelector),
+    heading: label(panel.querySelector(':scope > summary')),
+    related: [panel.dataset.cmdpModelSearchContext || '', label(panel.querySelector(':scope > .cmdp-build-related'))].join(' ')
+  }]));
+  const rows = [...root.querySelectorAll('[data-result-row]')].filter((node) => !panelsInfo.has(node)).map((node) => ({
+    node, panel: node.closest(panelSelector), inherited: node.hasAttribute('data-cmdp-model-inherited'),
+    text: [node.dataset.filterText || '', label(node)].join(' ')
+  }));
+  const anchors = new Map([...root.querySelectorAll('[id]')].map((node) => [node.id, node]));
+  let disclosureBeforeSearch = null;
+
+  function applyFilter() {
+    const query = search?.value.trim().toLowerCase() || '';
+    if (query && !disclosureBeforeSearch) {
+      disclosureBeforeSearch = new Map(panels.map((panel) => [panel, panel.open]));
+    }
+    if (!query && disclosureBeforeSearch) {
+      for (const [panel, wasOpen] of disclosureBeforeSearch) panel.open = wasOpen;
+      disclosureBeforeSearch = null;
+    }
+    const headings = new Set();
+    const matches = new Set();
+    const visibleRows = new Set();
+    if (query) {
+      for (const [panel, info] of panelsInfo) {
+        if (info.heading.includes(query) || info.related.includes(query)) {
+          headings.add(panel);
+          matches.add(panel);
+        }
+      }
+    }
+    for (const row of rows) {
+      if (row.inherited && !inherited?.checked) continue;
+      if (!query || headings.has(row.panel) || row.text.includes(query)) {
+        visibleRows.add(row.node);
+        if (row.panel) matches.add(row.panel);
+        let ancestor = row.node.parentElement.closest('[data-result-row]');
+        while (ancestor && root.contains(ancestor) && !panelsInfo.has(ancestor)) {
+          visibleRows.add(ancestor);
+          ancestor = ancestor.parentElement.closest('[data-result-row]');
+        }
+      }
+    }
+    const shown = new Set(matches);
+    const reveal = new Set(matches);
+    for (let index = panels.length - 1; index >= 0; index--) {
+      const panel = panels[index];
+      const { parent } = panelsInfo.get(panel);
+      if (shown.has(panel) && parent) {
+        shown.add(parent);
+        reveal.add(parent);
+      }
+    }
+    for (const { node } of rows) node.hidden = !visibleRows.has(node);
+    for (const panel of panels) {
+      panel.hidden = Boolean(query) && !shown.has(panel);
+      if (query && !panel.hidden) panel.open = reveal.has(panel);
+    }
+  }
+
+  function navigate(hash) {
+    if (!hash.startsWith('#cmdp-build-')) return false;
+    let id;
+    try { id = decodeURIComponent(hash.slice(1)); } catch { return false; }
+    const target = anchors.get(id);
+    if (!target) return false;
+    if (target.closest('[hidden]') && search?.value) {
+      search.value = '';
+      applyFilter();
+    }
+    for (let node = target; node && node !== root; node = node.parentElement) {
+      if (node.localName === 'details') node.open = true;
+    }
+    const focus = target.querySelector(':scope > summary, :scope > h2') || target;
+    if (!focus.matches('summary')) focus.tabIndex = -1;
+    focus.focus({ preventScroll: true });
+    focus.scrollIntoView({ block: 'nearest' });
+    return true;
+  }
+
+  search?.addEventListener('input', (event) => {
+    event.stopPropagation();
+    applyFilter();
+  });
+  inherited?.addEventListener('change', applyFilter);
+  root.addEventListener('click', (event) => {
+    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
+      event.shiftKey || event.altKey) return;
+    const link = event.target.closest?.('a[href^="#cmdp-build-"]');
+    if (link && root.contains(link) && navigate(link.getAttribute('href'))) event.preventDefault();
+  });
+  if (initialHash) navigate(initialHash);
+}

@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -223,9 +225,7 @@ func newImportResult(input []byte) importResult {
 
 func importD2(input []byte, maxElements int) importResult {
 	result := newImportResult(input)
-	compilerInput, notesByClass, notesByElement := stripAuthoringNotes(input)
-
-	ast, err := d2parser.Parse(sourcePath, bytes.NewReader(compilerInput), nil)
+	ast, err := d2parser.Parse(sourcePath, bytes.NewReader(input), nil)
 	if err != nil {
 		result.Source.Errors = append(result.Source.Errors, errorsFromD2(err, "parse_error")...)
 		return result
@@ -243,6 +243,11 @@ func importD2(input []byte, maxElements int) importResult {
 		return result
 	}
 
+	annotations := readAuthoringAnnotations(ast, input)
+	if len(annotations.errors) != 0 {
+		result.Source.Errors = append(result.Source.Errors, annotations.errors...)
+		return result
+	}
 	ir, _, err := d2ir.Compile(ast, &d2ir.CompileOptions{FS: nil})
 	if err != nil {
 		result.Source.Errors = append(result.Source.Errors, errorsFromD2(err, "metadata_compile_error")...)
@@ -259,13 +264,12 @@ func importD2(input []byte, maxElements int) importResult {
 		result.Source.Errors = append(result.Source.Errors, policyErrors...)
 		return result
 	}
-	staticElements, staticErrors := extractStaticElementIndex(ir)
-	if len(staticErrors) != 0 {
-		result.Source.Errors = append(result.Source.Errors, staticErrors...)
+	if legacy := ir.GetField(d2ast.MakeKeyPath(legacyStaticPath).IDA()...); legacy != nil {
+		result.Source.Errors = append(result.Source.Errors, legacyStaticError(irFieldRange(legacy)))
 		return result
 	}
 
-	graph, _, err := d2compiler.Compile(sourcePath, bytes.NewReader(compilerInput), &d2compiler.CompileOptions{FS: nil})
+	graph, _, err := d2compiler.Compile(sourcePath, bytes.NewReader(input), &d2compiler.CompileOptions{FS: nil})
 	if err != nil {
 		result.Source.Errors = append(result.Source.Errors, errorsFromD2(err, "compile_error")...)
 		return result
@@ -276,7 +280,7 @@ func importD2(input []byte, maxElements int) importResult {
 		result.Source.Errors = append(result.Source.Errors, semanticErrors...)
 		return result
 	}
-	if staticErrors = validateStaticElementTargets(visits, staticElements); len(staticErrors) != 0 {
+	if staticErrors := validateStaticElementTargets(visits, annotations.static); len(staticErrors) != 0 {
 		result.Source.Errors = append(result.Source.Errors, staticErrors...)
 		return result
 	}
@@ -289,7 +293,12 @@ func importD2(input []byte, maxElements int) importResult {
 		return result
 	}
 
-	result.Elements = normalizeElements(visits, semanticRoles, staticElements, notesByElement)
+	notesByClass, notesByElement := annotations.resolveNotes(ir, visits)
+	if len(annotations.errors) != 0 {
+		result.Source.Errors = append(result.Source.Errors, annotations.errors...)
+		return result
+	}
+	result.Elements = normalizeElements(visits, semanticRoles, annotations.static, notesByElement)
 	if policyErrors = validateConnectionPolicyTargets(result.Elements, connectionPolicies); len(policyErrors) != 0 {
 		result.Source.Errors = append(result.Source.Errors, policyErrors...)
 		return result
@@ -297,189 +306,6 @@ func importD2(input []byte, maxElements int) importResult {
 	result.Classes = extractUsedClassDefinitions(ir, result.Elements, notesByClass, connectionPolicies)
 	result.Template = templateForElements(result.Elements)
 	return result
-}
-
-// stripAuthoringNotes supports Notes as authoring-only guidance on D2 classes
-// and containers. D2 v0.7.1 rejects arbitrary class fields and otherwise
-// treats container Notes as graph content, so the compiler receives a source
-// with exactly the same line count while the importer retains the annotation.
-func stripAuthoringNotes(input []byte) ([]byte, map[string]string, map[string]string) {
-	lines := strings.SplitAfter(string(input), "\n")
-	notesByClass := make(map[string]string)
-	notesByElement := make(map[string]string)
-	output := make([]string, 0, len(lines))
-	type frame struct {
-		depth int
-		path  []string
-	}
-	depth := 0
-	frames := make([]frame, 0)
-	scanner := d2SourceScanner{}
-	noteTarget := ""
-	noteIsClass := false
-	noteLines := make([]string, 0)
-	for _, line := range lines {
-		if noteTarget != "" {
-			output = append(output, newlineOnly(line))
-			if isD2MarkdownEnd(line) {
-				if noteIsClass {
-					notesByClass[noteTarget] = strings.TrimSpace(strings.Join(noteLines, "\n"))
-				} else {
-					notesByElement[noteTarget] = strings.TrimSpace(strings.Join(noteLines, "\n"))
-				}
-				noteTarget = ""
-				noteIsClass = false
-				noteLines = noteLines[:0]
-			} else {
-				noteLines = append(noteLines, strings.TrimSpace(line))
-			}
-			continue
-		}
-		if scanner.markdown {
-			output = append(output, line)
-			if isD2MarkdownEnd(line) {
-				scanner.markdown = false
-			}
-			continue
-		}
-
-		code := scanner.codeLine(line)
-		fieldName, fieldValue, hasField := d2Field(code)
-		var currentPath []string
-		for index := len(frames) - 1; index >= 0; index-- {
-			if frames[index].depth == depth {
-				currentPath = frames[index].path
-				break
-			}
-		}
-		if hasField && strings.EqualFold(fieldName, "notes") && d2MarkdownValue(fieldValue) && len(currentPath) > 0 {
-			if currentPath[0] == "classes" && len(currentPath) == 2 {
-				noteTarget = currentPath[1]
-				noteIsClass = true
-			} else if currentPath[0] != "vars" && currentPath[0] != "classes" {
-				noteTarget = strings.Join(currentPath, ".")
-				noteIsClass = false
-			}
-			if noteTarget != "" {
-				noteLines = noteLines[:0]
-				output = append(output, newlineOnly(line))
-				continue
-			}
-		}
-		output = append(output, line)
-		if hasField && d2MarkdownValue(fieldValue) {
-			scanner.markdown = true
-		}
-		if hasField && d2MapValue(fieldValue) {
-			path := append(append([]string(nil), currentPath...), fieldName)
-			frames = append(frames, frame{depth: depth + 1, path: path})
-		}
-		depth += d2BraceDelta(code)
-		for len(frames) > 0 && frames[len(frames)-1].depth > depth {
-			frames = frames[:len(frames)-1]
-		}
-	}
-	if noteTarget != "" {
-		if noteIsClass {
-			notesByClass[noteTarget] = strings.TrimSpace(strings.Join(noteLines, "\n"))
-		} else {
-			notesByElement[noteTarget] = strings.TrimSpace(strings.Join(noteLines, "\n"))
-		}
-	}
-	return []byte(strings.Join(output, "")), notesByClass, notesByElement
-}
-
-func stripClassNotes(input []byte) ([]byte, map[string]string) {
-	output, notesByClass, _ := stripAuthoringNotes(input)
-	return output, notesByClass
-}
-
-// d2SourceScanner keeps only structural D2 syntax in codeLine. Braces in
-// quoted values, # comments, and multiline Markdown do not affect map depth.
-type d2SourceScanner struct {
-	escaped  bool
-	markdown bool
-	quoted   bool
-}
-
-func (scanner *d2SourceScanner) codeLine(line string) string {
-	var code strings.Builder
-	code.Grow(len(line))
-	for index := 0; index < len(line); index++ {
-		character := line[index]
-		if scanner.quoted {
-			code.WriteByte(' ')
-			if scanner.escaped {
-				scanner.escaped = false
-				continue
-			}
-			switch character {
-			case '\\':
-				scanner.escaped = true
-			case '"':
-				scanner.quoted = false
-			}
-			continue
-		}
-		if character == '#' {
-			break
-		}
-		if character == '"' {
-			scanner.quoted = true
-			scanner.escaped = false
-			code.WriteByte(' ')
-			continue
-		}
-		code.WriteByte(character)
-	}
-	return code.String()
-}
-
-func d2Field(code string) (string, string, bool) {
-	separator := strings.IndexByte(code, ':')
-	if separator <= 0 {
-		return "", "", false
-	}
-	name := strings.TrimSpace(code[:separator])
-	if name == "" || strings.ContainsAny(name, "{};") {
-		return "", "", false
-	}
-	return name, strings.TrimSpace(code[separator+1:]), true
-}
-
-func d2MapValue(value string) bool {
-	return strings.HasPrefix(value, "{")
-}
-
-func d2MarkdownValue(value string) bool {
-	return strings.HasPrefix(value, "|")
-}
-
-func isD2MarkdownEnd(line string) bool {
-	return strings.TrimSpace(line) == "|"
-}
-
-func d2BraceDelta(code string) int {
-	depth := 0
-	for index := 0; index < len(code); index++ {
-		switch code[index] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-		}
-	}
-	return depth
-}
-
-func newlineOnly(line string) string {
-	if strings.HasSuffix(line, "\r\n") {
-		return "\r\n"
-	}
-	if strings.HasSuffix(line, "\n") {
-		return "\n"
-	}
-	return ""
 }
 
 func extractSemanticRoleIndex(ir *d2ir.Map) (semanticRoleIndex, []sourceError) {
@@ -567,48 +393,6 @@ func extractConnectionPolicyIndex(ir *d2ir.Map) (connectionPolicyIndex, []source
 		result[key] = connectionPolicyEntry{Policy: policy, Range: rangeFromD2(directionPolicyField.AST().GetRange())}
 	}
 	return result, errors
-}
-
-// extractStaticElementIndex reads explicit template-only D2 subtrees from
-// vars.data.cmdp.import.static. D2 IR expands an unquoted dotted key such as
-// root.child: true into nested maps, so both that form and a quoted canonical
-// key ("root.child": true) are normalized to the same container id.
-func extractStaticElementIndex(ir *d2ir.Map) (staticElementIndex, []sourceError) {
-	result := make(staticElementIndex)
-	current := ir
-	var staticField *d2ir.Field
-	for _, name := range []string{"vars", "data", "cmdp", "import", "static"} {
-		staticField = current.GetField(d2ast.FlatUnquotedString(name))
-		if staticField == nil {
-			return result, nil
-		}
-		if staticField.Map() == nil {
-			return result, []sourceError{{Code: "invalid_static_elements", Message: fmt.Sprintf("vars.data.cmdp.import.static path component %q must be a map", name), Range: rangeFromD2(staticField.AST().GetRange())}}
-		}
-		current = staticField.Map()
-	}
-	errors := collectStaticElementEntries(current, "", result)
-	return result, errors
-}
-
-func collectStaticElementEntries(current *d2ir.Map, prefix string, result staticElementIndex) []sourceError {
-	errors := make([]sourceError, 0)
-	for _, field := range current.Fields {
-		key := field.Name.ScalarString()
-		if prefix != "" {
-			key = prefix + "." + key
-		}
-		if nested := field.Map(); nested != nil {
-			errors = append(errors, collectStaticElementEntries(nested, key, result)...)
-			continue
-		}
-		if field.Primary() == nil || field.Primary().Value.ScalarString() != "true" {
-			errors = append(errors, sourceError{Code: "invalid_static_element", Message: fmt.Sprintf("static D2 element %q must be true", key), Range: rangeFromD2(field.AST().GetRange())})
-			continue
-		}
-		result[key] = staticElementEntry{Range: rangeFromD2(field.AST().GetRange())}
-	}
-	return errors
 }
 
 func validateConnectionPolicyTargets(value elements, policies connectionPolicyIndex) []sourceError {
@@ -752,22 +536,24 @@ func validateSemanticRoleTargets(visits []graphVisit, roles semanticRoleIndex) [
 }
 
 func validateStaticElementTargets(visits []graphVisit, staticElements staticElementIndex) []sourceError {
-	groups := make(map[string]string)
-	for _, visit := range visits {
-		for _, object := range visit.graph.Objects {
-			if isGroup(object) {
-				groups[elementID(visit.board, object.AbsID())] = elementParentID(visit, object)
-			}
+	if len(staticElements) == 0 {
+		return nil
+	}
+	groups := make(map[string]*d2graph.Object)
+	for _, object := range visits[0].graph.Objects {
+		if isGroup(object) {
+			groups[object.AbsID()] = object
 		}
 	}
 	errors := make([]sourceError, 0)
-	for key, entry := range staticElements {
-		parent, ok := groups[key]
-		if !ok {
+	for _, key := range slices.Sorted(maps.Keys(staticElements)) {
+		entry := staticElements[key]
+		object := groups[key]
+		if object == nil {
 			errors = append(errors, sourceError{Code: "unknown_static_element_target", Message: fmt.Sprintf("static D2 element target %q must be a container with declared children", key), Range: entry.Range})
 			continue
 		}
-		if parent != "" {
+		if hasElementParent(object) {
 			errors = append(errors, sourceError{Code: "nested_static_element_target", Message: fmt.Sprintf("static D2 element target %q must be a top-level container", key), Range: entry.Range})
 		}
 	}

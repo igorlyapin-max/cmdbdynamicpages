@@ -8,7 +8,6 @@ import {
   assistantDiagramBindingIntentSeed,
   assistantDiagramPlacementTargets,
   assistantObjectFlowBusinessBlockManifest,
-  d2SourceForCompiler,
   diagramImportDeterministicSpecHash,
   normalizeAssistantDiagramBindingIntentResponse,
   normalizeTemplateAssistantPromptOverrides,
@@ -28,21 +27,23 @@ const roles = [
   'vlan', 'server', 'application', 'acl_external', 'acl_internal', 'acl_intrasystem',
 ];
 const overrideKeys = ['diagramSemantics', 'diagramBindingIntent', 'diagramPlacement', 'diagramConnections', 'diagramCritique'];
-const baselineUrl = new URL('../../.omk/runs/2026-09-05-testtemplate4/testtemplate3-before.json', import.meta.url);
+const baselineUrl = new URL('../../.omk/runs/2026-09-05-testtemplate4/testtemplate3-comment-baseline.json', import.meta.url);
 
 function fixture(newline = '\n') {
   const source = `vars: {
   data: { cmdp: { import: {
-    static: { legend: true }
     connections: { acl_external: { directionPolicy: dataFields } }
   } } }
 }
+#vars.data.cmdp.import.static.legend: true
 classes: {
 ${roles.map((role) => `    ${role}: {
       style.stroke: "#123456"
+      """
       Notes: |md
         Original meaning of ${role}.
       |
+      """
     }`).join('\n\n')}
 }
 target: {
@@ -52,9 +53,11 @@ target: {
 outside: { class: external_system }
 outside -> target.subnet.host: "exemplar only" { class: acl_external }
 legend: {
+  """
   Notes: |md
     Original legend. Preserve verbatim.
   |
+  """
   a -> b: "example" { class: acl_external }
 }
 `.replaceAll('\n', newline);
@@ -143,8 +146,6 @@ function verifyRevision(input) {
   assert.equal(Object.hasOwn(next.authoring.d2, 'analysisCheckpoint'), false);
   assert.equal(Object.hasOwn(next.authoring.d2, 'assistantCheckpoint'), false);
   assert.equal(withoutNoteBodies(next.authoring.d2.source), withoutNoteBodies(input.authoring.d2.source));
-  const compilerText = (source) => d2SourceForCompiler(source).split(/\r?\n/).filter((line) => line.trim()).join('\n');
-  assert.equal(compilerText(next.authoring.d2.source), compilerText(input.authoring.d2.source));
   assert.deepEqual(buildTesttemplate4Artifacts(next), next);
   assert.deepEqual(validateTemplateSpecForStorage(next), []);
   return next;

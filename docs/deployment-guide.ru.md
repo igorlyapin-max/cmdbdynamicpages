@@ -42,6 +42,8 @@ CMDP_LOG_FORMAT=json
 CMDP_DIAGNOSTIC_MODE=off
 ```
 
+Общий кэш источников отчётов по умолчанию выключен. Задавайте `CMDBDYNAMIC_SHARED_REPORT_SOURCE_*` из `.env.example` только после проверки [условий видимости источников](runbook.ru.md#чтение-источников-отчёта).
+
 В репозитории есть backend `Dockerfile` для container deployment. Образ запускается от пользователя `node`, слушает `8093` и использует `/health/live` только как liveness container healthcheck. Structured logs всегда поступают в stdout/stderr; дальнейшую доставку выполняет platform collector, agent или sidecar. `docker compose ... logs` подтверждает только local output; внешний маршрут проверяется `scripts/verify-platform-log-route.sh` и platform-owned запросом к collector. Базовый Compose не задаёт Docker logging driver или topology syslog.
 
 Для прямой доставки приложением в syslog задать `CMDP_SYSLOG_HOST` и запустить явный overlay:

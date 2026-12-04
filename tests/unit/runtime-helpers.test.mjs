@@ -52,7 +52,6 @@ import {
   cmdbuildClassAttributesPath,
   d2RendererConfigSummary,
   d2CacheContext,
-  d2SourceForCompiler,
   d2WorkflowStatusForSpec,
   diagramAuthoringStatusForSpec,
   decorateD2MarkdownFrames,
@@ -1399,32 +1398,6 @@ test('D2 mapping contract hash changes for Notes and direction policy without ch
   assert.equal(policyChangedIr.source.structureHash, baseIr.source.structureHash);
   assert.notEqual(noteChangedIr.source.mappingContractHash, baseIr.source.mappingContractHash);
   assert.notEqual(policyChangedIr.source.mappingContractHash, baseIr.source.mappingContractHash);
-});
-
-test('D2 renderer masks class Notes without treating braces in values as structure', () => {
-  const source = [
-    'classes: {',
-    '  application: {',
-    '    tooltip: "A quoted closing brace } is not structure"',
-    '    # A comment with } is not structure either.',
-    '    Notes: |md',
-    '      Authoring note with a closing brace } and # Markdown text.',
-    '    |',
-    '    description: |md',
-    '      This Markdown value must remain, including }.',
-    '    |',
-    '  }',
-    '}',
-    'app: Application { class: application }'
-  ].join('\r\n');
-
-  const compilerSource = d2SourceForCompiler(source);
-
-  assert.equal(compilerSource.split(/\r?\n/).length, source.split(/\r?\n/).length);
-  assert.doesNotMatch(compilerSource, /Authoring note/);
-  assert.match(compilerSource, /This Markdown value must remain, including }\./);
-  assert.match(compilerSource, /tooltip: "A quoted closing brace } is not structure"/);
-  assert.match(compilerSource, /app: Application \{ class: application \}/);
 });
 
 test('D2 structure tree keeps placements from distinct ancestor contexts independent and normalizes node conditions', () => {
@@ -3040,7 +3013,13 @@ test('D2 structural root container keeps its declared D2 label and never inherit
 
 test('D2 static template subtree keeps its Notes, nodes, and arrows without Object Flow', () => {
   const source = [
+    '#vars.data.cmdp.import.static.legend: true',
     'legend: "Типы ACL-связей" {',
+    '  """',
+    '  Notes: |md',
+    '    Весь блок статический и показывается на каждой диаграмме.',
+    '  |',
+    '  """',
     '  external: "Внешняя связь"',
     '  internal: "Внутренняя связь"',
     '  external -> internal: "пример"',
@@ -3093,6 +3072,10 @@ test('D2 static template subtree keeps its Notes, nodes, and arrows without Obje
   assert.deepEqual(diagram.nodes.map((node) => node.label).sort(), ['Внешняя связь', 'Внутренняя связь']);
   assert.deepEqual(diagram.edges.map((edge) => edge.label), ['пример']);
   assert.equal(diagram.nodes.some((node) => /^mapping_/.test(node.label)), false);
+  assert.ok(diagram.d2.source.includes('#vars.data.cmdp.import.static.' + diagram.groups[0].d2Id + ': true'),
+    JSON.stringify(diagram.groups[0].importRole));
+  assert.doesNotMatch(diagram.d2.source, /semantic: "(?:static|structural|object)"/);
+  assert.doesNotMatch(diagram.d2.source, /Notes:|Весь блок статический/);
 });
 
 test('D2 parentCard materialization reuses its dynamic container card without a second source', () => {

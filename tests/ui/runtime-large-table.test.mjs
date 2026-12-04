@@ -3,11 +3,12 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostics-ui.mjs';
-import { LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE, queryLargeTablePage } from '../../scripts/report-table-pages.mjs';
+import { buildLargeTableIndex, LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE, queryLargeTablePage } from '../../scripts/report-table-pages.mjs';
 import { resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
-import { REPORT_EXECUTION_CAPS } from '../../scripts/dev-proxy-server.mjs';
+import { REPORT_EXECUTION_CAPS, tablePageResult } from '../../scripts/dev-proxy-server.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
+import { initializeCmdbModelView } from '../../src/special-renderers/cmdb-model-view-client.mjs';
 
 const source = readFileSync(new URL('../../scripts/dev-proxy-server.mjs', import.meta.url), 'utf8');
 const first = source.indexOf('function renderDynamicPagesShell(');
@@ -32,6 +33,7 @@ Object.assign(shellBindings, {
   DEFAULT_PERMISSION_DENIED_TEXT: 'Denied',
   assistantStatus: () => ({}),
   renderViewLargeExecutionHelpers: bindViewLargeExecutionHelpers(source),
+  initializeCmdbModelView,
   createAssistantDiagnosticsUi, createUiRequestDiagnostics, resolveTemplateParameters, staticSnapshotParamPairs
 });
 const renderShell = Function(...Object.keys(shellBindings), shellSource + '\nreturn renderDynamicPagesShell;')(...Object.values(shellBindings));
@@ -162,6 +164,43 @@ test('public paged cells do not interpolate legacy templates in the browser', as
     const region = page.getByRole('region', { name: all.name });
     await region.getByText('No source', { exact: true }).waitFor();
     assert.equal(await region.getByRole('link').count(), 0);
+  });
+});
+
+test('public Summary, Rows and Details render only safe server-resolved explicit links', async () => {
+  const pageTable = { ...all, columns: ['value', 'Card', 'Unsafe'], presentation: {
+    largeTable: { mode: 'all', groupKeys: ['value'] }, columnLinks: {
+      value: { mode: 'link', urlTemplate: '/search?q=${mysource.value}&region=${param.region}' },
+      Card: { mode: 'link', urlTemplate: '/cards/${mysource.sourceId}' },
+      Unsafe: { mode: 'link', urlTemplate: 'javascript:${mysource.value}' }
+    }
+  } };
+  const index = buildLargeTableIndex({ ...pageTable, rows: [
+    { value: 'West', Card: 'First', Unsafe: 'Unsafe' }, { value: 'West', Card: 'Second', Unsafe: 'Unsafe' }
+  ] });
+  await withViewer({ kind: 'public', respond: ({ query: q }) => !q
+    ? shellPayload({ kind: 'public', snapshotRevision: 'revision-1', pageSize: 1 }, [pageTable],
+      { snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: 'revision-1' } })
+    : tablePageResult(index, q, { region: 42 })
+  }, async (page) => {
+    const region = page.getByRole('region', { name: all.name });
+    async function assertLink(container) {
+      const link = container.getByRole('link', { name: 'West', exact: true });
+      await assertVisibleInWidth(link, 1280);
+      assert.equal(await link.getAttribute('href'), '/search?q=West&region=42');
+      assert.equal(await container.getByRole('link').count(), 1);
+    }
+    await assertLink(region);
+    await action(region, 'details').click();
+    const detail = region.locator('[data-large-detail]');
+    await assertLink(detail);
+    await action(detail, 'details-next').click();
+    await detail.getByRole('cell', { name: 'Second', exact: true }).waitFor();
+    await assertLink(detail);
+    await viewButton(viewGroup(page), 'rows', 'Rows').click();
+    await region.getByRole('cell', { name: 'First', exact: true }).waitFor();
+    await assertLink(region);
+    assert.equal(await action(region, 'details').count(), 0);
   });
 });
 
@@ -332,7 +371,10 @@ test('dynamic refresh commits active pages together and clears visible data on t
           cache: { enabled: true, status: params.refresh === '1' ? 'refresh' : 'ready' }
         });
       }
-      if (q.op === 'options') return { items: [{ key, label: 'Chosen object' }], total: 1, offset: 0, limit: q.limit };
+      if (q.op === 'options') return version === 'old'
+        ? { items: [{ key, label: 'Chosen object' }], total: 1, offset: 0, limit: q.limit }
+        : { items: Array.from({ length: 10 }, (_, i) => ({ key: 'k_' + String(i).repeat(43), label: 'Other object ' + i })),
+          total: 11, offset: 0, limit: q.limit };
       if (q.op === 'dependents') return shellPayload({ kind: 'dynamic' }, [
         { ...dependent, rows: [{ value: 'Dependent ' + version }] }
       ]);
@@ -433,6 +475,69 @@ test('dynamic refresh commits active pages together and clears visible data on t
     obsolete.resolve();
   }
 });
+
+for (const missingAt of ['dependents', 'rows']) {
+  test('dynamic Refresh recovers a disappeared selector reported by ' + missingAt, async () => {
+    const oldKey = 'k_' + 'A'.repeat(43);
+    const newKey = 'k_' + 'B'.repeat(43);
+    const owner = grouped(keyed);
+    const dependent = { ...ordinary, viewerBlock: 'table-2', viewerSelectors: [owner.name] };
+    const block = (value, awaitingSelection) => ({ ...dependent, rows: [{ value }], awaitingSelection });
+    const unavailable = { status: 404, body: { code: 'table_key_unavailable', diagnostics: { selectorOwner: { table: owner.name } } } };
+    let refreshed = false;
+    await withViewer({ kind: 'dynamic', respond: ({ params, query: q }) => {
+      if (!q) {
+        refreshed ||= params.refresh === '1';
+        return shellPayload({ kind: 'dynamic' }, [all, owner, block('No selection', true)], {
+          cache: { enabled: true, status: refreshed ? 'refresh' : 'ready' }
+        });
+      }
+      if (q.op === 'options') return { items: [refreshed ? { key: newKey, label: 'Replacement' } : { key: oldKey, label: 'Old object' }],
+        total: 1, offset: q.offset, limit: q.limit };
+      if (q.op === 'dependents') {
+        const key = q.selections[0]?.[1];
+        if (refreshed && key === oldKey && missingAt === 'dependents') return unavailable;
+        return shellPayload({ kind: 'dynamic' }, [block(key === newKey ? 'Replacement dependent' : 'Old dependent', !key)]);
+      }
+      if (q.table === all.name) return rowPage(q, [refreshed ? 'Independent fresh' : 'Independent old'], { viewId: 'all' });
+      if (refreshed && q.key === oldKey) return unavailable;
+      return rowPage(q, [q.key === newKey ? 'Replacement rows' : 'Old rows'], { viewId: 'keyed' });
+    } }, async (page, calls) => {
+      const region = page.getByRole('region', { name: owner.name });
+      const cell = (name) => page.getByRole('cell', { name, exact: true });
+      const picker = action(region, 'picker');
+      const rows = viewButton(viewGroup(region), 'rows', 'Rows');
+      await picker.click();
+      await region.getByRole('button', { name: 'Old object', exact: true }).click();
+      await cell('Old rows').waitFor();
+      await cell('Old dependent').waitFor();
+      await rows.click();
+      await cell('Old rows').waitFor();
+      const start = calls.length;
+      await page.locator('[data-action="runtime-refresh"]').press('Enter');
+      const choose = action(region, 'choose');
+      await assertVisibleInWidth(choose, 1280);
+      assert.equal(await choose.evaluate((button) => button === document.activeElement), true);
+      assert.equal(await picker.getAttribute('aria-expanded'), 'false');
+      assert.equal(await picker.textContent(), 'Select an object');
+      await assertViewMode(viewButton(viewGroup(region), 'summary', 'Summary'), rows, 'summary');
+      assert.equal(await rows.isDisabled(), true);
+      await assertVisibleInWidth(cell('Independent fresh'), 1280);
+      assert.equal(await cell('Old rows').count(), 0);
+      assert.equal(await cell('Old dependent').count(), 0);
+      assert.equal(await page.locator('[data-runtime-refresh-notice="failed"]').count(), 0);
+      const queries = calls.slice(start).map(({ query }) => query).filter(Boolean);
+      assert.deepEqual(queries.filter(({ op }) => op === 'dependents').map(({ changed, selections }) => [changed, selections]),
+        [[[owner.name], [[owner.name, oldKey]]], [[owner.name], []]]);
+      assert.equal(queries.filter(({ key }) => key === oldKey).length, missingAt === 'rows' ? 1 : 0);
+      assert.equal(queries.filter(({ op }) => op === 'options').length, 1);
+      await choose.press('Enter');
+      await region.getByRole('button', { name: 'Replacement', exact: true }).press('Enter');
+      await assertVisibleInWidth(cell('Replacement rows'), 1280);
+      await assertVisibleInWidth(cell('Replacement dependent'), 1280);
+    });
+  });
+}
 
 test('dynamic viewer separates table views and rejects late keyed rows', async () => {
   let expire = false;

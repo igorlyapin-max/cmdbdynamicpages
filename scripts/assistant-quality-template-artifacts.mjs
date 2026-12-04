@@ -81,18 +81,19 @@ function replaceNotes(source) {
   if (headers.length !== 1) throw new Error('Expected one canonical D2 classes section.');
   let next = source;
   for (const [key, value] of Object.entries(notes)) {
-    // This revision accepts the saved flat style/Notes class form, not arbitrary D2.
+    // This offline revision accepts the canonical flat style/Notes class form.
     const pattern = new RegExp(
       `(^([ \\t]+)${key}:[ \\t]*\\{[ \\t]*\\r?\\n` +
       `(?:\\2[ \\t]+style\\.[^\\r\\n]*\\r?\\n)*` +
+      `\\2[ \\t]+"""[ \\t]*\\r?\\n` +
       `([ \\t]+)Notes:[ \\t]*\\|md[ \\t]*\\r?\\n)` +
-      `([\\s\\S]*?)(^[ \\t]*\\|[ \\t]*\\r?\\n(?:[ \\t]*\\r?\\n)*^\\2\\})`, 'gm');
+      `([\\s\\S]*?)(^\\3\\|[ \\t]*\\r?\\n^\\3"""[ \\t]*\\r?\\n(?:[ \\t]*\\r?\\n)*^\\2\\})`, 'gm');
     const matches = [...next.matchAll(pattern)];
     if (matches.length !== 1 || matches[0].index < headers[0].index) {
       throw new Error(`Expected one canonical Notes block for D2 class ${key}.`);
     }
     const match = matches[0];
-    if (/^[ \t]*(?:[{}]|\|[ \t]*$|Notes:)/m.test(match[4])) {
+    if (match[4].includes('"""')) {
       throw new Error(`Malformed canonical Notes block for D2 class ${key}.`);
     }
     const newline = match[1].endsWith('\r\n') ? '\r\n' : '\n';

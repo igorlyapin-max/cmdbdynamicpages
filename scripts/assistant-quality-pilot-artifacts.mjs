@@ -113,34 +113,91 @@ function addResponsibilityPrompts(assistant) {
   assistant.systemPromptOverrides = overrides;
 }
 
+function pilotD2CodeLine(line, scanner) {
+  let code = '';
+  let escaped = false;
+  for (const char of line) {
+    if (scanner.quote) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === scanner.quote) scanner.quote = '';
+    } else if (escaped) {
+      code += 'x';
+      escaped = false;
+    } else if (char === '"' || char === "'") {
+      scanner.quote = char;
+      code += 'quoted';
+    } else if (char === '#') {
+      break;
+    } else if (char === '\\') {
+      escaped = true;
+    } else {
+      code += char;
+    }
+  }
+  return code;
+}
+
 function bindingNotes(source) {
   const lines = source.split(/\r?\n/);
   const rest = [];
   const bindings = new Map();
   const scopes = [];
+  const scanner = { quote: '' };
   let depth = 0;
+  let arrowDepth = 0;
+  let markdownFence = '';
   for (let index = 0; index < lines.length; index++) {
     const header = lines[index];
-    const code = header.replace(/"(?:[^"\\]|\\.)*"|#.*$/g, '');
-    const field = /^([^:{};]+):[ \t]*(.*)$/.exec(code);
-    const value = field?.[2].trim();
-    if (!/^\|\w*$/.test(value ?? '')) {
-      if (value?.startsWith('{')) scopes.push({ depth: depth + 1, name: field[1].trim() });
-      for (const brace of code.match(/[{}]/g) ?? []) depth += brace === '{' ? 1 : -1;
+    if (markdownFence) {
+      if (header.trim() === markdownFence) markdownFence = '';
+      rest.push(header);
+      continue;
+    }
+    const opening = !scanner.quote && /^\s*"""(.*)$/.exec(header);
+    if (!opening) {
+      const code = pilotD2CodeLine(header, scanner);
+      const field = /^([^:{};]+):[ \t]*(.*)$/.exec(code);
+      const value = field?.[2].trim();
+      if (value?.endsWith('{') && !value.includes('}')) scopes.push({ depth: depth + 1, name: field[1].trim() });
+      markdownFence = /(?:^|:)\s*(\|+)\w*\s*$/.exec(code)?.[1] || '';
+      const parts = code.split(/([{};])/);
+      for (let i = 1; i < parts.length; i += 2) {
+        if (parts[i] === '{') {
+          depth++;
+          const key = parts[i - 1].split(':', 1)[0];
+          if (!arrowDepth && /(?:->|<-|--)/.test(key)) arrowDepth = depth;
+        } else if (parts[i] === '}') {
+          depth--;
+          if (depth < arrowDepth) arrowDepth = 0;
+        }
+      }
       while (scopes.at(-1)?.depth > depth) scopes.pop();
       rest.push(header);
       continue;
     }
-    const body = [];
-    // The canonical importer consumes Notes on a class or an element, not in vars or at root.
+    const start = index;
+    while (!lines[index].includes('"""', index === start ? header.indexOf('"""') + 3 : 0)) {
+      if (++index === lines.length) invalid('authored D2 block comment must be closed.');
+    }
+    const comment = lines.slice(start, index + 1);
     const root = scopes[0]?.name;
-    const isNotes = scopes.at(-1)?.depth === depth && root !== 'vars' && (root !== 'classes' || scopes.length === 2)
-      && field[1].trim().toLowerCase() === 'notes';
+    const payload = comment.slice(1, -1);
+    const first = payload.findIndex((line) => line.trim() !== '');
+    const last = payload.findLastIndex((line) => line.trim() !== '');
+    const isNotes = /^Notes:\s*\|md$/i.test(payload[first]?.trim() || '');
+    if (arrowDepth && isNotes) invalid('place Notes in a reusable connection class, not on an arrow.');
+    if (opening[1].trim() || comment.at(-1).trim() !== '"""' ||
+        scopes.at(-1)?.depth !== depth || root === 'vars' || root === 'classes' && scopes.length !== 2 ||
+        !isNotes || payload[last]?.trim() !== '|') {
+      rest.push(...comment);
+      continue;
+    }
+    const body = [];
     const anchor = rest.length;
     const note = new Map();
-    while (++index < lines.length && lines[index].trim() !== '|') {
-      const line = lines[index];
-      const match = isNotes && /^[ \t]*([a-z-]+)[ \t]*:[ \t]*(.*)$/i.exec(line);
+    for (const line of payload.slice(first + 1, last)) {
+      const match = /^[ \t]*([a-z-]+)[ \t]*:[ \t]*(.*)$/i.exec(line);
       const key = match && match[1].toLowerCase();
       if (!EXACT_NOTE_KEYS.has(key)) body.push(line);
       else {
@@ -148,15 +205,14 @@ function bindingNotes(source) {
         note.set(key, match[2].trim());
       }
     }
-    if (index === lines.length) invalid('authored D2 markdown must be closed.');
     if (note.size) {
       const values = bindings.get(anchor) ?? [];
       values.push(...note);
       bindings.set(anchor, values);
     }
-    // A new directives-only Notes field does not change the diagram or its prose.
-    if (isNotes && body.every((line) => !line.trim())) continue;
-    rest.push(header, ...body, lines[index]);
+    // A new directives-only Notes comment does not change the diagram or its prose.
+    if (body.every((line) => !line.trim())) continue;
+    rest.push(header, ...payload.slice(0, first + 1), ...body, ...payload.slice(last), lines[index]);
   }
   return { rest: rest.join('\n'), bindings };
 }

@@ -140,9 +140,11 @@ dmz: "DMZ" {
 func TestImportD2ExtractsClassNotesAsRoleGuidance(t *testing.T) {
 	input := []byte(`classes: {
   application: {
-    Notes: |md
+    """
+    nOtEs:    |md
       CMDB application object. It is a connection endpoint.
     |
+    """
   }
   unused: { shape: cloud }
 }
@@ -168,10 +170,12 @@ func TestImportD2PreservesNodeNotesAsPlacementGuidance(t *testing.T) {
 apps: {
   api: "Application" {
     class: application
+    """
     Notes: |md
-      binding-result: Applications for virtual servers
-      stage-policy: terminal-only
+    binding-result: Applications for virtual servers
+    stage-policy: terminal-only
     |
+    """
   }
 }
 `)
@@ -187,19 +191,13 @@ apps: {
 }
 
 func TestImportD2PreservesStaticTemplateContainerAndNotes(t *testing.T) {
-	input := []byte(`vars: {
-  data: {
-    cmdp: {
-      import: {
-        static: { legend: true }
-      }
-    }
-  }
-}
+	input := []byte(`#vars.data.cmdp.import.static.legend: true
 legend: "Типы ACL-связей" {
+  """
   Notes: |md
-    Весь блок статический и показывается на каждой диаграмме.
+  Весь блок статический и показывается на каждой диаграмме.
   |
+  """
   external: "Внешняя связь"
   internal: "Внутренняя связь"
   external -> internal: "пример"
@@ -223,7 +221,7 @@ legend: "Типы ACL-связей" {
 }
 
 func TestImportD2RejectsUnknownOrNestedStaticTemplateContainer(t *testing.T) {
-	unknown := importD2([]byte(`vars: { data: { cmdp: { import: { static: { missing: true } } } } }
+	unknown := importD2([]byte(`#vars.data.cmdp.import.static.missing: true
 legend: { node: Example }
 `), 20)
 	if len(unknown.Source.Errors) != 1 || unknown.Source.Errors[0].Code != "unknown_static_element_target" {
@@ -231,7 +229,7 @@ legend: { node: Example }
 	}
 	assertEmptyElements(t, unknown.Elements)
 
-	nested := importD2([]byte(`vars: { data: { cmdp: { import: { static: { root.child: true } } } } }
+	nested := importD2([]byte(`#vars.data.cmdp.import.static.root.child: true
 root: {
   child: { node: Example }
 }
@@ -241,19 +239,19 @@ root: {
 	}
 	assertEmptyElements(t, nested.Elements)
 
-	nestedQuoted := importD2([]byte(`vars: { data: { cmdp: { import: { static: { "root.child": true } } } } }
+	nestedQuoted := importD2([]byte(`#vars.data.cmdp.import.static."root.child": true
 root: {
   child: { node: Example }
 }
 `), 20)
-	if len(nestedQuoted.Source.Errors) != 1 || nestedQuoted.Source.Errors[0].Code != "nested_static_element_target" {
+	if len(nestedQuoted.Source.Errors) != 1 || nestedQuoted.Source.Errors[0].Code != "unknown_static_element_target" {
 		t.Fatalf("unexpected quoted nested static target errors: %#v", nestedQuoted.Source.Errors)
 	}
 	assertEmptyElements(t, nestedQuoted.Elements)
 }
 
 func TestImportD2RejectsInvalidNestedStaticElementValue(t *testing.T) {
-	result := importD2([]byte(`vars: { data: { cmdp: { import: { static: { root.child: false } } } } }
+	result := importD2([]byte(`#vars.data.cmdp.import.static.root.child: false
 root: {
   child: { node: Example }
 }
@@ -267,70 +265,123 @@ root: {
 	assertEmptyElements(t, result.Elements)
 }
 
-func TestStripClassNotesIgnoresBracesInQuotedLiterals(t *testing.T) {
-	input := []byte(`classes: {
-  application: {
-    tooltip: "A quoted closing brace } is not D2 structure"
-    Notes: |md
-      CMDB application object.
-    |
-  }
-}
-`)
-
-	stripped, notes := stripClassNotes(input)
-
-	assertStrippedClassNotes(t, input, stripped, notes, "application", "CMDB application object.")
-}
-
-func TestStripClassNotesIgnoresBracesInComments(t *testing.T) {
-	input := []byte(`classes: {
-  application: {
-    # A comment containing } must not close the class.
-    Notes: |md
-      CMDB application object.
-    |
-  }
-}
-`)
-
-	stripped, notes := stripClassNotes(input)
-
-	assertStrippedClassNotes(t, input, stripped, notes, "application", "CMDB application object.")
-}
-
-func TestStripClassNotesIgnoresBracesInMarkdownPayload(t *testing.T) {
-	input := []byte(`classes: {
-  application: {
-    description: |md
-      This Markdown payload contains a closing brace }.
-    |
-    Notes: |md
-      CMDB application object.
-      # This is Markdown content, not a D2 comment.
-    |
-  }
-}
-`)
-
-	stripped, notes := stripClassNotes(input)
-
-	assertStrippedClassNotes(t, input, stripped, notes, "application", "CMDB application object.\n# This is Markdown content, not a D2 comment.")
-	if !bytes.Contains(stripped, []byte("This Markdown payload contains a closing brace }.")) {
-		t.Fatalf("non-Notes Markdown payload was unexpectedly removed: %q", stripped)
+func TestImportD2RejectsLegacyOrInvalidAnnotations(t *testing.T) {
+	for _, tc := range []struct{ name, source, code, guidance string }{
+		{"legacy class property", "classes: { app: { Notes: |md old | } }", "legacy_notes_property", "triple-quoted comment"},
+		{"legacy dotted node property", "a.NoTeS: |md old |", "legacy_notes_property", "owning class, node, or container"},
+		{"legacy inline node property", "a: { Notes: |md old | }", "legacy_notes_property", "triple-quoted comment"},
+		{"legacy active static map", "vars: { data: { cmdp: { import: { static: { a: true } } } } }", "legacy_static_elements", "#vars.data.cmdp.import.static.<id>: true"},
+		{"legacy active static dotted", "vars.data.cmdp.import.static.a: true", "legacy_static_elements", "#vars.data.cmdp.import.static.<id>: true"},
+		{"quoted static value", "#vars.data.cmdp.import.static.a: \"true\"\na: { child }", "invalid_static_element", "unquoted true"},
+		{"static extra syntax", "#vars.data.cmdp.import.static.a: true;\na: { child }", "invalid_static_element", "unquoted true"},
+		{"static inline", "a: { child } #vars.data.cmdp.import.static.a: true", "invalid_static_element", "standalone root comment"},
+		{"static nested", "a: {\n #vars.data.cmdp.import.static.a: true\n child\n}", "invalid_static_element", "standalone root comment"},
+		{"static node", "#vars.data.cmdp.import.static.a: true\na", "unknown_static_element_target", "container with declared children"},
+		{"duplicate static", "#vars.data.cmdp.import.static.a: true\n#vars.data.cmdp.import.static.\"a\": true\na: { child }", "duplicate_static_element", "keep one"},
+		{"root notes", "\"\"\"\nNotes: |md\nhello\n|\n\"\"\"\na", "invalid_notes_target", "directly inside"},
+		{"notes on edge", "a -> b: {\n \"\"\"\n Notes: |md\n hello\n |\n \"\"\"\n}", "invalid_notes_target", "directly inside"},
+		{"legacy notes on edge", "a -> b: { Notes: |md old | }", "invalid_notes_target", "not on an arrow"},
+		{"notes in nested edge selector", "frame: {\n a -> b\n (a -> b)[0]: {\n  source-arrowhead: {\n   \"\"\"\n   Notes: |md\n   hello\n   |\n   \"\"\"\n  }\n }\n}", "invalid_notes_target", "directly inside"},
+		{"notes in metadata", "vars: {\n \"\"\"\n Notes: |md\n hello\n |\n \"\"\"\n}", "invalid_notes_target", "directly inside"},
+		{"wrong tag", "a: {\n \"\"\"\n Notes: |MD\n hello\n |\n \"\"\"\n}", "invalid_notes_comment", "Notes: |md"},
+		{"inline fences", "a: {\n \"\"\"Notes: |md hello |\"\"\"\n}", "invalid_notes_comment", "first line"},
+		{"incomplete fence", "a: {\n \"\"\"\n Notes: |md\n hello\n \"\"\"\n}", "invalid_notes_comment", "last line"},
+		{"trailing comment", "a: { \"\"\"\n Notes: |md\n hello\n |\n \"\"\"\n}", "invalid_notes_comment", "standalone"},
+		{"duplicate notes", "a: {\n \"\"\"\n Notes: |md\n one\n |\n \"\"\"\n}\nA: {\n \"\"\"\n Notes: |md\n two\n |\n \"\"\"\n}", "duplicate_notes", "keep one"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := importD2([]byte(tc.source), 20)
+			if len(result.Source.Errors) != 1 {
+				t.Fatalf("source errors = %#v", result.Source.Errors)
+			}
+			failure := result.Source.Errors[0]
+			if failure.Code != tc.code || !strings.Contains(failure.Message, tc.guidance) || failure.Range == nil {
+				t.Fatalf("error = %#v, want %s mentioning %q with a source range", failure, tc.code, tc.guidance)
+			}
+			assertEmptyElements(t, result.Elements)
+		})
 	}
 }
 
-func assertStrippedClassNotes(t *testing.T, input, stripped []byte, notes map[string]string, classKey, wantNote string) {
-	t.Helper()
-	if got := notes[classKey]; got != wantNote {
-		t.Fatalf("notes[%q] = %q, want %q", classKey, got, wantNote)
+func TestImportD2NotesPreserveCanonicalIDsAndMarkdown(t *testing.T) {
+	input := []byte(`spare # ordinary inline comment
+#vars.data.cmdp.import.static."section.one": true
+"section.one": {
+  "child.two": {
+    tooltip: "This } is not structure"
+    """
+    Notes: |md
+    - first
+      - nested
+
+    # Heading
+    |
+    """
+  }
+  text: ||md
+    Notes: |md
+    This is a node label, not a comment.
+  ||
+}
+vars: { data.example.Notes: data }
+`)
+	result := importD2(input, 20)
+	if len(result.Source.Errors) != 0 {
+		t.Fatalf("source errors = %#v", result.Source.Errors)
 	}
-	if bytes.Contains(stripped, []byte("Notes:")) {
-		t.Fatalf("Notes field was not stripped: %q", stripped)
+	group := findGroupByID(t, result.Elements.Groups, `"section.one"`)
+	if !group.Static || len(group.Children) != 2 {
+		t.Fatalf("static group = %#v", group)
 	}
-	if got, want := bytes.Count(stripped, []byte("\n")), bytes.Count(input, []byte("\n")); got != want {
-		t.Fatalf("newline count = %d, want %d", got, want)
+	child := findNodeByID(t, result.Elements.Nodes, `"section.one"."child.two"`)
+	if child.Notes != "- first\n  - nested\n\n# Heading" || child.Tooltip != "This } is not structure" {
+		t.Fatalf("child = %#v", child)
+	}
+	label := findNodeByID(t, result.Elements.Nodes, `"section.one".text`)
+	if label.Notes != "" || !strings.Contains(label.Label, "This is a node label") {
+		t.Fatalf("Markdown label = %#v", label)
+	}
+}
+
+func TestImportD2DoesNotTreatNativeNotesAsAuthoringMetadata(t *testing.T) {
+	input := []byte(`visual: {
+  # Notes: |md
+  # This is an ordinary comment.
+  # |
+  "Notes": |md
+    This is a visual Markdown node.
+  |
+}
+native: { Notes: Scalar label }
+untagged: { Notes: | Implicit Markdown | }
+`)
+	result := importD2(input, 20)
+	if len(result.Source.Errors) != 0 {
+		t.Fatalf("source errors = %#v", result.Source.Errors)
+	}
+	group := findGroupByID(t, result.Elements.Groups, "visual")
+	if group.Notes != "" {
+		t.Fatalf("ordinary # comment became group notes: %q", group.Notes)
+	}
+	quoted := findNodeByID(t, result.Elements.Nodes, "visual.Notes")
+	if quoted.Notes != "" || quoted.Label != "This is a visual Markdown node." {
+		t.Fatalf("quoted Notes visual node = %#v", quoted)
+	}
+	native := findNodeByID(t, result.Elements.Nodes, "native.Notes")
+	if native.Notes != "" || native.Label != "Scalar label" {
+		t.Fatalf("native Notes visual node = %#v", native)
+	}
+	untagged := findNodeByID(t, result.Elements.Nodes, "untagged.Notes")
+	if untagged.Notes != "" || untagged.Label != "Implicit Markdown" {
+		t.Fatalf("untagged Notes visual node = %#v", untagged)
+	}
+}
+
+func TestImportD2DoesNotExposeInvalidStaticDirectiveValue(t *testing.T) {
+	result := importD2([]byte("#vars.data.cmdp.import.static.a: sensitive-value\na: { child }"), 20)
+	if len(result.Source.Errors) != 1 || result.Source.Errors[0].Code != "invalid_static_element" ||
+		strings.Contains(result.Source.Errors[0].Message, "sensitive-value") {
+		t.Fatalf("source errors = %#v", result.Source.Errors)
 	}
 }
 
@@ -338,9 +389,11 @@ func TestImportD2AggregatesClassNotesAndUsageAcrossTypedEdges(t *testing.T) {
 	input := []byte(`classes: {
   network_link: {
     style.stroke: "#2563EB"
+    """
     Notes: |md
-      CMDB network connection generated from ACL data.
+    CMDB network connection generated from ACL data.
     |
+    """
   }
 }
 source: Source

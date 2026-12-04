@@ -64,6 +64,14 @@ jobs:
       - name: Test D2 importer
         run: go test ./cmd/cmdp-d2-import
 
+      - name: Setup Node.js for D2 integration
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+
+      - name: Test pinned D2 render and public export
+        run: sh tests/fixtures/run-pinned-d2.sh
+
       - name: Check D2 importer dependencies
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./cmd/cmdp-d2-import
 

@@ -4,6 +4,11 @@ export const DEFAULT_CMDB_BUILD_VIEW_CODE = 'CmdbBuildView';
 const SYSTEM_ATTRIBUTE_NAMES = new Set(['Id', 'IdClass', 'IdTenant']);
 const ANCHOR_SAFE_RE = /[^A-Za-z0-9_-]+/g;
 const ALLOWED_SECTIONS = new Set(['classes', 'domains', 'lookups']);
+const CATALOG_LABELS = {
+  classes: 'Classes', domains: 'Domains', classAttributes: 'Class attributes',
+  domainDetail: 'Domain details', domainAttributes: 'Domain attributes',
+  lookupTypes: 'Lookup types', lookupValues: 'Lookup values'
+};
 
 export function defaultCmdbBuildViewSpec() {
   return {
@@ -92,7 +97,7 @@ export async function executeCmdbBuildViewSpec(cmdbuildExecRequest, spec, params
     status: 'ok',
     rows: model.classes.length + model.domains.length + model.lookupTables.length,
     columns: 0,
-    truncated: Boolean(model.truncated),
+    truncated: model.issues.length > 0,
     elapsedMs: Date.now() - startedAt,
     restCalls: (cmdbuildExecRequest.getRestCalls ? cmdbuildExecRequest.getRestCalls() : 0) - restBefore
   });
@@ -108,6 +113,7 @@ export async function executeCmdbBuildViewSpec(cmdbuildExecRequest, spec, params
       classes: model.classes.length,
       domains: model.domains.length,
       lookups: model.lookupTables.length,
+      catalogIssues: model.issues,
       generatedAt: new Date().toISOString()
     },
     limits: {
@@ -121,77 +127,80 @@ export async function executeCmdbBuildViewSpec(cmdbuildExecRequest, spec, params
 
 async function loadCmdbBuildModel(cmdbuildExecRequest, config, limits) {
   const translations = await loadTranslationMap(cmdbuildExecRequest);
-  const rawClasses = await readCmdbData(
-    cmdbuildExecRequest,
-    `/cmdbuild/services/rest/v3/classes?limit=${positiveLimit(limits.maxClasses, 500)}&detailed=true`
-  );
-  const orderedClasses = sortClassesByInheritance(rawClasses || []);
+  const issues = [];
+  const readCatalog = async (path, limit, catalog, owner) => {
+    let page;
+    try {
+      page = await readCmdbList(cmdbuildExecRequest, path);
+    } catch {
+      issues.push({ catalog, owner, reason: 'read_failed' });
+      return null;
+    }
+    const { rows, meta } = page;
+    const observed = rows.length;
+    const reportedTotal = catalogCount(meta?.total);
+    const total = reportedTotal !== null && reportedTotal >= observed ? reportedTotal : null;
+    const exceeded = observed > limit || total > limit;
+    if (exceeded || total > observed || (total === null && (meta?.total != null || observed >= limit)) ||
+        catalogCount(meta?.count) > observed) {
+      issues.push({ catalog, owner, limit, observed, ...(total === null ? {} : { total }),
+        reason: exceeded ? 'limit_exceeded' : 'completeness_unconfirmed' });
+    }
+    return rows;
+  };
+  const classLimit = positiveLimit(limits.maxClasses, 500);
+  const rawClasses = await readCatalog(`/cmdbuild/services/rest/v3/classes?limit=${classLimit}&detailed=true`, classLimit, 'classes') || [];
+  const orderedClasses = sortClassesByInheritance(rawClasses);
+  // Apply the requested subtree after collecting evidence about the upstream page.
   const includedNames = includedClassNames(orderedClasses, config.rootClass);
-  const classAnchors = {};
-  const classLabels = {};
-  const lookupIndex = {};
+  const classAnchors = modelAnchors('cmdp-build-class', config.sections.includes('classes') ? includedNames : []);
+  const classLabels = Object.create(null);
+  const lookupIndex = Object.create(null);
   const classes = [];
-
-  for (const rawClass of orderedClasses) {
-    const className = rawClass.name || '';
-    if (!className || !includedNames.has(className)) continue;
-    classAnchors[className] = makeAnchor('cmdp-build-class', className);
-  }
 
   for (const rawClass of orderedClasses) {
     const className = rawClass.name || '';
     if (!className || !includedNames.has(className)) continue;
     const classItem = normalizeClass(rawClass, translations, classAnchors);
     classLabels[className] = classItem.displayName;
-    try {
-      const attributes = await loadClassAttributes(cmdbuildExecRequest, className, translations, config.showSystemAttributes);
-      classItem.attributes = attributes;
-      for (const attribute of attributes) {
-        registerLookupUsage(lookupIndex, classItem, attribute);
-      }
-    } catch (error) {
-      classItem.error = errorMessage(error);
+    if (config.sections.includes('classes') || config.sections.includes('lookups')) {
+      classItem.attributes = await loadAttributes(readCatalog, 'classes', 'classAttributes', className, translations, config.showSystemAttributes);
+      for (const attribute of classItem.attributes || []) registerLookupUsage(lookupIndex, classItem, attribute);
     }
     classes.push(classItem);
   }
 
   const domains = config.sections.includes('domains')
-    ? await loadDomains(cmdbuildExecRequest, includedNames, classAnchors, classLabels, translations, config.showSystemAttributes, limits)
+    ? await loadDomains(cmdbuildExecRequest, readCatalog, issues, includedNames, classAnchors, classLabels, translations, config.showSystemAttributes, limits)
     : [];
   attachDomainsToClasses(classes, domains);
 
   const lookupTables = config.sections.includes('lookups')
-    ? await loadLookupTables(cmdbuildExecRequest, lookupIndex, translations, config.lookupScope)
+    ? await loadLookupTables(readCatalog, lookupIndex, translations, config.lookupScope)
     : [];
 
-  return {
-    classes,
-    domains,
-    lookupTables,
-    truncated: rawClasses.length > classes.length && Boolean(config.rootClass)
-  };
+  return { classes, domains, lookupTables, issues };
 }
 
 async function readCmdbData(cmdbuildExecRequest, path) {
+  return (await readCmdbList(cmdbuildExecRequest, path)).rows;
+}
+
+async function readCmdbList(cmdbuildExecRequest, path) {
   const response = await cmdbuildExecRequest(path);
-  if (!response.ok) {
-    throw new Error(`CMDBuild returned HTTP ${response.statusCode || 0} for ${path}`);
+  if (!response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) {
+    throw new Error('CMDBuild catalog list unavailable.');
   }
-  if (response.json && response.json.success === false) {
-    throw new Error(cmdbMessage(response.json) || `CMDBuild rejected ${path}`);
-  }
-  return Array.isArray(response.json && response.json.data) ? response.json.data : [];
+  return { rows: response.json.data, meta: response.json.meta };
 }
 
 async function readCmdbItem(cmdbuildExecRequest, path) {
   const response = await cmdbuildExecRequest(path);
-  if (!response.ok) {
-    throw new Error(`CMDBuild returned HTTP ${response.statusCode || 0} for ${path}`);
+  const item = response.json?.data;
+  if (!response.ok || response.json?.success === false || !item || typeof item !== 'object' || Array.isArray(item)) {
+    throw new Error('CMDBuild catalog item unavailable.');
   }
-  if (response.json && response.json.success === false) {
-    throw new Error(cmdbMessage(response.json) || `CMDBuild rejected ${path}`);
-  }
-  return response.json && response.json.data ? response.json.data : null;
+  return item;
 }
 
 async function tryReadCmdbData(cmdbuildExecRequest, path) {
@@ -211,48 +220,34 @@ async function loadTranslationMap(cmdbuildExecRequest) {
   return translations;
 }
 
-async function loadClassAttributes(cmdbuildExecRequest, className, translations, showSystemAttributes) {
-  const rows = await readCmdbData(
-    cmdbuildExecRequest,
-    `/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/attributes?scope=service&limit=1000`
-  );
+async function loadAttributes(readCatalog, resource, catalog, owner, translations, showSystemAttributes) {
+  const rows = await readCatalog(
+    `/cmdbuild/services/rest/v3/${resource}/${encodeURIComponent(owner)}/attributes?scope=service&limit=1000`, 1000, catalog, owner);
   return rows
-    .filter((attribute) => showSystemAttributes || !isSystemAttribute(attribute))
-    .map((attribute) => normalizeAttribute(attribute, translations, className));
+    ?.filter((attribute) => showSystemAttributes || !isSystemAttribute(attribute))
+    .map((attribute) => normalizeAttribute(attribute, translations, owner)) ?? null;
 }
 
-async function loadDomains(cmdbuildExecRequest, includedNames, classAnchors, classLabels, translations, showSystemAttributes, limits) {
-  const rows = await readCmdbData(
-    cmdbuildExecRequest,
-    `/cmdbuild/services/rest/v3/domains?limit=${positiveLimit(limits.maxDomains, 500)}`
-  );
+async function loadDomains(cmdbuildExecRequest, readCatalog, issues, includedNames, classAnchors, classLabels, translations, showSystemAttributes, limits) {
+  const limit = positiveLimit(limits.maxDomains, 500);
+  const rows = await readCatalog(`/cmdbuild/services/rest/v3/domains?limit=${limit}`, limit, 'domains') || [];
   const domains = [];
   for (const row of rows) {
     const domainName = row.name || row._id;
     if (!domainName) continue;
     let detail = row;
     try {
-      detail = await readCmdbItem(cmdbuildExecRequest, `/cmdbuild/services/rest/v3/domains/${encodeURIComponent(domainName)}`) || row;
+      detail = await readCmdbItem(cmdbuildExecRequest, `/cmdbuild/services/rest/v3/domains/${encodeURIComponent(domainName)}`);
     } catch {
-      detail = row;
+      issues.push({ catalog: 'domainDetail', owner: domainName, reason: 'read_failed' });
     }
     const sourceNames = detail.sources || (detail.source ? [detail.source] : []);
     const destinationNames = detail.destinations || (detail.destination ? [detail.destination] : []);
     if (![...sourceNames, ...destinationNames].some((name) => includedNames.has(name))) continue;
-    let attributes = [];
-    let attributesError = '';
-    try {
-      attributes = (await readCmdbData(cmdbuildExecRequest, `/cmdbuild/services/rest/v3/domains/${encodeURIComponent(domainName)}/attributes?scope=service&limit=1000`))
-        .filter((attribute) => showSystemAttributes || !isSystemAttribute(attribute))
-        .map((attribute) => normalizeAttribute(attribute, translations, domainName));
-    } catch (error) {
-      attributesError = errorMessage(error);
-    }
+    const attributes = await loadAttributes(readCatalog, 'domains', 'domainAttributes', domainName, translations, showSystemAttributes);
     domains.push({
       name: domainName,
       displayName: translatedDescription(detail, translations, [`domain.${domainName}.description`], domainName),
-      anchor: makeAnchor('cmdp-build-domain', domainName),
-      attributesAnchor: `${makeAnchor('cmdp-build-domain', domainName)}-attributes`,
       sourceNames,
       destinationNames,
       sourceLinks: classLinks(sourceNames, classAnchors, classLabels),
@@ -261,21 +256,28 @@ async function loadDomains(cmdbuildExecRequest, includedNames, classAnchors, cla
       direct: translatedValue(translations, `domain.${domainName}.descriptionDirect`, `domain.${domainName}.direct`) || detail.descriptionDirect || '',
       inverse: translatedValue(translations, `domain.${domainName}.descriptionInverse`, `domain.${domainName}.inverse`) || detail.descriptionInverse || '',
       active: detail.active,
-      attributes,
-      attributesError
+      attributes
     });
+  }
+  const anchors = modelAnchors('cmdp-build-domain', domains.map((domain) => domain.name));
+  const used = new Set(anchors.values());
+  for (const domain of domains) {
+    domain.anchor = anchors.get(domain.name);
+    if (domain.attributes?.length) {
+      domain.attributesAnchor = uniqueAnchor(`${domain.anchor}-attributes`, used);
+    }
   }
   domains.sort((left, right) => sortLabel(left.displayName || left.name).localeCompare(sortLabel(right.displayName || right.name)));
   return domains;
 }
 
-async function loadLookupTables(cmdbuildExecRequest, lookupIndex, translations, lookupScope) {
-  const typeRows = await tryReadCmdbData(cmdbuildExecRequest, '/cmdbuild/services/rest/v3/lookup_types?limit=1000');
+async function loadLookupTables(readCatalog, lookupIndex, translations, lookupScope) {
+  const typeRows = await readCatalog('/cmdbuild/services/rest/v3/lookup_types?limit=1000', 1000, 'lookupTypes') || [];
   if (lookupScope === 'all') {
     for (const row of typeRows) {
       const lookupName = row.name || row._id;
       if (!lookupName) continue;
-      lookupIndex[lookupName] ||= { name: lookupName, anchor: makeAnchor('cmdp-build-lookup', lookupName), usages: [] };
+      lookupIndex[lookupName] ||= { usages: [] };
     }
   }
   for (const row of typeRows) {
@@ -286,69 +288,87 @@ async function loadLookupTables(cmdbuildExecRequest, lookupIndex, translations, 
     lookupIndex[lookupName].speciality = row.speciality || '';
   }
   const lookupTables = [];
+  const anchors = modelAnchors('cmdp-build-lookup', Object.keys(lookupIndex));
   for (const lookupName of Object.keys(lookupIndex).sort((left, right) => sortLabel(left).localeCompare(sortLabel(right)))) {
     const lookup = lookupIndex[lookupName];
-    let values = [];
-    let valuesError = '';
-    try {
-      values = buildLookupHierarchy(
-        await readCmdbData(cmdbuildExecRequest, `/cmdbuild/services/rest/v3/lookup_types/${encodeURIComponent(lookupName)}/values?scope=service&limit=1000`),
-        lookupName,
-        translations
-      );
-    } catch (error) {
-      valuesError = errorMessage(error);
-    }
+    const rows = await readCatalog(`/cmdbuild/services/rest/v3/lookup_types/${encodeURIComponent(lookupName)}/values?scope=service&limit=1000`, 1000, 'lookupValues', lookupName);
+    const values = rows && buildLookupHierarchy(rows, lookupName, translations);
     lookupTables.push({
       name: lookupName,
       displayName: translatedValue(translations, `lookup.${lookupName}.description`) || lookup.description || lookupName,
-      anchor: lookup.anchor,
+      anchor: anchors.get(lookupName),
       parent: lookup.parent || '',
       speciality: lookup.speciality || '',
       usages: lookup.usages || [],
-      values,
-      valuesError
+      values
     });
   }
   return lookupTables;
 }
 
 function renderCmdbBuildView(model, config) {
+  const anchors = {
+    classes: new Map(model.classes.filter((item) => item.anchor).map((item) => [item.name, item.anchor])),
+    domains: new Map(model.domains.map((item) => [item.name, item.anchor])),
+    lookups: new Map(model.lookupTables.map((item) => [item.name, item.anchor]))
+  };
   return [
-    '<section class="cmdp-build-view">',
+    '<section class="cmdp-build-view" data-cmdp-model-view>',
     '<div class="cmdp-build-toolbar">',
     '<div class="cmdp-build-toolbar-main">',
     '<div class="cmdp-build-summary">',
-    summaryPill('Classes', model.classes.length),
-    summaryPill('Domains', model.domains.length),
-    summaryPill('Lookups', model.lookupTables.length),
+    summaryPill('Classes', model.classes.length, config.sections.includes('classes') ? 'cmdp-build-classes' : ''),
+    summaryPill('Domains', model.domains.length, config.sections.includes('domains') ? 'cmdp-build-domains' : ''),
+    summaryPill('Lookups', model.lookupTables.length, config.sections.includes('lookups') ? 'cmdp-build-lookups' : ''),
     config.rootClass ? `<span class="pill">Root ${htmlEscape(config.rootClass)}</span>` : '',
     '</div>',
-    '<nav class="cmdp-build-nav">',
-    config.sections.includes('classes') ? '<a href="#cmdp-build-classes">Classes</a>' : '',
-    config.sections.includes('domains') ? '<a href="#cmdp-build-domains">Domains</a>' : '',
-    config.sections.includes('lookups') ? '<a href="#cmdp-build-lookups">Lookups</a>' : '',
-    '</nav>',
+    config.sections.includes('classes')
+      ? '<label><input type="checkbox" data-cmdp-model-inherited-toggle> Show inherited attributes</label>' : '',
     '</div>',
     '<input class="result-table-filter cmdp-build-search" data-result-filter placeholder="Search in CMDBuild model">',
     '</div>',
-    config.sections.includes('classes') ? renderClasses(model.classes) : '',
-    config.sections.includes('domains') ? renderDomains(model.domains) : '',
+    renderCatalogIssues(model.issues),
+    config.sections.includes('classes') ? renderClasses(model.classes, anchors) : '',
+    config.sections.includes('domains') ? renderDomains(model.domains, anchors) : '',
     config.sections.includes('lookups') ? renderLookups(model.lookupTables) : '',
     '</section>'
   ].filter(Boolean).join('');
 }
 
-function renderClasses(classes) {
+function renderCatalogIssues(issues) {
+  if (!issues.length) return '';
+  const visible = issues.slice(0, 20);
+  return '<div class="notice" role="status"><strong>CMDBuild model catalog is incomplete.</strong><ul>' +
+    visible.map(({ catalog, owner, reason, observed, limit, total }) => {
+      const scope = CATALOG_LABELS[catalog] + (owner ? ` (${owner})` : '');
+      const message = reason === 'read_failed' ? 'could not be read' :
+        `${observed}${total === undefined ? '' : ` of ${total}`} returned (limit: ${limit}); ${
+          reason === 'limit_exceeded' ? 'catalog limit exceeded' : 'completeness not confirmed'}`;
+      return `<li>${htmlEscape(`${scope}: ${message}.`)}</li>`;
+    }).join('') +
+    (issues.length > visible.length ? `<li>Additional issues: ${issues.length - visible.length}.</li>` : '') +
+    '</ul></div>';
+}
+
+function renderClasses(classes, anchors) {
   if (!classes.length) return '<section id="cmdp-build-classes"><h2>Classes</h2><div class="notice">No classes found.</div></section>';
+  const roots = [];
+  const ancestors = [];
+  for (const item of classes) {
+    while (ancestors.length && ancestors.at(-1).item.hierarchyLevel >= item.hierarchyLevel) ancestors.pop();
+    const node = { item, children: [] };
+    (ancestors.at(-1)?.children || roots).push(node);
+    ancestors.push(node);
+  }
+  const renderNode = ({ item, children }) => renderClassPanel(item, anchors, children.map(renderNode).join(''));
   return [
     '<section id="cmdp-build-classes" class="cmdp-build-section"><h2>Classes</h2>',
-    classes.map(renderClassPanel).join(''),
+    roots.map(renderNode).join(''),
     '</section>'
   ].join('');
 }
 
-function renderClassPanel(classItem) {
+function renderClassPanel(classItem, anchors, childrenHtml) {
   const attributes = classItem.attributes || [];
   const filterText = [
     classItem.hierarchyPath,
@@ -357,34 +377,46 @@ function renderClassPanel(classItem) {
     classItem.parentDisplayName,
     classItem.parent,
     classItem.prototype ? 'Superclass' : '',
-    attributes.map((attribute) => [attribute.displayName, attribute.name, attribute.type, attribute.lookupType, attribute.helpText].join(' ')).join(' '),
+    attributes.map(attributeFilterText).join(' '),
     (classItem.relatedDomains || []).map((domain) => [domain.displayName, domain.name].join(' ')).join(' ')
   ].join(' ');
-  const level = Math.max(0, Number(classItem.hierarchyLevel || 0));
   return [
-    `<details id="${attr(classItem.anchor)}" class="cmdp-build-panel" data-result-row data-filter-text="${attr(filterTextValue(filterText))}" style="margin-left:${Math.min(level, 8) * 14}px" open>`,
-    '<summary>',
+    `<details id="${attr(classItem.anchor)}" class="cmdp-build-panel" data-cmdp-model-class data-result-row data-filter-text="${attr(filterTextValue(filterText))}" open>`,
+    '<summary data-cmdp-model-class-title>',
     classItem.hierarchyPath ? `<span class="pill">${htmlEscape(classItem.hierarchyPath)}</span>` : '',
     `<span class="cmdp-build-title">${htmlEscape(classItem.displayName)}</span>`,
     `<code>${htmlEscape(classItem.name)}</code>`,
     classItem.prototype ? '<span class="pill">Superclass</span>' : '',
     classItem.parent ? `<span class="muted">Parent: ${htmlEscape(classItem.parentDisplayName || classItem.parent)}</span>` : '',
     '</summary>',
-    classItem.error ? `<div class="notice error">${htmlEscape(classItem.error)}</div>` : '',
-    attributes.length ? renderAttributeTable(attributes) : '<div class="muted">No attributes.</div>',
+    attributes.length ? renderAttributeTable(attributes, anchors, true) :
+      `<div class="muted">${classItem.attributes === null ? 'Attributes unavailable.' : 'No attributes.'}</div>`,
     classItem.relatedDomains && classItem.relatedDomains.length ? renderClassDomainList(classItem.relatedDomains) : '',
+    childrenHtml ? `<div data-cmdp-model-children>${childrenHtml}</div>` : '',
     '</details>'
   ].join('');
 }
 
-function renderAttributeTable(attributes) {
-  const rows = attributes.map((attribute) => [
-    `<code>${htmlEscape(attribute.displayName || attribute.name)}</code>${attribute.inherited ? ' <span class="pill">inherited</span>' : ''}${attribute.system ? ' <span class="pill">system</span>' : ''}`,
-    htmlEscape(attribute.type || ''),
-    htmlEscape(attribute.lookupType || ''),
-    htmlEscape(attribute.helpText || '')
-  ]);
+function renderAttributeTable(attributes, anchors, hideInherited = false) {
+  const rows = attributes.map((attribute) => ({
+    inherited: hideInherited && attribute.inherited,
+    filterText: attributeFilterText(attribute),
+    cells: [
+      `<code>${htmlEscape(attribute.displayName || attribute.name)}</code>${attribute.inherited ? ' <span class="pill">inherited</span>' : ''}${attribute.system ? ' <span class="pill">system</span>' : ''}`,
+      [
+        htmlEscape(attribute.type),
+        renderAnchor(attribute.targetClass, anchors.classes.get(attribute.targetClass)),
+        renderAnchor(attribute.domain, anchors.domains.get(attribute.domain))
+      ].filter(Boolean).join(' '),
+      renderAnchor(attribute.lookupType, anchors.lookups.get(attribute.lookupType)),
+      attribute.helpText ? `<div data-cmdp-model-help><template>${htmlEscape(attribute.helpText)}</template></div>` : ''
+    ]
+  }));
   return renderTable(['Name', 'Type', 'Lookup', 'Help'], rows);
+}
+
+function attributeFilterText(attribute) {
+  return [attribute.displayName, attribute.name, attribute.type, attribute.targetClass, attribute.domain, attribute.lookupType].join(' ');
 }
 
 function renderClassDomainList(domains) {
@@ -393,28 +425,31 @@ function renderClassDomainList(domains) {
     '</div>';
 }
 
-function renderDomains(domains) {
+function renderDomains(domains, anchors) {
   if (!domains.length) return '<section id="cmdp-build-domains"><h2>Domains</h2><div class="notice">No domains found.</div></section>';
-  const rows = domains.map((domain) => [
-    `<a href="#${attr(domain.anchor)}"><code>${htmlEscape(domain.displayName)}</code></a><span class="muted">${htmlEscape(domain.name)}</span>`,
-    renderClassLinks(domain.sourceLinks),
-    renderClassLinks(domain.destinationLinks),
-    htmlEscape(domain.cardinality || ''),
-    htmlEscape(domain.direct || ''),
-    htmlEscape(domain.inverse || '')
-  ]);
+  const searchContext = (domain) => filterTextValue([
+    domain.displayName, domain.name, domain.cardinality, domain.direct, domain.inverse,
+    ...[...domain.sourceLinks, ...domain.destinationLinks].flatMap((item) => [item.name, item.displayName])
+  ].join(' '));
+  const rows = domains.map((domain) => {
+    const label = `<code>${htmlEscape(domain.displayName)}</code>`;
+    const title = domain.attributesAnchor ? `<a href="#${attr(domain.attributesAnchor)}">${label}</a>` : label;
+    return {
+      id: domain.anchor,
+      filterText: [searchContext(domain), ...(domain.attributes || []).map(attributeFilterText)].join(' '),
+      cells: [
+        `${title}<span class="muted">${htmlEscape(domain.name)}</span>`,
+        renderClassLinks(domain.sourceLinks),
+        renderClassLinks(domain.destinationLinks),
+        htmlEscape(domain.cardinality || ''),
+        htmlEscape(domain.direct || ''),
+        htmlEscape(domain.inverse || '')
+      ]
+    };
+  });
   const detailRows = domains.map((domain) => {
-    if (domain.attributesError) return `<div class="notice error">${htmlEscape(domain.attributesError)}</div>`;
-    if (!domain.attributes || !domain.attributes.length) return '';
-    const filterText = [
-      domain.displayName,
-      domain.name,
-      domain.cardinality,
-      domain.direct,
-      domain.inverse,
-      domain.attributes.map((attribute) => [attribute.displayName, attribute.name, attribute.type, attribute.lookupType, attribute.helpText].join(' ')).join(' ')
-    ].join(' ');
-    return `<details id="${attr(domain.attributesAnchor)}" class="cmdp-build-panel" data-result-row data-filter-text="${attr(filterTextValue(filterText))}"><summary><span class="cmdp-build-title">${htmlEscape(domain.displayName)}</span><span class="muted">domain attributes</span></summary>${renderAttributeTable(domain.attributes)}</details>`;
+    if (!domain.attributesAnchor) return '';
+    return `<details id="${attr(domain.attributesAnchor)}" class="cmdp-build-panel" data-result-row data-cmdp-model-search-context="${attr(searchContext(domain))}"><summary><span class="cmdp-build-title">${htmlEscape(domain.displayName)}</span><span class="muted">domain attributes</span></summary>${renderAttributeTable(domain.attributes, anchors)}</details>`;
   }).join('');
   return '<section id="cmdp-build-domains" class="cmdp-build-section"><h2>Domains</h2>' +
     renderTable(['Domain', 'Source', 'Destination', 'Cardinality', 'Direct', 'Inverse'], rows) + detailRows + '</section>';
@@ -425,10 +460,10 @@ function renderLookups(lookupTables) {
   return '<section id="cmdp-build-lookups" class="cmdp-build-section"><h2>Lookups</h2>' +
     lookupTables.map((lookup) => {
       const usage = lookup.usages && lookup.usages.length
-        ? `<div class="cmdp-build-related">${lookup.usages.map((item) => `<a href="#${attr(item.classAnchor)}">${htmlEscape(item.classDisplayName)}.${htmlEscape(item.attributeDisplayName)}</a>`).join('')}</div>`
+        ? `<div class="cmdp-build-related">${lookup.usages.map((item) => renderAnchor(`${item.classDisplayName}.${item.attributeDisplayName}`, item.classAnchor, 'span')).join('')}</div>`
         : '<div class="muted">No class usage in this view.</div>';
-      const values = lookup.valuesError
-        ? `<div class="notice error">${htmlEscape(lookup.valuesError)}</div>`
+      const values = lookup.values === null
+        ? '<div class="muted">Values unavailable.</div>'
         : lookup.values.length
           ? renderTable(['Value', 'Code', 'Active'], lookup.values.map((value) => [
             `<span style="padding-left:${value.level * 16}px">${htmlEscape(value.description)}</span>`,
@@ -437,14 +472,11 @@ function renderLookups(lookupTables) {
           ]))
           : '<div class="muted">No values.</div>';
       const filterText = [
-        lookup.displayName,
-        lookup.name,
         lookup.parent,
         lookup.speciality,
-        (lookup.usages || []).map((item) => [item.classDisplayName, item.className, item.attributeDisplayName, item.attributeName].join(' ')).join(' '),
-        (lookup.values || []).map((value) => [value.description, value.code].join(' ')).join(' ')
+        (lookup.usages || []).map((item) => [item.classDisplayName, item.className, item.attributeDisplayName, item.attributeName].join(' ')).join(' ')
       ].join(' ');
-      return `<details id="${attr(lookup.anchor)}" class="cmdp-build-panel" data-result-row data-filter-text="${attr(filterTextValue(filterText))}"><summary><span class="cmdp-build-title">${htmlEscape(lookup.displayName)}</span><code>${htmlEscape(lookup.name)}</code></summary>${usage}${values}</details>`;
+      return `<details id="${attr(lookup.anchor)}" class="cmdp-build-panel" data-result-row data-cmdp-model-search-context="${attr(filterTextValue(filterText))}"><summary><span class="cmdp-build-title">${htmlEscape(lookup.displayName)}</span><code>${htmlEscape(lookup.name)}</code></summary>${usage}${values}</details>`;
     }).join('') +
     '</section>';
 }
@@ -453,7 +485,11 @@ function renderTable(headers, rows) {
   return '<div class="table-wrap"><table class="compact cmdp-build-table"><thead><tr>' +
     headers.map((header) => `<th>${htmlEscape(header)}</th>`).join('') +
     '</tr></thead><tbody>' +
-    rows.map((row) => `<tr data-result-row data-filter-text="${attr(filterTextValue(row.join(' ')))}">${row.map((cell) => `<td>${cell}</td>`).join('')}</tr>`).join('') +
+    rows.map((row) => {
+      const { cells, id, inherited, filterText } = Array.isArray(row) ? { cells: row } : row;
+      const text = filterText === undefined ? filterTextValue(cells.join(' ')) : filterText.replace(/\s+/g, ' ').trim().toLowerCase();
+      return `<tr${id ? ` id="${attr(id)}"` : ''} data-result-row data-filter-text="${attr(text)}"${inherited ? ' data-cmdp-model-inherited hidden' : ''}>${cells.map((cell) => `<td>${cell}</td>`).join('')}</tr>`;
+    }).join('') +
     '</tbody></table></div>';
 }
 
@@ -463,8 +499,14 @@ function renderClassLinks(items) {
     : `<span>${htmlEscape(item.displayName || item.name)}</span>`).join('')}</div>`;
 }
 
-function summaryPill(label, value) {
-  return `<span class="pill">${htmlEscape(label)}: ${htmlEscape(value)}</span>`;
+function renderAnchor(label, anchor, fallbackTag) {
+  const text = htmlEscape(label);
+  return anchor ? `<a href="#${attr(anchor)}">${text}</a>` : fallbackTag ? `<${fallbackTag}>${text}</${fallbackTag}>` : text;
+}
+
+function summaryPill(label, value, anchor) {
+  const text = htmlEscape(`${label}: ${value}`);
+  return anchor ? `<a class="pill" href="#${attr(anchor)}">${text}</a>` : `<span class="pill">${text}</span>`;
 }
 
 function normalizeClass(rawClass, translations, classAnchors) {
@@ -474,13 +516,12 @@ function normalizeClass(rawClass, translations, classAnchors) {
     displayName: translatedDescription(rawClass, translations, className ? [`class.${className}.description`] : [], className),
     description: rawClass.description || '',
     parent: rawClass.parent || '',
-    parentAnchor: classAnchors[rawClass.parent] || '',
     parentDisplayName: rawClass.parent || '',
     prototype: Boolean(rawClass.prototype),
     active: rawClass.active,
     hierarchyLevel: rawClass.hierarchyLevel || 0,
     hierarchyPath: rawClass.hierarchyPath || '',
-    anchor: classAnchors[className] || makeAnchor('cmdp-build-class', className),
+    anchor: classAnchors.get(className) || '',
     attributes: [],
     relatedDomains: []
   };
@@ -502,18 +543,15 @@ function normalizeAttribute(attribute, translations, ownerName = '') {
     inherited: Boolean(attribute.inherited),
     system: isSystemAttribute(attribute),
     lookupType,
-    lookupAnchor: lookupType ? makeAnchor('cmdp-build-lookup', lookupType) : ''
+    targetClass: attribute.targetClass || attribute.targetType || '',
+    domain: attribute.domain || ''
   };
 }
 
 function registerLookupUsage(lookupIndex, classItem, attribute) {
   const lookupType = attribute.lookupType;
   if (!lookupType || !classItem.name) return;
-  lookupIndex[lookupType] ||= {
-    name: lookupType,
-    anchor: makeAnchor('cmdp-build-lookup', lookupType),
-    usages: []
-  };
+  lookupIndex[lookupType] ||= { usages: [] };
   lookupIndex[lookupType].usages.push({
     className: classItem.name,
     classDisplayName: classItem.displayName || classItem.name,
@@ -631,7 +669,7 @@ function classLinks(names, anchors, labels) {
   return (names || []).filter(Boolean).map((name) => ({
     name,
     displayName: labels[name] || name,
-    anchor: anchors[name] || ''
+    anchor: anchors.get(name) || ''
   }));
 }
 
@@ -674,6 +712,28 @@ function makeAnchor(prefix, value) {
   return `${prefix}-${slug || 'item'}`;
 }
 
+function modelAnchors(prefix, names) {
+  const sorted = [...new Set(names)].sort();
+  const anchors = new Map();
+  const used = new Set();
+  // Reserve unchanged IDs before allocating slugs and suffixes.
+  for (const name of sorted) {
+    const anchor = makeAnchor(prefix, name);
+    if (anchor === `${prefix}-${name}`) anchors.set(name, uniqueAnchor(anchor, used));
+  }
+  for (const name of sorted) {
+    if (!anchors.has(name)) anchors.set(name, uniqueAnchor(makeAnchor(prefix, name), used));
+  }
+  return anchors;
+}
+
+function uniqueAnchor(base, used) {
+  let anchor = base;
+  for (let suffix = 2; used.has(anchor); suffix++) anchor = `${base}-${suffix}`;
+  used.add(anchor);
+  return anchor;
+}
+
 function sortLabel(value) {
   return String(value || '').toLowerCase();
 }
@@ -686,14 +746,9 @@ function stripHtml(value) {
   return String(value || '').replace(/<[^>]*>/g, ' ');
 }
 
-function cmdbMessage(payload) {
-  return Array.isArray(payload && payload.messages) && payload.messages[0] && payload.messages[0].message
-    ? payload.messages[0].message
-    : '';
-}
-
-function errorMessage(error) {
-  return error && error.message ? error.message : String(error);
+function catalogCount(value) {
+  const count = /^\d+$/.test(String(value)) ? Number(value) : NaN;
+  return Number.isSafeInteger(count) ? count : null;
 }
 
 function htmlEscape(value) {

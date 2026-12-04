@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import net from 'node:net';
@@ -12356,6 +12356,117 @@ async function edgeAggregationApiFixture(t, aggregation = { enabled: true, group
   assert.equal(applied.statusCode, 200, applied.body);
   return { origin, headers, backend, mock, code, cards, currentSpec, applyBody, spec: applied.json.spec };
 }
+
+test('pinned D2 renders Notes as comments and round-trips a public static export', {
+  skip: process.env.CMDP_TEST_PINNED_D2 !== '1'
+}, async (t) => {
+  const d2 = process.env.CMDP_D2_BINARY;
+  const importer = process.env.CMDP_D2_IMPORT_BINARY;
+  assert.ok(d2 && importer, 'pinned D2 gate requires both real binaries');
+  const version = spawnSync(d2, ['--version'], { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(version.status, 0, version.stderr);
+  assert.match(version.stdout.trim(), /^v?0\.7\.1$/);
+  const importSource = (source) => {
+    const result = spawnSync(importer, [], { input: source, encoding: 'utf8', timeout: 10_000 });
+    assert.equal(result.status, 0, result.stderr);
+    const ir = JSON.parse(result.stdout);
+    assert.deepEqual(ir.source.errors, []);
+    return ir;
+  };
+  const code = 'PinnedStaticLegend';
+  const currentSpec = {
+    version: 1,
+    steps: [{ type: 'selectCards', as: 'arms', className: 'ARM', columns: ['Code'], limit: 1 }],
+    result: { tables: [{ name: 'arms', columns: ['Code'] }] }
+  };
+  const d2Source = [
+    '#vars.data.cmdp.import.static.legend: true',
+    'vars: { data: { cmdp: { import: { roles: { "legend.empty": { semantic: decorative } } } } } }',
+    'legend: "Pinned legend" {',
+    '  """',
+    '  Notes: |md',
+    '    author-only sentinel',
+    '  |',
+    '  """',
+    '  empty: "Empty child container"',
+    '  firstSample: "Left sample"',
+    '  secondSample: "Right sample"',
+    '  firstSample -> secondSample: "Legend connection"',
+    '}'
+  ].join('\n');
+  const mock = await startMockCmdbuild(t, { templates: [templateCard(code, currentSpec)], armCards: [] });
+  const port = await freePort();
+  await startBackend(t, port, mock.origin, {
+    CMDP_D2_BINARY: d2, CMDP_D2_IMPORT_BINARY: importer, CMDP_D2_RENDER_ENABLED: 'true'
+  });
+  const origin = `http://127.0.0.1:${port}`;
+  const api = `${origin}/cmdbuild/custom-api`;
+  const templateUrl = `${api}/templates/${code}`;
+  const cookie = testCmdbuildAuthorizationCookie('pinned-d2-api');
+  const csrf = await requestJson('GET', `${api}/csrf`, undefined, { cookie });
+  assert.equal(csrf.statusCode, 200, csrf.body);
+  const headers = { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token };
+  const baseSpecHash = hashJson(currentSpec);
+  const analyzed = await requestJson('POST', `${api}/draft/diagram-import/analyze`, {
+    templateCode: code, baseSpecHash, currentSpec, d2Source
+  }, headers);
+  assert.equal(analyzed.statusCode, 200, analyzed.body);
+  const { proposal, preview } = analyzed.json;
+  assert.equal(proposal.roles.find((role) => role.key === 'legend')?.notes, 'author-only sentinel');
+  assert.equal(preview.rendered, true, preview.renderError);
+  assert.match(preview.content, /^<svg\b/);
+  assert.match(preview.content, /Legend connection/);
+  assert.doesNotMatch(preview.content, /author-only sentinel|Notes:/);
+
+  const applied = await requestJson('POST', `${api}/draft/diagram-import/apply`, {
+    templateCode: code, baseSpecHash, d2Source, proposal,
+    currentSpec: { ...currentSpec, authoring: { version: 1, d2: { source: d2Source } } },
+    roles: [], relationRules: [], structureTree: proposal.structureTree
+  }, headers);
+  assert.equal(applied.statusCode, 200, applied.body);
+  assert.ok(applied.json.spec.result.diagrams.length);
+  let savedSpecHash = baseSpecHash;
+  for (const publicD2Source of [false, true]) {
+    const saved = await requestJson('PUT', templateUrl, {
+      code, expectedSpecHash: savedSpecHash,
+      spec: { ...applied.json.spec, publish: { mode: 'staticSnapshot', paramsMode: 'exact', warningAccepted: true, publicD2Source } }
+    }, headers);
+    assert.equal(saved.statusCode, 200, saved.body);
+    savedSpecHash = saved.json.template.specHash;
+    const published = await publishWithBaseline(`${templateUrl}/publish`, { params: {}, savedSpecHash }, headers);
+    assert.equal(published.statusCode, 200, published.body);
+    assert.equal(published.json.cache.status, 'snapshot-published');
+
+    const before = mock.requests.length;
+    const url = `${api}/public-snapshots/${code}/run`;
+    const runtime = await requestJson('GET', `${url}?json=true`);
+    assert.equal(runtime.statusCode, 200, runtime.body);
+    assert.equal(runtime.json.snapshotFound, true);
+    assert.equal(runtime.json.diagrams[0].d2.downloadAvailable, publicD2Source);
+    assert.equal(runtime.json.diagrams[0].d2.source, undefined);
+    const display = await requestJson('GET', url);
+    assert.equal(display.statusCode, 200, display.body);
+    const publishedSvg = display.json.result.diagrams[0].svg;
+    assert.equal(publishedSvg.rendered, true, publishedSvg.renderError);
+    assert.match(publishedSvg.content, /Legend connection/);
+    assert.doesNotMatch(publishedSvg.content, /author-only sentinel|Notes:/);
+    const response = await request('GET', `${url}?d2=true`);
+    assert.equal(response.statusCode, publicD2Source ? 200 : 403, response.body);
+    assert.equal(mock.requests.length, before, 'anonymous snapshot does not query CMDBuild');
+    if (!publicD2Source) continue;
+    assert.match(response.headers['content-type'], /^text\/vnd\.d2/);
+    assert.match(response.headers['content-disposition'], /^attachment; filename="[^"]+\.d2"$/);
+    assert.doesNotMatch(response.body, /Notes:|author-only sentinel/);
+    const exported = importSource(response.body);
+    const legend = exported.elements.groups.find((group) => group.label === 'Pinned legend');
+    const empty = exported.elements.groups.find((group) => group.selectedRole === 'decorative');
+    assert.equal(legend?.static, true);
+    assert.equal(empty?.parent, legend.id);
+    assert.deepEqual(empty?.children, []);
+    assert.deepEqual(exported.elements.nodes.map((node) => node.label).sort(), ['Left sample', 'Right sample']);
+    assert.deepEqual(exported.elements.edges.map((edge) => edge.label), ['Legend connection']);
+  }
+});
 
 test('direct runtime enforces the published D2 source toggle even with a valid cookie', async (t) => {
   const { origin, headers, mock, code, currentSpec, spec } = await edgeAggregationApiFixture(t);

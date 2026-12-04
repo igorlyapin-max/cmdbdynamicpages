@@ -335,6 +335,8 @@ Execution modes are the same as for ordinary templates:
 
 The `CmdbBuildView` template is treated as protected/system: the Designer hides deletion and the backend rejects `DELETE` for that special template kind. A stale `protected` flag on ordinary DSL templates is ignored and removed during save. Settings are edited in the Designer `CMDBuild model view` section, and the runtime appearance is rendered with the project's compact/minimal visual style instead of the heavier standalone UI from `../cmdbuild`.
 
+Section counts and attribute links navigate to classes, domains, and lookup types inside the current report. Collapsing a superclass also collapses its subclasses. Inherited attributes are hidden in subclasses by default; the report checkbox shows them without changing the template. Help retains formatting and HTML tables but not executable content. Refresh or republish an older static snapshot to use the new markup.
+
 ## Editor Permissions
 
 We should avoid maintaining a separate editor list if CMDBuild can provide the required authorization signal.

@@ -19,6 +19,7 @@ import {
   normalizeCmdbBuildViewConfig,
   validateCmdbBuildViewSpec
 } from '../src/special-renderers/cmdb-build-view.mjs';
+import { initializeCmdbModelView } from '../src/special-renderers/cmdb-model-view-client.mjs';
 import {
   compileObjectFlowToSpec,
   normalizeObjectFlow,
@@ -53,7 +54,7 @@ import { createTemplateTransferPackage, readTemplateTransferPackage, templateTra
 import { resolveTemplateParameters, staticSnapshotParamPairs } from './template-parameters.mjs';
 import { runtimeRowIdentity, runtimeRowValue, runtimeSemanticKey, setRuntimeRowSemantics, setRuntimeRowValue,
   inheritRuntimeRowSemantics, mergeRuntimeRowSemantics, deriveRuntimeRowSemantics } from './runtime-row-semantics.mjs';
-import { getReportSource, putReportSource } from './report-source-redis.mjs';
+import { areReportSourceVersionsCurrent, getReportSource, getReportSourceVersion, putReportSource, releaseReportSourceLease, takeReportSourceLease } from './report-source-redis.mjs';
 
 const APPLICATION_BUILD_IDENTITY = readApplicationBuildIdentity();
 const APPLICATION_BUILD = publicApplicationBuildIdentity(APPLICATION_BUILD_IDENTITY);
@@ -8532,106 +8533,6 @@ function d2LayoutForDiagram(diagram) {
   return normalizeD2Layout(layout.engine || layout.d2Layout || layout.layout || D2_LAYOUT);
 }
 
-function d2CompilerNewlineOnly(line) {
-  if (String(line).endsWith('\r\n')) return '\r\n';
-  return String(line).endsWith('\n') ? '\n' : '';
-}
-
-function d2CompilerCodeLine(scanner, line) {
-  let code = '';
-  for (const character of String(line)) {
-    if (scanner.quoted) {
-      code += ' ';
-      if (scanner.escaped) {
-        scanner.escaped = false;
-      } else if (character === '\\') {
-        scanner.escaped = true;
-      } else if (character === '"') {
-        scanner.quoted = false;
-      }
-      continue;
-    }
-    if (character === '#') break;
-    if (character === '"') {
-      scanner.quoted = true;
-      scanner.escaped = false;
-      code += ' ';
-      continue;
-    }
-    code += character;
-  }
-  return code;
-}
-
-function d2CompilerField(code) {
-  const separator = String(code).indexOf(':');
-  if (separator <= 0) return null;
-  const name = String(code).slice(0, separator).trim();
-  if (!name || /[{};]/.test(name)) return null;
-  return { name, value: String(code).slice(separator + 1).trim() };
-}
-
-function d2CompilerBraceDelta(code) {
-  let depth = 0;
-  for (const character of String(code)) {
-    if (character === '{') depth += 1;
-    else if (character === '}') depth -= 1;
-  }
-  return depth;
-}
-
-// Notes are authoring metadata inside classes.<role>; D2 v0.7.1 does not
-// accept them in the renderer input. Preserve every newline so renderer error
-// locations still point at the user's original source. This mirrors the
-// importer semantics for quoted literals, comments, and Markdown blocks.
-function d2SourceForCompiler(source) {
-  const lines = String(source || '').split(/(?<=\n)/);
-  const output = [];
-  const scanner = { escaped: false, markdown: false, quoted: false };
-  let depth = 0;
-  let classesDepth = -1;
-  let classDepth = -1;
-  let classKey = '';
-  let strippingNotes = false;
-  for (const line of lines) {
-    if (strippingNotes) {
-      output.push(d2CompilerNewlineOnly(line));
-      if (String(line).trim() === '|') strippingNotes = false;
-      continue;
-    }
-    if (scanner.markdown) {
-      output.push(line);
-      if (String(line).trim() === '|') scanner.markdown = false;
-      continue;
-    }
-
-    const code = d2CompilerCodeLine(scanner, line);
-    const field = d2CompilerField(code);
-    if (classesDepth < 0 && field && field.name === 'classes' && field.value.startsWith('{')) {
-      classesDepth = depth + 1;
-    }
-    if (classesDepth >= 0 && depth === classesDepth && field && field.value.startsWith('{')) {
-      classKey = field.name;
-      classDepth = depth + 1;
-    }
-    if (classKey && depth === classDepth && field && field.name.toLowerCase() === 'notes' && field.value.startsWith('|')) {
-      strippingNotes = true;
-      output.push(d2CompilerNewlineOnly(line));
-      continue;
-    }
-
-    output.push(line);
-    if (field && field.value.startsWith('|')) scanner.markdown = true;
-    depth += d2CompilerBraceDelta(code);
-    if (classKey && depth < classDepth) {
-      classKey = '';
-      classDepth = -1;
-    }
-    if (classesDepth >= 0 && depth < classesDepth) classesDepth = -1;
-  }
-  return output.join('');
-}
-
 async function renderD2SourceToSvg(source, diagram = {}, deadlineAt = 0, executionTimeoutMs = DRAFT_PREVIEW_TIMEOUT_MS) {
   const config = d2RendererConfig();
   if (!config.enabled) {
@@ -8649,7 +8550,7 @@ async function renderD2SourceToSvg(source, diagram = {}, deadlineAt = 0, executi
   const layout = d2LayoutForDiagram(diagram);
   assertExecutionDeadline(deadlineAt, executionTimeoutMs);
   const timeoutMs = Math.min(config.timeoutMs, executionDeadlineRemainingMs(deadlineAt));
-  const result = await runD2Process([`--layout=${layout}`, '-', '-'], d2SourceForCompiler(d2Source), { ...config, timeoutMs });
+  const result = await runD2Process([`--layout=${layout}`, '-', '-'], d2Source, { ...config, timeoutMs });
   assertExecutionDeadline(deadlineAt, executionTimeoutMs);
   observeMetricSeconds('cmdp_d2_render_seconds', { layout }, result.elapsedMs / 1000);
   if (!result.ok) {
@@ -10089,6 +9990,8 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     .runtime-large-picker{position:fixed;inset:auto;display:flex;flex-direction:column;box-sizing:border-box}.runtime-large-picker>:not(.runtime-large-options){flex-shrink:0}.runtime-large-picker .runtime-large-options{min-height:0;overscroll-behavior:contain}.runtime-large-picker .runtime-large-pager{min-height:32px}
     @media(max-width:768px){.runtime-large-table button,.runtime-large-table input{min-height:44px}.runtime-large-pager button{min-width:44px}.runtime-large-picker .runtime-large-pager{min-height:44px}.runtime-large-filter,.runtime-large-selection{flex:1 1 100%;max-width:none}}
     @media(max-width:768px){.snapshot-toolbar button{min-width:44px;min-height:44px}}
+    [data-cmdp-model-view] [hidden]{display:none!important}.cmdp-build-view,.cmdp-build-section,.cmdp-build-panel{min-width:0}.cmdp-build-summary a{color:var(--accent)}.cmdp-build-toolbar label:has([data-cmdp-model-inherited-toggle]){display:flex;align-items:center;gap:6px;min-height:32px}.cmdp-build-toolbar input[type=checkbox]{width:auto;margin:0}.cmdp-build-panel>summary::before{content:'';display:inline-block;flex:0 0 6px;height:6px;border-right:1px solid currentColor;border-bottom:1px solid currentColor;transform:rotate(-45deg);margin-inline-end:2px}.cmdp-build-panel[open]>summary::before{transform:rotate(45deg)}[data-cmdp-model-children]{margin-inline-start:10px;margin-block:4px;padding-inline-start:5px;border-inline-start:1px solid var(--line)}[data-cmdp-model-help]{max-inline-size:min(48ch,55vw);overflow-x:auto;overflow-wrap:anywhere}[data-cmdp-model-help] table{inline-size:max-content;min-inline-size:100%}[data-cmdp-model-help] th,[data-cmdp-model-help] td{border:1px solid var(--line);max-inline-size:35ch}[data-cmdp-model-view] :focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+    @media(max-width:600px){.cmdp-build-toolbar{flex-direction:column}.cmdp-build-search{flex:0 0 auto;width:100%;max-width:100%}.cmdp-build-toolbar label:has([data-cmdp-model-inherited-toggle]),.cmdp-build-panel>summary{min-height:44px}[data-cmdp-model-children]{margin-inline-start:3px;padding-inline-start:2px}}
   </style>
 </head>
 <body${mode === 'runtime' ? ' class="runtime-page"' : ''}>
@@ -10106,6 +10009,7 @@ function dynamicPagesClientScript() {
   'use strict';
   var boot = window.CMDP_BOOT || {};
   var currentSnapshotViewer = window.location.hash === '#cmdp-current-snapshot';
+  var initializeCmdbModelView = (${initializeCmdbModelView.toString()});
   var uiRequestDiagnostics = (${createUiRequestDiagnostics.toString()})();
   var apiPrefix = boot.apiPrefix || '/cmdbuild/custom-api';
   var app = document.getElementById('app');
@@ -10875,6 +10779,7 @@ function dynamicPagesClientScript() {
       diagramMappingSourceRequired: 'Diagram mapping source is required.',
       diagramImportTitle: 'Import or replace D2 template',
       diagramImportHelp: 'Analyze a self-contained D2 source, review class roles and relation rules, then apply it to the current template draft. Do not place secrets in D2 source because it is retained in template versions.',
+      diagramImportSourceExample: '#vars.data.cmdp.import.static.legend: true\\nlegend: Legend {\\n  """\\n  Notes: |md\\n    This example appears in every diagram.\\n  |\\n  """\\n  sample: Example\\n}',
       diagramImportSource: 'D2 source',
       diagramImportFile: 'Open .d2',
       diagramImportAnalyze: 'Analyze D2',
@@ -12506,6 +12411,7 @@ function dynamicPagesClientScript() {
       diagramMappingSourceRequired: 'Источник сопоставления диаграммы обязателен.',
       diagramImportTitle: 'Импортировать или заменить шаблон D2',
       diagramImportHelp: 'Проанализируйте автономный исходный код D2, проверьте роли классов и правила связей, затем примените их к текущему черновику шаблона. Не помещайте секреты в исходный код D2: он сохраняется в версиях шаблона.',
+      diagramImportSourceExample: '#vars.data.cmdp.import.static.legend: true\\nlegend: Легенда {\\n  """\\n  Notes: |md\\n    Этот пример отображается на каждой диаграмме.\\n  |\\n  """\\n  sample: Образец\\n}',
       diagramImportSource: 'Исходный код D2',
       diagramImportFile: 'Открыть .d2',
       diagramImportAnalyze: 'Анализировать D2',
@@ -21691,6 +21597,7 @@ function dynamicPagesClientScript() {
       renderDesignerSection(selected, config, renderTemplateRows()),
       '</div>'
     ].join('');
+    app.querySelectorAll('[data-cmdp-model-view]').forEach(function (view) { initializeCmdbModelView(view); });
     restoreRuntimeSettingsFields();
     syncViewComposerColumnOrderControls();
     var structureViewportSnapshot = state.diagramImportStructureViewportRestoreSnapshot || state.diagramImportStructureViewport;
@@ -26484,7 +26391,7 @@ function dynamicPagesClientScript() {
       '<div class="muted">' + t('diagramImportHelp') + '</div>',
       renderD2WorkflowStatus(spec),
       renderDiagramImportPreview(),
-      '<label>' + t('diagramImportSource') + '<textarea id="cmdp-diagram-import-source" class="diagram-import-source" spellcheck="false"' + (busy ? ' disabled' : '') + '>' + escapeHtml(state.diagramImportSource || '') + '</textarea></label>',
+      '<label>' + t('diagramImportSource') + '<textarea id="cmdp-diagram-import-source" class="diagram-import-source" spellcheck="false" placeholder="' + escapeHtml(t('diagramImportSourceExample')) + '"' + (busy ? ' disabled' : '') + '>' + escapeHtml(state.diagramImportSource || '') + '</textarea></label>',
       '<div class="diagram-import-toolbar">',
       '<label>' + t('diagramImportFile') + '<input id="cmdp-diagram-import-file" type="file" accept=".d2,text/plain"' + (busy ? ' disabled' : '') + '></label>',
       '<button type="button" data-action="diagram-import-analyze"' + (busy || authoringUnsupported ? ' disabled' : '') + '>' + t('diagramImportAnalyze') + '</button>',
@@ -35932,12 +35839,25 @@ function dynamicPagesClientScript() {
     }));
   }
 
-  function recoverRuntimeSelector(result, requestItem, focused) {
-    if ((result?.json?.reason || result?.json?.code) !== 'table_key_unavailable') return false;
+  function unavailableRuntimeSelector(result, tables) {
+    if ((result?.json?.reason || result?.json?.code) !== 'table_key_unavailable') return;
     var owner = result.json.diagnostics?.selectorOwner;
-    var item = runtimeLargeTables.find(function (entry) {
+    return tables.find(function (entry) {
       return entry.view.kind === 'dynamic' && entry.keyed && entry.selection && entry.table.name === owner?.table;
     });
+  }
+
+  function showUnavailableRuntimeSelector(item) {
+    var status = item.node.querySelector('[data-large-status]');
+    status.setAttribute('role', 'alert');
+    status.textContent = t('largeTableKeyUnavailable');
+    var target = item.node.querySelector('[data-large-message-action]');
+    target.innerHTML = largeTableButton('choose', 'largeTableChoose', escapeHtml(t('largeTableChoose')));
+    return target.querySelector('button');
+  }
+
+  function recoverRuntimeSelector(result, requestItem, focused) {
+    var item = unavailableRuntimeSelector(result, runtimeLargeTables);
     if (!item?.node.isConnected) return false;
     var focus = document.activeElement;
     var restoreFocus = item.node.contains(focus) || requestItem?.node.contains(focus) ||
@@ -35952,12 +35872,8 @@ function dynamicPagesClientScript() {
     item.node.querySelector('[data-large-action="picker"]').disabled = false;
     syncLargeTableSelection(item);
     refreshRuntimeDependents(item);
-    var status = item.node.querySelector('[data-large-status]');
-    status.setAttribute('role', 'alert');
-    status.textContent = t('largeTableKeyUnavailable');
-    var target = item.node.querySelector('[data-large-message-action]');
-    target.innerHTML = largeTableButton('choose', 'largeTableChoose', escapeHtml(t('largeTableChoose')));
-    if (restoreFocus) target.querySelector('button').focus({ preventScroll: true });
+    var choose = showUnavailableRuntimeSelector(item);
+    if (restoreFocus) choose.focus({ preventScroll: true });
     return true;
   }
 
@@ -36543,7 +36459,9 @@ function dynamicPagesClientScript() {
       if (index !== -1 && next < 0) panel.querySelector('[data-large-option-search]').focus();
       else buttons[next < 0 ? buttons.length - 1 : Math.min(next, buttons.length - 1)].focus();
     });
-    if (item.refreshPage) {
+    if (item.refreshKeyUnavailable) {
+      showUnavailableRuntimeSelector(item);
+    } else if (item.refreshPage) {
       renderLargeTableRows(item, item.refreshPage);
       delete item.refreshPage;
     } else if (item.restoringSelection) {
@@ -36650,6 +36568,9 @@ function dynamicPagesClientScript() {
       '<button type="button" data-action="snapshot-refresh" hidden></button>' +
       (soleTable && soleTable.viewInSnapshotToolbar ? renderLargeTableViewControl(soleTable, 0) : '') +
       '<span data-snapshot-status role="status"></span></div><div data-snapshot-diagnostics hidden></div><div data-snapshot-current-check></div>' : '') + renderRuntimeResult(result, runtimeLargeTables);
+    app.querySelectorAll('[data-cmdp-model-view]').forEach(function (view) {
+      initializeCmdbModelView(view, { initialHash: window.location.hash });
+    });
     if (result.json?.tableView?.kind === 'dynamic') {
       var body = result.json.result;
       var blocks = (body.tables || []).map(function (data, index) { return { data: data, index: index, diagram: false }; })
@@ -36675,7 +36596,30 @@ function dynamicPagesClientScript() {
 
   async function prepareDynamicRefresh(result, controller) {
     var controls = dynamicRefreshControls();
+    var unavailable = new Set();
+    var warmed = new Set();
+    // Restart preparation from the untouched shell so no page or dependent block uses a retired selection.
+    while (true) {
+      try {
+        var tables = await prepareDynamicRefreshAttempt(result, controller, unavailable, warmed);
+        if (controls !== dynamicRefreshControls()) throw new Error(t('diagnosticCancelled'));
+        return tables;
+      } catch (error) {
+        if (!error.unavailableSelector || unavailable.has(error.unavailableSelector) ||
+            runtimeDynamicRefresh !== controller || controls !== dynamicRefreshControls()) throw error;
+        unavailable.add(error.unavailableSelector);
+      }
+    }
+  }
+
+  async function prepareDynamicRefreshAttempt(result, controller, unavailable, warmed) {
     var tables = prepareRuntimeLargeTables(result, false, true);
+    tables.forEach(function (item) {
+      if (!unavailable.has(item.table.name)) return;
+      item.selection = null;
+      item.rowView = 'summary';
+      item.refreshKeyUnavailable = true;
+    });
     var body = result.json.result;
     async function read(path, options, validate) {
       var response = await request(path, Object.assign({ signal: controller.signal, maxRetries: 0 }, options));
@@ -36684,7 +36628,12 @@ function dynamicPagesClientScript() {
         clearDeniedRuntimeViewer(response);
         throw createRequestError(response);
       }
-      if (!response.ok || !validate(response)) throw createRequestError(response, response.ok);
+      if (!response.ok || !validate(response)) {
+        var error = createRequestError(response, response.ok);
+        var owner = !response.ok && unavailableRuntimeSelector(response, tables);
+        if (owner) error.unavailableSelector = owner.table.name;
+        throw error;
+      }
       return response.json;
     }
     function readPage(item, op, params) {
@@ -36695,10 +36644,13 @@ function dynamicPagesClientScript() {
     var selected = activeRuntimeSelections(tables.map(function (item) { return item.table.name; }), null, tables);
     // Build fresh indexes serially: table-page execution shares the server's per-scope limit.
     for (var item of tables) {
-      if (item.selection) await readPage(item, 'options', { offset: 0, limit: 10 });
+      if (item.selection && !warmed.has(item.table.name)) {
+        await readPage(item, 'options', { offset: 0, limit: 10 });
+        warmed.add(item.table.name);
+      }
     }
 
-    var changed = selected.map(function (entry) { return entry[0]; });
+    var changed = selected.map(function (entry) { return entry[0]; }).concat(Array.from(unavailable));
     function affected(block) {
       return block?.viewerBlock && changed.some(function (name) { return viewerDependsOn(block, name); });
     }
@@ -36721,7 +36673,7 @@ function dynamicPagesClientScript() {
           return refreshed;
         });
       }
-      result.json.result = Object.assign({}, body, {
+      body = Object.assign({}, body, {
         tables: applyBlocks(body.tables, affectedTables, update.result.tables),
         diagrams: applyBlocks(body.diagrams, affectedDiagrams, update.result.diagrams)
       });
@@ -36737,7 +36689,7 @@ function dynamicPagesClientScript() {
       }
       item.refreshPage = await readPage(item, 'rows', largeTableRowParams(item, 0, item.rowView));
     }
-    if (controls !== dynamicRefreshControls()) throw new Error(t('diagnosticCancelled'));
+    result.json.result = body;
     return tables;
   }
 
@@ -36940,7 +36892,13 @@ function dynamicPagesClientScript() {
       var prepared;
       if (controller && result.ok && result.json?.tableView?.kind === 'dynamic') prepared = await prepareDynamicRefresh(result, controller);
       if (!finishRefresh()) return;
+      var focusedRefresh = document.activeElement === app.querySelector('[data-action="runtime-refresh"]');
       renderRuntimeIntoApp(result, Boolean(refresh && result.ok), prepared);
+      if (focusedRefresh && prepared) {
+        var unavailable = prepared.find(function (item) { return item.refreshKeyUnavailable; });
+        var focus = unavailable?.node.querySelector('[data-large-action="choose"]') || app.querySelector('[data-action="runtime-refresh"]');
+        focus?.focus({ preventScroll: true });
+      }
       startRuntimeCountdown();
     }).catch(function (error) {
       if (!finishRefresh()) return;
@@ -41255,6 +41213,14 @@ function runtimeUserCacheScope(sessionData) {
 
 const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 2;
+const sharedReportSourceNames = (value) => new Set(String(value || '').split(',')
+  .map((name) => name.trim()).filter((name) => /^[a-zA-Z][a-zA-Z0-9_]*$/.test(name)).map((name) => name.toLowerCase()));
+const SHARED_REPORT_SOURCE_CLASSES = sharedReportSourceNames(process.env.CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES);
+const SHARED_REPORT_SOURCE_DOMAINS = sharedReportSourceNames(process.env.CMDBDYNAMIC_SHARED_REPORT_SOURCE_DOMAINS);
+const SHARED_REPORT_SOURCE_RETENTION_MS = toPositiveInt(process.env.CMDBDYNAMIC_SHARED_REPORT_SOURCE_RETENTION_SEC, 86400, 30 * 86400) * 1000;
+const SHARED_REPORT_SOURCE_FRESHNESS_MS = Math.min(SHARED_REPORT_SOURCE_RETENTION_MS,
+  toPositiveInt(process.env.CMDBDYNAMIC_SHARED_REPORT_SOURCE_FRESHNESS_SEC, 3600, 30 * 86400) * 1000);
+const SHARED_REPORT_SOURCE_MAX_REFS = 1024;
 const REPORT_SOURCE_CACHE_EPOCH = `
 local current = redis.call('GET', KEYS[1])
 local last = tonumber(string.match(current or '', '^(%d+):')) or 0
@@ -41288,9 +41254,24 @@ function createReportSourceCache(authToken, root, template, sessionData, cacheCo
     template.specHash || hashJson(template.spec), template.updatedAt, ttlMs, sha256Hex(authToken),
     runtimeUserCacheScope(sessionData), session.locale, session.language, session.multigroup, sessionData.rolePrivileges || {}]);
   const state = {
-    ttlMs, scope, expiresAt: Infinity, unavailable: !REDIS_ENABLED, namespace: REDIS_KEY_PREFIX,
+    ttlMs, scope, expiresAt: Infinity, unavailable: !REDIS_ENABLED, namespace: REDIS_KEY_PREFIX, sharedOnly: options.sharedOnly,
     command: (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt: options.deadlineAt })
   };
+  const shared = (SHARED_REPORT_SOURCE_CLASSES.size || SHARED_REPORT_SOURCE_DOMAINS.size) &&
+    cacheConfig.scopeMode === 'permissionOnly' && !session.multigroup &&
+    typeof session.role === 'string' && session.role.trim() && typeof session.tenant === 'string' &&
+    (session.tenant || session.availableTenants.length === 0);
+  if (shared) {
+    state.shared = {
+      scope: hashJson(['shared-source-v1', CMDBUILD_ORIGIN, root, session.role, session.tenant, session.availableTenants,
+        session.sessionType, session.locale, session.language, sessionData.rolePrivileges || {},
+        [...SHARED_REPORT_SOURCE_CLASSES].sort(), [...SHARED_REPORT_SOURCE_DOMAINS].sort(),
+        SHARED_REPORT_SOURCE_FRESHNESS_MS, SHARED_REPORT_SOURCE_RETENTION_MS]),
+      refreshAfter: options.refresh ? Date.now() : 0,
+      deadlineAt: options.deadlineAt,
+      probes: new Map(), refs: new Map()
+    };
+  }
   let epochPromise;
   state.epoch = () => epochPromise ||= (async () => {
     if (state.unavailable) return null;
@@ -41310,7 +41291,200 @@ function createReportSourceCache(authToken, root, template, sessionData, cacheCo
       return null;
     }
   })();
-  return state;
+  return options.sharedOnly && !state.shared ? null : state;
+}
+
+function memoReportSourceProof(state, key, prove) {
+  const { probes } = state.shared;
+  if (!probes.has(key)) probes.set(key, prove());
+  return probes.get(key);
+}
+
+function sharedReportClassProbe(request, state, className, filter) {
+  return memoReportSourceProof(state, 'class:' + hashJson([className, filter || null]), async () => {
+    const attributes = await readExecutionClassAttributes(request, className);
+    const { response } = attributes;
+    if (!response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) return { attributes };
+    const cards = await requestCardsForSelection(request, className, 1, ['_id'], 0, filter);
+    return { attributes, cards };
+  });
+}
+
+function reportCardProbeReadable(cards) {
+  return cards?.ok && cards.json?.success !== false && Array.isArray(cards.json?.data) &&
+    !cards.json.data.some((card) => card?._can_read === false);
+}
+
+async function sharedReportClassProof(request, state, className, filter) {
+  if (!SHARED_REPORT_SOURCE_CLASSES.has(className.toLowerCase())) return null;
+  const { attributes, cards } = await sharedReportClassProbe(request, state, className, filter);
+  return reportCardProbeReadable(cards) ? hashJson(attributes.attributes) : null;
+}
+
+async function sharedReportRelationProof(request, state, anchorClass, domains) {
+  if (!state?.shared || !domains.length || !domains.every((domain) => SHARED_REPORT_SOURCE_DOMAINS.has(domain.toLowerCase()))) return null;
+  const proofs = [];
+  const endpointClasses = new Set();
+  for (const name of domains) {
+    const proof = await memoReportSourceProof(state, 'domain:' + name.toLowerCase(), async () => {
+      const res = await request('/cmdbuild/services/rest/v3/domains/' + encodeURIComponent(name));
+      const data = res.json?.data;
+      if (!res.ok || res.json?.success === false || !data || data._can_read === false || data.permissions?._can_read === false || data.active === false ||
+        String(data.name || '').toLowerCase() !== name.toLowerCase()) return null;
+      const domain = sanitizeDomain(data);
+      if (!domain.source || !domain.destination) return null;
+      const classes = uniqueStrings([domain.source, domain.destination, ...domain.sources, ...domain.destinations]).sort();
+      const classProofs = [];
+      for (const className of classes) {
+        const access = await sharedReportClassProof(request, state, className);
+        if (!access) return null;
+        classProofs.push([className, access]);
+      }
+      return { classes, hash: hashJson([domain, classProofs]) };
+    });
+    if (!proof || !proof.classes.some((name) => name.toLowerCase() === anchorClass.toLowerCase())) return null;
+    proof.classes.forEach((name) => endpointClasses.add(name.toLowerCase()));
+    proofs.push(proof.hash);
+  }
+  return { hash: hashJson(proofs), endpointClasses };
+}
+
+function changedSharedReportSource() {
+  return snapshotStoreError('table_view_expired', 'The source changed during execution. Run the report again.', 409);
+}
+
+function markSharedReportSourceBypass(state, identity, key) {
+  const shared = state.shared;
+  const unidentifiedPin = !key && state.unavailable && shared.refs.size > (shared.pinnedKeys?.size || 0);
+  if (shared.pinnedKeys?.has(identity) || key && shared.refs.has(key) || unidentifiedPin) {
+    throw changedSharedReportSource();
+  }
+  (shared.bypassedKeys ||= new Set()).add(identity);
+  state.skipResultCache = true;
+}
+
+function acceptSharedReportSource(state, identity, key, entry, status) {
+  const shared = state.shared;
+  const pinnedKey = shared.pinnedKeys?.get(identity);
+  if (shared.bypassedKeys?.has(identity) || pinnedKey && pinnedKey !== key || entry.freshUntil <= Date.now() ||
+      shared.refs.has(key) && shared.refs.get(key) !== entry.version) {
+    throw changedSharedReportSource();
+  }
+  (shared.pinnedKeys ||= new Map()).set(identity, key);
+  shared.refs.set(key, entry.version);
+  if (shared.refs.size > SHARED_REPORT_SOURCE_MAX_REFS) state.skipResultCache = true;
+  state.expiresAt = Math.min(state.expiresAt, entry.freshUntil);
+  return { value: entry.value, cache: { scope: 'shared', status, savedRestCalls: status === 'hit' ? entry.savedRestCalls : 0,
+    bytes: entry.bytes, ageMs: Math.max(0, Date.now() - entry.startedAt), freshUntil: entry.freshUntil, retainUntil: entry.retainUntil } };
+}
+
+async function sharedReportSourcesCurrent(refs, deadlineAt) {
+  if (!refs?.length) return true;
+  if (!REDIS_ENABLED) return false;
+  const command = (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt });
+  try {
+    const versions = new Map();
+    for (const [key, version] of refs) {
+      if (versions.has(key) && versions.get(key) !== version) return false;
+      versions.set(key, version);
+    }
+    return await areReportSourceVersionsCurrent(command, REDIS_KEY_PREFIX, [...versions]);
+  } catch {
+    return false;
+  }
+}
+
+async function readSharedReportSource(state, identity, sourceKey, load, accept) {
+  const shared = state.shared;
+  if (!state.sharedOnly && !state.unavailable) {
+    const epoch = await state.epoch();
+    shared.refreshAfter = Math.max(shared.refreshAfter, Number(epoch?.split(':')[0]) || 0);
+  }
+  const key = hashJson([shared.scope, sourceKey]);
+  const { command, namespace } = state;
+  const deadline = shared.deadlineAt || Date.now() + DRAFT_PREVIEW_TIMEOUT_MS;
+  const pinnedKey = shared.pinnedKeys?.get(identity);
+  if (pinnedKey && pinnedKey !== key) throw changedSharedReportSource();
+  const markBypass = () => markSharedReportSourceBypass(state, identity, key);
+  const bypassed = () => shared.bypassedKeys?.has(identity);
+  const bypass = (value, reason) => {
+    markBypass();
+    return { value, cache: { scope: 'shared', status: 'bypass', reason, savedRestCalls: 0 } };
+  };
+  let rejectedVersion;
+  const get = (version = shared.refs.get(key)) => getReportSource(command, namespace, key, {
+    retainForMs: state.ttlMs, expectedVersion: version,
+    startedAfter: shared.refs.has(key) ? undefined : shared.refreshAfter
+  });
+  const use = (entry) => {
+    if (entry?.version && accept(entry.value)) return acceptSharedReportSource(state, identity, key, entry, 'hit');
+    if (shared.refs.has(key)) throw changedSharedReportSource();
+    rejectedVersion = entry?.version ?? rejectedVersion;
+    return null;
+  };
+  const readOwn = async (reason) => {
+    markBypass();
+    assertExecutionDeadline(deadline, DRAFT_PREVIEW_TIMEOUT_MS);
+    return bypass((await load()).value, reason);
+  };
+  if (state.unavailable) return readOwn('redis_unavailable');
+  if (bypassed()) return readOwn('shared_source_bypassed');
+  let previous;
+  try {
+    previous = await get();
+  } catch {
+    state.unavailable = true;
+    return readOwn('redis_unavailable');
+  }
+  const current = use(previous);
+  if (current) return current;
+  const token = crypto.randomUUID();
+  let ownsLease = false;
+  try {
+    while (Date.now() < deadline) {
+      let entry;
+      try {
+        ownsLease = await takeReportSourceLease(command, namespace, key, token, Math.max(1, deadline - Date.now()));
+        // Contended readers only poll bounded metadata until an eligible version appears.
+        const pinned = shared.refs.get(key);
+        const version = await getReportSourceVersion(command, namespace, key, { startedAfter: pinned ? undefined : shared.refreshAfter });
+        if (version && version !== rejectedVersion && (!pinned || pinned === version)) entry = await get(version);
+      } catch {
+        state.unavailable = true;
+        return readOwn('redis_unavailable');
+      }
+      const hit = use(entry);
+      if (hit) return hit;
+      if (ownsLease) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(75, Math.max(1, deadline - Date.now()))));
+    }
+    assertExecutionDeadline(deadline, DRAFT_PREVIEW_TIMEOUT_MS);
+    if (bypassed()) return readOwn('shared_source_bypassed');
+    const startedAt = Date.now();
+    if (startedAt < shared.refreshAfter) throw changedSharedReportSource();
+    const { value, savedRestCalls, reason } = await load();
+    if (reason || !accept(value)) return bypass(value, reason || 'incomplete_source');
+    if (bypassed()) return bypass(value, 'shared_source_bypassed');
+    const version = crypto.randomUUID();
+    const freshUntil = startedAt + SHARED_REPORT_SOURCE_FRESHNESS_MS;
+    const retentionCap = startedAt + SHARED_REPORT_SOURCE_RETENTION_MS;
+    const retainUntil = Math.min(retentionCap, Math.max(freshUntil, startedAt + state.ttlMs));
+    const entry = { value, startedAt, savedRestCalls, version, freshUntil, retentionCap,
+      bytes: Buffer.byteLength(JSON.stringify(value)) };
+    let stored;
+    try {
+      stored = await putReportSource(command, namespace, key, entry, freshUntil,
+        { retainUntil, retentionCap, version, leaseToken: token });
+    } catch {
+      state.unavailable = true;
+      return bypass(value, 'redis_unavailable');
+    }
+    if (stored === 'superseded') throw changedSharedReportSource();
+    if (stored !== 'stored') return bypass(value, stored);
+    return acceptSharedReportSource(state, identity, key, { ...entry, retainUntil }, 'miss');
+  } finally {
+    if (ownsLease) await releaseReportSourceLease(command, namespace, key, token).catch(() => {});
+  }
 }
 
 function reportSourceCacheDiagnostics(result) {
@@ -41723,6 +41897,7 @@ function runtimeCacheKeyParts(root, template, params, sessionData, executionOpti
     keyPayload.sourceCacheProof = REPORT_SOURCE_CACHE_PROOF;
   }
   if (dependencyMap?.relationSensitive) keyPayload.relationFence = 1;
+  if (isCmdbBuildViewSpec(template.spec)) keyPayload.modelViewHtmlVersion = 3;
   if (keyPayload.scopeMode === 'visibilityHash' || visibilityFallback ||
     normalizeTemplateCacheConfig(template.spec, runtimeCacheConfig).scopeMode === 'visibilityHash') keyPayload.visibilityProof = 2;
   if (cacheScope !== 'endpoint') keyPayload.userScopeHash = userScopeHash;
@@ -41914,10 +42089,13 @@ function completeVisibilityPage(response) {
       (typeof total === 'string' && /^\d+$/.test(total))) && Number(total) === data.length;
 }
 
-async function probeClassUsedFields(cmdbuildExecRequest, className, fields, limits, visibilityParts) {
+async function probeClassUsedFields(cmdbuildExecRequest, className, fields, limits, visibilityParts, sourceCache) {
   validateCmdbuildIdentifier(className, 'cache probe className');
-  const attributesResponse = await readExecutionClassAttributes(cmdbuildExecRequest, className);
-  if (!attributesResponse.response.ok) {
+  const sharedProbe = sourceCache && SHARED_REPORT_SOURCE_CLASSES.has(className.toLowerCase())
+    ? await sharedReportClassProbe(cmdbuildExecRequest, sourceCache, className) : null;
+  const attributesResponse = sharedProbe?.attributes || await readExecutionClassAttributes(cmdbuildExecRequest, className);
+  if (!attributesResponse.response.ok || sourceCache && (attributesResponse.response.json?.success === false ||
+      !Array.isArray(attributesResponse.response.json?.data))) {
     return {
       ok: false,
       reason: 'attributes_unavailable',
@@ -41942,14 +42120,16 @@ async function probeClassUsedFields(cmdbuildExecRequest, className, fields, limi
     }
   }
 
-  const probeLimit = Math.max(1, Math.min(limits.maxRows || 500, 1000));
-  const cardsResponse = await requestCardsForSelection(cmdbuildExecRequest, className, probeLimit,
+  const probeLimit = sourceCache ? 1 : Math.max(1, Math.min(limits.maxRows || 500, 1000));
+  const projectedFields = (fields || []).map(directCardFieldFromPath).some((field) => field && !CARD_BUILTIN_FIELDS.has(field));
+  const reusableCardProof = sharedProbe?.cards && (!projectedFields || !reportCardProbeReadable(sharedProbe.cards));
+  const cardsResponse = reusableCardProof ? sharedProbe.cards : await requestCardsForSelection(cmdbuildExecRequest, className, probeLimit,
     visibilityParts ? [] : ['_id'].concat(fields || []));
-  if (!cardsResponse.ok) {
+  if (!cardsResponse.ok || sourceCache && !reportCardProbeReadable(cardsResponse)) {
     return {
       ok: false,
       reason: 'cards_probe_failed',
-      cmdbuildStatus: cardsResponse.statusCode,
+      cmdbuildStatus: cardsResponse.json?.data?.some?.((card) => card?._can_read === false) ? 403 : cardsResponse.statusCode,
       message: `CMDBuild cards probe for ${className} failed with status ${cardsResponse.statusCode}.`
     };
   }
@@ -41965,7 +42145,7 @@ async function probeClassUsedFields(cmdbuildExecRequest, className, fields, limi
   return { ok: true };
 }
 
-async function probeTemplateAccess(authToken, spec, params, executionOptions, dependencyMap, templateCacheConfig) {
+async function probeTemplateAccess(authToken, spec, params, executionOptions, dependencyMap, templateCacheConfig, sourceCache) {
   const config = templateCacheConfig || normalizeTemplateCacheConfig(spec, defaultRuntimeConfig());
   const invalidDiagramDependencies = dependencyMap && Array.isArray(dependencyMap.invalidDiagramDependencies)
     ? dependencyMap.invalidDiagramDependencies
@@ -42101,7 +42281,8 @@ async function probeTemplateAccess(authToken, spec, params, executionOptions, de
     for (const className of classNames) {
       if (!className) continue;
       checkedClasses.push(className);
-      const probe = await probeClassUsedFields(cmdbuildExecRequest, className, selection.directFields || selection.fields || [], limits, visibilityParts);
+      const probe = await probeClassUsedFields(cmdbuildExecRequest, className, selection.directFields || selection.fields || [], limits,
+        visibilityParts, sourceCache);
       if (!probe.ok) {
         return {
           ok: false,
@@ -42164,7 +42345,10 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   const refreshStatus = forceRefreshRequested ? 'force-refresh' : 'refresh';
   const restricted = template.spec.execution?.requireSourceRestriction === true;
   // The result cache currently verifies access by reading an unfiltered sample.
-  if (!configuredCache.enabled || restricted) {
+  const dependencyMap = dependencyMapWithHash(executionSpec);
+  const { relationSensitive } = dependencyMap;
+  const sharedRelationRebuild = Boolean(relationSensitive && reportSourceCache?.shared);
+  if (!configuredCache.enabled || restricted || sharedRelationRebuild) {
     const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh);
     if (ack?.status === 'refresh-wait') return waitResult(ack);
     return {
@@ -42172,25 +42356,25 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
         ...executionOptions, reportSourceCache
       }),
       cache: {
-        enabled: restricted && configuredCache.enabled,
+        enabled: configuredCache.enabled,
         scope: 'disabled',
         scopeMode: 'disabled',
-        status: restricted && configuredCache.enabled ? (refresh ? refreshStatus : 'bypass') : 'disabled',
+        status: configuredCache.enabled ? (refresh ? refreshStatus : 'bypass') : 'disabled',
         allowManualRefresh: configuredCache.allowManualRefresh,
         ...(ack?.nextRefreshAllowedAt ? { nextRefreshAllowedAt: ack.nextRefreshAllowedAt } : {}),
-        ...(restricted && configuredCache.enabled ? { reason: 'source_restriction_policy' } : {})
+        ...(restricted && configuredCache.enabled ? { reason: 'source_restriction_policy' } :
+          sharedRelationRebuild ? { reason: 'relation_visibility_recheck' } : {})
       }
     };
   }
-  const dependencyMap = dependencyMapWithHash(executionSpec);
-  const { relationSensitive } = dependencyMap;
   // Class/field and visible card probes do not establish relation visibility.
-  let templateCacheConfig = relationSensitive
+  let templateCacheConfig = relationSensitive || reportSourceCache?.shared
     ? { ...configuredCache, scopeMode: 'privateUser', shareMode: 'user' }
     : configuredCache;
   let accessProbe;
   try {
-    accessProbe = await probeTemplateAccess(authToken, executionSpec, params, executionOptions, dependencyMap, templateCacheConfig);
+    accessProbe = await probeTemplateAccess(authToken, executionSpec, params, executionOptions, dependencyMap,
+      reportSourceCache?.shared ? configuredCache : templateCacheConfig, reportSourceCache?.shared ? reportSourceCache : null);
   } catch {
     assertDeadline();
     accessProbe = { ok: false, reason: 'probe_failed' };
@@ -42202,7 +42386,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     throw error;
   }
   if (!accessProbe.ok && isPermissionDeniedStatus(accessProbe.cmdbuildStatus) &&
-    (accessProbe.reason === 'cards_probe_failed' || templateCacheConfig.scopeMode === 'visibilityHash')) {
+    (reportSourceCache?.shared || accessProbe.reason === 'cards_probe_failed' || templateCacheConfig.scopeMode === 'visibilityHash')) {
     // A denied data read is not the same as an unconfirmed cache probe.
     throw Object.assign(new Error(accessProbe.message || 'CMDBuild cache permission probe was denied.'), { cmdbuildStatus: accessProbe.cmdbuildStatus });
   }
@@ -42234,7 +42418,10 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     };
   }
   const resultTtlMs = templateCacheConfig.ttlSeconds * 1000;
-  const keyParts = runtimeCacheKeyParts(root, template, params, sessionData, executionOptions, runtimeCacheConfig, templateCacheConfig, dependencyMap, accessProbe, options.cacheContext || {});
+  const keyParts = runtimeCacheKeyParts(root, template, params, sessionData, executionOptions, runtimeCacheConfig, templateCacheConfig, dependencyMap, accessProbe,
+    { ...options.cacheContext, ...(reportSourceCache?.shared ? {
+      sharedSourceScope: reportSourceCache.shared.scope, sharedResultAuthorization: 2
+    } : {}) });
   const indexId = runtimeTemplateIndexId(root, template.code);
   const generationTtlMs = Math.max(resultTtlMs, 5 * 60_000);
   const sourceOwnsCooldown = Boolean(reportSourceCache && REDIS_ENABLED);
@@ -42254,7 +42441,8 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     throw runtimeRelationCacheUnavailable();
   }
   const now = Date.now();
-  let entry = cached.value?.expiresAt > now ? cached.value : null;
+  let entry = cached.value?.expiresAt > now &&
+    await sharedReportSourcesCurrent(cached.value.sharedSourceRefs, executionOptions.executionDeadlineAt) ? cached.value : null;
   const cacheMeta = (entry, status, at, backend) => {
     const next = entry.sourceRefresh?.scope === reportSourceCache?.scope ? entry.sourceRefresh?.nextRefreshAllowedAt : null;
     return runtimeCacheMeta(entry, status, at, {
@@ -42363,6 +42551,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       createdAt,
       lastServedAt: createdAt,
       expiresAt,
+      ...(reportSourceCache?.shared?.refs.size ? { sharedSourceRefs: [...reportSourceCache.shared.refs] } : {}),
       ...(ack?.nextRefreshAllowedAt ? { sourceRefresh: { scope: reportSourceCache.scope, nextRefreshAllowedAt: ack.nextRefreshAllowedAt } } : {}),
       refreshCooldownMs,
       resultTtlMs,
@@ -57547,9 +57736,9 @@ function reportTableOwner(authToken, session, root, template, params) {
   return hashJson([sha256Hex(authToken), runtimeUserCacheScope(session), root, template.id, template.code, template.specHash, params]);
 }
 
-function putReportTableView(owner, indexes, key = '', expiresAt = Infinity) {
+function putReportTableView(owner, indexes, key = '', expiresAt = Infinity, sharedSourceRefs) {
   const id = crypto.randomUUID();
-  storeReportTableView(id, { owner, indexes, key }, undefined, expiresAt);
+  storeReportTableView(id, { owner, indexes, key, sharedSourceRefs }, undefined, expiresAt);
   return id;
 }
 
@@ -57603,9 +57792,10 @@ function tablePageResult(index, query, snapshotParams) {
   const page = readLargeTablePage(index, query);
   page.incomplete = Boolean(index.table.truncated);
   const table = page.table;
-  if (snapshotParams !== undefined && table && !table.cellLinks && hasExplicitResultLinks(table)) {
+  const linksResolved = page.groupIds ? index.summaryCellLinksResolved : Boolean(table?.cellLinks);
+  if (snapshotParams !== undefined && table && !linksResolved && hasExplicitResultLinks(table)) {
     // Old snapshots contain only the projected rows and safe metadata. Do not reconstruct source identities.
-    table.cellLinks = Object.fromEntries(page.groupIds ? [] : table.rows.flatMap((row, position) => {
+    table.cellLinks = Object.fromEntries(table.rows.flatMap((row, position) => {
       const links = runtimeJsonCellLinks(row, position, table.columns, table, snapshotParams, true);
       return Object.keys(links).length ? [[position, links]] : [];
     }));
@@ -57936,7 +58126,7 @@ function lookupReportTableOption(owner, table, selector, key, limits) {
   const items = view?.expiresAt > Date.now()
     ? view.available.rows.filter((row) => encodeLargeTableKey(row[selector.idField]) === key) : [];
   if (!items.length) throw createSelectorKeyExpiredError({ table, parameter: selector.parameter });
-  return { rows: items, incomplete: view.available.incomplete, expiresAt: view.expiresAt };
+  return { rows: items, incomplete: view.available.incomplete, expiresAt: view.expiresAt, sharedSourceRefs: view.sharedSourceRefs };
 }
 
 function reportTableParameterValue(spec, parameter, value) {
@@ -57973,10 +58163,17 @@ function includeReportOptionExpiry(evidence, option, table, selector) {
     evidence.expiresAt = option.expiresAt;
     evidence.owner = { table, parameter: selector.parameter };
   }
+  if (evidence && option.sharedSourceRefs?.length) {
+    evidence.sharedSourceRefs ||= [];
+    evidence.sharedSourceRefs.push(...option.sharedSourceRefs);
+    evidence.owner ||= { table, parameter: selector.parameter };
+  }
 }
 
-function assertReportOptionFresh(evidence) {
-  if (evidence.expiresAt <= Date.now()) throw createSelectorKeyExpiredError(evidence.owner);
+async function assertReportOptionFresh(evidence, deadlineAt) {
+  if (evidence.expiresAt <= Date.now() || !await sharedReportSourcesCurrent(evidence.sharedSourceRefs, deadlineAt)) {
+    throw createSelectorKeyExpiredError(evidence.owner);
+  }
 }
 
 function reportTableRowMatches(row, restriction) {
@@ -58038,6 +58235,14 @@ async function buildReportTableIndex(authToken, spec, table, params, options, av
   }
 }
 
+async function assertPinnedReportSources(refs, deadlineAt, timeoutMs, expiresAt = Infinity) {
+  const current = await sharedReportSourcesCurrent(refs, deadlineAt);
+  assertExecutionDeadline(deadlineAt, timeoutMs);
+  if (!current || expiresAt <= Date.now()) {
+    throw snapshotStoreError('table_view_expired', 'The source changed during execution. Run the report again.', 409);
+  }
+}
+
 async function materializePublishedReport(authToken, spec, params, options, runtimeConfig, executionLimits, publicOutput = true) {
   if (publicOutput && Array.isArray(spec.result?.tables)) {
     spec = { ...spec, result: { ...spec.result, tables: publishedReportTables(spec.result) } };
@@ -58046,12 +58251,18 @@ async function materializePublishedReport(authToken, spec, params, options, runt
   const timeoutMs = executionLimits.executionTimeoutMs;
   const deadlineAt = options.executionDeadlineAt || Date.now() + timeoutMs;
   const remainingMs = options.snapshotRemainingMs || snapshotDeadlineBudget(deadlineAt, timeoutMs);
+  const checkSources = async () => {
+    const refs = [...(options.reportSourceCache?.shared?.refs || [])];
+    await assertPinnedReportSources(refs, deadlineAt, timeoutMs);
+    return refs;
+  };
   const matchBudget = { checked: 0 };
   const restBudget = { calls: 0 };
   const sourceReadMemo = { responses: new Map(), bytes: 0 };
   const maxRestCalls = Math.min(options.maxRestCalls || executionLimits.maxRestCallsDefault, executionLimits.maxRestCallsMax);
   const tableOptions = { ...reportTableExecutionOptions(executionLimits, deadlineAt, runtimeConfig?.executionLimits),
-    requireCompleteReport: true, matchBudget, restBudget, sourceReadMemo, maxRestCalls, isDisconnected: options.isDisconnected };
+    requireCompleteReport: true, matchBudget, restBudget, sourceReadMemo, maxRestCalls, isDisconnected: options.isDisconnected,
+    reportSourceCache: options.reportSourceCache };
   const tableName = paged.length === 1 ? paged[0].name : '';
   const includeDiagrams = options.includeDiagrams !== false;
   const shell = tableShellSpec(spec, includeDiagrams);
@@ -58074,7 +58285,8 @@ async function materializePublishedReport(authToken, spec, params, options, runt
     if (!evidence.limits.length) recordReportLimit(evidence, { reason: 'completeness_unconfirmed', limitHit: false, truncated: true });
     throw incompleteReportTable(evidence);
   }
-  if (!paged.length) return { result };
+  const shellRefs = await checkSources();
+  if (!paged.length) return { result, sharedSourceRefs: shellRefs };
   const indexes = Object.create(null);
   const tables = new Map();
   let indexTable = tableName;
@@ -58086,7 +58298,9 @@ async function materializePublishedReport(authToken, spec, params, options, runt
       const scopedOptions = { ...tableOptions, rowLimitPresentation: rowScope.pagedScopes.get(table.name),
         sourceLabel: labels.get(reportDataSourceAlias(spec, table.name)), stepIndexes: rowScope.stepIndexes };
       const available = await reportTableOptions(authToken, spec, config, params, scopedOptions, table.name);
+      await checkSources();
       const prepared = await buildReportTableIndex(authToken, spec, table, params, scopedOptions, available);
+      await checkSources();
       indexes[table.name] = prepared.index;
       tables.set(table.name, prepared.rendered);
     }
@@ -58101,7 +58315,7 @@ async function materializePublishedReport(authToken, spec, params, options, runt
     const prepared = attachPagedTableResults(spec, result, tables);
     if (prepared.limits) prepared.limits = { ...prepared.limits, restCalls: restBudget.calls };
     assertSnapshotDeadline(remainingMs);
-    return { result: prepared, indexes };
+    return { result: prepared, indexes, sharedSourceRefs: await checkSources() };
   } catch (error) {
     if (error.reportLimits?.some((item) => item.reason === 'deadline_exceeded')) throw error;
     if (error.code !== 'draft_preview_timeout' && (error.statusCode !== 422 || remainingMs() > 0)) throw error;
@@ -58158,7 +58372,9 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     if (query.viewId) {
       const view = reportTableViews.get(query.viewId);
       if (!view?.indexes || view.expiresAt <= Date.now() || view.owner !== owner ||
-        !Object.hasOwn(view.indexes, query.table) || view.key && view.key !== query.key) {
+        !Object.hasOwn(view.indexes, query.table) || view.key && view.key !== query.key ||
+        !await sharedReportSourcesCurrent(view.sharedSourceRefs, Date.now() + REPORT_EXECUTION_CAPS.executionTimeoutMs) ||
+        view.expiresAt <= Date.now()) {
         throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
       }
       sendJson(res, 200, { ...tablePageResult(view.indexes[query.table], query), viewId: query.viewId });
@@ -58191,10 +58407,13 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       const result = tablePageResult(index, query);
       if (config.mode === 'key') {
         const expiresAt = reportSourceCache?.expiresAt ?? Infinity;
-        if (expiresAt <= Date.now()) {
+        const sharedSourceRefs = [...(reportSourceCache?.shared?.refs || [])];
+        const current = await sharedReportSourcesCurrent(sharedSourceRefs, deadlineAt);
+        assertExecutionDeadline(deadlineAt, limits.executionTimeoutMs);
+        if (!current || expiresAt <= Date.now()) {
           throw createSelectorKeyExpiredError({ table: table.name, parameter: config.selector.parameter });
         }
-        storeReportTableView(optionViewId, { available }, undefined, expiresAt);
+        storeReportTableView(optionViewId, { available, sharedSourceRefs }, undefined, expiresAt);
       }
       logInfo('report.table_options_prepared', { ...context, table: table.name, sourceReads: available.evidence.sourceReads });
       sendJson(res, 200, result);
@@ -58209,12 +58428,17 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       includeReportOptionExpiry(optionEvidence, available, table.name, config.selector);
     }
     const scopedParams = resolveViewerSelections(template.spec, baseOwner, params, selections, limits, optionEvidence);
+    await assertReportOptionFresh(optionEvidence, deadlineAt);
+    if (reportSourceCache?.shared) {
+      for (const [key, version] of optionEvidence.sharedSourceRefs || []) reportSourceCache.shared.refs.set(key, version);
+    }
     const prepared = await buildReportTableIndex(authToken, template.spec, table, scopedParams, options, available, query.key, selectedValue);
-    if (res.destroyed) return;
-    assertReportOptionFresh(optionEvidence);
+    await assertReportOptionFresh(optionEvidence, deadlineAt);
     const expiresAt = Math.min(optionEvidence.expiresAt, reportSourceCache?.expiresAt ?? Infinity);
-    if (expiresAt <= Date.now()) throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
-    const viewId = putReportTableView(owner, { [table.name]: prepared.index }, query.key, expiresAt);
+    const sharedSourceRefs = [...(reportSourceCache?.shared?.refs || optionEvidence.sharedSourceRefs || [])];
+    await assertPinnedReportSources(sharedSourceRefs, deadlineAt, limits.executionTimeoutMs, expiresAt);
+    if (res.destroyed) return;
+    const viewId = putReportTableView(owner, { [table.name]: prepared.index }, query.key, expiresAt, sharedSourceRefs);
     const selection = config.mode === 'key' ? prepared.index.options.find(({ key }) => key === query.key) : null;
     sendJson(res, 200, { ...tablePageResult(prepared.index, query), viewId,
       ...(selection ? { selectedOption: { key: selection.key, label: selection.label } } : {}) });
@@ -58454,7 +58678,10 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
     assertExecutionDeadline(deadlineAt, timeoutMs);
     const remainingMs = snapshotDeadlineBudget(deadlineAt, timeoutMs);
     const deadlineOptions = { deadlineAt, deadlineTimeoutMs: timeoutMs };
-    const { result, indexes } = await materializePublishedReport(authToken, template.spec, params, {
+    const sourceCache = requestUrl.searchParams.get('noCache') !== '1'
+      ? createReportSourceCache(authToken, root, template, session.data, normalizeTemplateCacheConfig(template.spec, runtimeConfig),
+        { deadlineAt, refresh: true, sharedOnly: true }) : null;
+    const { result, indexes, sharedSourceRefs } = await materializePublishedReport(authToken, template.spec, params, {
       maxRows: limits.maxRowsDefault,
       maxRowsMax: limits.maxRowsMax,
       maxRelationsPerCard: limits.maxRelationsPerCardDefault,
@@ -58476,6 +58703,7 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
       executionDeadlineAt: deadlineAt,
       isDisconnected: () => res.destroyed,
       snapshotRemainingMs: remainingMs,
+      reportSourceCache: sourceCache,
       executionDeadlineTimeoutMs: timeoutMs
     }, runtimeConfig, limits, mode === 'shared');
     stage = 'commit';
@@ -58491,6 +58719,7 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
         if (!await waitForExecutionDeadline(canReplaceSnapshot(currentFound, deadlineOptions), deadlineAt, timeoutMs)) {
           fail('template_update_forbidden', 'Replacing the shared snapshot requires permission to publish this report.', 403);
         }
+        await assertPinnedReportSources(sharedSourceRefs, deadlineAt, timeoutMs);
         const replacement = await writeStaticSnapshot(root, current, params, result, session.data, publish, snapshot.generation, lookup, indexes,
           { remainingMs, response: res, pageSize: limits.reportPageSize });
         if (!replacement && !res.destroyed) conflict();
@@ -58522,12 +58751,15 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
     response = runtimeDisplayResponsePayload(response, { d2DownloadAllowed: mode === 'shared' && publicD2SourceAllowed(publish) });
     if (mode === 'personal') {
       assertSnapshotDeadline(remainingMs);
+      await assertPinnedReportSources(sharedSourceRefs, deadlineAt, timeoutMs);
       if (personalView) {
         const owner = reportTableOwner(authToken, session.data, root, template, paramsFromUrl);
-        storeReportTableView(personalView.viewId, { owner, indexes, key: '' }, remainingMs);
+        storeReportTableView(personalView.viewId, { owner, indexes, key: '', sharedSourceRefs },
+          remainingMs, sourceCache?.expiresAt);
       }
     }
-    logInfo('snapshot.refresh_succeeded', { ...context, mode, rowsCount: countResultRows(result), backend: lookup.backend });
+    logInfo('snapshot.refresh_succeeded', { ...context, mode, rowsCount: countResultRows(result), backend: lookup.backend,
+      sourceCache: reportSourceCacheDiagnostics(result).map(({ alias, ...evidence }) => ({ alias: safeReportDiagnosticLabel(alias, authToken), ...evidence })) });
     sendJson(res, 200, response);
   } catch (error) {
     if (res.destroyed) return;
@@ -60322,9 +60554,16 @@ function buildDiagramCmdpMetadata(diagramResult) {
     if (group && group.d2Id) objects[group.d2Path || group.d2Id] = group.data || { kind: 'group', id: group.id, label: group.label };
   }
   const importRoles = {};
-  for (const item of [].concat(Array.isArray(diagramResult.nodes) ? diagramResult.nodes : [], Array.isArray(diagramResult.groups) ? diagramResult.groups : [])) {
+  const groups = Array.isArray(diagramResult.groups) ? diagramResult.groups : [];
+  const groupIds = new Set(groups.map((group) => String(group?.id || '')));
+  const nestedGroups = new Set(groups.filter((group) => group?.parent && groupIds.has(String(group.parent))));
+  for (const item of [].concat(Array.isArray(diagramResult.nodes) ? diagramResult.nodes : [], groups)) {
     const role = item && item.importRole && typeof item.importRole === 'object' && !Array.isArray(item.importRole) ? item.importRole : {};
-    const semantic = normalizeDiagramImportSemantic(role.semantic);
+    // The root directive carries subtree membership, but cannot distinguish an
+    // empty nested container from a leaf. Preserve its container type separately.
+    if (role.templateStatic === true && !nestedGroups.has(item)) continue;
+    const internal = role.templateStatic === true ? 'static' : normalizeDiagramImportSemantic(role.semantic);
+    const semantic = { composite: 'composite', group: 'group', structural: 'group', static: 'decorative' }[internal];
     const target = String(item && (item.d2Path || item.d2Id) || '').trim();
     if (semantic && target) importRoles[target] = { semantic, sourceRole: String(role.key || '') };
   }
@@ -60528,6 +60767,9 @@ function buildD2Source(diagramResult, cmdpMetadata) {
   for (const group of groups) {
     const parent = String(group.parent || '').trim();
     if (parent && groupById.has(parent)) continue;
+    if (group.importRole?.templateStatic === true && (childGroups.has(group.id) || nodesByGroup.has(group.id))) {
+      lines.push(`#vars.data.cmdp.import.static.${d2Key(group.d2Id)}: true`);
+    }
     lines.push(`${d2Key(group.d2Id)}: ${d2Literal(buildGroupShape(group))}`);
   }
   for (const group of groups) {
@@ -61506,6 +61748,7 @@ function buildTopologyDiagram(diagram, context, params, limits, options = {}) {
       elementKeys: uniqueStrings(item.templateElementKeys || [String(item.templateElementKey || '')]).filter(Boolean),
       structureItemId,
       parentStructureItemId: '',
+      ...(item.templateStatic === true || previousImportRole?.templateStatic === true ? { templateStatic: true } : {}),
       styleHints: cloneJsonValueServer(previousImportRole && previousImportRole.styleHints || role.styleHints || {}, {})
     };
     addGroup(
@@ -63426,7 +63669,7 @@ async function resolveCardPathValueEntries(cmdbuildExecRequest, pathCache, class
     const rest = domainMatch[3] || 'Code';
     const sourceId = card && card._id !== undefined && card._id !== null ? String(card._id) : '';
     if (!sourceId) return [];
-    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId);
+    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName);
     const entries = [];
     for (const relation of relations) {
       if (relationDomainName(relation).toLowerCase() !== domainName.toLowerCase()) continue;
@@ -63688,22 +63931,65 @@ function recordIncompleteExecutionCatalog(request, response, limit, limitName, c
   }
 }
 
-function recordIncompleteRelationRead(request, response, items, limit, requested) {
+function recordIncompleteRelationRead(request, response, items, limit, requested, record = true) {
   const page = request.recordReportLimit ? selectionPageEvidence(response, 0, requested, null) : null;
   const total = page ? page.total : executionPageTotal(response);
   const confirmed = total !== null && total >= items.length;
   const exceeded = items.length > limit || confirmed && total > limit;
   const incomplete = exceeded || page?.conflict ||
     (confirmed ? total > items.length : items.length >= (page ? Math.min(limit, requested) : requested));
-  if (incomplete) request.recordReportLimit?.(reportLimitEvidence('maxRelationsPerCard', limit, items.length, 'relations', {
+  if (incomplete && record) request.recordReportLimit?.(reportLimitEvidence('maxRelationsPerCard', limit, items.length, 'relations', {
     source: 'runtime-settings', configKey: 'maxRelationsPerCardDefault', total: confirmed ? total : null,
     reason: exceeded ? 'limit_exceeded' : 'completeness_unconfirmed'
   }));
   return incomplete;
 }
 
-async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id) {
-  const key = `${className}:${id}`;
+async function readExecutionRelations(request, className, id, domains, limit, readLimit) {
+  const path = `/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}/relations?limit=${readLimit}`;
+  const state = request.reportSourceCache;
+  const names = [...new Map(domains.map((name) => [name.toLowerCase(), name])).values()].sort();
+  if (!state?.shared || !names.length || !names.every((name) => SHARED_REPORT_SOURCE_DOMAINS.has(name.toLowerCase()))) return request(path);
+  const domainNames = new Set(names.map((name) => name.toLowerCase()));
+  const identity = hashJson(['relations', className, id, [...domainNames].sort()]);
+  if (request.requireSourceRestriction) {
+    markSharedReportSourceBypass(state, identity);
+    request.recordSharedRelationEvidence({ scope: 'shared', status: 'bypass', reason: 'source_restriction_policy', savedRestCalls: 0 });
+    return request(path);
+  }
+  const proof = !state.unavailable && await sharedReportRelationProof(request, state, className, names);
+  if (!proof) {
+    markSharedReportSourceBypass(state, identity);
+    request.recordSharedRelationEvidence({ scope: 'shared', status: 'bypass', reason: state.unavailable ? 'redis_unavailable' : 'visibility_unconfirmed', savedRestCalls: 0 });
+    return request(path);
+  }
+  const acceptable = (entry) => Number.isSafeInteger(entry?.count) && entry.count <= limit && Array.isArray(entry.rows) &&
+    entry.rows.length <= entry.count && entry.rows.every((row) => {
+      const source = relationSourceEndpoint(row);
+      const target = relationDestinationEndpoint(row);
+      return domainNames.has(relationDomainName(row).toLowerCase()) && source.id && target.id &&
+        proof.endpointClasses.has(source.className.toLowerCase()) && proof.endpointClasses.has(target.className.toLowerCase()) &&
+        (sameRelationEndpoint(source, className, id) || sameRelationEndpoint(target, className, id));
+    });
+  let direct;
+  const { value, cache } = await readSharedReportSource(state, identity, ['relations', className, id, [...domainNames].sort(), proof.hash], async () => {
+    direct = await request(path, { bypassSourceMemo: true });
+    if (!completeVisibilityPage(direct) || direct.json.data.some((row) => !relationDomainName(row)) ||
+      recordIncompleteRelationRead(request, direct, direct.json.data, limit, readLimit, false)) {
+      return { value: null, reason: 'incomplete_source' };
+    }
+    const rows = direct.json.data.filter((row) => domainNames.has(relationDomainName(row).toLowerCase()));
+    const value = { rows, count: direct.json.data.length };
+    return { value, savedRestCalls: 1, reason: acceptable(value) ? '' : 'visibility_unconfirmed' };
+  }, acceptable);
+  request.recordSharedRelationEvidence(cache);
+  if (direct) return direct;
+  return { ok: true, statusCode: 200, json: { data: value.rows, meta: { total: value.rows.length } }, cachedSource: true };
+}
+
+async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id, domainName) {
+  const key = cmdbuildExecRequest.reportSourceCache?.shared
+    ? stableJsonStringify([className, id, domainName]) : `${className}:${id}`;
   if (pathCache.relations.has(key)) return pathCache.relations.get(key);
   const relationLimit = toPositiveInt(
     pathCache.maxRelationsPerCard,
@@ -63712,7 +63998,7 @@ async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, i
   );
   const relationLimitMax = pathCache.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard;
   const readLimit = Math.min(relationLimit + 1, relationLimitMax);
-  const response = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}/relations?limit=${readLimit}`);
+  const response = await readExecutionRelations(cmdbuildExecRequest, className, id, domainName ? [domainName] : [], relationLimit, readLimit);
   const items = response.ok && Array.isArray(response.json && response.json.data) ? response.json.data : [];
   if (response.ok && recordIncompleteRelationRead(cmdbuildExecRequest, response, items, relationLimit, readLimit)) pathCache.relationLimitReached = true;
   const relations = items.slice(0, relationLimit);
@@ -63731,7 +64017,7 @@ async function resolveCardPathValues(cmdbuildExecRequest, pathCache, className, 
     const rest = domainMatch[3] || 'Code';
     const sourceId = card && card._id !== undefined && card._id !== null ? String(card._id) : '';
     if (!sourceId) return [];
-    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId);
+    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName);
     const values = [];
     for (const relation of relations) {
       if (relationDomainName(relation).toLowerCase() !== domainName.toLowerCase()) continue;
@@ -64230,7 +64516,56 @@ async function verifyReportSourcePages(request, pages, maxRestCalls) {
 async function readReportSelectionSource(request, sourceCache, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe) {
   const fetchSource = (reader = request) => requestCardsForSelectionScan(reader, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe);
   if (!sourceCache) return { cards: await fetchSource() };
-  const bypass = (reason) => ({ status: 'bypass', reason, savedRestCalls: 0 });
+  if (request.requireSourceRestriction && !filter) {
+    return { cards: await fetchSource(), cache: { status: 'bypass', reason: 'source_restriction_policy', savedRestCalls: 0 } };
+  }
+  const load = async () => {
+    const before = request.getRestCallBreakdown?.().lists || 0;
+    const pages = [];
+    const readFresh = Object.assign(async (path, options) => {
+      const response = await request(path, { ...options, bypassSourceMemo: true });
+      if (response.ok && response.json?.success !== false && Array.isArray(response.json?.data)) pages.push({ path, response });
+      return response;
+    }, request, { hasCachedSourceRead: () => false });
+    const cards = await fetchSource(readFresh);
+    const restLists = (request.getRestCallBreakdown?.().lists || 0) - before;
+    const rows = cards.json?.data;
+    const multiPage = pages.filter(({ response }) => response.json.data.length > 0).length > 1;
+    let reason = '';
+    if (!cards.sourceComplete || !Array.isArray(rows) || restLists < 1) {
+      if (multiPage) sourceCache.skipResultCache = true;
+      reason = 'incomplete_source';
+    } else if (rows.length > REPORT_SOURCE_CACHE_MAX_ROWS) {
+      reason = 'row_budget';
+    } else if (multiPage) {
+      reason = await verifyReportSourcePages(request, pages, maxRestCalls);
+      if (reason) sourceCache.skipResultCache = true;
+    }
+    return { cards, value: { rows }, savedRestCalls: restLists, reason };
+  };
+  let sharedBypassReason;
+  if (sourceCache.shared && SHARED_REPORT_SOURCE_CLASSES.has(className.toLowerCase())) {
+    const identity = hashJson(['cards', className, filter || null, fields]);
+    const proof = !sourceCache.unavailable &&
+      await sharedReportClassProof(request, sourceCache, className, request.requireSourceRestriction ? filter : undefined);
+    if (proof) {
+      let direct;
+      const { value, cache } = await readSharedReportSource(sourceCache, identity,
+        ['cards', className, proof, filter || null, fields],
+        async () => { direct = await load(); return direct; },
+        (entry) => Array.isArray(entry?.rows) && entry.rows.length <= Math.min(limit, REPORT_SOURCE_CACHE_MAX_ROWS) &&
+          entry.rows.every((row) => row && row._can_read !== false &&
+            (!row._type || String(row._type).toLowerCase() === className.toLowerCase())));
+      request.assertAccess?.();
+      return { cards: direct?.cards || { ok: true, statusCode: 200, json: { data: value.rows },
+        truncated: false, total: value.rows.length, sourceComplete: true }, cache };
+    }
+    markSharedReportSourceBypass(sourceCache, identity);
+    sharedBypassReason = sourceCache.unavailable ? 'redis_unavailable' : 'visibility_unconfirmed';
+  }
+  const personalEvidence = sharedBypassReason ? { scope: 'personal', sharedBypassReason } : {};
+  const bypass = (reason) => ({ ...personalEvidence, status: 'bypass', reason, savedRestCalls: 0 });
+  if (sourceCache.sharedOnly) return { cards: await fetchSource(), ...(sharedBypassReason ? { cache: bypass(sharedBypassReason) } : {}) };
   if (sourceCache.unavailable) return { cards: await fetchSource(), cache: bypass('redis_unavailable') };
   const epoch = await sourceCache.epoch();
   request.assertAccess?.();
@@ -64243,43 +64578,22 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
       request.assertAccess?.();
       sourceCache.expiresAt = Math.min(sourceCache.expiresAt, entry.expiresAt);
       return { cards: { ok: true, statusCode: 200, json: { data: entry.rows }, truncated: false, total: entry.rows.length },
-        cache: { status: 'hit', savedRestCalls: entry.savedRestCalls } };
+        cache: { ...personalEvidence, status: 'hit', savedRestCalls: entry.savedRestCalls } };
     }
   } catch {
     sourceCache.unavailable = true;
     return { cards: await fetchSource(), cache: bypass('redis_unavailable') };
   }
   const startedAt = Date.now();
-  const before = request.getRestCallBreakdown?.().lists || 0;
-  const pages = [];
-  const readFresh = Object.assign(async (path, options) => {
-    const response = await request(path, { ...options, bypassSourceMemo: true });
-    if (response.ok && response.json?.success !== false && Array.isArray(response.json?.data)) pages.push({ path, response });
-    return response;
-  }, request, { hasCachedSourceRead: () => false });
-  const cards = await fetchSource(readFresh);
+  const { cards, value: { rows }, savedRestCalls: restLists, reason } = await load();
   const expiresAt = startedAt + sourceCache.ttlMs;
-  const rows = cards.json?.data;
-  const restLists = (request.getRestCallBreakdown?.().lists || 0) - before;
-  const multiPage = pages.filter(({ response }) => response.json.data.length > 0).length > 1;
-  if (!cards.sourceComplete || !Array.isArray(rows) || restLists < 1) {
-    if (multiPage) sourceCache.skipResultCache = true;
-    return { cards, cache: bypass('incomplete_source') };
-  }
-  if (rows.length > REPORT_SOURCE_CACHE_MAX_ROWS) return { cards, cache: bypass('row_budget') };
-  if (multiPage) {
-    const reason = await verifyReportSourcePages(request, pages, maxRestCalls);
-    if (reason) {
-      sourceCache.skipResultCache = true;
-      return { cards, cache: bypass(reason) };
-    }
-  }
+  if (reason) return { cards, cache: bypass(reason) };
   try {
     const stored = await putReportSource(sourceCache.command, sourceCache.namespace, key,
       { rows, startedAt, expiresAt, savedRestCalls: restLists }, expiresAt);
     if (stored !== 'stored') return { cards, cache: bypass(stored) };
     sourceCache.expiresAt = Math.min(sourceCache.expiresAt, expiresAt);
-    return { cards, cache: { status: 'miss', savedRestCalls: 0 } };
+    return { cards, cache: { ...personalEvidence, status: 'miss', savedRestCalls: 0 } };
   } catch {
     sourceCache.unavailable = true;
     return { cards, cache: bypass('redis_unavailable') };
@@ -64289,8 +64603,7 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
 function mergeSourceCacheEvidence(previous, current) {
   if (!current || !previous) return current || previous;
   const savedRestCalls = previous.savedRestCalls + current.savedRestCalls;
-  if (current.status === 'miss' || previous.status === 'miss') return { status: 'miss', savedRestCalls };
-  const chosen = current.status === 'bypass' ? current : previous;
+  const chosen = current.status === 'bypass' || previous.status === 'hit' ? current : previous;
   return { ...chosen, savedRestCalls };
 }
 
@@ -64812,7 +65125,8 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
   const driverRows = resolveRelationDriverRows(step, context, limits);
   const maxRows = limits.maxRows;
   const perCardLimit = toPositiveInt(limits.maxRelationsPerCard, 100, limits.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard);
-  const domainFilter = new Set(normalizeStringList(readStepOrParam(step, params, 'domain', 'domainParam')).map((item) => item.toLowerCase()));
+  const domains = normalizeStringList(readStepOrParam(step, params, 'domain', 'domainParam'));
+  const domainFilter = new Set(domains.map((item) => item.toLowerCase()));
   const targetClassNames = normalizeStringList(readStepOrParam(step, params, 'targetClass', 'targetClassParam'));
   const targetClassFilter = new Set();
   if (targetClassNames.length) {
@@ -64860,13 +65174,13 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
     if (restriction && !reportTableRowMatches({ SourceId: sourceId }, restriction)) continue;
 
     const relationReadLimit = Math.min(perCardLimit + 1, limits.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard);
-    const relations = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(sourceClass)}/cards/${encodeURIComponent(sourceId)}/relations?limit=${relationReadLimit}`);
+    const relations = await readExecutionRelations(cmdbuildExecRequest, sourceClass, sourceId, domains, perCardLimit, relationReadLimit);
     if (!relations.ok) {
       throw new Error(`CMDBuild relations request for ${sourceClass}/${sourceId} failed with status ${relations.statusCode}.`);
     }
 
     const relationItems = Array.isArray(relations.json && relations.json.data) ? relations.json.data : [];
-    relationsRead += relationItems.length;
+    if (!relations.cachedSource) relationsRead += relationItems.length;
     if (recordIncompleteRelationRead(cmdbuildExecRequest, relations, relationItems, perCardLimit, relationReadLimit)) relationLimitReached = true;
     for (const relation of relationItems.slice(0, perCardLimit)) {
       const domain = relationDomainName(relation);
@@ -65860,6 +66174,17 @@ function createExecutionRequest(authToken, limits, options = {}) {
   request.hasCachedSourceRead = (path) => memo?.responses.has(path) === true;
   request.getRestCallBreakdown = () => ({ ...breakdown });
   request.assertAccess = assertAccess;
+  request.reportSourceCache = options.reportSourceCache;
+  request.requireSourceRestriction = options.requireSourceRestriction === true;
+  let sharedRelationEvidence;
+  request.recordSharedRelationEvidence = (evidence) => {
+    sharedRelationEvidence = mergeSourceCacheEvidence(sharedRelationEvidence, evidence);
+  };
+  request.takeSharedRelationEvidence = () => {
+    const evidence = sharedRelationEvidence;
+    sharedRelationEvidence = undefined;
+    return evidence;
+  };
   if (options.reportLimitContext) {
     request.recordReportLimit = (evidence, terminal) => recordReportLimit(options.reportLimitContext, evidence, terminal);
   }
@@ -66269,6 +66594,8 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     relationSensitive: dependencyMap.relationSensitive,
     restBudget: options.restBudget,
     sourceReadMemo: options.sourceReadMemo || { responses: new Map(), bytes: 0 },
+    reportSourceCache: options.reportSourceCache,
+    requireSourceRestriction: spec.execution?.requireSourceRestriction === true,
     strictDataReads: options.strictDataReads === true,
     reportLimitContext: options.reportLimitContext,
     activeStep: () => activeStep
@@ -66276,6 +66603,25 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
   if (isCmdbBuildViewSpec(spec)) {
     const result = await executeCmdbBuildViewSpec(cmdbuildExecRequest, spec, effectiveParams, { limits });
     cmdbuildExecRequest.assertAccess();
+    if (cmdbuildExecRequest.recordReportLimit) {
+      const catalogLimits = {
+        classes: ['maxClasses', 'classes', 'maxClassesDefault'],
+        domains: ['maxDomains', 'domains', 'maxDomainsDefault'],
+        classAttributes: ['maxClassAttributes', 'attributes'],
+        domainDetail: ['domainDetail', 'domains'],
+        domainAttributes: ['maxDomainAttributes', 'attributes'],
+        lookupTypes: ['maxLookupTypes', 'lookupTypes'],
+        lookupValues: ['maxLookupValues', 'lookupValues']
+      };
+      for (const { catalog, limit, observed, total, reason } of result.meta.catalogIssues) {
+        const [limitName, unit, configKey] = catalogLimits[catalog];
+        const evidence = reportLimitEvidence(limitName, limit, observed, unit, {
+          configKey, source: configKey ? 'runtime-settings' : 'product', total, reason
+        });
+        if (reason === 'read_failed') evidence.limitHit = false;
+        cmdbuildExecRequest.recordReportLimit(evidence);
+      }
+    }
     return result;
   }
   const assistantSelectionAliases = assistantObjectFlowSelectionAliases(spec);
@@ -66426,6 +66772,9 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         });
       }
       const limitWarnings = assistantLimitWarningsFromDiagnostics(limitDiagnostics);
+      const relationCache = cmdbuildExecRequest.takeSharedRelationEvidence();
+      const sourceRead = relationCache ? { ...(output.sourceRead || {}),
+        cache: mergeSourceCacheEvidence(output.sourceRead?.cache, relationCache) } : output.sourceRead;
       trace.push({
         index,
         type: step.type,
@@ -66436,7 +66785,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         truncated: Boolean(output.truncated),
         rowLimitReached,
         ...(Number.isSafeInteger(output.scannedCards) ? { scannedCards: output.scannedCards } : {}),
-        ...(output.sourceRead ? { sourceRead: { ...output.sourceRead, restCallsByOperation: operationCounts() } } : {}),
+        ...(sourceRead ? { sourceRead: { ...sourceRead, restCallsByOperation: operationCounts() } } : {}),
         selectionScan,
         limitDiagnostics,
         warning: limitWarnings.join(' '),
@@ -70527,7 +70876,9 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             throw snapshotStoreError('snapshot_publish_conflict', 'The published snapshot changed. Check the current snapshot before publishing again.', 409);
           }
           const preparedReport = await materializePublishedReport(authToken, template.spec, params, {
-            ...executionOptionsFor(executionLimits), executionDeadlineAt: publicationDeadlineAt, snapshotRemainingMs: publicationRemainingMs
+            ...executionOptionsFor(executionLimits), executionDeadlineAt: publicationDeadlineAt, snapshotRemainingMs: publicationRemainingMs,
+            reportSourceCache: !cacheDisabled ? createReportSourceCache(authToken, root, template, session.data,
+              normalizeTemplateCacheConfig(template.spec, runtimeConfig), { deadlineAt: publicationDeadlineAt, sharedOnly: true }) : null
           }, runtimeConfig, executionLimits);
           result = preparedReport.result;
           publicationPhase = 'commit';
@@ -70555,6 +70906,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
                 currentTemplate, phase: 'publish_commit', cause });
               return null;
             }
+            await assertPinnedReportSources(preparedReport.sharedSourceRefs, publicationDeadlineAt, publicationTimeoutMs);
             const saved = await writeStaticSnapshot(root, currentTemplate, params, result, session.data, publishConfig,
               baseline.generation, baseline, preparedReport.indexes,
               { remainingMs: publicationRemainingMs, response: res, pageSize: executionLimits.reportPageSize });
@@ -70572,7 +70924,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             rowsCount: countResultRows(result),
             backend: snapshot.backend,
             key: snapshot.key,
-            paramsMode: publishConfig.paramsMode || 'exact'
+            paramsMode: publishConfig.paramsMode || 'exact',
+            sourceCache: reportSourceCacheDiagnostics(result).map(({ alias, ...evidence }) => ({ alias: safeReportDiagnosticLabel(alias, authToken), ...evidence }))
           });
         } else if (dynamicShell) {
           const configDeadline = startedAt + REPORT_EXECUTION_CAPS.executionTimeoutMs;
@@ -70614,7 +70967,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           }
           result = await executeDynamicViewerShell(authToken, template.spec, plan, scopedParams,
             { ...executionOptions, skipD2Render: d2Output, reportSourceCache }, update?.changed);
-          assertReportOptionFresh(optionEvidence);
+          await assertReportOptionFresh(optionEvidence, executionOptions.executionDeadlineAt);
         } else if (templateAction === 'run' && !cacheDisabled) {
           const cached = await executeTemplateRunWithCache(authToken, root, template, params, session.data, executionOptions, {
             refreshRequested,
@@ -71480,7 +71833,6 @@ export {
   dependencyMapWithHash,
   d2RendererConfigSummary,
   d2CacheContext,
-  d2SourceForCompiler,
   d2WorkflowStatusForSpec,
   diagramAuthoringStatusForSpec,
   decorateD2MarkdownFrames,

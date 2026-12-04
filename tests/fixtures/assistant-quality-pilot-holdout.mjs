@@ -30,9 +30,11 @@ const help = [
 ];
 const d2Source = `classes: {
   postal-link: {
+    """
     Notes: |md
       Connect a building to its postal street.
     |
+    """
   }
 }
 vars.data.cmdp.import.connections.postal-link.directionPolicy: dataFields

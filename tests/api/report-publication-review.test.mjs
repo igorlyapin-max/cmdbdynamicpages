@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import http from 'node:http';
@@ -160,7 +160,7 @@ async function redisFixture(t) {
   const values = new Map();
   const events = [];
   const faults = { runtimeRead: false, snapshotRead: '', timeReplyDelay: 0, beforeCommit: null, commitAck: 'normal',
-    sourceUnavailable: false, sourceTimeOffset: 0 };
+    sourceUnavailable: false, sourceTimeOffset: 0, onSourceMetadata: null, onSourceCheck: null, missPinnedSource: false };
   let snapshotReads = 0;
   const sets = new Map();
   const sourceEntries = new Map();
@@ -193,7 +193,7 @@ async function redisFixture(t) {
         const argv = args.slice(count + 1);
         if (state.includes(':report-source-epoch:')) {
           const old = values.get(state);
-          const now = redisNow();
+          const now = Date.now();
           const last = Number(old?.split(':')[0] || 0);
           const cooldown = Number(argv[1]);
           if (argv[0] === '1' && last && now < last + cooldown) return [old, 'refresh-wait', last + cooldown - now];
@@ -207,15 +207,46 @@ async function redisFixture(t) {
           return [epoch, 'read', 0];
         }
         if (state.includes(':source-v1:')) {
-          const entryKey = `${state}:${argv[0]}`;
-          const cached = sourceEntries.get(entryKey);
-          const alive = cached && cached.expiresAt > Date.now() + faults.sourceTimeOffset;
-          if (argv.length === 1) {
-            sourceEvents.push(alive ? 'hit' : 'miss');
-            return alive ? JSON.stringify(cached) : null;
+          if (state.includes(':lease:')) return values.get(state) === argv[0] ? remove([state]) : 0;
+          const check = key.includes('version ~= ARGV[i + 1]');
+          if (check) faults.onSourceCheck?.();
+          const now = Date.now() + faults.sourceTimeOffset;
+          const readEntry = (id) => sourceEntries.get(`${state}:${id}`);
+          const retained = (entry) => entry && (entry.retainUntil ?? entry.expiresAt) > now;
+          if (check) {
+            return Number(argv.every((arg, i) => {
+              if (i % 2) return true;
+              const entry = readEntry(arg);
+              return retained(entry) && entry.freshUntil > now && entry.version === argv[i + 1];
+            }));
           }
-          assert.equal(argv.length, 4);
+          const entryKey = `${state}:${argv[0]}`;
+          const cached = readEntry(argv[0]);
+          const alive = retained(cached);
+          if (key.includes('return version')) {
+            faults.onSourceMetadata?.(argv);
+            return alive && cached.freshUntil > now && cached.startedAt >= Number(argv[1] ?? 0) ? cached.version : null;
+          }
+          if (key.includes('retainForMs')) {
+            if (faults.missPinnedSource && argv[2]) {
+              sourceEvents.push('pinned-miss');
+              return null;
+            }
+            const fresh = alive && (cached.freshUntil ?? cached.expiresAt) > now &&
+              (!argv[2] || cached.version === argv[2]) &&
+              (argv[3] === undefined || cached.version && cached.startedAt >= Number(argv[3]));
+            sourceEvents.push(fresh ? 'hit' : 'miss');
+            if (!fresh) return null;
+            if (!cached.version) return JSON.stringify(cached);
+            if (argv[1]) {
+              cached.retainUntil = Math.max(cached.retainUntil, Math.min(cached.retentionCap, now + Number(argv[1])));
+            }
+            return [JSON.stringify(cached), cached.retainUntil];
+          }
+          assert.equal(argv.length, count === 2 ? 7 : 4);
+          if (count === 2 && values.get(value) !== argv[6]) return 'superseded';
           const proposed = JSON.parse(argv[3]);
+          if (count === 2) proposed.retainUntil = Number(argv[4]);
           if (alive && cached.startedAt >= proposed.startedAt) return 'superseded';
           sourceEntries.set(entryKey, proposed);
           sourceEvents.push('store');
@@ -353,6 +384,50 @@ async function publish(request, name, spec, token = 'editor', params = {}) {
 }
 
 const storageUnavailable = 'snapshot_storage_unavailable';
+
+test('CMDB model publication and shared refresh keep the old revision when a catalog is incomplete', async (t) => {
+  const code = 'ModelCatalogCompleteness';
+  const spec = {
+    version: 1, kind: 'cmdbBuildView', publish: SHARED,
+    cmdbBuildView: { rootClass: 'Asset', sections: ['classes', 'domains', 'lookups'] }
+  };
+  const domain = { name: 'AssetTarget', source: 'Asset', destination: 'Target' };
+  let incomplete = '';
+  const upstreamOrigin = await upstream(t, { [code]: spec }, ({ pathname }) => {
+    if (pathname.endsWith('/domains')) return { data: [domain], total: incomplete === 'domains' ? 2 : 1 };
+    if (pathname.endsWith('/domains/AssetTarget')) return { data: domain };
+    if (pathname.endsWith('/classes/Asset/attributes')) {
+      return { data: [{ name: 'Status', type: 'lookup', lookupType: 'Statuses' }], total: incomplete === 'attributes' ? 2 : 1 };
+    }
+    if (pathname.endsWith('/lookup_types')) {
+      return { data: [{ name: 'Statuses' }], total: incomplete === 'lookups' ? 2 : 1 };
+    }
+    if (pathname.endsWith('/lookup_types/Statuses/values')) return { data: [{ _id: 1, code: 'active', description: 'Active' }] };
+  });
+  const redis = await redisFixture(t);
+  const request = await backend(t, upstreamOrigin, redis.origin);
+  const initial = await publish(request, code, spec);
+  assert.equal(initial.status, 200, JSON.stringify(initial.json));
+  const read = () => request('/public-snapshots/' + code + '/run?json=1');
+  const before = await read();
+  const revision = before.json.cache.snapshotRevision;
+  assert.ok(revision);
+  assert.match(before.json.html, /AssetTarget/);
+  for (const catalog of ['domains', 'attributes', 'lookups']) {
+    incomplete = catalog;
+    for (const result of [
+      await publish(request, code, spec),
+      await request('/templates/' + code + '/refresh-snapshot', {
+        method: 'POST', token: 'editor', body: { expectedMode: 'shared', expectedSnapshotRevision: revision }
+      })
+    ]) {
+      assert.equal(result.status, 422, JSON.stringify(result.json));
+      assert.equal(result.json.reason, 'table_result_incomplete');
+      assert.ok(result.json.diagnostics?.limits?.length, JSON.stringify(result.json));
+    }
+    assert.deepEqual(await read(), before);
+  }
+});
 
 function snapshotStorageFailure(response, phase, cause) {
   assert.equal(response.status, 503, JSON.stringify(response));
@@ -2093,15 +2168,16 @@ function sourceFilterMatcher(node, terms) {
 }
 
 async function sourceReadFixture(t, { templates = {}, cards, rejectFilter = () => false, readExtra = () => {}, redis,
-  unknownTotal = false, userForToken } = {}) {
+  unknownTotal = false, userForToken, env } = {}) {
   const reads = [];
   const origin = await upstream(t, templates, (url, token) => {
-    const extra = readExtra(url);
+    const extra = readExtra(url, token);
     if (extra) return extra;
     const attrs = /\/classes\/(Asset|Target)\/attributes$/.exec(url.pathname);
     if (attrs) return { data: [
       { name: 'Code', type: 'string', active: true, _can_read: true },
       { name: 'Description', type: 'string', active: true, _can_read: true },
+      { name: 'Address', type: 'ipAddress', active: true, _can_read: true },
       { name: 'Site', type: 'reference', targetClass: 'Target', active: true, _can_read: true },
       { name: 'Rank', type: 'integer', active: true, _can_read: true },
       { name: 'Enabled', type: 'boolean', active: true, _can_read: true }
@@ -2128,7 +2204,7 @@ async function sourceReadFixture(t, { templates = {}, cards, rejectFilter = () =
     const data = cards(read.className, token).filter(matches);
     return { data: data.slice(start, start + limit), total: unknownTotal ? null : data.length };
   }, userForToken);
-  const request = await backend(t, origin, redis?.origin);
+  const request = await backend(t, origin, redis?.origin, env);
   const draft = (action, spec, { token = 'editor', params = {}, maxRows } = {}) =>
     request('/draft/' + action + '?includeDiagrams=false' + (maxRows ? '&maxRows=' + maxRows : ''), {
       token, method: 'POST', body: { template: { code: 'SourceReadFixture', spec }, params }
@@ -2169,6 +2245,288 @@ function assertSourceCacheTrace(response, status, savedRestCalls) {
   assert.equal(evidence?.savedRestCalls, savedRestCalls);
   return evidence;
 }
+
+const sharedSourceEnv = (classes, domains = '') => ({
+  CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES: classes,
+  CMDBDYNAMIC_SHARED_REPORT_SOURCE_DOMAINS: domains,
+  CMDBDYNAMIC_SHARED_REPORT_SOURCE_FRESHNESS_SEC: '30',
+  CMDBDYNAMIC_SHARED_REPORT_SOURCE_RETENTION_SEC: '120'
+});
+
+function assertSharedSourceEvidence(response, alias, status, savedRestCalls) {
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  const evidence = response.json.sourceCache?.find((entry) => entry.alias === alias);
+  assert.ok(evidence, `missing sourceCache diagnostics for ${alias}`);
+  assert.deepEqual([evidence.scope, evidence.status, evidence.savedRestCalls], ['shared', status, savedRestCalls]);
+  return evidence;
+}
+
+async function sharedCardSourceScenario(t, redis, cardCount = 2) {
+  const spec = { ...sourceCacheParamSpec({}, cardCount + 1), cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 } };
+  const records = sourceCacheFixtureRows('');
+  if (cardCount > 2) {
+    const fillers = Array.from({ length: cardCount - 2 }, (_, index) => ({
+      _id: index + 2, Code: `asset-${index + 2}`, Address: '203.0.113.1'
+    }));
+    records[1]._id = cardCount;
+    records.splice(1, 0, ...fillers);
+  }
+  const probes = [];
+  const { request, reads, origin } = await sourceReadFixture(t, {
+    redis, templates: { SharedCardA: spec, SharedCardB: spec },
+    cards: (_, token) => token === 'other-role' ? sourceCacheFixtureRows('Role')
+      : token === 'other-tenant' ? sourceCacheFixtureRows('Tenant') : records,
+    readExtra(url, token) {
+      if (url.pathname.endsWith('/sessions/current')) {
+        return { data: { username: token, role: token === 'other-role' ? 'Auditor' : 'Reader',
+          tenant: token === 'other-tenant' ? 'TenantB' : 'TenantA' } };
+      }
+      if (url.pathname.endsWith('/Asset/attributes')) probes.push(token);
+      if (token === 'denied' && url.pathname.endsWith('/Asset/cards')) return { status: 403 };
+    },
+    env: { ...sharedSourceEnv('Asset'), ...redis.env }
+  });
+  const otherBackend = await backend(t, origin, redis.origin, { ...sharedSourceEnv('Asset'), ...redis.env });
+  const run = (bff, code, network, token) => bff(sourceCacheRunPath(code, network, { json: '1' }), { token });
+  const startCold = performance.now();
+  const cold = await run(request, 'SharedCardA', cacheTestNetworkA, 'alice');
+  const coldMs = Math.round(performance.now() - startCold);
+  assertSharedSourceEvidence(cold, 'items', 'miss', 0);
+  assert.deepEqual(cold.json.tables[0].rows, [{ Code: 'First' }]);
+  const coldScans = reads.filter(({ token, limit }) => token === 'alice' && limit > 1).length;
+  const sourcePages = Math.ceil(cardCount / 1000);
+  assert.equal(coldScans, sourcePages * (sourcePages > 1 ? 2 : 1), 'cold multi-page source must verify every page');
+
+  const startWarm = performance.now();
+  const warm = await run(otherBackend, 'SharedCardB', cacheTestNetworkB, 'bob');
+  const warmMs = Math.round(performance.now() - startWarm);
+  const evidence = assertSharedSourceEvidence(warm, 'items', 'hit', sourcePages);
+  assert.equal(warm.json.cache.status, 'miss', 'second template must calculate its own result');
+  assert.deepEqual(warm.json.tables[0].rows, [{ Code: 'Second' }]);
+  assert.ok(probes.includes('bob'), 'warm source must confirm current class attributes');
+  const warmReads = reads.filter(({ token }) => token === 'bob');
+  assert.ok(warmReads.length > 0 && warmReads.length <= 2 && warmReads.every(({ limit }) => limit === 1),
+    'warm run must only probe card access');
+  assert.equal(evidence.freshUntil, cold.json.sourceCache[0].freshUntil, 'a hit must not renew freshness');
+  t.diagnostic(`${cardCount} synthetic cards; cold ${coldMs} ms/${coldScans} source page reads; ` +
+    `warm ${warmMs} ms/0 source page reads/${warmReads.length} one-card probes; savedRestCalls=${sourcePages}`);
+
+  for (const [token, expected] of [['other-role', 'SecondRole'], ['other-tenant', 'SecondTenant']]) {
+    const isolated = await run(otherBackend, 'SharedCardB', cacheTestNetworkB, token);
+    assertSharedSourceEvidence(isolated, 'items', 'miss', 0);
+    assert.deepEqual(isolated.json.tables[0].rows, [{ Code: expected }]);
+    assert.ok(reads.some((read) => read.token === token && read.limit > 1));
+  }
+  const denied = await run(otherBackend, 'SharedCardB', cacheTestNetworkB, 'denied');
+  assert.equal(denied.status, 403, JSON.stringify(denied.json));
+  assert.deepEqual(denied.json.tables ?? [], [], 'a warm source cannot override a data access denial');
+}
+
+test('shared source cards opt-in crosses templates and processes, not role or tenant', async (t) => {
+  await sharedCardSourceScenario(t, await redisFixture(t), 15_000);
+});
+
+// Set only for an approved Redis fixture; that run uses a unique namespace with expiring keys.
+const sharedSourceTestRedisUrl = process.env.CMDP_SHARED_SOURCE_API_REDIS_URL;
+
+test('shared source opt-in rechecks class and field access before a warm personal result', async (t) => {
+  const redis = await redisFixture(t);
+  for (const classes of ['Asset', 'Target']) {
+    await t.test(classes === 'Asset' ? 'listed class' : 'unlisted class', async (t) => {
+      let denied = '';
+      const spec = {
+        version: 1, cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 },
+        steps: [{ ...SELECT, columns: ['Code', 'Rank'] }],
+        result: { tables: [{ ...TABLE, columns: ['Code', 'Rank'] }] }
+      };
+      const { request } = await sourceReadFixture(t, {
+        redis, templates: { SharedGrantCheck: spec }, cards: () => [{ _id: 1, Code: 'First', Rank: 42 }],
+        readExtra({ pathname, searchParams }) {
+          if (denied === 'class' && pathname.endsWith('/Asset/cards')) return { status: 403 };
+          if (denied === 'projection' && pathname.endsWith('/Asset/cards') &&
+            searchParams.get('attributes')?.split(',').includes('Rank')) return { status: 403 };
+          if (denied === 'field' && pathname.endsWith('/Asset/attributes')) {
+            return { data: [{ name: 'Code', type: 'string' }, { name: 'Rank', type: 'integer', _can_read: false }] };
+          }
+        },
+        env: { ...sharedSourceEnv(classes), ...redis.env }
+      });
+      const run = () => request('/templates/SharedGrantCheck/run?json=1', { token: 'editor' });
+      const cold = await run();
+      assert.equal(cold.status, 200, JSON.stringify(cold.json));
+      assert.equal((await run()).json.cache.status, 'hit');
+      for (const revoked of ['field', 'projection', 'class']) {
+        denied = revoked;
+        const result = await run();
+        assert.equal(result.status, 403, JSON.stringify(result.json));
+        assert.deepEqual(result.json.tables ?? [], []);
+      }
+    });
+  }
+});
+
+test('shared source permission probes preserve a strict upstream card filter', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = {
+    ...sourceSpec([{ ...SELECT, filters: [eq('Rank', 7)] }]),
+    cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 }
+  };
+  const { request, reads } = await sourceReadFixture(t, {
+    redis, templates: { SharedStrictA: spec, SharedStrictB: spec },
+    cards: () => [{ _id: 1, Code: 'First', Rank: 7 }, { _id: 2, Code: 'Second', Rank: 8 }],
+    env: { ...sharedSourceEnv('Asset'), ...redis.env }
+  });
+  const run = (name) => request('/templates/' + name + '/run?json=1', { token: 'editor' });
+  assertSharedSourceEvidence(await run('SharedStrictA'), 'items', 'miss', 0);
+  assertSharedSourceEvidence(await run('SharedStrictB'), 'items', 'hit', 1);
+  assert.ok(reads.length >= 3);
+  assert.ok(reads.every(({ rawFilter, terms }) => rawFilter && terms.some(([field, value]) => field === 'Rank' && value === '7')),
+    JSON.stringify(reads));
+});
+
+test('shared source cards opt-in against real Redis with a CMDBuild REST fixture', { skip: !sharedSourceTestRedisUrl }, async (t) => {
+  await sharedCardSourceScenario(t, { origin: sharedSourceTestRedisUrl,
+    env: { CMDBDYNAMIC_REDIS_KEY_PREFIX: `shared-source-api-test-${randomUUID()}` } });
+});
+
+test('shared source refresh invalidates other results and paged views, but noCache leaves them intact', async (t) => {
+  for (const realRedis of [false, true]) {
+    await t.test(realRedis ? 'real Redis' : 'fake Redis', { skip: realRedis && !sharedSourceTestRedisUrl }, async (t) => {
+      const redis = realRedis ? { origin: sharedSourceTestRedisUrl,
+        env: { CMDBDYNAMIC_REDIS_KEY_PREFIX: `shared-source-api-test-${randomUUID()}` } } : await redisFixture(t);
+      const env = { ...sharedSourceEnv('Asset'), ...redis.env };
+      const cache = { scopeMode: 'permissionOnly', ttlSeconds: 90 };
+      const ordinary = { ...sourceCacheParamSpec(), cache };
+      const paged = { ...sourceCacheParamSpec({}, 8, PAGED), cache };
+      let tag = 'Old';
+      const { request: a, reads, origin } = await sourceReadFixture(t, {
+        redis, env, templates: { RefreshSharedA: ordinary, RefreshSharedB: ordinary, RefreshSharedPaged: paged },
+        cards: () => sourceCacheFixtureRows(tag)
+      });
+      const b = await backend(t, origin, redis.origin, env);
+      const run = (request, code, query = {}) => request(sourceCacheRunPath(code, cacheTestNetworkA, { json: '1', ...query }),
+        { token: 'editor' });
+      const first = (query) => run(a, 'RefreshSharedA', query);
+      const second = (query) => run(b, 'RefreshSharedB', query);
+      const page = (viewId) => b('/templates/RefreshSharedPaged/table-page?' + new URLSearchParams({
+        network: cacheTestNetworkA, cmdpTable: JSON.stringify({ op: 'rows', table: 'items', viewId })
+      }), { token: 'editor' });
+      const assertResult = (response, code, status) => {
+        assert.equal(response.status, 200, JSON.stringify(response.json));
+        assert.equal(response.json.cache?.status, status);
+        assert.deepEqual(response.json.tables[0].rows, [{ Code: code }]);
+      };
+      const assertPage = (response, code) => {
+        assert.equal(response.status, 200, JSON.stringify(response.json));
+        assert.deepEqual(response.json.table.rows, [{ Code: code }]);
+        assert.ok(response.json.viewId);
+        return response.json.viewId;
+      };
+      const scans = () => reads.filter(({ limit }) => limit > 1).length;
+
+      assertSharedSourceEvidence(await first(), 'items', 'miss', 0);
+      const secondCold = await second();
+      assertResult(secondCold, 'FirstOld', 'miss');
+      assertSharedSourceEvidence(secondCold, 'items', 'hit', 1);
+      assertResult(await second(), 'FirstOld', 'hit');
+      const oldView = assertPage(await page(), 'FirstOld');
+      assert.equal(scans(), 1, 'both other templates must use the already warm source');
+
+      tag = 'New';
+      const bypass = await second({ noCache: '1' });
+      assertResult(bypass, 'FirstNew', undefined);
+      assert.equal(bypass.json.sourceCache, undefined);
+      assert.equal(scans(), 2, 'noCache reads the changed upstream source directly');
+      assertResult(await second(), 'FirstOld', 'hit');
+      assert.equal(assertPage(await page(oldView), 'FirstOld'), oldView, 'noCache must not rotate the shared source');
+      assert.equal(scans(), 2);
+
+      const refreshed = await first({ refresh: '1' });
+      assertResult(refreshed, 'FirstNew', 'refresh');
+      assertSharedSourceEvidence(refreshed, 'items', 'miss', 0);
+      assert.equal(scans(), 3, 'refresh must read the source even while it is fresh');
+
+      const expired = await page(oldView);
+      assert.equal(expired.status, 409, JSON.stringify(expired.json));
+      assert.equal(expired.json.reason, 'table_view_expired');
+      const rebuilt = await second();
+      assertResult(rebuilt, 'FirstNew', 'miss');
+      assertSharedSourceEvidence(rebuilt, 'items', 'hit', 1);
+      assertResult(await second(), 'FirstNew', 'hit');
+      assert.notEqual(assertPage(await page(), 'FirstNew'), oldView);
+      assert.equal(scans(), 3, 'rebuilding the result and view must reuse the refreshed source');
+    });
+  }
+});
+
+test('shared source native relations require the domain and both endpoint classes to be allowlisted', async (t) => {
+  const relation = { type: 'expandRelations', as: 'related', from: 'items', domain: 'AssetTarget' };
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 },
+    steps: [{ ...SELECT, filters: [{ path: '_id', op: 'equals', value: 501 }] }, relation],
+    result: { tables: [{ name: 'related', columns: ['Code', 'Domain'] }] } };
+  for (const [label, classes, domains, shared, realRedis] of [
+    ['explicit domain and endpoints', 'Asset,Target', 'AssetTarget', true, false],
+    ['domain missing from allowlist', 'Asset,Target', '', false, false],
+    ['endpoint missing from allowlist', 'Asset', 'AssetTarget', false, false],
+    ['explicit domain and endpoints on real Redis', 'Asset,Target', 'AssetTarget', true, true]
+  ]) {
+    await t.test(label, { skip: realRedis && !sharedSourceTestRedisUrl }, async (t) => {
+      const redis = realRedis ? { origin: sharedSourceTestRedisUrl,
+        env: { CMDBDYNAMIC_REDIS_KEY_PREFIX: `shared-source-api-test-${randomUUID()}` } } : await redisFixture(t);
+      const probes = [];
+      const relationReads = [];
+      let domainDenied = false;
+      const { request, reads } = await sourceReadFixture(t, {
+        redis, templates: { SharedRelationA: spec, SharedRelationB: spec },
+        cards: (name) => name === 'Asset' ? [{ _id: 501, Code: 'anchor' }] : [{ _id: 41, Code: 'related' }],
+        readExtra({ pathname }, token) {
+          if (pathname.endsWith('/domains/AssetTarget')) {
+            probes.push([token, 'domain']);
+            if (domainDenied && token === 'bob') return { status: 403 };
+            return { data: { name: 'AssetTarget', source: 'Asset', destination: 'Target', active: true } };
+          }
+          const attrs = /\/classes\/(Asset|Target)\/attributes$/.exec(pathname);
+          if (attrs) probes.push([token, attrs[1]]);
+          if (pathname.endsWith('/Asset/cards/501/relations')) {
+            relationReads.push(token);
+            return { data: [{ _id: 1, _sourceType: 'Asset', _sourceId: 501,
+              _destinationType: 'Target', _destinationId: 41, _domain: 'AssetTarget' }] };
+          }
+          if (pathname.endsWith('/Target/cards/41')) return { data: { _id: 41, Code: 'related' } };
+        },
+        env: { ...sharedSourceEnv(classes, domains), ...redis.env }
+      });
+      const run = (code, token) => request(`/templates/${code}/run?json=1`, { token });
+      const cold = await run('SharedRelationA', 'alice');
+      const warm = await run('SharedRelationB', 'bob');
+      for (const response of [cold, warm]) {
+        assert.equal(response.status, 200, JSON.stringify(response.json));
+        assert.equal(response.json.cache.status, 'bypass');
+        assert.equal(response.json.cache.reason, 'relation_visibility_recheck');
+        assert.deepEqual(response.json.tables[0].rows, [{ Code: 'related', Domain: 'AssetTarget' }]);
+      }
+      assert.deepEqual(relationReads, shared ? ['alice'] : ['alice', 'bob']);
+      if (shared) {
+        assertSharedSourceEvidence(cold, 'related', 'miss', 0);
+        assertSharedSourceEvidence(warm, 'related', 'hit', 1);
+        for (const surface of ['Asset', 'Target', 'domain']) {
+          assert.ok(probes.some(([token, name]) => token === 'bob' && name === surface), `missing warm ${surface} proof`);
+        }
+        for (const className of ['Asset', 'Target']) {
+          assert.ok(reads.some((read) => read.token === 'bob' && read.className === className && read.limit === 1),
+            `missing warm ${className} card probe`);
+        }
+        domainDenied = true;
+        const denied = await run('SharedRelationB', 'bob');
+        assert.equal(denied.status, 403, JSON.stringify(denied.json));
+        assert.deepEqual(denied.json.tables ?? [], []);
+      } else {
+        assert.ok(!warm.json.sourceCache?.some(({ alias, scope, status }) =>
+          alias === 'related' && scope === 'shared' && status === 'hit'));
+      }
+    });
+  }
+});
 
 test('ordinary result generations fence an old in-flight build in Redis across two BFFs and in memory', async (t) => {
   for (const shared of [true, false]) {
@@ -3191,4 +3549,119 @@ test('Redis does not exceed the REST budget to verify a source or mask a verific
     assert.equal(reads.length, 2);
     assert.equal(redis.sourceEntries.size, 0);
   }
+});
+
+// Shared source lease contention and fences for pinned views and publications.
+test('shared source refresh waits with metadata and rejects a scan started before its boundary', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'PinnedSourceRace';
+  const spec = { ...sourceCacheParamSpec(), cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 } };
+  const entered = deferredSignal();
+  const waiting = deferredSignal();
+  const release = deferredSignal();
+  const scans = [];
+  let tag = 'Old';
+  const mock = await upstream(t, { [code]: spec }, async (url) => {
+    if (url.pathname.endsWith('/Asset/attributes')) return { data: ['Code', 'Address'].map((name) => ({ name, type: 'string', active: true })) };
+    if (!url.pathname.endsWith('/Asset/cards')) return;
+    const captured = tag;
+    if (Number(url.searchParams.get('limit')) > 1) {
+      scans.push(captured);
+      if (captured === 'Old') { entered.resolve(); await release.promise; }
+    }
+    return { data: sourceCacheFixtureRows(captured) };
+  });
+  const env = sharedSourceEnv('Asset');
+  const a = await backend(t, mock, redis.origin, env);
+  const b = await backend(t, mock, redis.origin, env);
+  const path = sourceCacheRunPath(code, cacheTestNetworkA, { json: '1' });
+  const initial = a(path, { token: 'editor' });
+  let refresh;
+  try {
+    await Promise.race([entered.promise, initial.then((r) => assert.fail(JSON.stringify(r)))]);
+    const before = redis.sourceEvents.length;
+    tag = 'New';
+    let polls = 0;
+    redis.faults.onSourceMetadata = () => { if (++polls === 2) waiting.resolve(); };
+    refresh = b(path + '&refresh=1', { token: 'editor' });
+    await Promise.race([waiting.promise, refresh.then((r) => assert.fail(JSON.stringify(r)))]);
+    assert.deepEqual(redis.sourceEvents.slice(before), ['miss'], 'wait polls must not read or extend payloads');
+    assert.deepEqual(scans, ['Old'], 'refresh must wait for the current lease owner');
+  } finally { release.resolve(); }
+  await initial;
+  const refreshed = await refresh;
+  assertSharedSourceEvidence(refreshed, 'items', 'miss', 0);
+  assert.deepEqual(refreshed.json.tables[0].rows, [{ Code: 'FirstNew' }]);
+  assert.deepEqual(scans, ['Old', 'New']);
+});
+
+test('shared source expiry during dynamic page preparation prevents issuing a view', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'PinnedPageExpiry';
+  const spec = { ...sourceCacheParamSpec({}, 8, PAGED), cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 } };
+  const { request } = await sourceReadFixture(t, { redis, env: sharedSourceEnv('Asset'), templates: { [code]: spec },
+    cards: () => sourceCacheFixtureRows('') });
+  // Advance past freshness at the fence, while the payload is still retained.
+  redis.faults.onSourceCheck = () => { redis.faults.sourceTimeOffset = 31_000; };
+  const response = await request(`/templates/${code}/table-page?` + new URLSearchParams({
+    network: cacheTestNetworkA, cmdpTable: JSON.stringify({ table: 'items', op: 'rows' })
+  }), { token: 'editor' });
+  assert.equal(redis.sourceEntries.size, 1);
+  assert.equal(response.status, 409, JSON.stringify(response.json));
+  assert.equal(response.json.reason, 'table_view_expired');
+  assert.equal(response.json.viewId, undefined);
+});
+
+test('shared source fallback is scoped to the source, not the entire build', async (t) => {
+  const cache = { scopeMode: 'permissionOnly', ttlSeconds: 90 };
+  const base = { ...sourceCacheParamSpec(), cache };
+  const [a] = base.steps;
+  const both = (second) => ({ ...base, steps: [a, { ...a, as: 'second', ...second }],
+    result: { tables: [TABLE, { ...TABLE, name: 'second' }] } });
+  const run = (request, code) => request(sourceCacheRunPath(code, cacheTestNetworkA, { json: '1' }), { token: 'editor' });
+  await t.test('cached A and legitimately incomplete B may coexist', async (t) => {
+    const redis = await redisFixture(t);
+    const { request, reads } = await sourceReadFixture(t, { redis, env: sharedSourceEnv('Asset,Target'),
+      templates: { WarmPinnedA: base, DistinctSourceBypass: both({ className: 'Target', scanLimit: 2 }) },
+      cards: (name) => name === 'Target' ? [...sourceCacheFixtureRows('Target'), { _id: 3, Code: 'Third' }] : sourceCacheFixtureRows('Asset') });
+    const warm = await run(request, 'WarmPinnedA');
+    assertSharedSourceEvidence(warm, 'items', 'miss', 0);
+    assert.deepEqual(warm.json.tables.find(({ name }) => name === 'items')?.rows, [{ Code: 'FirstAsset' }]);
+    const response = await run(request, 'DistinctSourceBypass');
+    assertSharedSourceEvidence(response, 'items', 'hit', 1);
+    assert.equal(response.json.sourceCache.find(({ alias }) => alias === 'second')?.status, 'bypass');
+    assert.deepEqual(response.json.tables.find(({ name }) => name === 'second')?.rows, [{ Code: 'FirstTarget' }]);
+    assert.equal(reads.filter(({ className, limit }) => className === 'Asset' && limit > 1).length, 1);
+    assert.equal(redis.sourceEntries.size, 1);
+  });
+  await t.test('a missing version of the same source fences the build before REST fallback', async (t) => {
+    const redis = await redisFixture(t);
+    redis.faults.missPinnedSource = true;
+    const { request, reads } = await sourceReadFixture(t, { redis, env: sharedSourceEnv('Asset'),
+      templates: { RepeatedPinnedSource: both({}) }, cards: () => sourceCacheFixtureRows('') });
+    const response = await run(request, 'RepeatedPinnedSource');
+    assert.ok(redis.sourceEvents.includes('pinned-miss'), 'the second read must require the exact pinned version');
+    assert.equal(response.status, 409, JSON.stringify(response.json));
+    assert.equal(response.json.reason, 'table_view_expired');
+    assert.equal(reads.filter(({ limit }) => limit > 1).length, 1, 'no fallback scan for the pinned source');
+  });
+});
+
+test('shared source version changed during publish commit recheck prevents snapshot write', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'PinnedPublication';
+  const spec = { ...sourceCacheParamSpec(), publish: STATIC, cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 } };
+  let rotated = false;
+  const { request } = await sourceReadFixture(t, { redis, env: sharedSourceEnv('Asset'), templates: { [code]: spec },
+    cards: () => sourceCacheFixtureRows(''), readExtra(url) {
+      if (!rotated && url.pathname.endsWith('/Cst_QueryTemplate/cards') && redis.sourceEntries.size) {
+        for (const entry of redis.sourceEntries.values()) entry.version = randomUUID();
+        rotated = true;
+      }
+    } });
+  const response = await publish(request, code, spec, 'editor', { network: cacheTestNetworkA });
+  assert.equal(rotated, true);
+  assert.equal(response.status, 409, JSON.stringify(response.json));
+  assert.equal(response.json.reason, 'table_view_expired');
+  assert.equal(redis.commits.length, 0);
 });

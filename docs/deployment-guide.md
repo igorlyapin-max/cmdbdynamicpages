@@ -42,6 +42,8 @@ CMDP_LOG_FORMAT=json
 CMDP_DIAGNOSTIC_MODE=off
 ```
 
+Shared report source caching is optional and disabled by default. Use the `CMDBDYNAMIC_SHARED_REPORT_SOURCE_*` settings in `.env.example` only after verifying the [source visibility requirements](runbook.md#report-source-reads).
+
 The repository includes a backend `Dockerfile` for container deployment. The image runs as the `node` user, listens on `8093`, and uses `/health/live` only as the container liveness healthcheck. Structured logs always go to stdout/stderr; the platform collector, agent, or sidecar owns their onward delivery. `docker compose ... logs` proves only local output; verify the external route with `scripts/verify-platform-log-route.sh` and a platform-owned collector query. The base Compose file does not configure a Docker logging driver or a syslog topology.
 
 For direct application-to-syslog delivery, set `CMDP_SYSLOG_HOST` and run the explicit overlay:

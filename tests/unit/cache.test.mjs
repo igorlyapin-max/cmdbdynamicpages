@@ -118,6 +118,15 @@ test('runtime cache keys separate otherwise identical templates under different 
   assert.notEqual(keyFor('Cst_QueryTool'), keyFor('Acme_QueryTool'));
 });
 
+test('only CMDB model view adds the HTML renderer version to the runtime cache key', () => {
+  const runtimeCache = normalizeRuntimeCacheConfig(defaultRuntimeConfig());
+  const keyPayload = (spec) => runtimeCacheKeyParts('Cst_QueryTool', { code: 'Template', spec }, {}, { username: 'alice' },
+    executionOptions, runtimeCache, normalizeTemplateCacheConfig(spec, runtimeCache), dependencyMapWithHash(spec), {}).keyPayload;
+
+  assert.equal(keyPayload({ version: 1, kind: 'cmdbBuildView' }).modelViewHtmlVersion, 3);
+  assert.equal(keyPayload(baseSpec).modelViewHtmlVersion, undefined);
+});
+
 test('changing effective execution limits cannot reuse results computed under the old settings', () => {
   const runtimeCache = normalizeRuntimeCacheConfig(defaultRuntimeConfig());
   const cacheConfig = normalizeTemplateCacheConfig(baseSpec, runtimeCache);
