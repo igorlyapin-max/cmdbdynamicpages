@@ -34,7 +34,7 @@ HTTP endpoints доступны без CMDBuild cookie. Backend по умолч�
 | `CMDBDYNAMIC_REDIS_ENABLED` | `true` | Отключение дает `503` для H1 |
 | `CMDBDYNAMIC_REDIS_REQUIRED` | `false`; runtime Compose `true` | Запрещает memory fallback и делает Redis обязательным для H2 |
 | `CMDBDYNAMIC_HEALTH_REDIS_REQUIRED` | `true` | Требует Redis в H2 даже при разрешенном memory fallback |
-| `CMDBDYNAMIC_REDIS_TIMEOUT_MS` | `500`, минимум `100` ms | Таймаут Redis-команды |
+| `CMDBDYNAMIC_REDIS_TIMEOUT_MS` | `2000`, минимум `100` ms | Таймаут Redis-команды |
 | `CMDP_D2_RENDER_ENABLED` | `true` | Участие renderer в readiness |
 | `CMDP_D2_BINARY` | `/usr/local/bin/d2` | Исполняемый renderer в image |
 | `CMDP_D2_IMPORT_BINARY` | `/usr/local/bin/cmdp-d2-import` | Исполняемый importer в image |

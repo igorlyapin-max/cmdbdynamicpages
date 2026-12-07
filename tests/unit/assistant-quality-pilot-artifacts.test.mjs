@@ -1,8 +1,34 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { test } from 'node:test';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { after, before, test } from 'node:test';
 import { buildAssistantRequirementLedger } from '../../scripts/assistant-requirements.mjs';
 import { buildPilotDraft } from '../../scripts/assistant-quality-pilot-artifacts.mjs';
+
+let buildDir;
+const configuredImporter = process.env.CMDP_D2_IMPORT_BINARY;
+before(() => {
+  if (process.env.CMDP_TEST_PILOT_D2_IMPORT_BINARY) {
+    process.env.CMDP_D2_IMPORT_BINARY = process.env.CMDP_TEST_PILOT_D2_IMPORT_BINARY;
+    return;
+  }
+  if (configuredImporter) return;
+  buildDir = mkdtempSync(join(tmpdir(), 'cmdp-pilot-import-'));
+  const binary = join(buildDir, process.platform === 'win32' ? 'cmdp-d2-import.exe' : 'cmdp-d2-import');
+  execFileSync('go', ['build', '-o', binary, './cmd/cmdp-d2-import'], {
+    cwd: fileURLToPath(new URL('../../', import.meta.url)), timeout: 180_000, stdio: 'inherit'
+  });
+  process.env.CMDP_D2_IMPORT_BINARY = binary;
+});
+after(() => {
+  if (configuredImporter === undefined) delete process.env.CMDP_D2_IMPORT_BINARY;
+  else process.env.CMDP_D2_IMPORT_BINARY = configuredImporter;
+  if (buildDir) rmSync(buildDir, { recursive: true, force: true });
+});
 
 const d2Source = `classes: {
   item: {
@@ -179,11 +205,47 @@ test('C accepts placement Notes under a quoted D2 map with non-structural indent
   assert.equal(draft.authoring.d2.source, authored);
 });
 
+test('C uses AST ownership for same-line nested maps and respects UTF-8 byte spans and CRLF', () => {
+  const source = '# \u041f\u043b\u0430\u043d \u{1f4cd}\r\nouter: { "child.one": {\r\n  } }\r\n';
+  const note = '    """\r\n    Notes: |md\r\n      binding-result: items\r\n    |\r\n    """\r\n';
+  const authored = source.replace('  } }', note + '  } }');
+  const options = args(specFixture(), { variant: 'C', d2Source: source, authoredD2Source: authored });
+  assert.deepEqual(buildPilotDraft(options).authoring.d2, {
+    source: authored, sourceHash: createHash('sha256').update(authored).digest('hex')
+  });
+  assert.throws(() => buildPilotDraft({ ...options, authoredD2Source: authored.replaceAll('\r\n', '\n') }), /may change only/);
+});
+
+test('C rejects Notes under style, and distinguishes a class owner from an object with the same ID', () => {
+  const note = '    """\n    Notes: |md\n      binding-result: items\n    |\n    """\n';
+  const style = 'object: {\n  style: {\n    fill: red\n  }\n}\n';
+  assert.throws(() => buildPilotDraft(args(specFixture(), { variant: 'C', d2Source: style,
+    authoredD2Source: style.replace('    fill:', note + '    fill:') })), /must be owned by a declared/);
+  const template = 'classes: {\n  item: {\n  }\n}\nitem: {\n  class: item\n}\n';
+  const classNote = template.replace('  }', note + '  }');
+  const objectNote = template.replace('  class: item', note + '  class: item');
+  assert.throws(() => buildPilotDraft(args(specFixture(), { variant: 'C', d2Source: classNote,
+    authoredD2Source: objectNote })), /preserve existing bindings on their owners/);
+});
+
+test('variant C fails closed without the binary while A and B still build', () => {
+  const binary = process.env.CMDP_D2_IMPORT_BINARY;
+  process.env.CMDP_D2_IMPORT_BINARY = join(binary, 'missing');
+  try {
+    for (const variant of ['A', 'B']) assert.doesNotThrow(() => buildPilotDraft(args(specFixture(), { variant })));
+    assert.throws(() => buildPilotDraft(args(specFixture(), { variant: 'C' })), {
+      code: 'pilot_d2_notes_diagnostics_unavailable'
+    });
+  } finally {
+    process.env.CMDP_D2_IMPORT_BINARY = binary;
+  }
+});
+
 test('C rejects exact Notes directives in arrow declarations and nested selectors', () => {
-  for (const arrow of ['left -> right', 'left <- right', 'left -- right', '(left -> right)[0]']) {
+  for (const arrow of ['src -> dst', 'src <- dst', 'src -- dst', '(src -> dst)[0]']) {
     for (const child of ['', '  source-arrowhead: {\n']) {
-      const baseline = d2Source + `\nleft -> right\n${arrow}: {\n${child}${child ? '  }\n' : ''}}\n`;
-      const authored = baseline.replace(`${arrow}: {\n${child}`, `${arrow}: {\n${child}    """\n    Notes: |md\n      binding-result: items\n    |\n    """\n`);
+      const baseline = d2Source + '\nsrc -> dst\n';
+      const authored = baseline + `${arrow}: {\n${child}    """\n    Notes: |md\n      binding-result: items\n    |\n    """\n${child ? '  }\n' : ''}}\n`;
       assert.throws(() => buildPilotDraft(args(specFixture(), {
         variant: 'C', d2Source: baseline, authoredD2Source: authored
       })), /not on an arrow/);
@@ -193,6 +255,33 @@ test('C rejects exact Notes directives in arrow declarations and nested selector
   assert.throws(() => buildPilotDraft(args(specFixture(), {
     variant: 'C', d2Source: d2Source + inlineArrow, authoredD2Source: authoredD2Source + inlineArrow
   })), /not on an arrow/);
+});
+
+test('Pilot CLI dry-run builds the A/B/C mapping matrix with the pinned importer', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'cmdp-pilot-matrix-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const files = {
+    input: { spec: specFixture(), d2Source, authoredD2Source, knowledgeByBlock },
+    oracle: { outcome: 'accepted' },
+    manifest: {
+      freeze: { dataHash: 'a'.repeat(64), catalogHash: 'b'.repeat(64), promptHash: 'c'.repeat(64),
+        model: 'sandbox', modelRevision: 'fixture-v1' },
+      repeats: 1, limits: { maxModelRequests: 1, maxRows: 5, timeoutMs: 1000, traversalDepth: 2 },
+      scenarios: [{ id: 'Notes', split: 'holdout', dataKind: 'synthetic', modes: ['mapping'],
+        inputPath: 'input.json', oraclePath: 'oracle.json' }]
+    }
+  };
+  for (const [name, value] of Object.entries(files)) writeFileSync(join(dir, name + '.json'), JSON.stringify(value));
+  const run = () => execFileSync(process.execPath, [
+    fileURLToPath(new URL('../../scripts/assistant-quality-pilot.mjs', import.meta.url)), '--manifest', join(dir, 'manifest.json')
+  ], { encoding: 'utf8', timeout: 20_000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const report = JSON.parse(run());
+  assert.equal(report.status, 'dry-run');
+  assert.equal(report.planned, 3);
+  writeFileSync(join(dir, 'input.json'), JSON.stringify({ ...files.input,
+    authoredD2Source: authoredD2Source.replace('class: item', 'class: link') }));
+  assert.throws(run, (error) => error.status === 1 && error.stdout === '' &&
+    JSON.parse(error.stderr).code === 'pilot_invalid_draft');
 });
 
 test('C rejects missing, ambiguous, conflicting or non-Notes changes without echoing values', () => {
@@ -206,10 +295,10 @@ test('C rejects missing, ambiguous, conflicting or non-Notes changes without ech
   assert.throws(() => build(authoredD2Source.replace('card-source: relation-source', 'card-source: private value')), /exact card-source ID/);
   assert.throws(() => build(authoredD2Source.replace('card-source: relation-source', 'card-source: current\n      card-source: relation-source')), /one non-empty value/);
   const rootNotes = '"""\nNotes: |md\n  binding-result: items\n|\n"""\n';
-  assert.throws(() => build(d2Source + rootNotes), /may change only/);
+  assert.throws(() => build(d2Source + rootNotes), /must be owned by a declared/);
   const vars = 'vars: {\n}\n';
   const varsNotes = 'vars: {\n  """\n  Notes: |md\n    binding-result: items\n  |\n  """\n}\n';
-  assert.throws(() => buildPilotDraft(args(spec, { variant: 'C', d2Source: d2Source + vars, authoredD2Source: d2Source + varsNotes })), /may change only/);
+  assert.throws(() => buildPilotDraft(args(spec, { variant: 'C', d2Source: d2Source + vars, authoredD2Source: d2Source + varsNotes })), /must be owned by a declared/);
   assert.throws(() => build(authoredD2Source.replace('binding-result: Selected items', 'binding-result: private-value')), (error) => {
     assert.match(error.message, /one exact block ID or name/);
     return !error.message.includes('private-value');

@@ -26,7 +26,7 @@ const help = [
   '<p style="background-image:url(/fixture-help-probe)" onclick="window.modelHelpRan = true">Click guidance</p>'
 ].join('');
 
-function modelFixture({ snapshot, incomplete }) {
+function modelFixture({ snapshot, incomplete, domainsUnavailable }) {
   const spec = defaultCmdbBuildViewSpec();
   if (snapshot) spec.publish.mode = 'staticSnapshot';
   const wideHelp = '<table><caption>Fixture measurement history</caption><tr>' +
@@ -54,7 +54,7 @@ function modelFixture({ snapshot, incomplete }) {
     [rest + '/domains?limit=500', [domain]],
     [rest + '/domains/FixtureLink', domain],
     [rest + '/domains/FixtureLink/attributes?scope=service&limit=1000', [{ name: 'EdgeWeightToken', type: 'integer' }]],
-    [rest + '/lookup_types?limit=1000', [{ name: 'FixtureLookup' }]],
+    [rest + '/lookup_types?limit=1000', [{ name: 'FixtureLookup', parent: 'LookupParentToken' }]],
     [rest + '/lookup_types/FixtureLookup/values?scope=service&limit=1000', [
       { _id: 1, description: 'LookupValueToken', code: 'first' },
       { _id: 2, description: 'Other lookup value', code: 'second' }
@@ -63,6 +63,7 @@ function modelFixture({ snapshot, incomplete }) {
   async function execute() {
     const unexpected = [];
     const result = await executeCmdbBuildViewSpec(async (path) => {
+      if (domainsUnavailable && path === rest + '/domains?limit=500') return { ok: false, statusCode: 503 };
       if (metadata.has(path)) return { ok: true, statusCode: 200, json: {
         success: true, data: metadata.get(path),
         ...(incomplete && path === rest + '/domains?limit=500' ? { meta: { total: 501 } } : {})
@@ -76,8 +77,8 @@ function modelFixture({ snapshot, incomplete }) {
   return { template, execute };
 }
 
-async function withModelShell(mode, run, { snapshot = false, viewport, incomplete = false } = {}) {
-  const { template, execute } = modelFixture({ snapshot, incomplete });
+async function withModelShell(mode, run, { snapshot = false, viewport, incomplete = false, domainsUnavailable = false } = {}) {
+  const { template, execute } = modelFixture({ snapshot, incomplete, domainsUnavailable });
   const response = await execute();
   if (snapshot) Object.assign(response, {
     action: 'run', snapshotFound: true,
@@ -171,6 +172,11 @@ test('Viewer mounts the CMDB model, preserves the URL on link activation and fil
     assert.equal(await leafTitle.isVisible(), false);
     await search.fill('  deepsearchtoken  ');
     await nativeAttribute.waitFor({ state: 'visible' });
+    const box = await nativeAttribute.boundingBox();
+    assert.ok(box?.width > 0 && box.height > 0);
+    assert.equal(await leaf.getByText('FixtureStatus', { exact: true }).isVisible(), false, 'class index must not show unrelated attributes');
+    assert.equal(await root.locator('#cmdp-build-domains').isVisible(), false);
+    assert.equal(await root.locator('#cmdp-build-lookups').isVisible(), false);
     assert.equal(await root.locator('details[data-cmdp-model-class]#cmdp-build-class-FixtureOther').isVisible(), false);
     await search.fill('');
     assert.equal(await leafTitle.isVisible(), false, 'clearing search restores the collapsed branch');
@@ -203,6 +209,11 @@ test('Viewer shows catalog evidence and reveals matching values and domain attri
     await value.waitFor({ state: 'visible' });
     assert.equal(await lookup.getByText('Other lookup value', { exact: true }).isVisible(), false);
     assert.equal(await details.isVisible(), false);
+    await search.fill('LookupParentToken');
+    await lookup.locator('summary').waitFor({ state: 'visible' });
+    assert.equal(await value.isVisible(), false, 'panel metadata does not match unrelated value rows');
+    await search.fill('FixtureLookup');
+    await value.waitFor({ state: 'visible' });
     await search.fill('edgeweighttoken');
     await attribute.waitFor({ state: 'visible' });
     assert.equal(await lookup.isVisible(), false);
@@ -219,6 +230,28 @@ test('Viewer shows catalog evidence and reveals matching values and domain attri
     assert.equal(new URL(page.url()).hash, '#' + leafId);
     assert.equal(requests.length, 1);
   }, { incomplete: true });
+});
+
+test('Viewer distinguishes an unavailable section from no search matches', async () => {
+  await withModelShell('runtime', async ({ root }) => {
+    const domains = root.locator('#cmdp-build-domains');
+    const unavailable = domains.getByText('Domains unavailable.', { exact: true });
+    const noMatches = root.getByText('No matches in the model.', { exact: true });
+    const search = root.getByRole('textbox', { name: 'Search in CMDBuild model' });
+    await unavailable.waitFor({ state: 'visible' });
+    const box = await unavailable.boundingBox();
+    assert.ok(box?.width > 0 && box.height > 0);
+    assert.equal(await domains.getByText('No domains found.').count(), 0);
+
+    await search.fill('MissingToken');
+    await noMatches.waitFor({ state: 'visible' });
+    assert.equal(await unavailable.isVisible(), false);
+    assert.equal(await root.getByText('Domains: could not be read.').isVisible(), true);
+    await root.getByRole('link', { name: 'Domains: Unavailable' }).click();
+    await unavailable.waitFor({ state: 'visible' });
+    assert.equal(await search.inputValue(), '');
+    assert.equal(await noMatches.isVisible(), false);
+  }, { domainsUnavailable: true });
 });
 
 test('Designer mounts the real model preview and renders Help tables without activating metadata markup', async () => {

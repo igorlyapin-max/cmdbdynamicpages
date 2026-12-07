@@ -54,7 +54,8 @@ import { createTemplateTransferPackage, readTemplateTransferPackage, templateTra
 import { resolveTemplateParameters, staticSnapshotParamPairs } from './template-parameters.mjs';
 import { runtimeRowIdentity, runtimeRowValue, runtimeSemanticKey, setRuntimeRowSemantics, setRuntimeRowValue,
   inheritRuntimeRowSemantics, mergeRuntimeRowSemantics, deriveRuntimeRowSemantics } from './runtime-row-semantics.mjs';
-import { areReportSourceVersionsCurrent, getReportSource, getReportSourceVersion, putReportSource, releaseReportSourceLease, takeReportSourceLease } from './report-source-redis.mjs';
+import { areReportSourceVersionsCurrent, getReportSource, getReportSourceVersion, putReportSource, releaseReportSourceLease,
+  reportSnapshotCommitScript, reportSourceVersionCheckArgs, takeReportSourceLease } from './report-source-redis.mjs';
 
 const APPLICATION_BUILD_IDENTITY = readApplicationBuildIdentity();
 const APPLICATION_BUILD = publicApplicationBuildIdentity(APPLICATION_BUILD_IDENTITY);
@@ -153,7 +154,7 @@ const TLS_CA_FILE = String(process.env.CMDP_TLS_CA_FILE || '').trim();
 const NODE_EXTRA_CA_CERTS = String(process.env.NODE_EXTRA_CA_CERTS || '').trim();
 const REDIS_ENABLED = process.env.CMDBDYNAMIC_REDIS_ENABLED !== 'false';
 const REDIS_KEY_PREFIX = process.env.CMDBDYNAMIC_REDIS_KEY_PREFIX || 'cmdp';
-const REDIS_TIMEOUT_MS = Math.max(100, Number(process.env.CMDBDYNAMIC_REDIS_TIMEOUT_MS || 500) || 500);
+const REDIS_TIMEOUT_MS = Math.max(100, Number(process.env.CMDBDYNAMIC_REDIS_TIMEOUT_MS) || 2000);
 const REDIS_RETRY_AFTER_MS = Math.max(1000, Number(process.env.CMDBDYNAMIC_REDIS_RETRY_AFTER_MS || 30000) || 30000);
 const REGEX_MAX_PATTERN_LENGTH = Math.max(16, Number(process.env.CMDBDYNAMIC_REGEX_MAX_PATTERN_LENGTH || 500) || 500);
 const REGEX_MAX_INPUT_LENGTH = Math.max(1024, Number(process.env.CMDBDYNAMIC_REGEX_MAX_INPUT_LENGTH || 100000) || 100000);
@@ -454,7 +455,7 @@ const metricsState = {
 let shuttingDown = false;
 const redisState = {
   available: null,
-  lastError: '',
+  rootFailure: null,
   lastCheckedAt: null,
   disabledUntil: 0
 };
@@ -8850,6 +8851,32 @@ function redisCommandError(message, cause, timing = {}) {
   return Object.assign(new Error(message), { redisFailure: { cause, ...timing } });
 }
 
+function makeRedisIncident(error, operation) {
+  const failure = error?.redisFailure;
+  const cause = ['timeout', 'connection', 'access_denied'].includes(failure?.cause) ? failure.cause : 'unavailable';
+  return {
+    incidentId: crypto.randomUUID(),
+    cause,
+    failedAt: new Date().toISOString(),
+    ...(cause === 'timeout' && Number.isFinite(failure.timeoutMs) ? { timeoutMs: failure.timeoutMs } : {}),
+    operation: ['DEL', 'EVAL', 'EXPIRE', 'GET', 'MGET', 'MSET', 'PING', 'SADD', 'SET', 'SMEMBERS', 'TIME', 'tls_ca'].includes(operation)
+      ? operation : 'other'
+  };
+}
+
+function enterRedisBackoff(incident) {
+  const { operation, ...rootFailure } = incident;
+  redisState.available = false;
+  redisState.rootFailure = rootFailure;
+  redisState.lastCheckedAt = rootFailure.failedAt;
+  redisState.disabledUntil = Date.parse(rootFailure.failedAt) + REDIS_RETRY_AFTER_MS;
+  const requestId = currentRequestId();
+  logWarn('redis.unavailable', {
+    backend: 'memory', retryAfterMs: REDIS_RETRY_AFTER_MS, redisFailure: incident,
+    ...(requestId ? { requestId } : {})
+  });
+}
+
 function parseRedisReply(buffer, offset = 0) {
   if (offset >= buffer.length) return null;
   const type = String.fromCharCode(buffer[offset]);
@@ -8896,8 +8923,9 @@ async function redisCommand(parts, options = {}) {
   const now = Date.now();
   if (!options.force && !options.isolatedDiagnostics && !options.isolatedReportSource && redisState.disabledUntil && redisState.disabledUntil > now) {
     incMetric('cmdp_redis_errors_total', { reason: 'temporarily_unavailable' });
-    throw redisCommandError(redisState.lastError || 'Redis is temporarily unavailable.', 'backoff', {
-      retryAfterMs: redisState.disabledUntil - now
+    throw redisCommandError('Redis is temporarily unavailable.', 'backoff', {
+      retryAfterMs: redisState.disabledUntil - now,
+      rootFailure: redisState.rootFailure
     });
   }
   const config = parseRedisUrl(REDIS_URL);
@@ -8910,8 +8938,14 @@ async function redisCommand(parts, options = {}) {
         ...(net.isIP(config.host) ? {} : { servername: config.host }),
         ...(config.tlsCaFile ? { ca: fs.readFileSync(config.tlsCaFile, 'utf8') } : {})
       };
-    } catch (error) {
-      throw new Error(`Redis TLS CA file is not readable: ${error && error.code ? error.code : 'read_failed'}.`);
+    } catch {
+      const error = redisCommandError('Redis TLS CA file is not readable.', 'connection');
+      error.redisIncident = makeRedisIncident(error, 'tls_ca');
+      if (!options.isolatedDiagnostics && !options.isolatedReportSource) {
+        incMetric('cmdp_redis_errors_total', { reason: 'command_failed' });
+        enterRedisBackoff(error.redisIncident);
+      }
+      throw error;
     }
   }
   const commands = [];
@@ -8944,10 +8978,8 @@ async function redisCommand(parts, options = {}) {
             // A command-level ACL rejection is different from an error inside the script.
             const evalDenied = error.redisError && /^Redis error: NOPERM .*permissions? to run (?:the )?['`]?eval['`]? command\b/i.test(error.message);
             incMetric('cmdp_redis_errors_total', { reason: evalDenied ? 'snapshot_commit_denied' : 'snapshot_commit_unconfirmed' });
-            reject(evalDenied
-              ? snapshotStoreError('snapshot_storage_unavailable', 'Redis denied the snapshot write command.')
-              : snapshotStoreError('snapshot_commit_outcome_unknown',
-                'The snapshot write was sent, but its outcome could not be confirmed. Reload the public report before retrying.'));
+            const incident = makeRedisIncident(evalDenied ? redisCommandError('', 'access_denied') : error, 'EVAL');
+            reject(snapshotCommitStorageError({ redisIncident: incident }, !evalDenied));
             return;
           }
           const deadlineExpired = error.code === 'draft_preview_timeout' || commit.remainingMs() <= 0;
@@ -8961,31 +8993,19 @@ async function redisCommand(parts, options = {}) {
           return;
         }
         incMetric('cmdp_redis_errors_total', { reason: 'command_failed' });
-        const previousAvailable = redisState.available;
-        const previousError = redisState.lastError;
-        redisState.available = false;
-        redisState.lastError = error.message || String(error);
-        redisState.lastCheckedAt = new Date().toISOString();
-        redisState.disabledUntil = Date.now() + REDIS_RETRY_AFTER_MS;
-        if (previousAvailable !== false || previousError !== redisState.lastError) {
-          logWarn('redis.unavailable', {
-            backend: 'memory',
-            retryAfterMs: REDIS_RETRY_AFTER_MS,
-            ...(options.snapshotRead ? {} : { url: sanitizeRedisUrl(REDIS_URL), error: redisState.lastError })
-          });
-        }
+        error.redisIncident = makeRedisIncident(error, commit ? 'TIME' : parts[0]);
+        enterRedisBackoff(error.redisIncident);
         reject(error);
       } else {
         if (options.isolatedDiagnostics || options.isolatedReportSource) { resolve(value); return; }
         const wasUnavailable = redisState.available === false;
         redisState.available = true;
-        redisState.lastError = '';
+        redisState.rootFailure = null;
         redisState.lastCheckedAt = new Date().toISOString();
         redisState.disabledUntil = 0;
         if (wasUnavailable) {
           logInfo('redis.available', {
-            backend: 'redis',
-            url: sanitizeRedisUrl(REDIS_URL)
+            backend: 'redis'
           });
         }
         resolve(value);
@@ -9019,7 +9039,7 @@ async function redisCommand(parts, options = {}) {
           if (!parsed) return;
           buffer = buffer.subarray(parsed.offset);
           if (dispatched) {
-            if (![-1, 0, 1].includes(parsed.value)) throw new Error('Invalid Redis snapshot commit reply.');
+            if (![-2, -1, 0, 1].includes(parsed.value)) throw new Error('Invalid Redis snapshot commit reply.');
             finish(null, parsed.value);
           } else if (nextCommand < commands.length) {
             if (parsed.value !== 'OK') throw new Error('Invalid Redis session setup reply.');
@@ -9341,7 +9361,8 @@ async function redisStatus(options = {}) {
       transportSecurity: redisTransportSecurity(),
       keyPrefix: REDIS_KEY_PREFIX,
       lastCheckedAt: redisState.lastCheckedAt,
-      error: error && error.message ? error.message : String(error)
+      error: 'Redis is unavailable.',
+      ...(redisState.rootFailure ? { redisFailure: redisState.rootFailure } : {})
     };
   }
 }
@@ -10640,6 +10661,17 @@ function dynamicPagesClientScript() {
       snapshotReadRetry: 'Retry reading the snapshot',
       snapshotStorageTimeout: 'Could not read the snapshot: Redis did not respond within {timeoutMs} ms.',
       snapshotStorageBackoff: 'Snapshot reading is paused after a Redis error. Retry in {retryAfterSeconds} s.',
+      snapshotStorageBackoffWithCause: 'Snapshot reading is paused: {reason}. Retry in {retryAfterSeconds} s.',
+      snapshotStoragePreviousTimeout: 'the previous Redis command did not respond within {timeoutMs} ms',
+      snapshotStoragePreviousConnection: 'the previous Redis connection failed',
+      snapshotStoragePreviousAccessDenied: 'Redis denied the previous request',
+      snapshotCommitStorageBackoff: 'The snapshot was not replaced: Redis access is paused. Retry in {retryAfterSeconds} s.',
+      snapshotCommitStorageBackoffWithCause: 'The snapshot was not replaced: {reason}. Retry in {retryAfterSeconds} s.',
+      snapshotCommitStorageTimeout: 'The snapshot was not replaced: Redis did not respond within {timeoutMs} ms.',
+      snapshotCommitStorageAccess: 'The snapshot was not replaced: Redis denied access.',
+      snapshotCommitStorageConnection: 'The snapshot was not replaced: could not connect to Redis.',
+      snapshotCommitStorageTlsCa: 'The snapshot was not replaced: the Redis TLS CA file is not readable.',
+      snapshotCommitStorageUnavailable: 'The snapshot was not replaced: Redis is unavailable.',
       snapshotStorageAccess: 'Could not read the snapshot: Redis denied access.',
       snapshotStorageConnection: 'Could not connect to Redis to read the snapshot.',
       snapshotStorageInvalid: 'The stored snapshot or its publication state is invalid.',
@@ -12272,6 +12304,17 @@ function dynamicPagesClientScript() {
       snapshotReadRetry: 'Повторить проверку чтения',
       snapshotStorageTimeout: 'Не удалось прочитать снимок: Redis не ответил за {timeoutMs} мс.',
       snapshotStorageBackoff: 'Чтение снимка приостановлено после ошибки Redis. Повторите через {retryAfterSeconds} с.',
+      snapshotStorageBackoffWithCause: 'Чтение снимка приостановлено: {reason}. Повторите через {retryAfterSeconds} с.',
+      snapshotStoragePreviousTimeout: 'предыдущая команда Redis не ответила за {timeoutMs} мс',
+      snapshotStoragePreviousConnection: 'предыдущее соединение с Redis завершилось ошибкой',
+      snapshotStoragePreviousAccessDenied: 'Redis отказал в доступе при предыдущем запросе',
+      snapshotCommitStorageBackoff: 'Снимок не заменён: обращения к Redis приостановлены. Повторите через {retryAfterSeconds} с.',
+      snapshotCommitStorageBackoffWithCause: 'Снимок не заменён: {reason}. Повторите через {retryAfterSeconds} с.',
+      snapshotCommitStorageTimeout: 'Снимок не заменён: Redis не ответил за {timeoutMs} мс.',
+      snapshotCommitStorageAccess: 'Снимок не заменён: Redis отказал в доступе.',
+      snapshotCommitStorageConnection: 'Снимок не заменён: не удалось подключиться к Redis.',
+      snapshotCommitStorageTlsCa: 'Снимок не заменён: файл CA для TLS-соединения с Redis недоступен для чтения.',
+      snapshotCommitStorageUnavailable: 'Снимок не заменён: Redis недоступен.',
       snapshotStorageAccess: 'Не удалось прочитать снимок: Redis отказал в доступе.',
       snapshotStorageConnection: 'Не удалось подключиться к Redis для чтения снимка.',
       snapshotStorageInvalid: 'Сохранённый снимок или состояние его публикации некорректны.',
@@ -15801,10 +15844,23 @@ function dynamicPagesClientScript() {
     if (diagnostic?.code !== 'snapshot_storage_unavailable') return '';
     var storage = diagnostic.diagnostics?.snapshotStorage;
     if (!storage) return '';
-    if (storage?.cause === 'timeout' && storage.timeoutMs) return t('snapshotStorageTimeout', { timeoutMs: storage.timeoutMs });
+    var commit = storage.phase === 'snapshot_commit';
+    if (storage?.cause === 'timeout' && storage.timeoutMs) return t(commit ? 'snapshotCommitStorageTimeout' : 'snapshotStorageTimeout', { timeoutMs: storage.timeoutMs });
     if (storage?.cause === 'backoff' && storage.retryAfterMs) {
-      return t('snapshotStorageBackoff', { retryAfterSeconds: Math.ceil(storage.retryAfterMs / 1000) });
+      var retryAfterSeconds = Math.ceil(storage.retryAfterMs / 1000);
+      var rootFailure = storage.rootFailure;
+      var reason = rootFailure?.cause === 'timeout' && rootFailure.timeoutMs
+        ? t('snapshotStoragePreviousTimeout', { timeoutMs: rootFailure.timeoutMs })
+        : rootFailure?.cause === 'connection' ? t('snapshotStoragePreviousConnection')
+          : rootFailure?.cause === 'access_denied' ? t('snapshotStoragePreviousAccessDenied') : '';
+      return reason
+        ? t(commit ? 'snapshotCommitStorageBackoffWithCause' : 'snapshotStorageBackoffWithCause', { reason: reason, retryAfterSeconds: retryAfterSeconds })
+        : t(commit ? 'snapshotCommitStorageBackoff' : 'snapshotStorageBackoff', { retryAfterSeconds: retryAfterSeconds });
     }
+    if (commit && storage.operation === 'tls_ca') return t('snapshotCommitStorageTlsCa');
+    if (commit && storage.cause === 'access_denied') return t('snapshotCommitStorageAccess');
+    if (commit && storage.cause === 'connection') return t('snapshotCommitStorageConnection');
+    if (commit) return t('snapshotCommitStorageUnavailable');
     if (storage?.cause === 'access_denied') return t('snapshotStorageAccess');
     if (storage?.cause === 'connection') return t('snapshotStorageConnection');
     if (storage?.cause === 'invalid_snapshot') return t('snapshotStorageInvalid');
@@ -41216,7 +41272,6 @@ const REPORT_SOURCE_CACHE_PROOF = 2;
 const sharedReportSourceNames = (value) => new Set(String(value || '').split(',')
   .map((name) => name.trim()).filter((name) => /^[a-zA-Z][a-zA-Z0-9_]*$/.test(name)).map((name) => name.toLowerCase()));
 const SHARED_REPORT_SOURCE_CLASSES = sharedReportSourceNames(process.env.CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES);
-const SHARED_REPORT_SOURCE_DOMAINS = sharedReportSourceNames(process.env.CMDBDYNAMIC_SHARED_REPORT_SOURCE_DOMAINS);
 const SHARED_REPORT_SOURCE_RETENTION_MS = toPositiveInt(process.env.CMDBDYNAMIC_SHARED_REPORT_SOURCE_RETENTION_SEC, 86400, 30 * 86400) * 1000;
 const SHARED_REPORT_SOURCE_FRESHNESS_MS = Math.min(SHARED_REPORT_SOURCE_RETENTION_MS,
   toPositiveInt(process.env.CMDBDYNAMIC_SHARED_REPORT_SOURCE_FRESHNESS_SEC, 3600, 30 * 86400) * 1000);
@@ -41257,15 +41312,15 @@ function createReportSourceCache(authToken, root, template, sessionData, cacheCo
     ttlMs, scope, expiresAt: Infinity, unavailable: !REDIS_ENABLED, namespace: REDIS_KEY_PREFIX, sharedOnly: options.sharedOnly,
     command: (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt: options.deadlineAt })
   };
-  const shared = (SHARED_REPORT_SOURCE_CLASSES.size || SHARED_REPORT_SOURCE_DOMAINS.size) &&
+  const shared = SHARED_REPORT_SOURCE_CLASSES.size &&
     cacheConfig.scopeMode === 'permissionOnly' && !session.multigroup &&
     typeof session.role === 'string' && session.role.trim() && typeof session.tenant === 'string' &&
     (session.tenant || session.availableTenants.length === 0);
   if (shared) {
     state.shared = {
-      scope: hashJson(['shared-source-v1', CMDBUILD_ORIGIN, root, session.role, session.tenant, session.availableTenants,
+      scope: hashJson(['shared-source-v2', CMDBUILD_ORIGIN, root, session.role, session.tenant, session.availableTenants,
         session.sessionType, session.locale, session.language, sessionData.rolePrivileges || {},
-        [...SHARED_REPORT_SOURCE_CLASSES].sort(), [...SHARED_REPORT_SOURCE_DOMAINS].sort(),
+        [...SHARED_REPORT_SOURCE_CLASSES].sort(),
         SHARED_REPORT_SOURCE_FRESHNESS_MS, SHARED_REPORT_SOURCE_RETENTION_MS]),
       refreshAfter: options.refresh ? Date.now() : 0,
       deadlineAt: options.deadlineAt,
@@ -41300,12 +41355,14 @@ function memoReportSourceProof(state, key, prove) {
   return probes.get(key);
 }
 
-function sharedReportClassProbe(request, state, className, filter) {
-  return memoReportSourceProof(state, 'class:' + hashJson([className, filter || null]), async () => {
-    const attributes = await readExecutionClassAttributes(request, className);
+function sharedReportClassProbe(request, state, className, filter, fields = []) {
+  const path = cardListPath(className, 1, fields, 0, filter);
+  return memoReportSourceProof(state, 'cards:' + hashJson(path), async () => {
+    const attributes = await memoReportSourceProof(state, 'attributes:' + className,
+      () => readExecutionClassAttributes(request, className));
     const { response } = attributes;
     if (!response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) return { attributes };
-    const cards = await requestCardsForSelection(request, className, 1, ['_id'], 0, filter);
+    const cards = await request(path, { bypassSourceMemo: true });
     return { attributes, cards };
   });
 }
@@ -41315,38 +41372,20 @@ function reportCardProbeReadable(cards) {
     !cards.json.data.some((card) => card?._can_read === false);
 }
 
-async function sharedReportClassProof(request, state, className, filter) {
-  if (!SHARED_REPORT_SOURCE_CLASSES.has(className.toLowerCase())) return null;
-  const { attributes, cards } = await sharedReportClassProbe(request, state, className, filter);
-  return reportCardProbeReadable(cards) ? hashJson(attributes.attributes) : null;
+function sharedReportProjectionDenied() {
+  return Object.assign(new Error('CMDBuild report source projection failed with status 403.'), { cmdbuildStatus: 403 });
 }
 
-async function sharedReportRelationProof(request, state, anchorClass, domains) {
-  if (!state?.shared || !domains.length || !domains.every((domain) => SHARED_REPORT_SOURCE_DOMAINS.has(domain.toLowerCase()))) return null;
-  const proofs = [];
-  const endpointClasses = new Set();
-  for (const name of domains) {
-    const proof = await memoReportSourceProof(state, 'domain:' + name.toLowerCase(), async () => {
-      const res = await request('/cmdbuild/services/rest/v3/domains/' + encodeURIComponent(name));
-      const data = res.json?.data;
-      if (!res.ok || res.json?.success === false || !data || data._can_read === false || data.permissions?._can_read === false || data.active === false ||
-        String(data.name || '').toLowerCase() !== name.toLowerCase()) return null;
-      const domain = sanitizeDomain(data);
-      if (!domain.source || !domain.destination) return null;
-      const classes = uniqueStrings([domain.source, domain.destination, ...domain.sources, ...domain.destinations]).sort();
-      const classProofs = [];
-      for (const className of classes) {
-        const access = await sharedReportClassProof(request, state, className);
-        if (!access) return null;
-        classProofs.push([className, access]);
-      }
-      return { classes, hash: hashJson([domain, classProofs]) };
-    });
-    if (!proof || !proof.classes.some((name) => name.toLowerCase() === anchorClass.toLowerCase())) return null;
-    proof.classes.forEach((name) => endpointClasses.add(name.toLowerCase()));
-    proofs.push(proof.hash);
+async function sharedReportClassProof(request, state, className, filter, fields) {
+  const { attributes, cards } = await sharedReportClassProbe(request, state, className, filter, fields);
+  if (isPermissionDeniedStatus(attributes.response.statusCode) || isPermissionDeniedStatus(cards?.statusCode) ||
+      Array.isArray(cards?.json?.data) && cards.json.data.some((card) => card?._can_read === false)) {
+    throw sharedReportProjectionDenied();
   }
-  return { hash: hashJson(proofs), endpointClasses };
+  if (!cards) return null;
+  const byName = new Map(attributes.attributes.map((attribute) => [String(attribute.name || '').toLowerCase(), attribute]));
+  if (fields.some((field) => !attributeReadable(byName.get(field.toLowerCase())))) throw sharedReportProjectionDenied();
+  return reportCardProbeReadable(cards) && cards.json.data.length > 0 ? hashJson(attributes.attributes) : null;
 }
 
 function changedSharedReportSource() {
@@ -42133,6 +42172,7 @@ async function probeClassUsedFields(cmdbuildExecRequest, className, fields, limi
       message: `CMDBuild cards probe for ${className} failed with status ${cardsResponse.statusCode}.`
     };
   }
+  if (sourceCache && cardsResponse.json.data.length === 0) return { ok: true, emptyCards: true };
   if (visibilityParts) {
     if (!completeVisibilityPage(cardsResponse)) return { ok: true, incomplete: true };
     const rows = cardsResponse.json.data;
@@ -42295,6 +42335,10 @@ async function probeTemplateAccess(authToken, spec, params, executionOptions, de
         };
       }
       if (probe.incomplete) visibilityIncomplete = true;
+      if (probe.emptyCards) return {
+        ok: true, mode: config.scopeMode, checkedClasses: uniqueStrings(checkedClasses),
+        incomplete: true, reason: 'empty_card_probe'
+      };
     }
   }
 
@@ -42408,7 +42452,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       reason: accessProbe.reason || 'probe_incomplete',
       cmdbuildStatus: accessProbe.cmdbuildStatus || undefined
     });
-    if (!relationSensitive && refresh) throw runtimeRefreshScopeUnavailable();
+    if (!relationSensitive && refresh && accessProbe.reason !== 'empty_card_probe') throw runtimeRefreshScopeUnavailable();
     const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh);
     if (ack?.status === 'refresh-wait') return waitResult(ack);
     return {
@@ -42639,7 +42683,8 @@ function snapshotStorageReadError(phase, error) {
     : ['timeout', 'backoff', 'access_denied', 'connection'].includes(failure?.cause) ? failure.cause : 'unavailable';
   const snapshotStorage = { phase, cause,
     ...(cause === 'timeout' && Number.isFinite(failure.timeoutMs) ? { timeoutMs: failure.timeoutMs } : {}),
-    ...(cause === 'backoff' && Number.isFinite(failure.retryAfterMs) ? { retryAfterMs: failure.retryAfterMs } : {})
+    ...(cause === 'backoff' && Number.isFinite(failure.retryAfterMs) ? { retryAfterMs: failure.retryAfterMs } : {}),
+    ...(cause === 'backoff' && failure.rootFailure ? { rootFailure: failure.rootFailure } : {})
   };
   logWarn('snapshot.read_failed', { requestId: currentRequestId(), snapshotStorage });
   return Object.assign(snapshotStoreError('snapshot_storage_unavailable', 'Published report storage is temporarily unavailable.'), {
@@ -42649,6 +42694,25 @@ function snapshotStorageReadError(phase, error) {
 
 function snapshotStorageErrorDetails(error) {
   return error.snapshotStorage ? { code: error.code, diagnostics: { snapshotStorage: error.snapshotStorage } } : {};
+}
+
+function snapshotCommitStorageError(error, outcomeUnknown = false) {
+  const failure = error?.redisFailure;
+  const backoff = failure?.cause === 'backoff';
+  const incident = backoff ? null : error?.redisIncident || makeRedisIncident(error, 'other');
+  const snapshotStorage = backoff ? {
+    phase: 'snapshot_commit', cause: 'backoff', retryAfterMs: failure.retryAfterMs,
+    ...(failure.rootFailure ? { rootFailure: failure.rootFailure } : {})
+  } : {
+    phase: 'snapshot_commit', cause: incident.cause, incidentId: incident.incidentId, operation: incident.operation,
+    ...(incident.timeoutMs !== undefined ? { timeoutMs: incident.timeoutMs } : {})
+  };
+  const code = outcomeUnknown ? 'snapshot_commit_outcome_unknown' : 'snapshot_storage_unavailable';
+  logWarn('snapshot.commit_failed', { requestId: currentRequestId(), code, snapshotStorage });
+  const message = outcomeUnknown
+    ? 'The snapshot write was sent, but its outcome could not be confirmed. Reload the public report before retrying.'
+    : 'Published report storage is temporarily unavailable.';
+  return Object.assign(snapshotStoreError(code, message), { snapshotStorage });
 }
 
 async function readSnapshotValues(keys) {
@@ -43009,7 +43073,7 @@ function assertSnapshotDeadline(remainingMs) {
 }
 
 async function writeStaticSnapshot(root, template, params, result, sessionData, publishConfig, generation, replaces, tableIndexes, boundary) {
-  const { remainingMs, response } = boundary;
+  const { remainingMs, response, sharedSourceRefs = [] } = boundary;
   if (response.destroyed) return null;
   assertSnapshotDeadline(remainingMs);
   const specHash = hashJson(template.spec || {});
@@ -43053,33 +43117,25 @@ async function writeStaticSnapshot(root, template, params, result, sessionData, 
       registerLocalStaticSnapshotCacheKey(root, template.code, key);
     } else {
       const snapshotJson = JSON.stringify(snapshot);
+      const source = reportSourceVersionCheckArgs(REDIS_KEY_PREFIX, sharedSourceRefs);
+      const sourceKeys = source.args.length ? [source.hash] : [];
       assertSnapshotDeadline(remainingMs);
       if (response.destroyed) return null;
       const indexKey = cacheKey('snapshot-index', staticSnapshotTemplateIndexId(root, template.code));
-      const stored = await redisCommand(['EVAL', `
-        local state = redis.call('GET', KEYS[1])
-        local current = redis.call('GET', KEYS[2])
-        local matches = (state or '') == ARGV[1]
-          and ((ARGV[5] == 'missing' and not current) or (ARGV[5] == 'value' and current == ARGV[6]))
-        local time = redis.call('TIME')
-        if time[1] * 1000 + math.floor(time[2] / 1000) >= tonumber(ARGV[4]) then return -1 end
-        if not matches then return 0 end
-        redis.call('SADD', KEYS[3], ARGV[3])
-        redis.call('SET', KEYS[2], ARGV[2])
-        if not state then redis.call('SET', KEYS[1], ARGV[7]) end
-        return 1
-      `, 3, stateKey, cacheKey('snapshot', key), indexKey, generation, snapshotJson, key], {
+      const stored = await redisCommand(['EVAL', reportSnapshotCommitScript(sourceKeys.length > 0),
+        3 + sourceKeys.length, stateKey, cacheKey('snapshot', key), indexKey, ...sourceKeys, generation, snapshotJson, key], {
         snapshotCommit: { remainingMs, isDisconnected: () => response.destroyed,
-          compare: [replaces.revision === null ? 'missing' : 'value', replaces.revision ?? '', targetGeneration] }
+          compare: [replaces.revision === null ? 'missing' : 'value', replaces.revision ?? '', targetGeneration, ...source.args] }
       });
-      if (stored === -1) throw executionDeadlineTimeoutError();
+      if (stored === -1) throw executionDeadlineTimeoutError(remainingMs.timeoutMs);
+      if (stored === -2) throw changedSharedReportSource();
       if (stored === 0) return null;
     }
   } catch (error) {
     if (response.destroyed) return null;
-    if (['draft_preview_timeout', 'snapshot_commit_outcome_unknown', 'snapshot_storage_unavailable'].includes(error.code)) throw error;
+    if (['draft_preview_timeout', 'snapshot_commit_outcome_unknown', 'snapshot_storage_unavailable', 'table_view_expired'].includes(error.code)) throw error;
     assertSnapshotDeadline(remainingMs);
-    throw snapshotStoreError('snapshot_storage_unavailable', 'Published report storage is temporarily unavailable.');
+    throw snapshotCommitStorageError(error);
   }
   return {
     key,
@@ -58159,21 +58215,32 @@ function resolveViewerSelections(spec, owner, params, selections, limits, option
 }
 
 function includeReportOptionExpiry(evidence, option, table, selector) {
-  if (evidence && option.expiresAt < evidence.expiresAt) {
-    evidence.expiresAt = option.expiresAt;
-    evidence.owner = { table, parameter: selector.parameter };
-  }
-  if (evidence && option.sharedSourceRefs?.length) {
-    evidence.sharedSourceRefs ||= [];
-    evidence.sharedSourceRefs.push(...option.sharedSourceRefs);
-    evidence.owner ||= { table, parameter: selector.parameter };
-  }
+  evidence.push({ owner: { table, parameter: selector.parameter }, expiresAt: option.expiresAt,
+    refs: option.sharedSourceRefs || [] });
 }
 
-async function assertReportOptionFresh(evidence, deadlineAt) {
-  if (evidence.expiresAt <= Date.now() || !await sharedReportSourcesCurrent(evidence.sharedSourceRefs, deadlineAt)) {
-    throw createSelectorKeyExpiredError(evidence.owner);
+async function assertReportOptionFresh(evidence, deadlineAt, timeoutMs) {
+  const assertLocalExpiry = () => {
+    assertExecutionDeadline(deadlineAt, timeoutMs);
+    const expired = evidence.find(({ expiresAt }) => expiresAt <= Date.now());
+    if (expired) throw createSelectorKeyExpiredError(expired.owner);
+  };
+  assertLocalExpiry();
+  const command = (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt });
+  for (const { owner, refs } of evidence) {
+    if (!refs.length) continue;
+    let current;
+    try {
+      current = await areReportSourceVersionsCurrent(command, REDIS_KEY_PREFIX, refs);
+    } catch (error) {
+      if (error.code === 'draft_preview_timeout') throw executionDeadlineTimeoutError(timeoutMs);
+      assertExecutionDeadline(deadlineAt, timeoutMs);
+      throw snapshotStoreError('report_source_unavailable', 'Report source storage is temporarily unavailable.');
+    }
+    assertExecutionDeadline(deadlineAt, timeoutMs);
+    if (!current) throw createSelectorKeyExpiredError(owner);
   }
+  assertLocalExpiry();
 }
 
 function reportTableRowMatches(row, restriction) {
@@ -58408,11 +58475,9 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       if (config.mode === 'key') {
         const expiresAt = reportSourceCache?.expiresAt ?? Infinity;
         const sharedSourceRefs = [...(reportSourceCache?.shared?.refs || [])];
-        const current = await sharedReportSourcesCurrent(sharedSourceRefs, deadlineAt);
-        assertExecutionDeadline(deadlineAt, limits.executionTimeoutMs);
-        if (!current || expiresAt <= Date.now()) {
-          throw createSelectorKeyExpiredError({ table: table.name, parameter: config.selector.parameter });
-        }
+        const optionEvidence = [];
+        includeReportOptionExpiry(optionEvidence, { expiresAt, sharedSourceRefs }, table.name, config.selector);
+        await assertReportOptionFresh(optionEvidence, deadlineAt, limits.executionTimeoutMs);
         storeReportTableView(optionViewId, { available, sharedSourceRefs }, undefined, expiresAt);
       }
       logInfo('report.table_options_prepared', { ...context, table: table.name, sourceReads: available.evidence.sourceReads });
@@ -58421,21 +58486,22 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     }
     let available = { rows: [], incomplete: false };
     let selectedValue;
-    const optionEvidence = { expiresAt: Infinity };
+    const optionEvidence = [];
     if (config.mode === 'key') {
       available = lookupReportTableOption(baseOwner, table.name, config.selector, query.key, limits);
       selectedValue = available.rows[0][config.selector.idField];
       includeReportOptionExpiry(optionEvidence, available, table.name, config.selector);
     }
     const scopedParams = resolveViewerSelections(template.spec, baseOwner, params, selections, limits, optionEvidence);
-    await assertReportOptionFresh(optionEvidence, deadlineAt);
+    await assertReportOptionFresh(optionEvidence, deadlineAt, limits.executionTimeoutMs);
+    const optionRefs = optionEvidence.flatMap(({ refs }) => refs);
     if (reportSourceCache?.shared) {
-      for (const [key, version] of optionEvidence.sharedSourceRefs || []) reportSourceCache.shared.refs.set(key, version);
+      for (const [key, version] of optionRefs) reportSourceCache.shared.refs.set(key, version);
     }
     const prepared = await buildReportTableIndex(authToken, template.spec, table, scopedParams, options, available, query.key, selectedValue);
-    await assertReportOptionFresh(optionEvidence, deadlineAt);
-    const expiresAt = Math.min(optionEvidence.expiresAt, reportSourceCache?.expiresAt ?? Infinity);
-    const sharedSourceRefs = [...(reportSourceCache?.shared?.refs || optionEvidence.sharedSourceRefs || [])];
+    await assertReportOptionFresh(optionEvidence, deadlineAt, limits.executionTimeoutMs);
+    const expiresAt = Math.min(reportSourceCache?.expiresAt ?? Infinity, ...optionEvidence.map((option) => option.expiresAt));
+    const sharedSourceRefs = [...(reportSourceCache?.shared?.refs || optionRefs)];
     await assertPinnedReportSources(sharedSourceRefs, deadlineAt, limits.executionTimeoutMs, expiresAt);
     if (res.destroyed) return;
     const viewId = putReportTableView(owner, { [table.name]: prepared.index }, query.key, expiresAt, sharedSourceRefs);
@@ -58719,9 +58785,8 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
         if (!await waitForExecutionDeadline(canReplaceSnapshot(currentFound, deadlineOptions), deadlineAt, timeoutMs)) {
           fail('template_update_forbidden', 'Replacing the shared snapshot requires permission to publish this report.', 403);
         }
-        await assertPinnedReportSources(sharedSourceRefs, deadlineAt, timeoutMs);
         const replacement = await writeStaticSnapshot(root, current, params, result, session.data, publish, snapshot.generation, lookup, indexes,
-          { remainingMs, response: res, pageSize: limits.reportPageSize });
+          { remainingMs, response: res, pageSize: limits.reportPageSize, sharedSourceRefs });
         if (!replacement && !res.destroyed) conflict();
         return replacement;
       }
@@ -63931,65 +63996,26 @@ function recordIncompleteExecutionCatalog(request, response, limit, limitName, c
   }
 }
 
-function recordIncompleteRelationRead(request, response, items, limit, requested, record = true) {
+function recordIncompleteRelationRead(request, response, items, limit, requested) {
   const page = request.recordReportLimit ? selectionPageEvidence(response, 0, requested, null) : null;
   const total = page ? page.total : executionPageTotal(response);
   const confirmed = total !== null && total >= items.length;
   const exceeded = items.length > limit || confirmed && total > limit;
   const incomplete = exceeded || page?.conflict ||
     (confirmed ? total > items.length : items.length >= (page ? Math.min(limit, requested) : requested));
-  if (incomplete && record) request.recordReportLimit?.(reportLimitEvidence('maxRelationsPerCard', limit, items.length, 'relations', {
+  if (incomplete) request.recordReportLimit?.(reportLimitEvidence('maxRelationsPerCard', limit, items.length, 'relations', {
     source: 'runtime-settings', configKey: 'maxRelationsPerCardDefault', total: confirmed ? total : null,
     reason: exceeded ? 'limit_exceeded' : 'completeness_unconfirmed'
   }));
   return incomplete;
 }
 
-async function readExecutionRelations(request, className, id, domains, limit, readLimit) {
-  const path = `/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}/relations?limit=${readLimit}`;
-  const state = request.reportSourceCache;
-  const names = [...new Map(domains.map((name) => [name.toLowerCase(), name])).values()].sort();
-  if (!state?.shared || !names.length || !names.every((name) => SHARED_REPORT_SOURCE_DOMAINS.has(name.toLowerCase()))) return request(path);
-  const domainNames = new Set(names.map((name) => name.toLowerCase()));
-  const identity = hashJson(['relations', className, id, [...domainNames].sort()]);
-  if (request.requireSourceRestriction) {
-    markSharedReportSourceBypass(state, identity);
-    request.recordSharedRelationEvidence({ scope: 'shared', status: 'bypass', reason: 'source_restriction_policy', savedRestCalls: 0 });
-    return request(path);
-  }
-  const proof = !state.unavailable && await sharedReportRelationProof(request, state, className, names);
-  if (!proof) {
-    markSharedReportSourceBypass(state, identity);
-    request.recordSharedRelationEvidence({ scope: 'shared', status: 'bypass', reason: state.unavailable ? 'redis_unavailable' : 'visibility_unconfirmed', savedRestCalls: 0 });
-    return request(path);
-  }
-  const acceptable = (entry) => Number.isSafeInteger(entry?.count) && entry.count <= limit && Array.isArray(entry.rows) &&
-    entry.rows.length <= entry.count && entry.rows.every((row) => {
-      const source = relationSourceEndpoint(row);
-      const target = relationDestinationEndpoint(row);
-      return domainNames.has(relationDomainName(row).toLowerCase()) && source.id && target.id &&
-        proof.endpointClasses.has(source.className.toLowerCase()) && proof.endpointClasses.has(target.className.toLowerCase()) &&
-        (sameRelationEndpoint(source, className, id) || sameRelationEndpoint(target, className, id));
-    });
-  let direct;
-  const { value, cache } = await readSharedReportSource(state, identity, ['relations', className, id, [...domainNames].sort(), proof.hash], async () => {
-    direct = await request(path, { bypassSourceMemo: true });
-    if (!completeVisibilityPage(direct) || direct.json.data.some((row) => !relationDomainName(row)) ||
-      recordIncompleteRelationRead(request, direct, direct.json.data, limit, readLimit, false)) {
-      return { value: null, reason: 'incomplete_source' };
-    }
-    const rows = direct.json.data.filter((row) => domainNames.has(relationDomainName(row).toLowerCase()));
-    const value = { rows, count: direct.json.data.length };
-    return { value, savedRestCalls: 1, reason: acceptable(value) ? '' : 'visibility_unconfirmed' };
-  }, acceptable);
-  request.recordSharedRelationEvidence(cache);
-  if (direct) return direct;
-  return { ok: true, statusCode: 200, json: { data: value.rows, meta: { total: value.rows.length } }, cachedSource: true };
+async function readExecutionRelations(request, className, id, readLimit) {
+  return request(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}/relations?limit=${readLimit}`);
 }
 
-async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id, domainName) {
-  const key = cmdbuildExecRequest.reportSourceCache?.shared
-    ? stableJsonStringify([className, id, domainName]) : `${className}:${id}`;
+async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id) {
+  const key = `${className}:${id}`;
   if (pathCache.relations.has(key)) return pathCache.relations.get(key);
   const relationLimit = toPositiveInt(
     pathCache.maxRelationsPerCard,
@@ -63998,7 +64024,7 @@ async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, i
   );
   const relationLimitMax = pathCache.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard;
   const readLimit = Math.min(relationLimit + 1, relationLimitMax);
-  const response = await readExecutionRelations(cmdbuildExecRequest, className, id, domainName ? [domainName] : [], relationLimit, readLimit);
+  const response = await readExecutionRelations(cmdbuildExecRequest, className, id, readLimit);
   const items = response.ok && Array.isArray(response.json && response.json.data) ? response.json.data : [];
   if (response.ok && recordIncompleteRelationRead(cmdbuildExecRequest, response, items, relationLimit, readLimit)) pathCache.relationLimitReached = true;
   const relations = items.slice(0, relationLimit);
@@ -64017,7 +64043,7 @@ async function resolveCardPathValues(cmdbuildExecRequest, pathCache, className, 
     const rest = domainMatch[3] || 'Code';
     const sourceId = card && card._id !== undefined && card._id !== null ? String(card._id) : '';
     if (!sourceId) return [];
-    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName);
+    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId);
     const values = [];
     for (const relation of relations) {
       if (relationDomainName(relation).toLowerCase() !== domainName.toLowerCase()) continue;
@@ -64513,8 +64539,13 @@ async function verifyReportSourcePages(request, pages, maxRestCalls) {
   return '';
 }
 
-async function readReportSelectionSource(request, sourceCache, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe) {
-  const fetchSource = (reader = request) => requestCardsForSelectionScan(reader, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe);
+async function readReportSelectionSource(request, sourceCache, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe, projection) {
+  const shareableClass = sourceCache?.shared && SHARED_REPORT_SOURCE_CLASSES.has(className.toLowerCase());
+  const fetchSource = async (reader = request) => {
+    const cards = await requestCardsForSelectionScan(reader, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe);
+    if (shareableClass && cards.json?.data?.some?.((card) => card?._can_read === false)) throw sharedReportProjectionDenied();
+    return cards;
+  };
   if (!sourceCache) return { cards: await fetchSource() };
   if (request.requireSourceRestriction && !filter) {
     return { cards: await fetchSource(), cache: { status: 'bypass', reason: 'source_restriction_policy', savedRestCalls: 0 } };
@@ -64543,12 +64574,13 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
     }
     return { cards, value: { rows }, savedRestCalls: restLists, reason };
   };
-  let sharedBypassReason;
-  if (sourceCache.shared && SHARED_REPORT_SOURCE_CLASSES.has(className.toLowerCase())) {
+  if (shareableClass) {
     const identity = hashJson(['cards', className, filter || null, fields]);
-    const proof = !sourceCache.unavailable &&
-      await sharedReportClassProof(request, sourceCache, className, request.requireSourceRestriction ? filter : undefined);
-    if (proof) {
+    // The scan keeps its working row shape; prove the actual report projection with the exact source filter.
+    const probeFields = uniqueStrings([...fields, ...projection].map(directCardFieldFromPath)
+      .filter((field) => field && !CARD_BUILTIN_FIELDS.has(field))).sort();
+    const proof = await sharedReportClassProof(request, sourceCache, className, filter, probeFields);
+    if (proof && !sourceCache.unavailable) {
       let direct;
       const { value, cache } = await readSharedReportSource(sourceCache, identity,
         ['cards', className, proof, filter || null, fields],
@@ -64561,11 +64593,11 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
         truncated: false, total: value.rows.length, sourceComplete: true }, cache };
     }
     markSharedReportSourceBypass(sourceCache, identity);
-    sharedBypassReason = sourceCache.unavailable ? 'redis_unavailable' : 'visibility_unconfirmed';
+    const sharedBypassReason = sourceCache.unavailable ? 'redis_unavailable' : 'visibility_unconfirmed';
+    return { cards: await fetchSource(), cache: { scope: 'shared', status: 'bypass', reason: sharedBypassReason, savedRestCalls: 0 } };
   }
-  const personalEvidence = sharedBypassReason ? { scope: 'personal', sharedBypassReason } : {};
-  const bypass = (reason) => ({ ...personalEvidence, status: 'bypass', reason, savedRestCalls: 0 });
-  if (sourceCache.sharedOnly) return { cards: await fetchSource(), ...(sharedBypassReason ? { cache: bypass(sharedBypassReason) } : {}) };
+  const bypass = (reason) => ({ status: 'bypass', reason, savedRestCalls: 0 });
+  if (sourceCache.sharedOnly) return { cards: await fetchSource() };
   if (sourceCache.unavailable) return { cards: await fetchSource(), cache: bypass('redis_unavailable') };
   const epoch = await sourceCache.epoch();
   request.assertAccess?.();
@@ -64578,7 +64610,7 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
       request.assertAccess?.();
       sourceCache.expiresAt = Math.min(sourceCache.expiresAt, entry.expiresAt);
       return { cards: { ok: true, statusCode: 200, json: { data: entry.rows }, truncated: false, total: entry.rows.length },
-        cache: { ...personalEvidence, status: 'hit', savedRestCalls: entry.savedRestCalls } };
+        cache: { status: 'hit', savedRestCalls: entry.savedRestCalls } };
     }
   } catch {
     sourceCache.unavailable = true;
@@ -64593,7 +64625,7 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
       { rows, startedAt, expiresAt, savedRestCalls: restLists }, expiresAt);
     if (stored !== 'stored') return { cards, cache: bypass(stored) };
     sourceCache.expiresAt = Math.min(sourceCache.expiresAt, expiresAt);
-    return { cards, cache: { ...personalEvidence, status: 'miss', savedRestCalls: 0 } };
+    return { cards, cache: { status: 'miss', savedRestCalls: 0 } };
   } catch {
     sourceCache.unavailable = true;
     return { cards, cache: bypass('redis_unavailable') };
@@ -64793,7 +64825,8 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         let cachedSource;
         try {
           ({ cards, cache: cachedSource } = await readReportSelectionSource(cmdbuildExecRequest, sourcePolicy.cache,
-            className, remainingScan, readFields, requireComplete, sourceFilter, cardBudget, limits.maxRestCalls, !atScanMaximum));
+            className, remainingScan, readFields, requireComplete, sourceFilter, cardBudget, limits.maxRestCalls, !atScanMaximum,
+            [...requestedColumns.map(({ path }) => path), ...filters.map((item) => item.path || item.attribute || item.column || item.field)]));
         } catch (error) {
           if (!sourceFilter || ![200, 400, 422].includes(error.cmdbuildStatus)) throw error;
           throw sourceReadError('report_source_filter_rejected', 'CMDBuild rejected the source filter; no unfiltered retry was attempted.',
@@ -65174,13 +65207,13 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
     if (restriction && !reportTableRowMatches({ SourceId: sourceId }, restriction)) continue;
 
     const relationReadLimit = Math.min(perCardLimit + 1, limits.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard);
-    const relations = await readExecutionRelations(cmdbuildExecRequest, sourceClass, sourceId, domains, perCardLimit, relationReadLimit);
+    const relations = await readExecutionRelations(cmdbuildExecRequest, sourceClass, sourceId, relationReadLimit);
     if (!relations.ok) {
       throw new Error(`CMDBuild relations request for ${sourceClass}/${sourceId} failed with status ${relations.statusCode}.`);
     }
 
     const relationItems = Array.isArray(relations.json && relations.json.data) ? relations.json.data : [];
-    if (!relations.cachedSource) relationsRead += relationItems.length;
+    relationsRead += relationItems.length;
     if (recordIncompleteRelationRead(cmdbuildExecRequest, relations, relationItems, perCardLimit, relationReadLimit)) relationLimitReached = true;
     for (const relation of relationItems.slice(0, perCardLimit)) {
       const domain = relationDomainName(relation);
@@ -70906,10 +70939,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
                 currentTemplate, phase: 'publish_commit', cause });
               return null;
             }
-            await assertPinnedReportSources(preparedReport.sharedSourceRefs, publicationDeadlineAt, publicationTimeoutMs);
             const saved = await writeStaticSnapshot(root, currentTemplate, params, result, session.data, publishConfig,
               baseline.generation, baseline, preparedReport.indexes,
-              { remainingMs: publicationRemainingMs, response: res, pageSize: executionLimits.reportPageSize });
+              { remainingMs: publicationRemainingMs, response: res, pageSize: executionLimits.reportPageSize,
+                sharedSourceRefs: preparedReport.sharedSourceRefs });
             if (!saved && !res.destroyed) {
               throw snapshotStoreError('snapshot_publish_conflict', 'The published snapshot changed. Check the current snapshot before publishing again.', 409);
             }
@@ -70946,7 +70979,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             update?.selections.some(([name]) => !plan.owners.some(({ table }) => table === name))) {
             throw snapshotStoreError('table_page_invalid', 'Unknown report selector.', 400);
           }
-          const optionEvidence = { expiresAt: Infinity };
+          const optionEvidence = [];
           const scopedParams = update ? resolveViewerSelections(template.spec,
             reportTableOwner(authToken, session.data, root, template, params), params, update.selections, executionLimits, optionEvidence) : params;
           if (update?.diagramIndex !== undefined) {
@@ -70965,9 +70998,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             sendJson(res, 200, { success: true, action: templateAction, cache });
             return;
           }
+          await assertReportOptionFresh(optionEvidence, executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
           result = await executeDynamicViewerShell(authToken, template.spec, plan, scopedParams,
             { ...executionOptions, skipD2Render: d2Output, reportSourceCache }, update?.changed);
-          await assertReportOptionFresh(optionEvidence, executionOptions.executionDeadlineAt);
+          await assertReportOptionFresh(optionEvidence, executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
         } else if (templateAction === 'run' && !cacheDisabled) {
           const cached = await executeTemplateRunWithCache(authToken, root, template, params, session.data, executionOptions, {
             refreshRequested,

@@ -1129,7 +1129,7 @@ paths:
                   - type: object
                     required: [reason, message]
                     properties:
-                      reason: { type: string, enum: [snapshot_revocation_pending, snapshot_publish_conflict] }
+                      reason: { type: string, enum: [snapshot_revocation_pending, snapshot_publish_conflict, table_view_expired] }
                       message: { type: string }
         "422":
           description: Превышен лимит расчёта или индекса, не подтверждена полнота либо не готов D2 mapping
@@ -1251,7 +1251,7 @@ paths:
         "403":
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404": { description: Доступный актуальный снимок не найден }
-        "409": { description: Режим, сохранённый шаблон или исходный снимок изменился }
+        "409": { description: Режим, сохранённый шаблон или исходный снимок изменился либо версия источника больше не актуальна }
         "422":
           description: Превышен лимит расчёта или индекса, не подтверждена полнота либо шаблон не готов к пересчёту
           content:
@@ -2938,6 +2938,11 @@ components:
                   reason: { type: string, enum: [snapshot_commit_outcome_unknown] }
                   code: { type: string, enum: [snapshot_commit_outcome_unknown] }
                   message: { type: string }
+                  diagnostics:
+                    type: object
+                    properties:
+                      snapshotStorage:
+                        $ref: "#/components/schemas/RuntimeSnapshotStorageDiagnostics"
     RuntimeSessionRequired:
       description: >
         Cookie отсутствует либо сессия недействительна или истекла
@@ -3173,12 +3178,20 @@ components:
               $ref: "#/components/schemas/RuntimeSnapshotStorageDiagnostics"
     RuntimeSnapshotStorageDiagnostics:
       type: object
-      description: Диагностика чтения без ключа, адреса, содержимого снимка или текста ошибки Redis.
+      description: Диагностика хранилища без ключа, адреса, содержимого снимка или текста ошибки Redis.
       required: [phase, cause]
       additionalProperties: false
       properties:
-        phase: { type: string, enum: [snapshot_read, publication_baseline] }
+        phase: { type: string, enum: [snapshot_read, publication_baseline, snapshot_commit] }
         cause: { type: string, enum: [timeout, backoff, access_denied, connection, invalid_snapshot, unavailable] }
+        incidentId:
+          type: string
+          format: uuid
+          description: Идентификатор сбоя записи вне backoff.
+        operation:
+          type: string
+          enum: [tls_ca, TIME, EVAL, other]
+          description: Операция Redis, на которой возник сбой записи вне backoff.
         timeoutMs:
           type: number
           minimum: 1
@@ -3187,11 +3200,31 @@ components:
           type: number
           minimum: 1
           description: Оставшееся время паузы Redis; только для backoff.
+        rootFailure:
+          type: object
+          description: Первичный сбой, запустивший текущую паузу; только для backoff. incidentId связывает ответ с серверным логом.
+          required: [incidentId, cause, failedAt]
+          additionalProperties: false
+          properties:
+            incidentId: { type: string, format: uuid }
+            cause: { type: string, enum: [timeout, connection, access_denied, unavailable] }
+            failedAt: { type: string, format: date-time }
+            timeoutMs: { type: number, minimum: 1 }
+          oneOf:
+            - required: [timeoutMs]
+              properties:
+                cause: { type: string, enum: [timeout] }
+            - properties:
+                cause: { type: string, enum: [connection, access_denied, unavailable] }
+              not:
+                required: [timeoutMs]
       oneOf:
         - properties:
             cause: { type: string, enum: [timeout] }
           not:
-            required: [retryAfterMs]
+            anyOf:
+              - required: [retryAfterMs]
+              - required: [rootFailure]
         - properties:
             cause: { type: string, enum: [backoff] }
           not:
@@ -3202,6 +3235,7 @@ components:
             anyOf:
               - required: [timeoutMs]
               - required: [retryAfterMs]
+              - required: [rootFailure]
     RuntimeSourceReadError:
       type: object
       required: [code, message, diagnostics]

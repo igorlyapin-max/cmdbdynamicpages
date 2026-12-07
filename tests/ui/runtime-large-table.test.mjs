@@ -539,6 +539,50 @@ for (const missingAt of ['dependents', 'rows']) {
   });
 }
 
+test('dynamic Refresh retains the other selection when only the second selector expired', async () => {
+  const left = table('First selector', 'key');
+  const right = table('Second selector', 'key');
+  const keys = { [left.name]: 'k_' + 'A'.repeat(43), [right.name]: 'k_' + 'B'.repeat(43) };
+  const block = { ...ordinary, viewerBlock: 'table-2', viewerSelectors: [left.name, right.name] };
+  const dependent = (selections) => ({ ...block, awaitingSelection: selections.length !== 2 });
+  let refreshed = false;
+  await withViewer({ kind: 'dynamic', respond: ({ params, query }) => {
+    if (!query) {
+      refreshed ||= params.refresh === '1';
+      return shellPayload({ kind: 'dynamic' }, [left, right, dependent([])], {
+        cache: { enabled: true, status: refreshed ? 'refresh' : 'ready' }
+      });
+    }
+    if (query.op === 'options') return {
+      items: [{ key: keys[query.table], label: query.table + ' choice' }], total: 1, offset: query.offset, limit: query.limit
+    };
+    if (query.op === 'dependents') {
+      if (refreshed && query.selections.some(([name]) => name === right.name)) return { status: 404, body: {
+        reason: 'table_key_unavailable', diagnostics: { selectorOwner: { table: right.name } }
+      } };
+      return shellPayload({ kind: 'dynamic' }, [dependent(query.selections)]);
+    }
+    return rowPage(query, [query.table + (refreshed ? ' fresh' : ' original')], { viewId: query.table });
+  } }, async (page, calls) => {
+    const region = (owner) => page.getByRole('region', { name: owner.name });
+    for (const owner of [left, right]) {
+      await action(region(owner), 'picker').click();
+      await region(owner).getByRole('button', { name: owner.name + ' choice' }).click();
+      await region(owner).getByRole('cell', { name: owner.name + ' original' }).waitFor();
+    }
+    const start = calls.length;
+    await page.locator('[data-action="runtime-refresh"]').press('Enter');
+    await region(left).getByRole('cell', { name: left.name + ' fresh' }).waitFor();
+    assert.equal(await action(region(left), 'picker').textContent(), left.name + ' choice');
+    assert.equal(await action(region(right), 'picker').textContent(), 'Select an object');
+    const refreshQueries = calls.slice(start).map(({ query }) => query).filter((query) => query?.op === 'dependents');
+    assert.deepEqual(refreshQueries.map((query) => query.selections), [
+      [[left.name, keys[left.name]], [right.name, keys[right.name]]],
+      [[left.name, keys[left.name]]]
+    ]);
+  });
+});
+
 test('dynamic viewer separates table views and rejects late keyed rows', async () => {
   let expire = false;
   let unblockFirst;

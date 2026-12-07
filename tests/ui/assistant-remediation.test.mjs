@@ -778,6 +778,60 @@ test('Designer reports a baseline read timeout without sending a publication req
   });
 });
 
+test('Designer displays and copies safe Redis backoff incident diagnostics', async () => {
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    const first = await openWriteFixture(page, 'publication', typedPublishParamSpec);
+    const { baseline } = await readTypedPublishBaseline(page, expectRequest, first);
+    const rootFailure = {
+      incidentId: '66365484-af29-4ab5-b8fa-17553d11f49f', cause: 'timeout', failedAt: '2026-12-07T12:00:00.123Z', timeoutMs: 500
+    };
+    const storage = { phase: 'publication_baseline', cause: 'backoff', retryAfterMs: 4000, rootFailure };
+    baseline.respond({
+      ...snapshotReadTimeout(storage.phase),
+      diagnostics: { snapshotStorage: { ...storage, rootFailure: { ...rootFailure, key: 'private-redis-key' } } }
+    }, 503);
+    const alert = page.locator('#cmdp-designer-current-notice').getByRole('alert')
+      .filter({ hasText: 'No publication request was sent.' });
+    await alert.waitFor();
+    assert.match(await alert.innerText(), /previous Redis command did not respond within 500 ms\. Retry in 4 s\./);
+    assert.deepEqual(writes.map(({ method, path }) => [method, path]), [['PUT', templateApi + '/write-a']]);
+    const technical = page.locator('#cmdp-designer-current-notice [data-ui-error-diagnostics]');
+    await technical.locator('summary').click();
+    const report = technical.locator('[data-ui-diagnostic-report]');
+    await assertVisible(report, writeViewport);
+    const displayed = await report.innerText();
+    assert.deepEqual(JSON.parse(displayed).diagnostics.snapshotStorage, storage);
+    assert.doesNotMatch(displayed, /private-redis-key/);
+
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async (value) => { window.copiedDiagnostic = value; } }
+      });
+    });
+    await technical.locator('[data-action="copy-error-diagnostics"]').click();
+    await page.waitForFunction(() => typeof window.copiedDiagnostic === 'string');
+    assert.equal(await page.evaluate(() => window.copiedDiagnostic), displayed);
+  });
+});
+
+test('Designer distinguishes a Redis preflight failure from an unknown snapshot commit', async () => {
+  await withClient(writeViewport, async ({ page, expectRequest }) => {
+    const first = await openWriteFixture(page, 'publication', typedPublishParamSpec);
+    const { baseline, specHash } = await readTypedPublishBaseline(page, expectRequest, first);
+    const publishCall = expectRequest('POST', templateApi + '/' + first.code + '/publish');
+    baseline.respond({ success: true, action: 'publish', savedSpecHash: specHash,
+      snapshotRevision: null, publishBaseline: 'a'.repeat(64) });
+    await publishCall.received;
+    const storage = { phase: 'snapshot_commit', cause: 'connection',
+      incidentId: '66365484-af29-4ab5-b8fa-17553d11f49f', operation: 'tls_ca' };
+    publishCall.respond({ ...snapshotReadTimeout(storage.phase), action: 'publish', reason: 'snapshot_storage_unavailable',
+      diagnostics: { snapshotStorage: storage } }, 503);
+    const alert = page.getByRole('alert').filter({ hasText: 'The snapshot was not replaced: the Redis TLS CA file is not readable.' });
+    await alert.waitFor();
+    assert.equal(await writeAction(page, 'check-current-snapshot').count(), 0);
+  });
+});
+
 test('Designer retries only the published snapshot read after a Redis timeout', async () => {
   await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
     const first = await openWriteFixture(page, 'assistant', typedPublishParamSpec);

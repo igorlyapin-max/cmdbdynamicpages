@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
 const MODES = new Set(['flow', 'mapping', 'end-to-end']);
@@ -33,8 +34,8 @@ function record(value) {
     && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 }
 
-function invalid(message) {
-  throw new TypeError(`Invalid pilot draft: ${message}`);
+function invalid(message, code = 'pilot_invalid_draft') {
+  throw Object.assign(new TypeError(`Invalid pilot draft: ${message}`), { code });
 }
 
 function requireD2(source, field) {
@@ -113,133 +114,113 @@ function addResponsibilityPrompts(assistant) {
   assistant.systemPromptOverrides = overrides;
 }
 
-function pilotD2CodeLine(line, scanner) {
-  let code = '';
-  let escaped = false;
-  for (const char of line) {
-    if (scanner.quote) {
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === scanner.quote) scanner.quote = '';
-    } else if (escaped) {
-      code += 'x';
-      escaped = false;
-    } else if (char === '"' || char === "'") {
-      scanner.quote = char;
-      code += 'quoted';
-    } else if (char === '#') {
-      break;
-    } else if (char === '\\') {
-      escaped = true;
-    } else {
-      code += char;
-    }
+function verifiedNotes(source) {
+  const bytes = Buffer.from(source);
+  if (bytes.toString() !== source) invalid('D2 source must be valid UTF-8.');
+  const binary = process.env.CMDP_D2_IMPORT_BINARY || '/usr/local/bin/cmdp-d2-import';
+  const child = spawnSync(binary, ['--notes-diagnostics'], {
+    input: bytes, encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 4 * MAX_D2_BYTES,
+    env: { PATH: process.env.PATH }
+  });
+  if (child.error || child.status !== 0) {
+    invalid('D2 Notes diagnostics unavailable; use a current cmdp-d2-import binary.', 'pilot_d2_notes_diagnostics_unavailable');
   }
-  return code;
-}
-
-function bindingNotes(source) {
-  const lines = source.split(/\r?\n/);
-  const rest = [];
-  const bindings = new Map();
-  const scopes = [];
-  const scanner = { quote: '' };
-  let depth = 0;
-  let arrowDepth = 0;
-  let markdownFence = '';
-  for (let index = 0; index < lines.length; index++) {
-    const header = lines[index];
-    if (markdownFence) {
-      if (header.trim() === markdownFence) markdownFence = '';
-      rest.push(header);
-      continue;
+  let result;
+  try { result = JSON.parse(child.stdout); } catch { invalid('invalid D2 Notes diagnostics.'); }
+  const info = result?.source;
+  if (result?.notesDiagnosticsVersion !== 1 || info?.parser !== 'd2-v0.7.1' ||
+      info.bytes !== bytes.length || info.sha256 !== createHash('sha256').update(bytes).digest('hex') ||
+      info.truncated || !Array.isArray(info.errors) || !Array.isArray(result.notes)) {
+    invalid('invalid D2 Notes diagnostics or source identity.');
+  }
+  if (info.errors.length) {
+    if (info.errors.some((error) => error?.code === 'invalid_notes_target')) {
+      invalid('Notes must be owned by a declared class, node or container, not on an arrow or other scope.');
     }
-    const opening = !scanner.quote && /^\s*"""(.*)$/.exec(header);
-    if (!opening) {
-      const code = pilotD2CodeLine(header, scanner);
-      const field = /^([^:{};]+):[ \t]*(.*)$/.exec(code);
-      const value = field?.[2].trim();
-      if (value?.endsWith('{') && !value.includes('}')) scopes.push({ depth: depth + 1, name: field[1].trim() });
-      markdownFence = /(?:^|:)\s*(\|+)\w*\s*$/.exec(code)?.[1] || '';
-      const parts = code.split(/([{};])/);
-      for (let i = 1; i < parts.length; i += 2) {
-        if (parts[i] === '{') {
-          depth++;
-          const key = parts[i - 1].split(':', 1)[0];
-          if (!arrowDepth && /(?:->|<-|--)/.test(key)) arrowDepth = depth;
-        } else if (parts[i] === '}') {
-          depth--;
-          if (depth < arrowDepth) arrowDepth = 0;
-        }
-      }
-      while (scopes.at(-1)?.depth > depth) scopes.pop();
-      rest.push(header);
-      continue;
+    invalid('D2 does not pass importer validation for Notes diagnostics.');
+  }
+  const validSpan = (span, min, max) => Number.isSafeInteger(span?.start) && Number.isSafeInteger(span?.end) &&
+    span.start >= min && span.end > span.start && span.end <= max;
+  const notes = new Map();
+  let previousEnd = 0;
+  for (const note of result.notes) {
+    if (!record(note)) invalid('invalid D2 Notes diagnostics entry.');
+    const { ownerKind, ownerId, comment, body } = note;
+    const owner = JSON.stringify([ownerKind, ownerId]);
+    if (!['class', 'object'].includes(ownerKind) || typeof ownerId !== 'string' || !ownerId ||
+        notes.has(owner) || !validSpan(comment, previousEnd, bytes.length) ||
+        !validSpan(body, comment.start + 3, comment.end - 3) ||
+        bytes.toString('utf8', comment.start, comment.start + 3) !== '"""' ||
+        bytes.toString('utf8', comment.end - 3, comment.end) !== '"""' ||
+        bytes[body.start - 1] !== 10 || bytes[body.end - 1] !== 10) {
+      invalid('invalid D2 Notes owner or byte span.');
     }
-    const start = index;
-    while (!lines[index].includes('"""', index === start ? header.indexOf('"""') + 3 : 0)) {
-      if (++index === lines.length) invalid('authored D2 block comment must be closed.');
-    }
-    const comment = lines.slice(start, index + 1);
-    const root = scopes[0]?.name;
-    const payload = comment.slice(1, -1);
-    const first = payload.findIndex((line) => line.trim() !== '');
-    const last = payload.findLastIndex((line) => line.trim() !== '');
-    const isNotes = /^Notes:\s*\|md$/i.test(payload[first]?.trim() || '');
-    if (arrowDepth && isNotes) invalid('place Notes in a reusable connection class, not on an arrow.');
-    if (opening[1].trim() || comment.at(-1).trim() !== '"""' ||
-        scopes.at(-1)?.depth !== depth || root === 'vars' || root === 'classes' && scopes.length !== 2 ||
-        !isNotes || payload[last]?.trim() !== '|') {
-      rest.push(...comment);
-      continue;
-    }
-    const body = [];
-    const anchor = rest.length;
-    const note = new Map();
-    for (const line of payload.slice(first + 1, last)) {
-      const match = /^[ \t]*([a-z-]+)[ \t]*:[ \t]*(.*)$/i.exec(line);
+    const directives = new Map();
+    let hasProse = false;
+    for (let start = body.start; start < body.end;) {
+      const end = bytes.indexOf(10, start) + 1;
+      const line = bytes.toString('utf8', start, end).trim();
+      const match = /^([a-z-]+)[ \t]*:[ \t]*(.*)$/i.exec(line);
       const key = match && match[1].toLowerCase();
-      if (!EXACT_NOTE_KEYS.has(key)) body.push(line);
-      else {
-        if (note.has(key) || !match[2].trim()) invalid('each exact Notes directive must have one non-empty value.');
-        note.set(key, match[2].trim());
-      }
+      if (EXACT_NOTE_KEYS.has(key)) {
+        const value = match[2].trim();
+        if (directives.has(key) || !value) invalid('each exact Notes directive must have one non-empty value.');
+        directives.set(key, { value, start, end });
+      } else if (line) hasProse = true;
+      start = end;
     }
-    if (note.size) {
-      const values = bindings.get(anchor) ?? [];
-      values.push(...note);
-      bindings.set(anchor, values);
-    }
-    // A new directives-only Notes comment does not change the diagram or its prose.
-    if (body.every((line) => !line.trim())) continue;
-    rest.push(header, ...payload.slice(0, first + 1), ...body, ...payload.slice(last), lines[index]);
+    notes.set(owner, { comment, directives, hasProse });
+    previousEnd = comment.end;
   }
-  return { rest: rest.join('\n'), bindings };
+  return { bytes, notes };
 }
 
 function requireAuthoredBindings(source, authored, blocks) {
-  const base = bindingNotes(source);
-  const next = bindingNotes(authored);
-  if (base.rest !== next.rest) invalid('authoredD2Source may change only exact binding directives in Notes.');
+  const base = verifiedNotes(source);
+  const next = verifiedNotes(authored);
+  for (const [owner, { directives }] of base.notes) {
+    for (const [key, { value }] of directives) {
+      if (next.notes.get(owner)?.directives.get(key)?.value !== value) {
+        invalid('authoredD2Source must preserve existing bindings on their owners.');
+      }
+    }
+  }
+  const remove = [];
   let added = 0;
-  for (const [anchor, values] of next.bindings) {
-    const remaining = [...(base.bindings.get(anchor) ?? [])];
-    for (const [key, value] of values) {
+  for (const [owner, { comment, directives, hasProse }] of next.notes) {
+    const previous = base.notes.get(owner);
+    for (const [key, directive] of directives) {
+      const { value } = directive;
       if (key === 'binding-result') {
         const matches = [...blocks.values()].filter((block) => block.id === value || block.name.trim().slice(0, 240) === value);
         if (matches.length !== 1) invalid('binding-result Notes must resolve to one exact block ID or name.');
       } else if (!CARD_SOURCE_ID.test(value)) {
         invalid('card-source Notes must use an exact card-source ID.');
       }
-      const previous = remaining.findIndex(([oldKey, oldValue]) => oldKey === key && oldValue === value);
-      if (previous === -1) added++;
-      else remaining.splice(previous, 1);
+      if (!previous?.directives.has(key)) {
+        added++;
+        if (previous || hasProse) remove.push(directive);
+      }
     }
-    if (remaining.length) invalid('authoredD2Source must preserve existing bindings.');
+    // New Notes may contain only directives. Remove their whole standalone lines.
+    if (!previous && !hasProse && directives.size) {
+      const start = comment.start === 0 ? 0 : next.bytes.lastIndexOf(10, comment.start - 1) + 1;
+      const eol = next.bytes.indexOf(10, comment.end);
+      const end = eol === -1 ? next.bytes.length : eol + 1;
+      if (next.bytes.toString('utf8', start, comment.start).trim() ||
+          next.bytes.toString('utf8', comment.end, end).trim()) invalid('invalid standalone Notes span.');
+      remove.push({ start, end });
+    }
   }
-  if ([...base.bindings.keys()].some((anchor) => !next.bindings.has(anchor))) {
-    invalid('authoredD2Source must preserve existing bindings.');
+  // Strip only newly added lines and compare all remaining bytes, without newline or prose normalization.
+  let cursor = 0;
+  const retained = [];
+  for (const { start, end } of remove) {
+    retained.push(next.bytes.subarray(cursor, start));
+    cursor = end;
   }
+  retained.push(next.bytes.subarray(cursor));
+  if (!base.bytes.equals(Buffer.concat(retained))) invalid('authoredD2Source may change only exact binding directives in Notes.');
   if (!added) invalid('authoredD2Source must add an exact binding directive in Notes.');
 }
 

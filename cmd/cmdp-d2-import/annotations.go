@@ -242,7 +242,7 @@ func (a *authoringAnnotations) problem(code, message string, location d2ast.Rang
 	a.errors = append(a.errors, sourceError{Code: code, Message: message, Range: rangeFromD2(location)})
 }
 
-func (a *authoringAnnotations) resolveNotes(ir *d2ir.Map, visits []graphVisit) (map[string]string, map[string]string) {
+func (a *authoringAnnotations) resolveNotes(ir *d2ir.Map, visits []graphVisit, onResolved func(authoringNote, string)) (map[string]string, map[string]string) {
 	classNotes := make(map[string]string)
 	objectNotes := make(map[string]string)
 	objects := make(map[string]string)
@@ -274,6 +274,9 @@ func (a *authoringAnnotations) resolveNotes(ir *d2ir.Map, visits []graphVisit) (
 			a.errors = append(a.errors, sourceError{Code: "duplicate_notes", Message: fmt.Sprintf("Notes target %q has multiple comments; keep one Notes comment", id), Range: note.location})
 		default:
 			notes[id] = note.markdown
+			if onResolved != nil {
+				onResolved(note, id)
+			}
 		}
 	}
 	return classNotes, objectNotes

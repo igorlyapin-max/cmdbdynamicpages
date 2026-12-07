@@ -12,9 +12,8 @@ const REDIS_TIME = `
 `;
 
 // Keep version and freshness in bounded metadata so a version check never loads rows.
-const READ_SOURCE_STATE = `${REDIS_TIME}
-  local key = KEYS[1]
-  local function readState(id)
+const READ_SOURCE_STATE = `
+  local function readState(key, id, now)
     local dataField, metaField = 'd:' .. id, 'm:' .. id
     local expiry = redis.call('HPEXPIRETIME', key, 'FIELDS', 2, dataField, metaField)
     local retainUntil = expiry[1]
@@ -29,8 +28,9 @@ const READ_SOURCE_STATE = `${REDIS_TIME}
   end
 `;
 
-const GET_SOURCE = `${READ_SOURCE_STATE}
-  local retainUntil, version, freshUntil, retentionCap, dataField, metaField, startedAt = readState(ARGV[1])
+const GET_SOURCE = `${READ_SOURCE_STATE}${REDIS_TIME}
+  local key = KEYS[1]
+  local retainUntil, version, freshUntil, retentionCap, dataField, metaField, startedAt = readState(key, ARGV[1], now)
   if not retainUntil then return nil end
   if ARGV[3] and ARGV[3] ~= '' and version ~= ARGV[3] then return nil end
   if ARGV[4] and (not startedAt or startedAt < tonumber(ARGV[4])) then return nil end
@@ -56,20 +56,49 @@ const GET_SOURCE = `${READ_SOURCE_STATE}
   return {redis.call('HGET', key, dataField), retainUntil}
 `;
 
-const GET_SOURCE_VERSION = `${READ_SOURCE_STATE}
-  local _, version, freshUntil, _, _, _, startedAt = readState(ARGV[1])
+const GET_SOURCE_VERSION = `${READ_SOURCE_STATE}${REDIS_TIME}
+  local _, version, freshUntil, _, _, _, startedAt = readState(KEYS[1], ARGV[1], now)
   if not version or freshUntil <= now then return nil end
   if ARGV[2] and startedAt < tonumber(ARGV[2]) then return nil end
   return version
 `;
 
-const CHECK_SOURCE_VERSIONS = `${READ_SOURCE_STATE}
-  for i = 1, #ARGV, 2 do
-    local _, version, freshUntil = readState(ARGV[i])
-    if version ~= ARGV[i + 1] or freshUntil <= now then return 0 end
+export const REPORT_SOURCE_VERSION_PREDICATE = `${READ_SOURCE_STATE}
+  local function sourceVersionsCurrent(key, firstArg, now)
+    for i = firstArg, #ARGV, 2 do
+      local _, version, freshUntil = readState(key, ARGV[i], now)
+      if version ~= ARGV[i + 1] or freshUntil <= now then return false end
+    end
+    return true
   end
-  return 1
 `;
+
+const CHECK_SOURCE_VERSIONS = `${REPORT_SOURCE_VERSION_PREDICATE}${REDIS_TIME}
+  return sourceVersionsCurrent(KEYS[1], 1, now) and 1 or 0
+`;
+
+export function reportSnapshotCommitScript(checkSources) {
+  return `
+    ${checkSources ? REPORT_SOURCE_VERSION_PREDICATE : ''}
+    local state = redis.call('GET', KEYS[1])
+    local current = redis.call('GET', KEYS[2])
+    local matches = (state or '') == ARGV[1]
+      and ((ARGV[5] == 'missing' and not current) or (ARGV[5] == 'value' and current == ARGV[6]))
+    ${REDIS_TIME}
+    if now >= tonumber(ARGV[4]) then return -1 end
+    if not matches then return 0 end
+    ${checkSources ? `
+    local sourcesCurrent = sourceVersionsCurrent(KEYS[4], 8, now)
+    local checkedAt = redis.call('TIME')
+    if checkedAt[1] * 1000 + math.floor(checkedAt[2] / 1000) >= tonumber(ARGV[4]) then return -1 end
+    if not sourcesCurrent then return -2 end
+    ` : ''}
+    redis.call('SADD', KEYS[3], ARGV[3])
+    redis.call('SET', KEYS[2], ARGV[2])
+    if not state then redis.call('SET', KEYS[1], ARGV[7]) end
+    return 1
+  `;
+}
 
 const RELEASE_SOURCE_LEASE = `
   if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -236,7 +265,7 @@ export async function getReportSourceVersion(redisCommand, namespace, key, { sta
   throw new Error('Invalid Redis report source version result.');
 }
 
-export async function areReportSourceVersionsCurrent(redisCommand, namespace, refs) {
+export function reportSourceVersionCheckArgs(namespace, refs) {
   if (!Array.isArray(refs) || refs.length > MAX_ENTRIES) {
     throw new TypeError('Report source version checks require an array of at most 1024 references.');
   }
@@ -248,6 +277,11 @@ export async function areReportSourceVersionsCurrent(redisCommand, namespace, re
     }
     args.push(digest(ref[0]), ref[1]);
   }
+  return { hash, args };
+}
+
+export async function areReportSourceVersionsCurrent(redisCommand, namespace, refs) {
+  const { hash, args } = reportSourceVersionCheckArgs(namespace, refs);
   if (args.length === 0) return true;
   const result = await redisCommand(['EVAL', CHECK_SOURCE_VERSIONS, 1, hash, ...args]);
   if (result === 0 || result === 1) return result === 1;

@@ -24,6 +24,11 @@ jobs:
         with:
           node-version: '20'
 
+      - name: Setup Go for D2 Pilot tests
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.25.11'
+
       - name: Install architecture artifact validators
         run: |
           python3 -m venv "$RUNNER_TEMP/cmdb-aa-venv"

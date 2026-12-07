@@ -15,8 +15,9 @@ const (
 )
 
 type cliOptions struct {
-	maxInputBytes int
-	maxElements   int
+	maxInputBytes    int
+	maxElements      int
+	notesDiagnostics bool
 }
 
 func main() {
@@ -25,16 +26,23 @@ func main() {
 
 func runCLI(args []string, stdin io.Reader, stdout io.Writer) int {
 	opts, err := parseCLIOptions(args)
+	encodeFailure := func(result importResult, status int) int {
+		var output any = result
+		if opts.notesDiagnostics {
+			output = newNotesDiagnostics(result.Source)
+		}
+		if encodeResult(stdout, output) != nil {
+			return 3
+		}
+		return status
+	}
 	if err != nil {
 		result := newImportResult(nil)
 		result.Source.Errors = append(result.Source.Errors, sourceError{
 			Code:    "invalid_argument",
 			Message: err.Error(),
 		})
-		if encodeResult(stdout, result) != nil {
-			return 3
-		}
-		return 2
+		return encodeFailure(result, 2)
 	}
 
 	input, tooLarge, err := readInput(stdin, opts.maxInputBytes)
@@ -44,10 +52,7 @@ func runCLI(args []string, stdin io.Reader, stdout io.Writer) int {
 			Code:    "input_error",
 			Message: fmt.Sprintf("failed to read stdin: %v", err),
 		})
-		if encodeResult(stdout, result) != nil {
-			return 3
-		}
-		return 2
+		return encodeFailure(result, 2)
 	}
 	if tooLarge {
 		result := newImportResult(nil)
@@ -57,12 +62,16 @@ func runCLI(args []string, stdin io.Reader, stdout io.Writer) int {
 			Code:    "input_limit_exceeded",
 			Message: fmt.Sprintf("D2 input exceeds the configured limit of %d bytes", opts.maxInputBytes),
 		})
+		return encodeFailure(result, 0)
+	}
+
+	if opts.notesDiagnostics {
+		result := inspectNotes(input, opts.maxElements)
 		if encodeResult(stdout, result) != nil {
 			return 3
 		}
 		return 0
 	}
-
 	result := importD2(input, opts.maxElements)
 	if encodeResult(stdout, result) != nil {
 		return 3
@@ -79,17 +88,18 @@ func parseCLIOptions(args []string) (cliOptions, error) {
 	flags.SetOutput(io.Discard)
 	flags.IntVar(&opts.maxInputBytes, "max-input-bytes", opts.maxInputBytes, "maximum D2 stdin size in bytes")
 	flags.IntVar(&opts.maxElements, "max-elements", opts.maxElements, "maximum normalized element count")
+	flags.BoolVar(&opts.notesDiagnostics, "notes-diagnostics", false, "emit verified Notes spans instead of normalized import IR")
 	if err := flags.Parse(args); err != nil {
-		return cliOptions{}, err
+		return opts, err
 	}
 	if flags.NArg() != 0 {
-		return cliOptions{}, fmt.Errorf("unexpected positional arguments: %v", flags.Args())
+		return opts, fmt.Errorf("unexpected positional arguments: %v", flags.Args())
 	}
 	if opts.maxInputBytes < 1 || opts.maxInputBytes > maxInputBytesLimit {
-		return cliOptions{}, fmt.Errorf("--max-input-bytes must be between 1 and %d", maxInputBytesLimit)
+		return opts, fmt.Errorf("--max-input-bytes must be between 1 and %d", maxInputBytesLimit)
 	}
 	if opts.maxElements < 1 || opts.maxElements > maxElementsLimit {
-		return cliOptions{}, fmt.Errorf("--max-elements must be between 1 and %d", maxElementsLimit)
+		return opts, fmt.Errorf("--max-elements must be between 1 and %d", maxElementsLimit)
 	}
 	return opts, nil
 }

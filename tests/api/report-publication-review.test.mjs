@@ -2,9 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
+import { mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { rootCertificates } from 'node:tls';
 
 const ROOT = 'Cst_QueryTool';
 const STATIC = { mode: 'staticSnapshot', paramsMode: 'ignore', warningAccepted: true };
@@ -123,13 +128,29 @@ async function backend(t, upstreamOrigin, redisOrigin, env = {}) {
     return { status: response.status, ...(response.headers.get('content-type')?.includes('application/json')
       ? { json: await response.json() } : { html: await response.text() }) };
   }
-  request.snapshotReadLogs = () => stdout.split('\n').flatMap((line) => {
+  request.logs = (event) => stdout.split('\n').flatMap((line) => {
     try {
       const entry = JSON.parse(line);
-      return entry.event === 'snapshot.read_failed' ? [entry] : [];
+      return entry.event === event ? [entry] : [];
     } catch { return []; }
   });
+  request.snapshotReadLogs = () => request.logs('snapshot.read_failed');
   return request;
+}
+
+async function syslogFixture(t) {
+  const socket = createSocket('udp4');
+  const events = [];
+  socket.on('message', (datagram) => {
+    const message = datagram.toString();
+    const payloadStart = message.indexOf(' - {');
+    if (payloadStart >= 0) events.push(JSON.parse(message.slice(payloadStart + 3)));
+  });
+  socket.bind(0, '127.0.0.1');
+  await once(socket, 'listening');
+  t.after(() => new Promise((resolve) => socket.close(resolve)));
+  return { events, env: { CMDP_LOG_TARGET: 'stdout,syslog', CMDP_SYSLOG_HOST: '127.0.0.1',
+    CMDP_SYSLOG_PORT: String(socket.address().port), CMDP_SYSLOG_PROTOCOL: 'udp' } };
 }
 
 function reply(value) {
@@ -297,11 +318,18 @@ async function redisFixture(t) {
           events.push('write');
           return 1;
         }
-        if (count === 3 && key.includes('SADD')) {
+        if ((count === 3 || count === 4) && state.includes(':snapshot-state:') && key.includes('SADD')) {
           if (redisNow() >= Number(argv[3])) return -1;
           const current = values.get(value);
           if ((values.get(state) ?? '') !== argv[0] ||
               (argv[4] === 'missing' ? current !== undefined : argv[4] !== 'value' || current !== argv[5])) return 0;
+          if (count === 4) {
+            const now = Date.now() + faults.sourceTimeOffset;
+            for (let i = 7; i < argv.length; i += 2) {
+              const entry = sourceEntries.get(`${generationIndex}:${argv[i]}`);
+              if (!entry || entry.version !== argv[i + 1] || entry.freshUntil <= now || entry.retainUntil <= now) return -2;
+            }
+          }
           add(index, argv[2]);
           values.set(value, argv[1]);
           if (!values.has(state)) values.set(state, argv[6]);
@@ -348,7 +376,7 @@ async function redisFixture(t) {
       if (parts[0] === 'EVAL' && parts[3].includes(':snapshot-state:') && parts[1].includes('SADD')) {
         assert.ok(sampledTime, 'snapshot EVAL uses the socket that sampled Redis TIME');
         assert.match(parts[1], /GET[\s\S]*TIME[\s\S]*ARGV\[4\][\s\S]*SADD[\s\S]*SET/);
-        const attempt = { sampledTime, deadline: Number(parts[9]) };
+        const attempt = { sampledTime, deadline: Number(parts[6 + Number(parts[2])]) };
         const ack = faults.commitAck;
         commits.push(attempt);
         await faults.beforeCommit?.(attempt);
@@ -384,6 +412,7 @@ async function publish(request, name, spec, token = 'editor', params = {}) {
 }
 
 const storageUnavailable = 'snapshot_storage_unavailable';
+const privateRedisDetails = /fixture-private-(?:detail|session)|publication-test:|rediss?:\/\/|127\.0\.0\.1/i;
 
 test('CMDB model publication and shared refresh keep the old revision when a catalog is incomplete', async (t) => {
   const code = 'ModelCatalogCompleteness';
@@ -429,6 +458,28 @@ test('CMDB model publication and shared refresh keep the old revision when a cat
   }
 });
 
+test('CMDB model class-only reports distinguish access denial from a readable empty catalog', async (t) => {
+  const code = 'ModelClassAccess';
+  const spec = { version: 1, kind: 'cmdbBuildView', publish: { mode: 'dynamicUser' },
+    cmdbBuildView: { sections: ['classes'] } };
+  let classStatus = 200;
+  const mock = await upstream(t, { [code]: spec }, ({ pathname }) => {
+    if (pathname.endsWith('/classes')) return { status: classStatus, data: [], total: 0 };
+  });
+  const request = await backend(t, mock);
+  const path = '/templates/' + code + '/run?json=true&noCache=1';
+  const empty = await request(path, { token: 'reader' });
+  assert.equal(empty.status, 200, JSON.stringify(empty.json));
+  assert.equal(empty.json.success, true);
+  for (classStatus of [401, 403]) {
+    const denied = await request(path, { token: 'reader' });
+    assert.equal(denied.status, 403, JSON.stringify(denied.json));
+    assert.equal(denied.json.reason, 'data_access_denied');
+    assert.equal(denied.json.cmdbuildStatus, classStatus);
+    assert.equal(denied.json.html, undefined);
+  }
+});
+
 function snapshotStorageFailure(response, phase, cause) {
   assert.equal(response.status, 503, JSON.stringify(response));
   assert.equal(response.json.success, false);
@@ -438,15 +489,33 @@ function snapshotStorageFailure(response, phase, cause) {
   assert.ok(info, JSON.stringify(response.json));
   assert.deepEqual(Object.keys(response.json.diagnostics), ['snapshotStorage']);
   assert.deepEqual(Object.keys(info).sort(), ['phase', 'cause',
-    ...(cause === 'timeout' ? ['timeoutMs'] : cause === 'backoff' ? ['retryAfterMs'] : [])].sort());
+    ...(cause === 'timeout' ? ['timeoutMs'] : cause === 'backoff' ? ['retryAfterMs', 'rootFailure'] : [])].sort());
   assert.equal(info.phase, phase);
   assert.equal(info.cause, cause);
-  assert.doesNotMatch(JSON.stringify(response.json), /fixture-private-detail|publication-test:|redis:\/\/|127\.0\.0\.1/i);
+  assert.doesNotMatch(JSON.stringify(response.json), privateRedisDetails);
   return info;
+}
+
+function assertRootFailure(rootFailure, cause, timeoutMs) {
+  const { incidentId, failedAt } = rootFailure;
+  assert.match(incidentId, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+  assert.match(failedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/);
+  assert.equal(new Date(failedAt).toISOString(), failedAt.replace(/(:\d{2})Z$/, '$1.000Z'));
+  assert.deepEqual(rootFailure, { incidentId, cause, failedAt, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+}
+
+function assertRedisIncident(logs, requestId, rootFailure) {
+  assert.equal(logs.length, 1, 'only the initial Redis failure should emit redis.unavailable');
+  const [event] = logs;
+  assert.equal(event.requestId, requestId);
+  assert.deepEqual(event.redisFailure, { ...rootFailure, operation: 'MGET' });
+  assert.doesNotMatch(JSON.stringify(event), privateRedisDetails);
+  return event;
 }
 
 test('snapshot read diagnostics preserve timeout, fast backoff, and fail-closed initial HTML', async (t) => {
   const redis = await redisFixture(t);
+  const syslog = await syslogFixture(t);
   const code = 'ReadTimeout';
   const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] }, publish: STATIC };
   const calls = [];
@@ -457,7 +526,7 @@ test('snapshot read diagnostics preserve timeout, fast backoff, and fail-closed 
   const retryAfterMs = 10000;
   const env = { CMDBDYNAMIC_REDIS_TIMEOUT_MS: String(timeoutMs), CMDBDYNAMIC_REDIS_RETRY_AFTER_MS: String(retryAfterMs),
     CMDP_LOG_LEVEL: 'warn', CMDP_LOG_FORMAT: 'json' };
-  const request = await backend(t, mock, redis.origin, env);
+  const request = await backend(t, mock, redis.origin, { ...env, ...syslog.env });
   const baseline = await readBaseline(request, code);
   assert.equal(baseline.status, 200, JSON.stringify(baseline));
   const uiRequest = await backend(t, mock, redis.origin, env);
@@ -467,7 +536,9 @@ test('snapshot read diagnostics preserve timeout, fast backoff, and fail-closed 
   const readsBefore = redis.snapshotReads;
   redis.faults.snapshotRead = 'timeout';
 
+  const failedAfter = Date.now();
   const failure = await request(publicPath + '?d2=true', { headers: { 'x-request-id': 'snapshot-timeout-test' } });
+  const failedBefore = Date.now();
   const timeout = snapshotStorageFailure(failure, 'snapshot_read', 'timeout');
   assert.equal(timeout.timeoutMs, timeoutMs);
 
@@ -485,25 +556,45 @@ test('snapshot read diagnostics preserve timeout, fast backoff, and fail-closed 
   const backoff = await request(publicPath, { headers: { 'x-request-id': 'snapshot-backoff-test' } });
   const backoffInfo = snapshotStorageFailure(backoff, 'snapshot_read', 'backoff');
   assert.ok(backoffInfo.retryAfterMs > 0 && backoffInfo.retryAfterMs <= retryAfterMs);
+  const { rootFailure } = backoffInfo;
+  assertRootFailure(rootFailure, 'timeout', timeoutMs);
+  assert.ok(Date.parse(rootFailure.failedAt) >= failedAfter && Date.parse(rootFailure.failedAt) <= failedBefore);
   for (const name of ['Dynamic', 'Unknown']) {
     const path = '/public-snapshots/' + name + '/run';
     const response = await request(path, { token: 'editor' });
-    snapshotStorageFailure(response, 'snapshot_read', 'backoff');
+    assert.deepEqual(snapshotStorageFailure(response, 'snapshot_read', 'backoff').rootFailure, rootFailure);
     assert.deepEqual({ ...response.json, diagnostics: {} }, { ...backoff.json, diagnostics: {} });
   }
   const english = await uiRequest(uiPath, { headers: { 'accept-language': 'en-US' } });
   assert.equal(english.status, 503);
   assert.match(english.html, /<html lang="en">/);
   assert.match(english.html, /Published report storage is temporarily unavailable/);
+  let uiRootFailure;
   for (const query of ['?json=true', '?d2=true']) {
-    snapshotStorageFailure(await uiRequest(uiPath + query, { token: 'editor' }), 'snapshot_read', 'backoff');
+    const info = snapshotStorageFailure(await uiRequest(uiPath + query, { token: 'editor' }), 'snapshot_read', 'backoff');
+    uiRootFailure ??= info.rootFailure;
+    assert.deepEqual(info.rootFailure, uiRootFailure);
   }
+  assertRootFailure(uiRootFailure, 'timeout', timeoutMs);
+  assert.notEqual(uiRootFailure.incidentId, rootFailure.incidentId);
   assert.equal(calls.length, publicCallsBefore, 'outage must not query CMDBuild, even when a cookie is present');
-  snapshotStorageFailure(await request('/templates/' + code + '/run', { token: 'editor' }), 'snapshot_read', 'backoff');
-  snapshotStorageFailure(await readBaseline(request, code), 'publication_baseline', 'backoff');
-  snapshotStorageFailure(await postPublish(request, code, spec, baseline.json.publishBaseline), 'publication_baseline', 'backoff');
+  for (const [response, phase] of [
+    [await request('/templates/' + code + '/run', { token: 'editor' }), 'snapshot_read'],
+    [await readBaseline(request, code), 'publication_baseline'],
+    [await postPublish(request, code, spec, baseline.json.publishBaseline), 'publication_baseline']
+  ]) {
+    assert.deepEqual(snapshotStorageFailure(response, phase, 'backoff').rootFailure, rootFailure);
+  }
   assert.equal(redis.snapshotReads, readsBefore + 2, 'backoff must not dispatch Redis commands');
   assert.equal(redis.commits.length, 0);
+
+  const stdoutIncident = assertRedisIncident(request.logs('redis.unavailable'), 'snapshot-timeout-test', rootFailure);
+  const syslogIncidents = () => syslog.events.filter(({ event }) => event === 'redis.unavailable');
+  const syslogDeadline = Date.now() + 2000;
+  while (!syslogIncidents().length && Date.now() < syslogDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(syslogIncidents(), [stdoutIncident], 'UDP syslog must receive the same structured incident as stdout');
 
   for (const [read, requestId, expected] of [
     [request, 'snapshot-timeout-test', timeout], [request, 'snapshot-backoff-test', backoffInfo],
@@ -559,20 +650,35 @@ test('snapshot read diagnostics distinguish a missing snapshot from invalid stor
   assert.equal((await request(publicPath)).json.snapshotFound, true, 'corrupt reads must not start a Redis pause');
 });
 
-test('snapshot read diagnostics classify ACL rejection, connection close, and other Redis errors', async (t) => {
+test('snapshot read diagnostics retain the initial ACL, connection, unavailable, and default timeout incidents', async (t) => {
   const redis = await redisFixture(t);
   const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] }, publish: STATIC };
   const mock = await upstream(t, { RedisReadFailure: spec }, () => {});
-  for (const [fault, cause] of [['denied', 'access_denied'], ['connection', 'connection'], ['unavailable', 'unavailable']]) {
-    const request = await backend(t, mock, redis.origin, { CMDP_LOG_LEVEL: 'warn', CMDP_LOG_FORMAT: 'json' });
-    redis.faults.snapshotRead = fault;
-    const requestId = 'snapshot-read-' + fault;
-    const response = await request(publishPath('RedisReadFailure'), { token: 'editor', headers: { 'x-request-id': requestId } });
-    const diagnostics = snapshotStorageFailure(response, 'publication_baseline', cause);
-    const matching = request.snapshotReadLogs().filter((event) => event.requestId === requestId);
-    assert.equal(matching.length, 1);
-    assert.deepEqual(matching[0].snapshotStorage, diagnostics);
-    assert.doesNotMatch(JSON.stringify(matching[0]), /fixture-private-detail|publication-test:|redis:\/\/|127\.0\.0\.1/i);
+  for (const [fault, cause, timeoutMs] of [
+    ['denied', 'access_denied'], ['connection', 'connection'], ['unavailable', 'unavailable'], ['timeout', 'timeout', 2000]
+  ]) {
+    await t.test(cause, async (t) => {
+      const request = await backend(t, mock, redis.origin, {
+        CMDBDYNAMIC_REDIS_TIMEOUT_MS: undefined, CMDBDYNAMIC_REDIS_RETRY_AFTER_MS: '10000',
+        CMDP_LOG_LEVEL: 'warn', CMDP_LOG_FORMAT: 'json'
+      });
+      redis.faults.snapshotRead = fault;
+      const path = publishPath('RedisReadFailure');
+      const token = 'fixture-private-session';
+      const requestId = 'snapshot-read-' + fault;
+      const readsBefore = redis.snapshotReads;
+      const response = await request(path, { token, headers: { 'x-request-id': requestId } });
+      const diagnostics = snapshotStorageFailure(response, 'publication_baseline', cause);
+      assert.equal(diagnostics.timeoutMs, timeoutMs);
+      const { rootFailure } = snapshotStorageFailure(await request(path, { token }), 'publication_baseline', 'backoff');
+      assertRootFailure(rootFailure, cause, timeoutMs);
+      assert.equal(redis.snapshotReads, readsBefore + 1, 'backoff must not dispatch another snapshot read');
+      assertRedisIncident(request.logs('redis.unavailable'), requestId, rootFailure);
+      const matching = request.snapshotReadLogs().filter((event) => event.requestId === requestId);
+      assert.equal(matching.length, 1);
+      assert.deepEqual(matching[0].snapshotStorage, diagnostics);
+      assert.doesNotMatch(JSON.stringify(matching[0]), privateRedisDetails);
+    });
   }
 });
 
@@ -1198,6 +1304,87 @@ test('Redis fences delayed snapshot writes and distinguishes a timeout before EV
   assert.deepEqual([...redis.sets].map(([key, items]) => [key, [...items]]), initialIndex);
 });
 
+test('Redis reports an unreadable TLS CA after startup without exposing its path', async (t) => {
+  const redis = await redisFixture(t);
+  const directory = await mkdtemp(join(tmpdir(), 'cmdp-redis-ca-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const caFile = join(directory, 'fixture-private-ca.pem');
+  await writeFile(caFile, rootCertificates[0]);
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] }, publish: STATIC };
+  const mock = await upstream(t, { TlsFailure: spec }, () => {});
+  const request = await backend(t, mock, redis.origin, {
+    CMDP_LOG_LEVEL: 'warn', CMDP_LOG_FORMAT: 'json', CMDP_TLS_CA_FILE: caFile, NODE_EXTRA_CA_CERTS: caFile,
+    CMDBDYNAMIC_REDIS_URL: redis.origin.replace('redis:', 'rediss:')
+  });
+  await unlink(caFile);
+  const health = await request('/health/redis');
+  assert.equal(health.status, 503);
+  const { redisFailure } = health.json.redis;
+  assertRootFailure(redisFailure, 'connection');
+  const events = request.logs('redis.unavailable');
+  assert.deepEqual(events[0].redisFailure, { ...redisFailure, operation: 'tls_ca' });
+  assert.doesNotMatch(JSON.stringify(events), /fixture-private-ca|ENOENT/);
+  const baseline = await readBaseline(request, 'TlsFailure');
+  assert.deepEqual(snapshotStorageFailure(baseline, 'publication_baseline', 'backoff').rootFailure, redisFailure);
+  assert.equal(redis.snapshotReads, 0);
+});
+
+test('snapshot commit reports a TIME failure and preserves its incident during backoff', async (t) => {
+  const redis = await redisFixture(t);
+  const syslog = await syslogFixture(t);
+  const code = 'CommitStorageFailure';
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] }, publish: SHARED };
+  const entered = deferredSignal();
+  const release = deferredSignal();
+  const mock = await upstream(t, { [code]: spec }, async (url, token) => {
+    if (url.pathname.endsWith('/classes/Asset/cards')) {
+      if (token === 'waiting') { entered.resolve(); await release.promise; }
+      return { data: rows(token) };
+    }
+  });
+  const env = { ...syslog.env, CMDP_LOG_LEVEL: 'warn', CMDP_LOG_FORMAT: 'json', CMDBDYNAMIC_REDIS_TIMEOUT_MS: '250' };
+  const writer = await backend(t, mock, redis.origin, env);
+  const witness = await backend(t, mock, redis.origin);
+  const path = '/public-snapshots/' + code + '/run?json=true';
+  assert.equal((await publish(writer, code, spec, 'initial')).status, 200);
+  const before = await witness(path);
+  const baseline = await readBaseline(writer, code);
+  const write = (token) => postPublish(writer, code, spec, baseline.json.publishBaseline, token);
+  const waiting = write('waiting');
+  let timedOut;
+  try {
+    await Promise.race([entered.promise, waiting.then((response) => assert.fail(JSON.stringify(response)))]);
+    redis.faults.timeReplyDelay = 500;
+    timedOut = await write('timed-out');
+  } finally {
+    release.resolve();
+  }
+  const paused = await waiting;
+  assert.equal(timedOut.status, 503, JSON.stringify(timedOut.json));
+  const first = timedOut.json.diagnostics.snapshotStorage;
+  assert.deepEqual(first, { phase: 'snapshot_commit', cause: 'timeout', incidentId: first.incidentId, timeoutMs: 250, operation: 'TIME' });
+  assert.match(first.incidentId, /^[0-9a-f-]{36}$/);
+  assert.equal(paused.status, 503, JSON.stringify(paused.json));
+  const second = paused.json.diagnostics.snapshotStorage;
+  assert.equal(second.phase, 'snapshot_commit');
+  assert.equal(second.cause, 'backoff');
+  assert.equal(second.rootFailure.incidentId, first.incidentId);
+  assert.equal(second.rootFailure.timeoutMs, 250);
+  assert.equal(redis.commits.length, 1, 'neither failed commit dispatched EVAL');
+  assert.deepEqual(await witness(path), before);
+  const stdoutEvents = writer.logs('snapshot.commit_failed');
+  assert.equal(stdoutEvents.length, 2);
+  const syslogCommits = () => syslog.events.filter((entry) => entry.event === 'snapshot.commit_failed');
+  const syslogDeadline = Date.now() + 2000;
+  while (syslogCommits().length < 2 && Date.now() < syslogDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  for (const events of [stdoutEvents, syslogCommits()]) {
+    assert.deepEqual(events.map(({ snapshotStorage }) => snapshotStorage), [first, second]);
+    assert.doesNotMatch(JSON.stringify(events), privateRedisDetails);
+  }
+});
+
 test('lost Redis ACK permits same-instance readback without repeating the write', async (t) => {
   const redis = await redisFixture(t);
   const code = 'CommitAck';
@@ -1216,7 +1403,11 @@ test('lost Redis ACK permits same-instance readback without repeating the write'
     assert.equal(response.json.code, response.json.reason);
     assert.equal(response.json.result, undefined);
     assert.equal(response.json.tableView, undefined);
-    assert.equal(response.json.diagnostics, undefined);
+    const diagnostics = response.json.diagnostics.snapshotStorage;
+    assert.equal(diagnostics.phase, 'snapshot_commit');
+    assert.equal(diagnostics.operation, 'EVAL');
+    assert.match(diagnostics.incidentId, /^[0-9a-f-]{36}$/);
+    assert.doesNotMatch(JSON.stringify(diagnostics), privateRedisDetails);
   };
 
   redis.faults.commitAck = 'hold';
@@ -1827,17 +2018,27 @@ test('keyed 4200-row snapshot survives a Redis read timeout and recovers the sam
   assert.equal(before.json.incomplete, false);
   assert.deepEqual(before.json.table.rows, [{ Description: 'east', Code: 'asset-4197' }, { Description: 'east', Code: 'asset-4199' }]);
 
+  const storedValues = [...redis.values];
+  const storedIndexes = [...redis.sets].map(([name, members]) => [name, [...members]]);
   redis.faults.snapshotRead = 'timeout';
   assert.equal(snapshotStorageFailure(await page(query), 'snapshot_read', 'timeout').timeoutMs, 1000);
   const readsAfterTimeout = redis.snapshotReads;
   redis.faults.snapshotRead = '';
-  const { retryAfterMs } = snapshotStorageFailure(await request(shellPath), 'snapshot_read', 'backoff');
+  const { retryAfterMs, rootFailure } = snapshotStorageFailure(await request(shellPath), 'snapshot_read', 'backoff');
+  assertRootFailure(rootFailure, 'timeout', 1000);
   assert.equal(redis.snapshotReads, readsAfterTimeout);
   await new Promise((resolve) => setTimeout(resolve, retryAfterMs + 20));
   assert.deepEqual(await request(shellPath), shell);
   assert.deepEqual(await page(query), before);
+  redis.faults.snapshotRead = 'connection';
+  snapshotStorageFailure(await request(shellPath), 'snapshot_read', 'connection');
+  const next = snapshotStorageFailure(await request(shellPath), 'snapshot_read', 'backoff');
+  assertRootFailure(next.rootFailure, 'connection');
+  assert.notEqual(next.rootFailure.incidentId, rootFailure.incidentId, 'a new outage cannot inherit the recovered incident');
   assert.equal(calls.length, callsAfterPublish, 'public reads must not contact CMDBuild');
   assert.equal(redis.commits.length, 1, 'read recovery must not rewrite the snapshot');
+  assert.deepEqual([...redis.values], storedValues);
+  assert.deepEqual([...redis.sets].map(([name, members]) => [name, [...members]]), storedIndexes);
 });
 
 test('summary/rows toggle uses the published all or keyed index and rejects stale revisions', async (t) => {
@@ -2305,7 +2506,7 @@ async function sharedCardSourceScenario(t, redis, cardCount = 2) {
   assert.deepEqual(warm.json.tables[0].rows, [{ Code: 'Second' }]);
   assert.ok(probes.includes('bob'), 'warm source must confirm current class attributes');
   const warmReads = reads.filter(({ token }) => token === 'bob');
-  assert.ok(warmReads.length > 0 && warmReads.length <= 2 && warmReads.every(({ limit }) => limit === 1),
+  assert.ok(warmReads.length > 0 && warmReads.length <= 3 && warmReads.every(({ limit }) => limit === 1),
     'warm run must only probe card access');
   assert.equal(evidence.freshUntil, cold.json.sourceCache[0].freshUntil, 'a hit must not renew freshness');
   t.diagnostic(`${cardCount} synthetic cards; cold ${coldMs} ms/${coldScans} source page reads; ` +
@@ -2371,9 +2572,18 @@ test('shared source permission probes preserve a strict upstream card filter', a
     ...sourceSpec([{ ...SELECT, filters: [eq('Rank', 7)] }]),
     cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 }
   };
+  let denied = false;
+  const projectionFilters = [];
   const { request, reads } = await sourceReadFixture(t, {
     redis, templates: { SharedStrictA: spec, SharedStrictB: spec },
     cards: () => [{ _id: 1, Code: 'First', Rank: 7 }, { _id: 2, Code: 'Second', Rank: 8 }],
+    readExtra({ pathname, searchParams }) {
+      if (pathname.endsWith('/Asset/cards') && searchParams.get('attributes') === 'Rank') {
+        assert.equal(searchParams.get('limit'), '1');
+        projectionFilters.push(searchParams.get('filter'));
+        if (denied) return { status: 403 };
+      }
+    },
     env: { ...sharedSourceEnv('Asset'), ...redis.env }
   });
   const run = (name) => request('/templates/' + name + '/run?json=1', { token: 'editor' });
@@ -2382,6 +2592,85 @@ test('shared source permission probes preserve a strict upstream card filter', a
   assert.ok(reads.length >= 3);
   assert.ok(reads.every(({ rawFilter, terms }) => rawFilter && terms.some(([field, value]) => field === 'Rank' && value === '7')),
     JSON.stringify(reads));
+  assert.deepEqual(projectionFilters, [reads[0].rawFilter, reads[0].rawFilter]);
+  const before = reads.length;
+  denied = true;
+  const rejection = await run('SharedStrictB');
+  assert.equal(rejection.status, 403, JSON.stringify(rejection.json));
+  assert.deepEqual(rejection.json.tables ?? [], []);
+  assert.equal(reads.length, before, 'the denied projection must not retry as a broader card scan');
+});
+
+test('shared source projection denial prevents publish and shared refresh writes', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'SharedProjectionPublication';
+  const spec = {
+    ...sourceSpec([{ ...SELECT, columns: ['Code', 'Enabled'], filters: [eq('Rank', 7)] }]),
+    publish: SHARED, cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 }
+  };
+  let denied = true;
+  const projectionFilters = [];
+  const { request, reads } = await sourceReadFixture(t, {
+    redis, templates: { [code]: spec }, env: sharedSourceEnv('Asset'),
+    cards: () => [{ _id: 1, Code: 'First', Rank: 7, Enabled: true }],
+    readExtra({ pathname, searchParams }) {
+      if (pathname.endsWith('/Asset/cards') && searchParams.get('attributes') === 'Enabled,Rank') {
+        assert.equal(searchParams.get('limit'), '1');
+        projectionFilters.push(searchParams.get('filter'));
+        if (denied) return { status: 403 };
+      }
+    }
+  });
+  const forbidden = await publish(request, code, spec);
+  assert.equal(forbidden.status, 403, JSON.stringify(forbidden.json));
+  assert.equal(redis.commits.length, 0);
+  assert.equal(reads.length, 0, 'no broader read after the projection denial');
+
+  denied = false;
+  const published = await publish(request, code, spec);
+  assert.equal(published.status, 200, JSON.stringify(published.json));
+  const revision = published.json.cache.snapshotRevision;
+  assert.equal(redis.commits.length, 1);
+  const before = reads.length;
+  denied = true;
+  const refreshed = await request(`/templates/${code}/refresh-snapshot?cmdpTableShell=1`, { token: 'editor', method: 'POST',
+    body: { expectedMode: 'shared', expectedSnapshotRevision: revision } });
+  assert.equal(refreshed.status, 403, JSON.stringify(refreshed.json));
+  assert.equal(redis.commits.length, 1);
+  assert.equal(reads.length, before, 'refresh must not retry without the approved projection');
+  assert.deepEqual(projectionFilters, Array(3).fill(reads[0].rawFilter));
+  assert.ok(reads[0].rawFilter);
+  const stillPublished = await request(`/public-snapshots/${code}/run?json=true`);
+  assert.equal(stillPublished.status, 200, JSON.stringify(stillPublished.json));
+  assert.equal(stillPublished.json.cache.snapshotRevision, revision);
+});
+
+test('an empty card probe cannot authorize cached rows in Run or Publish', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'SharedEmptyProbe';
+  const staticCode = 'SharedEmptyProbePublication';
+  const spec = { ...sourceSpec([{ ...SELECT, columns: ['Code'], filters: [eq('Rank', 7)] }]),
+    execution: { requireSourceRestriction: false },
+    cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 } };
+  const staticSpec = { ...spec, publish: SHARED };
+  let visible = true;
+  const { request } = await sourceReadFixture(t, {
+    redis, templates: { [code]: spec, [staticCode]: staticSpec }, env: sharedSourceEnv('Asset'),
+    cards: () => visible ? [{ _id: 1, Code: 'Previously visible', Rank: 7 }] : []
+  });
+  const run = () => request('/templates/' + code + '/run?json=true', { token: 'editor' });
+  const warm = await run();
+  assert.equal(warm.status, 200, JSON.stringify(warm.json));
+  assert.deepEqual(warm.json.tables[0].rows, [{ Code: 'Previously visible' }]);
+  assert.ok(redis.sourceEntries.size);
+  visible = false;
+  const empty = await run();
+  assert.equal(empty.status, 200, JSON.stringify(empty.json));
+  assert.deepEqual(empty.json.tables[0].rows, []);
+  assert.equal((await publish(request, staticCode, staticSpec)).status, 200);
+  const snapshot = await request('/public-snapshots/' + staticCode + '/run?json=true');
+  assert.equal(snapshot.status, 200, JSON.stringify(snapshot.json));
+  assert.deepEqual(snapshot.json.tables[0].rows, []);
 });
 
 test('shared source cards opt-in against real Redis with a CMDBuild REST fixture', { skip: !sharedSourceTestRedisUrl }, async (t) => {
@@ -2459,71 +2748,49 @@ test('shared source refresh invalidates other results and paged views, but noCac
   }
 });
 
-test('shared source native relations require the domain and both endpoint classes to be allowlisted', async (t) => {
-  const relation = { type: 'expandRelations', as: 'related', from: 'items', domain: 'AssetTarget' };
+test('native relation reads use the current session and memoize only within a request', async (t) => {
   const spec = { version: 1, cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 },
-    steps: [{ ...SELECT, filters: [{ path: '_id', op: 'equals', value: 501 }] }, relation],
-    result: { tables: [{ name: 'related', columns: ['Code', 'Domain'] }] } };
-  for (const [label, classes, domains, shared, realRedis] of [
-    ['explicit domain and endpoints', 'Asset,Target', 'AssetTarget', true, false],
-    ['domain missing from allowlist', 'Asset,Target', '', false, false],
-    ['endpoint missing from allowlist', 'Asset', 'AssetTarget', false, false],
-    ['explicit domain and endpoints on real Redis', 'Asset,Target', 'AssetTarget', true, true]
-  ]) {
-    await t.test(label, { skip: realRedis && !sharedSourceTestRedisUrl }, async (t) => {
-      const redis = realRedis ? { origin: sharedSourceTestRedisUrl,
-        env: { CMDBDYNAMIC_REDIS_KEY_PREFIX: `shared-source-api-test-${randomUUID()}` } } : await redisFixture(t);
-      const probes = [];
+    steps: [{ ...SELECT, columns: [{ path: '{AssetTarget:Target}.Code', as: 'ViaPath' }], filters: [eq('_id', 501)] },
+      { type: 'expandRelations', as: 'related', from: 'items', domain: 'AssetTarget', includeSource: true }],
+    result: { tables: [{ name: 'related', columns: ['Code', 'Domain', 'Source_ViaPath'] }] } };
+  for (const [label, classes] of [['with shared cards', 'Asset,Target'], ['only the retired domain variable', '']]) {
+    await t.test(label, async (t) => {
+      const redis = await redisFixture(t);
       const relationReads = [];
-      let domainDenied = false;
-      const { request, reads } = await sourceReadFixture(t, {
-        redis, templates: { SharedRelationA: spec, SharedRelationB: spec },
-        cards: (name) => name === 'Asset' ? [{ _id: 501, Code: 'anchor' }] : [{ _id: 41, Code: 'related' }],
+      let denyBob = false;
+      // Isolate native reads from the separate private result cache when shared cards are disabled.
+      const template = classes ? spec : { ...spec, execution: strictSource };
+      const { request } = await sourceReadFixture(t, {
+        redis, templates: { SharedRelationA: template, SharedRelationB: template },
+        cards: (name) => name === 'Asset' ? [{ _id: 501, Code: 'anchor' }] : [],
         readExtra({ pathname }, token) {
-          if (pathname.endsWith('/domains/AssetTarget')) {
-            probes.push([token, 'domain']);
-            if (domainDenied && token === 'bob') return { status: 403 };
-            return { data: { name: 'AssetTarget', source: 'Asset', destination: 'Target', active: true } };
-          }
-          const attrs = /\/classes\/(Asset|Target)\/attributes$/.exec(pathname);
-          if (attrs) probes.push([token, attrs[1]]);
           if (pathname.endsWith('/Asset/cards/501/relations')) {
             relationReads.push(token);
-            return { data: [{ _id: 1, _sourceType: 'Asset', _sourceId: 501,
-              _destinationType: 'Target', _destinationId: 41, _domain: 'AssetTarget' }] };
+            if (token === 'bob' && denyBob) return { status: 403 };
+            const targetId = token === 'alice' ? 41 : 42;
+            return { data: [{ _id: targetId, _sourceType: 'Asset', _sourceId: 501,
+              _destinationType: 'Target', _destinationId: targetId, _domain: 'AssetTarget' }] };
           }
-          if (pathname.endsWith('/Target/cards/41')) return { data: { _id: 41, Code: 'related' } };
+          if (pathname.endsWith('/Target/cards/41')) return { data: { _id: 41, Code: 'alice-only' } };
+          if (pathname.endsWith('/Target/cards/42')) return { data: { _id: 42, Code: 'bob-only' } };
         },
-        env: { ...sharedSourceEnv(classes, domains), ...redis.env }
+        env: { ...sharedSourceEnv(classes, 'AssetTarget'), ...redis.env }
       });
       const run = (code, token) => request(`/templates/${code}/run?json=1`, { token });
-      const cold = await run('SharedRelationA', 'alice');
-      const warm = await run('SharedRelationB', 'bob');
-      for (const response of [cold, warm]) {
+      for (const [code, token] of [['SharedRelationA', 'alice'], ['SharedRelationB', 'bob'], ['SharedRelationB', 'bob']]) {
+        const response = await run(code, token);
         assert.equal(response.status, 200, JSON.stringify(response.json));
-        assert.equal(response.json.cache.status, 'bypass');
-        assert.equal(response.json.cache.reason, 'relation_visibility_recheck');
-        assert.deepEqual(response.json.tables[0].rows, [{ Code: 'related', Domain: 'AssetTarget' }]);
+        assert.deepEqual(response.json.tables[0].rows, [{ Code: `${token}-only`, Domain: 'AssetTarget', Source_ViaPath: `${token}-only` }]);
+        assert.ok(!response.json.sourceCache?.some(({ alias }) => alias === 'related'));
       }
-      assert.deepEqual(relationReads, shared ? ['alice'] : ['alice', 'bob']);
-      if (shared) {
-        assertSharedSourceEvidence(cold, 'related', 'miss', 0);
-        assertSharedSourceEvidence(warm, 'related', 'hit', 1);
-        for (const surface of ['Asset', 'Target', 'domain']) {
-          assert.ok(probes.some(([token, name]) => token === 'bob' && name === surface), `missing warm ${surface} proof`);
-        }
-        for (const className of ['Asset', 'Target']) {
-          assert.ok(reads.some((read) => read.token === 'bob' && read.className === className && read.limit === 1),
-            `missing warm ${className} card probe`);
-        }
-        domainDenied = true;
-        const denied = await run('SharedRelationB', 'bob');
-        assert.equal(denied.status, 403, JSON.stringify(denied.json));
-        assert.deepEqual(denied.json.tables ?? [], []);
-      } else {
-        assert.ok(!warm.json.sourceCache?.some(({ alias, scope, status }) =>
-          alias === 'related' && scope === 'shared' && status === 'hit'));
-      }
+      assert.deepEqual(relationReads, ['alice', 'bob', 'bob'], 'the deep path and expansion share one native GET within each request');
+      if (classes) assert.ok(redis.sourceEntries.size > 0, 'the test exercised shared card storage');
+      assert.ok([...redis.sourceEntries.values()].every((entry) => !JSON.stringify(entry).includes('AssetTarget')), 'relations are not stored');
+      denyBob = true;
+      const rejection = await run('SharedRelationB', 'bob');
+      assert.equal(rejection.status, 403, JSON.stringify(rejection.json));
+      assert.deepEqual(rejection.json.tables ?? [], []);
+      assert.deepEqual(relationReads, ['alice', 'bob', 'bob', 'bob']);
     });
   }
 });
@@ -3647,21 +3914,94 @@ test('shared source fallback is scoped to the source, not the entire build', asy
   });
 });
 
-test('shared source version changed during publish commit recheck prevents snapshot write', async (t) => {
+test('shared source version changed at snapshot EVAL prevents publish and shared refresh writes', async (t) => {
   const redis = await redisFixture(t);
   const code = 'PinnedPublication';
-  const spec = { ...sourceCacheParamSpec(), publish: STATIC, cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 } };
-  let rotated = false;
+  const spec = { ...sourceCacheParamSpec(), publish: SHARED, cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 } };
   const { request } = await sourceReadFixture(t, { redis, env: sharedSourceEnv('Asset'), templates: { [code]: spec },
-    cards: () => sourceCacheFixtureRows(''), readExtra(url) {
-      if (!rotated && url.pathname.endsWith('/Cst_QueryTemplate/cards') && redis.sourceEntries.size) {
-        for (const entry of redis.sourceEntries.values()) entry.version = randomUUID();
-        rotated = true;
-      }
-    } });
-  const response = await publish(request, code, spec, 'editor', { network: cacheTestNetworkA });
-  assert.equal(rotated, true);
-  assert.equal(response.status, 409, JSON.stringify(response.json));
-  assert.equal(response.json.reason, 'table_view_expired');
-  assert.equal(redis.commits.length, 0);
+    cards: () => sourceCacheFixtureRows('') });
+  const params = { network: cacheTestNetworkA };
+  const initial = await publish(request, code, spec, 'editor', params);
+  assert.equal(initial.status, 200, JSON.stringify(initial.json));
+  assert.equal(redis.commits.at(-1).outcome, 1);
+  assert.ok(redis.sourceEntries.size, 'the publication must pin a shared version');
+  const before = await readBaseline(request, code, params);
+  const snapshotState = () => [...redis.values].filter(([key]) => /:(snapshot|snapshot-state):/.test(key));
+  const snapshotIndexes = () => [...redis.sets].filter(([key]) => key.includes(':snapshot-index:'))
+    .map(([key, ids]) => [key, [...ids]]);
+  const state = snapshotState();
+  const indexes = snapshotIndexes();
+  let attempts = 0;
+  redis.faults.beforeCommit = () => {
+    attempts++;
+    for (const entry of redis.sourceEntries.values()) entry.version = randomUUID();
+  };
+  for (const invoke of [
+    () => publish(request, code, spec, 'editor', params),
+    () => request(`/templates/${code}/refresh-snapshot?` + new URLSearchParams(params), {
+      method: 'POST', token: 'editor',
+      body: { expectedMode: 'shared', expectedSnapshotRevision: before.json.snapshotRevision }
+    })
+  ]) {
+    const response = await invoke();
+    assert.equal(response.status, 409, JSON.stringify(response.json));
+    assert.equal(response.json.reason, 'table_view_expired');
+    assert.equal(redis.commits.at(-1).outcome, -2);
+    assert.deepEqual(snapshotState(), state);
+    assert.deepEqual(snapshotIndexes(), indexes);
+  }
+  assert.equal(attempts, 2);
+  assert.equal(redis.commits.length, 3);
+});
+
+test('pinned selector checks identify the stale owner and distinguish Redis unavailability', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'PinnedSelectorOwners';
+  const keyed = (name, source, parameter) => ({ ...TABLE, name, presentation: { largeTable: {
+    mode: 'key', selector: { kind: 'class', source, parameter, idField: 'Code', labelField: 'Code', matchField: 'Code' }
+  } } });
+  const spec = {
+    version: 1,
+    cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 },
+    params: { assetCode: { type: 'string', default: 'Asset' }, targetCode: { type: 'string', default: 'Target' } },
+    steps: [
+      { ...SELECT, filters: [eq('Code', undefined, { valueParam: 'assetCode' })] },
+      { ...SELECT, as: 'targets', className: 'Target', filters: [eq('Code', undefined, { valueParam: 'targetCode' })] }
+    ],
+    result: { tables: [keyed('items', 'Asset', 'assetCode'), keyed('targets', 'Target', 'targetCode')] }
+  };
+  const { request, reads } = await sourceReadFixture(t, { redis, env: sharedSourceEnv('Asset,Target'),
+    templates: { [code]: spec }, cards: (name) => rows(name) });
+  const page = (query) => request(`/templates/${code}/table-page?` + new URLSearchParams({
+    cmdpTable: JSON.stringify(query)
+  }), { token: 'editor' });
+  const optionsA = await page({ table: 'items', op: 'options' });
+  const optionsB = await page({ table: 'targets', op: 'options' });
+  assert.equal(optionsA.status, 200, JSON.stringify(optionsA.json));
+  assert.equal(optionsB.status, 200, JSON.stringify(optionsB.json));
+  const query = { table: 'items', op: 'rows', key: optionsA.json.items[0].key,
+    selections: [['targets', optionsB.json.items[0].key]] };
+  const shellUpdate = () => request(`/templates/${code}/run?` + new URLSearchParams({
+    cmdpTableShell: '1', cmdpTable: JSON.stringify({ op: 'dependents', changed: ['items'],
+      selections: [['items', query.key], ...query.selections] })
+  }), { token: 'editor' });
+  assert.equal(redis.sourceEntries.size, 2);
+  const [, target] = redis.sourceEntries.values();
+  const readCount = reads.length;
+  redis.faults.sourceUnavailable = true;
+  for (const unavailable of [await page(query), await shellUpdate()]) {
+    assert.equal(unavailable.status, 503, JSON.stringify(unavailable.json));
+    assert.equal(unavailable.json.reason, 'report_source_unavailable');
+    assert.equal(unavailable.json.diagnostics?.selectorOwner, undefined);
+    assert.doesNotMatch(JSON.stringify(unavailable.json), /optional source cache unavailable/);
+  }
+  redis.faults.sourceUnavailable = false;
+  target.version = randomUUID();
+  for (const stale of [await page(query), await shellUpdate()]) {
+    assert.equal(stale.status, 404, JSON.stringify(stale.json));
+    assert.equal(stale.json.reason, 'table_key_unavailable');
+    assert.deepEqual(stale.json.diagnostics.selectorOwner, { table: 'targets', parameter: 'targetCode' });
+    assert.equal(stale.json.viewId, undefined);
+  }
+  assert.equal(reads.length, readCount, 'an invalid selector must fail before reading report rows');
 });

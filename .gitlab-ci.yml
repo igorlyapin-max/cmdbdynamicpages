@@ -5,6 +5,9 @@ stages:
 npm_test:
   stage: test
   image: node:20@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5
+  needs:
+    - job: go_vulncheck
+      artifacts: true
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_COMMIT_BRANCH'
@@ -15,7 +18,7 @@ npm_test:
     - /tmp/cmdb-aa-venv/bin/pip install -r scripts/requirements-aa.txt
     - export PATH="/tmp/cmdb-aa-venv/bin:$PATH"
   script:
-    - npm run ci
+    - CMDP_TEST_PILOT_D2_IMPORT_BINARY="$CI_PROJECT_DIR/.omk/runs/d2-ci/cmdp-d2-import" npm run ci
   artifacts:
     name: "cmdbdynamicpages-custompage-$CI_COMMIT_REF_SLUG"
     paths:
@@ -46,6 +49,12 @@ go_vulncheck:
     - apk add --no-cache nodejs curl
     - sh tests/fixtures/run-pinned-d2.sh
     - go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./cmd/cmdp-d2-import
+    - mkdir -p .omk/runs/d2-ci
+    - CGO_ENABLED=0 go build -mod=readonly -o .omk/runs/d2-ci/cmdp-d2-import ./cmd/cmdp-d2-import
+  artifacts:
+    paths:
+      - .omk/runs/d2-ci/cmdp-d2-import
+    expire_in: 1 day
 
 container_image:
   stage: container

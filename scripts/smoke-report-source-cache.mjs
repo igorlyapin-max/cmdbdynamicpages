@@ -125,11 +125,10 @@ function makeRelay({ token, templateCards, configCards, businessReads, authoriza
       }
       const readingSource = !relations && path === sourcePath;
       const readingRelations = relations?.paths.has(path);
-      const relationProof = relations && [anchorCards, `${rest}/classes/${relatedClass}/cards`,
-        `${rest}/domains/${relationDomain}`].includes(path);
+      const readingAnchor = relations && path === anchorCards;
       const metadata = path === `${rest}/sessions/current` || path === `${rest}/classes` ||
         /^\/classes\/[A-Za-z][A-Za-z0-9_]*(?:\/attributes)?$/.test(path.slice(rest.length));
-      if (!path.startsWith(`${rest}/`) || !(readingSource || readingRelations || relationProof || metadata ||
+      if (!path.startsWith(`${rest}/`) || !(readingSource || readingRelations || readingAnchor || metadata ||
         [templateCards, configCards].includes(path))) {
         res.writeHead(405).end();
         return;
@@ -202,7 +201,6 @@ function startBff(port, relayPort, redisUrl, prefix, shared, relations) {
       ...(shared ? { CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES: className,
         CMDBDYNAMIC_SHARED_REPORT_SOURCE_RETENTION_SEC: String(ttlSeconds) } : {}),
       ...(relations ? { CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES: `${anchorClass},${relatedClass}`,
-        CMDBDYNAMIC_SHARED_REPORT_SOURCE_DOMAINS: relationDomain,
         CMDBDYNAMIC_SHARED_REPORT_SOURCE_RETENTION_SEC: String(ttlSeconds) } : {})
     }
   });
@@ -298,8 +296,6 @@ function relationSpec() {
 }
 
 async function runRelationPhase({ origin, cookie, root, code, anchors, reads, phase }) {
-  const warm = phase === 'warm';
-  const sourceStatus = warm ? 'hit' : 'miss';
   for (const { anchor, expected } of anchors) {
     const start = performance.now();
     const before = reads.length;
@@ -309,8 +305,8 @@ async function runRelationPhase({ origin, cookie, root, code, anchors, reads, ph
     const source = json.sourceCache?.find(({ alias }) => alias === 'related');
     emitCacheModes(phase, code, json.cache, source);
     const observed = reads.slice(before);
-    check(isDeepStrictEqual(observed, warm ? [] : [relationPath(anchor)]),
-      `Saved ${phase} run for anchor ${anchor} made ${observed.length} relation GETs; expected ${warm ? 0 : 1}.`);
+    check(isDeepStrictEqual(observed, [relationPath(anchor)]),
+      `Saved ${phase} run for anchor ${anchor} made ${observed.length} relation GETs; expected exactly one for the current session.`);
     const table = json.tables?.find(({ name }) => name === 'related');
     const rows = table?.rows?.map((row) => row.values ?? row);
     check(json.action === 'run' && json.template?.code === code && String(json.params?.anchor) === anchor &&
@@ -318,12 +314,10 @@ async function runRelationPhase({ origin, cookie, root, code, anchors, reads, ph
         String(row.SourceId) === anchor && row.Domain === relationDomain && row.RelatedClass === relatedClass) &&
       isDeepStrictEqual(rows.map((row) => id(row.RelationId)).sort(), expected),
     `Saved ${phase} run did not return the expected native relations for anchor ${anchor}.`);
-    check(json.cache?.status === 'bypass' && json.cache.reason === 'relation_visibility_recheck' &&
-      source?.scope === 'shared' && source.status === sourceStatus && source.savedRestCalls === Number(warm),
-    `Saved ${phase} run for anchor ${anchor} did not prove a shared relation ${sourceStatus} (source=${source?.status || 'missing'}).`);
+    check(json.cache?.status === 'bypass' && json.cache.reason === 'relation_visibility_recheck' && !source,
+      `Saved ${phase} run for anchor ${anchor} did not bypass cross-request relation payload reuse.`);
     emit({ phase, code, anchor, rows: rows.length, upstreamRelationGets: observed.length, resultCache: json.cache.status,
-      sourceScope: source.scope, sourceCache: source.status, savedRestCalls: source.savedRestCalls,
-      elapsedMs: Math.round(performance.now() - start), sourceBytes: source.bytes });
+      elapsedMs: Math.round(performance.now() - start) });
   }
 }
 
@@ -334,7 +328,7 @@ async function main() {
   --help  Print this help without opening connections or writing anything.
   --live  After integration and approval, create and remove one temporary saved template.
   --shared  With --live, use two temporary permissionOnly templates and require a cross-template shared hit.
-  --relations  With --live, use two temporary templates and verify one cold and zero warm native relation GETs per CI anchor.
+  --relations  With --live, use two temporary templates and verify one native relation GET per CI anchor in both runs.
 
 Required: CMDBUILD_COOKIE_HEADER for an existing local session with create/delete access
 to the technical template class and read access to CmdpIpv4Benchmark (card modes)
@@ -504,7 +498,7 @@ No schema, benchmark data, or existing templates are modified. No Redis flush or
   }
   check(!interrupted, 'Smoke interrupted.');
   emit(relations ? { phase: 'pass', domain: relationDomain, distinctTemplates: true, restartedBff: true,
-    anchors: anchors.length, upstreamRelationGetsPerAnchor: [1, 0] } :
+    anchors: anchors.length, upstreamRelationGetsPerAnchor: [1, 1] } :
     { phase: 'pass', sameSession: true, upstreamCardLists: [businessReads.length, 0],
     ...(shared ? { sourceScope: 'shared', distinctTemplates: true } : {}) });
 }

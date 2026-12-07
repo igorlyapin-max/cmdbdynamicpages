@@ -224,6 +224,10 @@ func newImportResult(input []byte) importResult {
 }
 
 func importD2(input []byte, maxElements int) importResult {
+	return importD2WithNotes(input, maxElements, nil)
+}
+
+func importD2WithNotes(input []byte, maxElements int, onResolved func(authoringNote, string)) importResult {
 	result := newImportResult(input)
 	ast, err := d2parser.Parse(sourcePath, bytes.NewReader(input), nil)
 	if err != nil {
@@ -293,7 +297,7 @@ func importD2(input []byte, maxElements int) importResult {
 		return result
 	}
 
-	notesByClass, notesByElement := annotations.resolveNotes(ir, visits)
+	notesByClass, notesByElement := annotations.resolveNotes(ir, visits, onResolved)
 	if len(annotations.errors) != 0 {
 		result.Source.Errors = append(result.Source.Errors, annotations.errors...)
 		return result
@@ -568,7 +572,7 @@ func validDirectionPolicy(value string) bool {
 	return value == "dataFields" || value == "template" || value == "undirected"
 }
 
-func encodeResult(w io.Writer, result importResult) error {
+func encodeResult(w io.Writer, result any) error {
 	encoder := json.NewEncoder(w)
 	encoder.SetEscapeHTML(false)
 	return encoder.Encode(result)

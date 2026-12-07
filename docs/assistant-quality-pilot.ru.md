@@ -35,7 +35,15 @@
 
 ## Воспроизведение
 
+Для варианта C нужен актуальный `cmdp-d2-import` из этого checkout
+(закреплён D2 v0.7.1). По умолчанию Pilot ищет бинарник в
+`/usr/local/bin/cmdp-d2-import`; локальную сборку можно указать через
+`CMDP_D2_IMPORT_BINARY`. Тесты собирают бинарник через Go, если переменная
+не задана. Варианты A/B не запускают локальный импортёр.
+
 ```sh
+go build -o /tmp/cmdp-d2-import ./cmd/cmdp-d2-import
+export CMDP_D2_IMPORT_BINARY=/tmp/cmdp-d2-import
 npm run test:assistant:pilot
 node scripts/assistant-quality-pilot.mjs --manifest /path/to/manifest.json
 node scripts/assistant-quality-pilot.mjs --manifest /path/to/manifest.json \
@@ -61,7 +69,10 @@ Dry-run не выполняет сетевых запросов и не треб
   для live также `templateRef: {root,templateCode,baseSpecHash}`. Для B
   предметный факт имеет `id`, `kind`, `text`; knowledge не должен содержать
   карточки, эталонные строки, ответы или учётные данные. В C добавлять только
-  точные директивы в Notes, не менять структуру D2 или прозу.
+  точные директивы в Notes, не менять остальные байты D2, включая прозу,
+  отступы и окончания строк. Существующие директивы должны остаться у своих
+  владельцев; новые Notes могут содержать только директивы. Notes под
+  стрелкой, `style`, `vars` или в корне не считаются привязками.
 - Oracle: `{outcome, expectedStage, blockIds, rows, graph}`. `outcome`: `accepted|unresolved`.
   Для `unresolved` обязателен `expectedStage`: `flow|mapping` либо объект с явным этапом для каждого режима сценария.
   По умолчанию ожидается первая стадия режима: `mapping` для `mapping`,
@@ -76,6 +87,15 @@ Dry-run не выполняет сетевых запросов и не треб
   не технический ID рендера. Формат фиксируют `pilotGraphSnapshot` и тесты.
   Для бизнес-приёмки эталон готовится независимо; снимок ранее исполненного
   Spec допустим как контроль регрессии, но не как доказательство замысла.
+
+`cmdp-d2-import --notes-diagnostics` читает UTF-8 D2 из stdin и возвращает
+`notesDiagnosticsVersion: 1`, `source` (размер, SHA-256, ошибки) и `notes`
+с каноническими `ownerKind`/`ownerId`. `comment` и `body` содержат
+полуоткрытые диапазоны байтов `[start, end)` полного AST-комментария и строк
+Markdown внутри ограды. При ошибках список Notes пуст. Обычный JSON IR
+импортёра не меняется. Pilot сверяет хеш и диапазоны обоих исходников;
+при недоступности диагностики или ошибке парсера C отклоняется без
+текстового fallback.
 
 Live использует только BFF `127.0.0.1:8093` и сессию локального стенда из
 `CMDP_PILOT_COOKIE`; не включать её в manifest, shell history или артефакты.

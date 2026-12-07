@@ -106,16 +106,40 @@ export function createUiRequestDiagnostics() {
   function isPublicationRequest(phase) {
     return phase === 'publish' || phase === 'refresh-snapshot';
   }
+  function isIncidentId(value) {
+    return typeof value === 'string' && value.length === 36 &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+  }
+  function snapshotRootFailureFields(input) {
+    const { incidentId, cause, failedAt, timeoutMs } = object(input);
+    if (!isIncidentId(incidentId) ||
+        !['timeout', 'connection', 'access_denied', 'unavailable'].includes(cause) ||
+        typeof failedAt !== 'string') return null;
+    const utc = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,3}))?Z$/.exec(failedAt);
+    if (!utc || utc[0] !== failedAt || iso(failedAt) !== utc[1] + '.' + (utc[2] || '').padEnd(3, '0') + 'Z') return null;
+    const result = { incidentId, cause, failedAt };
+    if (cause === 'timeout' && finite(timeoutMs) && timeoutMs > 0) result.timeoutMs = timeoutMs;
+    return result;
+  }
   function snapshotStorageFields(input) {
     const source = object(input);
-    if (!['snapshot_read', 'publication_baseline'].includes(source.phase) ||
+    if (!['snapshot_read', 'publication_baseline', 'snapshot_commit'].includes(source.phase) ||
         !['timeout', 'backoff', 'access_denied', 'connection', 'invalid_snapshot', 'unavailable'].includes(source.cause)) return null;
     const result = { phase: source.phase, cause: source.cause };
+    if (source.phase === 'snapshot_commit' && source.cause !== 'backoff' && isIncidentId(source.incidentId) &&
+        ['tls_ca', 'TIME', 'EVAL', 'other'].includes(source.operation)) {
+      result.incidentId = source.incidentId;
+      result.operation = source.operation;
+    }
     if (source.cause === 'timeout' && finite(source.timeoutMs) && source.timeoutMs > 0) {
       result.timeoutMs = source.timeoutMs;
       result.configKey = 'CMDBDYNAMIC_REDIS_TIMEOUT_MS';
     }
-    if (source.cause === 'backoff' && finite(source.retryAfterMs) && source.retryAfterMs > 0) result.retryAfterMs = source.retryAfterMs;
+    if (source.cause === 'backoff') {
+      if (finite(source.retryAfterMs) && source.retryAfterMs > 0) result.retryAfterMs = source.retryAfterMs;
+      const rootFailure = snapshotRootFailureFields(source.rootFailure);
+      if (rootFailure) result.rootFailure = rootFailure;
+    }
     return result;
   }
   function sourceReadFields(input) {
@@ -303,8 +327,8 @@ export function createUiRequestDiagnostics() {
     if (isPublicationRequest(safe.phase) && (safe.diagnostics.limits?.length || safe.diagnostics.omittedCount !== undefined || safe.diagnostics.sourceRead)) {
       safe.responseExcerpt = '';
       safe.errors = [];
-      const { limits, omittedCount, sourceRead } = safe.diagnostics;
-      safe.diagnostics = { limits, omittedCount, sourceRead };
+      const { limits, omittedCount, sourceRead, snapshotStorage } = safe.diagnostics;
+      safe.diagnostics = { limits, omittedCount, sourceRead, snapshotStorage };
       serialized = JSON.stringify(safe, null, 2);
       if (bytes(serialized) <= serializedLimit) return serialized;
       serialized = JSON.stringify(safe);
@@ -314,8 +338,9 @@ export function createUiRequestDiagnostics() {
       if (bytes(serialized) <= serializedLimit) return serialized;
     }
     // Drop optional detail before identity/context, retaining a valid JSON envelope.
-    for (const key of ['responseExcerpt', 'diagnostics', 'errors']) {
-      safe[key] = key === 'responseExcerpt' ? '' : key === 'errors' ? [] : {};
+    const { snapshotStorage } = safe.diagnostics;
+    for (const [key, value] of [['responseExcerpt', ''], ['diagnostics', snapshotStorage ? { snapshotStorage } : {}], ['errors', []]]) {
+      safe[key] = value;
       serialized = JSON.stringify(safe, null, 2);
       if (bytes(serialized) <= serializedLimit) return serialized;
     }

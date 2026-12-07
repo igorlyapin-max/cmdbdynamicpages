@@ -49,22 +49,28 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
   root.querySelectorAll('[data-cmdp-model-help]').forEach(renderHelp);
   const search = root.querySelector('[data-result-filter]');
   const inherited = root.querySelector('[data-cmdp-model-inherited-toggle]');
-  const label = (element) => (element?.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const sectionSelector = '[data-cmdp-model-section]';
+  const sections = [...root.querySelectorAll(sectionSelector)];
+  const noMatches = root.querySelector('[data-cmdp-model-no-matches]');
+  const normalize = (value) => value.replace(/\s+/g, ' ').trim().toLowerCase();
+  const label = (element) => normalize(element?.textContent || '');
   const panels = [...root.querySelectorAll(panelSelector)];
   const panelsInfo = new Map(panels.map((panel) => [panel, {
     parent: panel.parentElement.closest(panelSelector),
-    heading: label(panel.querySelector(':scope > summary')),
-    related: [panel.dataset.cmdpModelSearchContext || '', label(panel.querySelector(':scope > .cmdp-build-related'))].join(' ')
+    section: panel.closest(sectionSelector),
+    heading: normalize([...panel.querySelector(':scope > summary').childNodes].map((node) => node.textContent).join(' ')),
+    context: normalize([panel.dataset.filterText || '', label(panel.querySelector(':scope > .cmdp-build-related'))].join(' '))
   }]));
   const rows = [...root.querySelectorAll('[data-result-row]')].filter((node) => !panelsInfo.has(node)).map((node) => ({
-    node, panel: node.closest(panelSelector), inherited: node.hasAttribute('data-cmdp-model-inherited'),
-    text: [node.dataset.filterText || '', label(node)].join(' ')
+    node, panel: node.closest(panelSelector), section: node.closest(sectionSelector),
+    inherited: node.hasAttribute('data-cmdp-model-inherited'),
+    text: normalize([node.dataset.filterText || '', label(node)].join(' '))
   }));
   const anchors = new Map([...root.querySelectorAll('[id]')].map((node) => [node.id, node]));
   let disclosureBeforeSearch = null;
 
   function applyFilter() {
-    const query = search?.value.trim().toLowerCase() || '';
+    const query = normalize(search?.value || '');
     if (query && !disclosureBeforeSearch) {
       disclosureBeforeSearch = new Map(panels.map((panel) => [panel, panel.open]));
     }
@@ -73,13 +79,16 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
       disclosureBeforeSearch = null;
     }
     const headings = new Set();
-    const matches = new Set();
+    const shown = new Set();
     const visibleRows = new Set();
+    const visibleSections = new Set();
     if (query) {
       for (const [panel, info] of panelsInfo) {
-        if (info.heading.includes(query) || info.related.includes(query)) {
-          headings.add(panel);
-          matches.add(panel);
+        // An index hit reveals the panel, not all of its rows.
+        if (info.heading.includes(query)) headings.add(panel);
+        if (`${info.heading} ${info.context}`.includes(query)) {
+          shown.add(panel);
+          visibleSections.add(info.section);
         }
       }
     }
@@ -87,7 +96,8 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
       if (row.inherited && !inherited?.checked) continue;
       if (!query || headings.has(row.panel) || row.text.includes(query)) {
         visibleRows.add(row.node);
-        if (row.panel) matches.add(row.panel);
+        visibleSections.add(row.section);
+        if (row.panel) shown.add(row.panel);
         let ancestor = row.node.parentElement.closest('[data-result-row]');
         while (ancestor && root.contains(ancestor) && !panelsInfo.has(ancestor)) {
           visibleRows.add(ancestor);
@@ -95,21 +105,18 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
         }
       }
     }
-    const shown = new Set(matches);
-    const reveal = new Set(matches);
     for (let index = panels.length - 1; index >= 0; index--) {
       const panel = panels[index];
       const { parent } = panelsInfo.get(panel);
-      if (shown.has(panel) && parent) {
-        shown.add(parent);
-        reveal.add(parent);
-      }
+      if (shown.has(panel) && parent) shown.add(parent);
     }
     for (const { node } of rows) node.hidden = !visibleRows.has(node);
     for (const panel of panels) {
       panel.hidden = Boolean(query) && !shown.has(panel);
-      if (query && !panel.hidden) panel.open = reveal.has(panel);
+      if (query && !panel.hidden) panel.open = true;
     }
+    for (const section of sections) section.hidden = Boolean(query) && !visibleSections.has(section);
+    if (noMatches) noMatches.hidden = !query || sections.some((section) => !section.hidden);
   }
 
   function navigate(hash) {

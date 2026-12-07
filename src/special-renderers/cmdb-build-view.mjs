@@ -132,7 +132,8 @@ async function loadCmdbBuildModel(cmdbuildExecRequest, config, limits) {
     let page;
     try {
       page = await readCmdbList(cmdbuildExecRequest, path);
-    } catch {
+    } catch (error) {
+      propagateCatalogAccessError(error);
       issues.push({ catalog, owner, reason: 'read_failed' });
       return null;
     }
@@ -145,6 +146,7 @@ async function loadCmdbBuildModel(cmdbuildExecRequest, config, limits) {
         catalogCount(meta?.count) > observed) {
       issues.push({ catalog, owner, limit, observed, ...(total === null ? {} : { total }),
         reason: exceeded ? 'limit_exceeded' : 'completeness_unconfirmed' });
+      if (!observed) return null;
     }
     return rows;
   };
@@ -188,8 +190,9 @@ async function readCmdbData(cmdbuildExecRequest, path) {
 
 async function readCmdbList(cmdbuildExecRequest, path) {
   const response = await cmdbuildExecRequest(path);
-  if (!response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) {
-    throw new Error('CMDBuild catalog list unavailable.');
+  if (isCatalogAccessDenied(response.statusCode) ||
+      !response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) {
+    throw Object.assign(new Error('CMDBuild catalog list unavailable.'), { statusCode: response.statusCode });
   }
   return { rows: response.json.data, meta: response.json.meta };
 }
@@ -197,8 +200,9 @@ async function readCmdbList(cmdbuildExecRequest, path) {
 async function readCmdbItem(cmdbuildExecRequest, path) {
   const response = await cmdbuildExecRequest(path);
   const item = response.json?.data;
-  if (!response.ok || response.json?.success === false || !item || typeof item !== 'object' || Array.isArray(item)) {
-    throw new Error('CMDBuild catalog item unavailable.');
+  if (isCatalogAccessDenied(response.statusCode) ||
+      !response.ok || response.json?.success === false || !item || typeof item !== 'object' || Array.isArray(item)) {
+    throw Object.assign(new Error('CMDBuild catalog item unavailable.'), { statusCode: response.statusCode });
   }
   return item;
 }
@@ -206,9 +210,18 @@ async function readCmdbItem(cmdbuildExecRequest, path) {
 async function tryReadCmdbData(cmdbuildExecRequest, path) {
   try {
     return await readCmdbData(cmdbuildExecRequest, path);
-  } catch {
+  } catch (error) {
+    propagateCatalogAccessError(error);
     return [];
   }
+}
+
+function isCatalogAccessDenied(status) {
+  return Number(status) === 401 || Number(status) === 403;
+}
+
+function propagateCatalogAccessError(error) {
+  if (isCatalogAccessDenied(error?.cmdbuildStatus) || isCatalogAccessDenied(error?.statusCode)) throw error;
 }
 
 async function loadTranslationMap(cmdbuildExecRequest) {
@@ -238,7 +251,8 @@ async function loadDomains(cmdbuildExecRequest, readCatalog, issues, includedNam
     let detail = row;
     try {
       detail = await readCmdbItem(cmdbuildExecRequest, `/cmdbuild/services/rest/v3/domains/${encodeURIComponent(domainName)}`);
-    } catch {
+    } catch (error) {
+      propagateCatalogAccessError(error);
       issues.push({ catalog: 'domainDetail', owner: domainName, reason: 'read_failed' });
     }
     const sourceNames = detail.sources || (detail.source ? [detail.source] : []);
@@ -263,7 +277,7 @@ async function loadDomains(cmdbuildExecRequest, readCatalog, issues, includedNam
   const used = new Set(anchors.values());
   for (const domain of domains) {
     domain.anchor = anchors.get(domain.name);
-    if (domain.attributes?.length) {
+    if (domain.attributes === null || domain.attributes.length) {
       domain.attributesAnchor = uniqueAnchor(`${domain.anchor}-attributes`, used);
     }
   }
@@ -312,25 +326,31 @@ function renderCmdbBuildView(model, config) {
     domains: new Map(model.domains.map((item) => [item.name, item.anchor])),
     lookups: new Map(model.lookupTables.map((item) => [item.name, item.anchor]))
   };
+  const hasIssues = (...catalogs) => model.issues.some(({ catalog }) => catalogs.includes(catalog));
+  const classesUnavailable = hasIssues('classes');
+  const domainsUnavailable = classesUnavailable || hasIssues('domains', 'domainDetail');
+  const lookupsUnavailable = hasIssues('lookupTypes') ||
+    (config.lookupScope === 'used' && (classesUnavailable || hasIssues('classAttributes')));
   return [
     '<section class="cmdp-build-view" data-cmdp-model-view>',
     '<div class="cmdp-build-toolbar">',
     '<div class="cmdp-build-toolbar-main">',
     '<div class="cmdp-build-summary">',
-    summaryPill('Classes', model.classes.length, config.sections.includes('classes') ? 'cmdp-build-classes' : ''),
-    summaryPill('Domains', model.domains.length, config.sections.includes('domains') ? 'cmdp-build-domains' : ''),
-    summaryPill('Lookups', model.lookupTables.length, config.sections.includes('lookups') ? 'cmdp-build-lookups' : ''),
+    summaryPill('Classes', model.classes.length || (classesUnavailable ? 'Unavailable' : 0), config.sections.includes('classes') ? 'cmdp-build-classes' : ''),
+    summaryPill('Domains', model.domains.length || (domainsUnavailable ? 'Unavailable' : 0), config.sections.includes('domains') ? 'cmdp-build-domains' : ''),
+    summaryPill('Lookups', model.lookupTables.length || (lookupsUnavailable ? 'Unavailable' : 0), config.sections.includes('lookups') ? 'cmdp-build-lookups' : ''),
     config.rootClass ? `<span class="pill">Root ${htmlEscape(config.rootClass)}</span>` : '',
     '</div>',
     config.sections.includes('classes')
       ? '<label><input type="checkbox" data-cmdp-model-inherited-toggle> Show inherited attributes</label>' : '',
     '</div>',
-    '<input class="result-table-filter cmdp-build-search" data-result-filter placeholder="Search in CMDBuild model">',
+    '<input class="result-table-filter cmdp-build-search" data-result-filter aria-label="Search in CMDBuild model" placeholder="Search in CMDBuild model">',
     '</div>',
     renderCatalogIssues(model.issues),
-    config.sections.includes('classes') ? renderClasses(model.classes, anchors) : '',
-    config.sections.includes('domains') ? renderDomains(model.domains, anchors) : '',
-    config.sections.includes('lookups') ? renderLookups(model.lookupTables) : '',
+    '<div class="notice" data-cmdp-model-no-matches role="status" hidden>No matches in the model.</div>',
+    config.sections.includes('classes') ? renderClasses(model.classes, anchors, classesUnavailable) : '',
+    config.sections.includes('domains') ? renderDomains(model.domains, anchors, domainsUnavailable) : '',
+    config.sections.includes('lookups') ? renderLookups(model.lookupTables, lookupsUnavailable) : '',
     '</section>'
   ].filter(Boolean).join('');
 }
@@ -350,8 +370,13 @@ function renderCatalogIssues(issues) {
     '</ul></div>';
 }
 
-function renderClasses(classes, anchors) {
-  if (!classes.length) return '<section id="cmdp-build-classes"><h2>Classes</h2><div class="notice">No classes found.</div></section>';
+function renderModelSection(id, title, content, unavailable) {
+  const notice = unavailable ? `${title} unavailable.` : `No ${id} found.`;
+  return `<section id="cmdp-build-${id}" class="cmdp-build-section" data-cmdp-model-section><h2>${title}</h2>` +
+    (content || `<div class="notice">${notice}</div>`) + '</section>';
+}
+
+function renderClasses(classes, anchors, unavailable) {
   const roots = [];
   const ancestors = [];
   for (const item of classes) {
@@ -361,25 +386,12 @@ function renderClasses(classes, anchors) {
     ancestors.push(node);
   }
   const renderNode = ({ item, children }) => renderClassPanel(item, anchors, children.map(renderNode).join(''));
-  return [
-    '<section id="cmdp-build-classes" class="cmdp-build-section"><h2>Classes</h2>',
-    roots.map(renderNode).join(''),
-    '</section>'
-  ].join('');
+  return renderModelSection('classes', 'Classes', roots.map(renderNode).join(''), unavailable);
 }
 
 function renderClassPanel(classItem, anchors, childrenHtml) {
   const attributes = classItem.attributes || [];
-  const filterText = [
-    classItem.hierarchyPath,
-    classItem.displayName,
-    classItem.name,
-    classItem.parentDisplayName,
-    classItem.parent,
-    classItem.prototype ? 'Superclass' : '',
-    attributes.map(attributeFilterText).join(' '),
-    (classItem.relatedDomains || []).map((domain) => [domain.displayName, domain.name].join(' ')).join(' ')
-  ].join(' ');
+  const filterText = (classItem.relatedDomains || []).flatMap((domain) => [domain.displayName, domain.name]).join(' ');
   return [
     `<details id="${attr(classItem.anchor)}" class="cmdp-build-panel" data-cmdp-model-class data-result-row data-filter-text="${attr(filterTextValue(filterText))}" open>`,
     '<summary data-cmdp-model-class-title>',
@@ -425,8 +437,8 @@ function renderClassDomainList(domains) {
     '</div>';
 }
 
-function renderDomains(domains, anchors) {
-  if (!domains.length) return '<section id="cmdp-build-domains"><h2>Domains</h2><div class="notice">No domains found.</div></section>';
+function renderDomains(domains, anchors, unavailable) {
+  if (!domains.length) return renderModelSection('domains', 'Domains', '', unavailable);
   const searchContext = (domain) => filterTextValue([
     domain.displayName, domain.name, domain.cardinality, domain.direct, domain.inverse,
     ...[...domain.sourceLinks, ...domain.destinationLinks].flatMap((item) => [item.name, item.displayName])
@@ -449,36 +461,35 @@ function renderDomains(domains, anchors) {
   });
   const detailRows = domains.map((domain) => {
     if (!domain.attributesAnchor) return '';
-    return `<details id="${attr(domain.attributesAnchor)}" class="cmdp-build-panel" data-result-row data-cmdp-model-search-context="${attr(searchContext(domain))}"><summary><span class="cmdp-build-title">${htmlEscape(domain.displayName)}</span><span class="muted">domain attributes</span></summary>${renderAttributeTable(domain.attributes, anchors)}</details>`;
+    const content = domain.attributes === null ? '<div class="muted">Attributes unavailable.</div>' : renderAttributeTable(domain.attributes, anchors);
+    return `<details id="${attr(domain.attributesAnchor)}" class="cmdp-build-panel" data-result-row data-filter-text="${attr(searchContext(domain))}"><summary><span class="cmdp-build-title">${htmlEscape(domain.displayName)}</span><span class="muted">domain attributes</span></summary>${content}</details>`;
   }).join('');
-  return '<section id="cmdp-build-domains" class="cmdp-build-section"><h2>Domains</h2>' +
-    renderTable(['Domain', 'Source', 'Destination', 'Cardinality', 'Direct', 'Inverse'], rows) + detailRows + '</section>';
+  return renderModelSection('domains', 'Domains',
+    renderTable(['Domain', 'Source', 'Destination', 'Cardinality', 'Direct', 'Inverse'], rows) + detailRows, unavailable);
 }
 
-function renderLookups(lookupTables) {
-  if (!lookupTables.length) return '<section id="cmdp-build-lookups"><h2>Lookups</h2><div class="notice">No lookups found.</div></section>';
-  return '<section id="cmdp-build-lookups" class="cmdp-build-section"><h2>Lookups</h2>' +
-    lookupTables.map((lookup) => {
-      const usage = lookup.usages && lookup.usages.length
-        ? `<div class="cmdp-build-related">${lookup.usages.map((item) => renderAnchor(`${item.classDisplayName}.${item.attributeDisplayName}`, item.classAnchor, 'span')).join('')}</div>`
-        : '<div class="muted">No class usage in this view.</div>';
-      const values = lookup.values === null
-        ? '<div class="muted">Values unavailable.</div>'
-        : lookup.values.length
-          ? renderTable(['Value', 'Code', 'Active'], lookup.values.map((value) => [
-            `<span style="padding-left:${value.level * 16}px">${htmlEscape(value.description)}</span>`,
-            `<code>${htmlEscape(value.code || '')}</code>`,
-            value.active === true ? 'Yes' : value.active === false ? 'No' : ''
-          ]))
-          : '<div class="muted">No values.</div>';
-      const filterText = [
-        lookup.parent,
-        lookup.speciality,
-        (lookup.usages || []).map((item) => [item.classDisplayName, item.className, item.attributeDisplayName, item.attributeName].join(' ')).join(' ')
-      ].join(' ');
-      return `<details id="${attr(lookup.anchor)}" class="cmdp-build-panel" data-result-row data-cmdp-model-search-context="${attr(filterTextValue(filterText))}"><summary><span class="cmdp-build-title">${htmlEscape(lookup.displayName)}</span><code>${htmlEscape(lookup.name)}</code></summary>${usage}${values}</details>`;
-    }).join('') +
-    '</section>';
+function renderLookups(lookupTables, unavailable) {
+  const content = lookupTables.map((lookup) => {
+    const usage = lookup.usages && lookup.usages.length
+      ? `<div class="cmdp-build-related">${lookup.usages.map((item) => renderAnchor(`${item.classDisplayName}.${item.attributeDisplayName}`, item.classAnchor, 'span')).join('')}</div>`
+      : '<div class="muted">No class usage in this view.</div>';
+    const values = lookup.values === null
+      ? '<div class="muted">Values unavailable.</div>'
+      : lookup.values.length
+        ? renderTable(['Value', 'Code', 'Active'], lookup.values.map((value) => [
+          `<span style="padding-left:${value.level * 16}px">${htmlEscape(value.description)}</span>`,
+          `<code>${htmlEscape(value.code || '')}</code>`,
+          value.active === true ? 'Yes' : value.active === false ? 'No' : ''
+        ]))
+        : '<div class="muted">No values.</div>';
+    const filterText = [
+      lookup.parent,
+      lookup.speciality,
+      (lookup.usages || []).flatMap((item) => [item.classDisplayName, item.className, item.attributeDisplayName, item.attributeName]).join(' ')
+    ].join(' ');
+    return `<details id="${attr(lookup.anchor)}" class="cmdp-build-panel" data-result-row data-filter-text="${attr(filterTextValue(filterText))}"><summary><span class="cmdp-build-title">${htmlEscape(lookup.displayName)}</span><code>${htmlEscape(lookup.name)}</code></summary>${usage}${values}</details>`;
+  }).join('');
+  return renderModelSection('lookups', 'Lookups', content, unavailable);
 }
 
 function renderTable(headers, rows) {

@@ -5,7 +5,8 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   areReportSourceVersionsCurrent, getReportSource, getReportSourceVersion, putReportSource,
-  releaseReportSourceLease, takeReportSourceLease
+  releaseReportSourceLease, reportSnapshotCommitScript, reportSourceVersionCheckArgs, REPORT_SOURCE_VERSION_PREDICATE,
+  takeReportSourceLease
 } from '../../scripts/report-source-redis.mjs';
 
 const ENTRY_LIMIT = 8 * 1024 * 1024;
@@ -114,6 +115,8 @@ test('validates up to 1024 source version references in one metadata-only call',
     assert.equal(args.at(-1), version);
     assert.match(args[1], /HGET', key, metaField/);
     assert.doesNotMatch(args[1], /HGET', key, dataField/);
+    assert.ok(args[1].includes(REPORT_SOURCE_VERSION_PREDICATE), 'the read-only fence uses the snapshot CAS predicate');
+    assert.match(args[1], /redis.call\('TIME'\)/);
     return 1;
   };
   assert.equal(await areReportSourceVersionsCurrent(command, 'ns', []), true);
@@ -121,6 +124,23 @@ test('validates up to 1024 source version references in one metadata-only call',
   await assert.rejects(areReportSourceVersionsCurrent(command, 'ns', Array(1025).fill(ref)), /at most 1024/);
   await assert.rejects(areReportSourceVersionsCurrent(command, 'ns', [['entry', 'not-uuid']]), /UUID/);
   assert.equal(calls, 1);
+});
+
+test('prepares the snapshot CAS fence with the same hash and ordered UUID references as a read-only check', async () => {
+  const refs = [['first', randomUUID()], ['second', randomUUID()]];
+  const { hash, args } = reportSourceVersionCheckArgs('ns', refs);
+  assert.match(hash, /^ns:source-v1:\{[a-f0-9]{64}\}$/);
+  assert.notEqual(args[0], args[2]);
+  assert.deepEqual([args[1], args[3]], refs.map(([, version]) => version));
+  assert.deepEqual(reportSourceVersionCheckArgs('ns', []), { hash, args: [] });
+  assert.equal(await areReportSourceVersionsCurrent(async (parts) => {
+    assert.deepEqual(parts.slice(2), [1, hash, ...args]);
+    return 0;
+  }, 'ns', refs), false);
+  const unavailable = new Error('connection closed');
+  await assert.rejects(areReportSourceVersionsCurrent(async () => { throw unavailable; }, 'ns', refs),
+    (error) => error === unavailable);
+  await assert.rejects(areReportSourceVersionsCurrent(async () => '0', 'ns', refs), /Invalid Redis/);
 });
 
 test('waits by scan start and reads only the exact selected version', async () => {
@@ -157,6 +177,54 @@ function redisCli(args, target = container) {
     child.stdin.end(String(args.at(-1)));
   });
 }
+
+test('real Redis: snapshot EVAL atomically fences shared versions, freshness and deadline', {
+  skip: !container, timeout: 30_000
+}, async (t) => {
+  const namespace = `test-report-source-cas-${randomUUID()}`;
+  const keys = ['state', 'snapshot', 'index'].map((key) => `${namespace}:${key}`);
+  const [stateKey, snapshotKey, indexKey] = keys;
+  const version = randomUUID();
+  const replacement = randomUUID();
+  const refs = (expected) => reportSourceVersionCheckArgs(namespace, [['source', expected]]);
+  const { hash, args: [id] } = refs(version);
+  t.after(() => redisCli(['DEL', ...keys, hash]));
+  const [seconds, micros] = await redisCli(['EVAL', "return redis.call('TIME')", 0, 'sample']);
+  const now = Number(seconds) * 1000 + Math.floor(Number(micros) / 1000);
+  const freshUntil = now + 60_000;
+  const retainUntil = now + 120_000;
+  const put = (startedAt, sourceVersion) => putReportSource(redisCli, namespace, 'source', makeEntry(startedAt), freshUntil,
+    { version: sourceVersion, retainUntil });
+  assert.equal(await put(now, version), 'stored');
+  const script = reportSnapshotCommitScript(true);
+  const generation = 'ready:initial';
+  const commit = ({ expected = version, current = null, next, deadline = freshUntil }) =>
+    redisCli(['EVAL', script, 4, ...keys, hash, current === null ? '' : generation,
+      next, next, deadline, current === null ? 'missing' : 'value', current ?? '', generation, ...refs(expected).args]);
+  const assertOriginal = async () => {
+    assert.deepEqual(await redisCli(['MGET', stateKey, snapshotKey]), [generation, 'original']);
+    assert.deepEqual(await redisCli(['SMEMBERS', indexKey]), ['original']);
+  };
+  assert.equal(await commit({ expected: replacement, next: 'rejected-first-write' }), -2);
+  assert.equal(await redisCli(['EXISTS', ...keys]), 0);
+  assert.equal(await commit({ next: 'original' }), 1);
+  assert.equal(await put(now + 1, replacement), 'stored');
+  assert.equal(await commit({ current: 'original', next: 'rotated' }), -2);
+  await assertOriginal();
+  assert.equal(await commit({ current: 'original', next: 'timeout', deadline: now }), -1,
+    'deadline wins over a stale version');
+  await assertOriginal();
+  assert.equal(await commit({ current: 'wrong-revision', next: 'conflict', expected: replacement }), 0);
+  await assertOriginal();
+
+  // Backdate freshness only, then restore the metadata field expiry reset by HSET.
+  const metaField = `m:${id}`;
+  await redisCli(['HSET', hash, metaField, `${now + 1}:${now - 1}:${retainUntil}:${replacement}`]);
+  assert.deepEqual(await redisCli(['HPEXPIREAT', hash, retainUntil, 'FIELDS', 1, metaField]), [1]);
+  assert.deepEqual(await redisCli(['HPEXPIRETIME', hash, 'FIELDS', 2, `d:${id}`, metaField]), [retainUntil, retainUntil]);
+  assert.equal(await commit({ current: 'original', next: 'expired-but-retained', expected: replacement }), -2);
+  await assertOriginal();
+});
 
 test('real Redis: source quota, freshness, namespace isolation and absolute expiry', {
   skip: !container, timeout: 60_000

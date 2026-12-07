@@ -177,7 +177,73 @@ test('cmdbBuildView tolerates unreadable metadata dynamically without leaking ra
   ]);
   assert.equal(result.meta.domains, 1, 'domain list metadata remains visible as fallback');
   assert.match(result.html, /Class attributes \(Asset\): could not be read\./);
+  assert.match(result.html, /Attributes unavailable\./);
+  assert.match(result.html, /Values unavailable\./);
   assert.doesNotMatch(result.html, /upstream-secret-text/);
+});
+
+test('cmdbBuildView propagates 401 and 403 from every catalog endpoint without rendering a partial result', async () => {
+  const paths = [
+    '/translations?scope=service&limit=100000',
+    '/classes?limit=20&detailed=true',
+    '/classes/Asset/attributes?scope=service&limit=1000',
+    '/domains?limit=20',
+    '/domains/AssetRouter',
+    '/domains/AssetRouter/attributes?scope=service&limit=1000',
+    '/lookup_types?limit=1000',
+    '/lookup_types/Criticality/values?scope=service&limit=1000'
+  ];
+  for (const path of paths) {
+    for (const statusCode of [401, 403]) {
+      const failure = { ok: false, statusCode, json: { messages: [{ message: 'upstream-secret-text' }] } };
+      await assert.rejects(renderModel({}, { ['/cmdbuild/services/rest/v3' + path]: failure }), (error) => {
+        assert.equal(error.statusCode, statusCode, path);
+        assert.doesNotMatch(error.message, /upstream-secret-text/);
+        return true;
+      });
+    }
+  }
+  const denied = Object.assign(new Error('CMDBuild data request failed.'), { cmdbuildStatus: 401 });
+  await assert.rejects(renderModel({}, { '/cmdbuild/services/rest/v3/domains?limit=20': denied }),
+    (error) => error === denied);
+});
+
+test('cmdbBuildView distinguishes empty sections from unavailable catalogs and dependencies', async () => {
+  const base = '/cmdbuild/services/rest/v3';
+  const failure = { ok: false, statusCode: 503 };
+  const paths = ['/classes?limit=20&detailed=true', '/domains?limit=20', '/lookup_types?limit=1000'];
+  const fixtures = (value) => Object.fromEntries(paths.map((path) => [base + path, value]));
+  const empty = await renderModel({ lookupScope: 'all' }, fixtures([]));
+  const failed = await renderModel({ lookupScope: 'all' }, fixtures(failure));
+
+  for (const label of ['Classes', 'Domains', 'Lookups']) {
+    assert.match(empty.html, new RegExp(`No ${label.toLowerCase()} found\\.`));
+    assert.match(failed.html, new RegExp(`${label} unavailable\\.`));
+    assert.match(failed.html, new RegExp(`${label}: Unavailable`));
+  }
+  assert.doesNotMatch(failed.html, /No (classes|domains|lookups) found/);
+  assert.equal(empty.trace[0].truncated, false);
+  assert.equal(failed.trace[0].truncated, true, 'an unavailable catalog must not replace a published snapshot');
+  assertLocalLinksResolve(failed.html);
+
+  const missingClasses = await renderModel({}, { [base + paths[0]]: failure });
+  assert.match(missingClasses.html, /Domains unavailable\./);
+  assert.match(missingClasses.html, /Lookups unavailable\./);
+
+  const unconfirmed = await renderModel({}, {
+    [base + '/classes/Asset/attributes?scope=service&limit=1000']: { data: [], meta: { total: 1 } }
+  });
+  assert.match(unconfirmed.html, /Attributes unavailable\./);
+  assert.equal(unconfirmed.trace[0].truncated, true);
+});
+
+test('cmdbBuildView shows unavailable domain attributes at the domain details link', async () => {
+  const { html } = await renderModel({}, {
+    '/cmdbuild/services/rest/v3/domains/AssetRouter/attributes?scope=service&limit=1000': { ok: false, statusCode: 502 }
+  });
+  assert.match(html, /href="#cmdp-build-domain-AssetRouter-attributes"/);
+  assert.match(html, /<details id="cmdp-build-domain-AssetRouter-attributes"[^>]*>[\s\S]*?Attributes unavailable\.<\/div><\/details>/);
+  assertLocalLinksResolve(html);
 });
 
 function assertLocalLinksResolve(html) {
@@ -239,6 +305,8 @@ function mockCmdbuildRequest(fixtures) {
       return { ok: false, statusCode: 404, json: { success: false, messages: [{ message: `missing fixture: ${path}` }] } };
     }
     const value = fixtures[path];
+    if (value instanceof Error) throw value;
+    if (value?.statusCode) return value;
     return {
       ok: true,
       statusCode: 200,

@@ -111,6 +111,67 @@ test('snapshot storage diagnostics preserve only the typed cause, stage and rele
   assert.equal(diagnostic({ ...raw, cause: 'private-error' }).diagnostics.snapshotStorage, undefined);
 });
 
+const redisIncident = {
+  incidentId: '66365484-af29-4ab5-b8fa-17553d11f49f', cause: 'timeout', failedAt: '2026-12-07T12:00:00.123Z', timeoutMs: 500
+};
+const snapshotBackoff = { phase: 'publication_baseline', cause: 'backoff', retryAfterMs: 4000 };
+
+test('backoff reports copy the allowlisted Redis incident without raw storage details', () => {
+  for (const cause of ['timeout', 'connection', 'access_denied', 'unavailable']) {
+    const diagnostic = api.response(result({ code: 'snapshot_storage_unavailable', diagnostics: {
+      snapshotStorage: { ...snapshotBackoff, timeoutMs: 999, rootFailure: {
+        ...redisIncident, cause, redisUrl: 'rediss://private-host', key: 'private-key', message: 'private-error',
+        configKey: 'private-config', payload: { data: 'private-payload' }
+      } }
+    } }, { status: 503 }), { ...context, phase: 'publish' });
+    const { timeoutMs, ...required } = redisIncident;
+    const expected = { ...snapshotBackoff, rootFailure: { ...required, cause, ...(cause === 'timeout' ? { timeoutMs } : {}) } };
+    assert.deepEqual(diagnostic.diagnostics.snapshotStorage, expected);
+    assert.deepEqual(JSON.parse(diagnostic.responseExcerpt).diagnostics.snapshotStorage, expected);
+    const copied = api.serialize(diagnostic);
+    assert.deepEqual(JSON.parse(copied).diagnostics.snapshotStorage, expected);
+    assert.doesNotMatch(copied, /private-/);
+  }
+});
+
+test('malformed incidents are omitted and cannot remove valid backoff metadata', () => {
+  function storage(rootFailure, cause = 'backoff') {
+    return JSON.parse(api.serialize({ diagnostics: {
+      snapshotStorage: { ...snapshotBackoff, cause, rootFailure }
+    } })).diagnostics.snapshotStorage;
+  }
+  for (const rootFailure of [
+    null, false, 'private-error', [redisIncident], {}, { ...redisIncident, incidentId: 'private-key' },
+    { ...redisIncident, incidentId: redisIncident.incidentId + '\n' },
+    { ...redisIncident, incidentId: '00000000-0000-0000-0000-000000000000' },
+    { ...redisIncident, cause: 'backoff' }, { ...redisIncident, cause: 'invalid_snapshot' },
+    { ...redisIncident, failedAt: 0 }, { ...redisIncident, failedAt: '2026-12-07' },
+    { ...redisIncident, failedAt: '2026-12-07T12:00:00+03:00' },
+    { ...redisIncident, failedAt: '2026-02-30T12:00:00Z' },
+    { ...redisIncident, failedAt: redisIncident.failedAt + '\n' }
+  ]) assert.deepEqual(storage(rootFailure), snapshotBackoff);
+  const { timeoutMs, ...required } = redisIncident;
+  for (const budget of [undefined, 0, -1, Infinity, NaN, '500', { timeoutMs }]) {
+    assert.deepEqual(storage({ ...required, timeoutMs: budget }).rootFailure, required);
+  }
+  assert.equal(storage(redisIncident, 'timeout').rootFailure, undefined);
+  assert.equal(storage({ ...redisIncident, failedAt: '2026-12-07T12:00:00Z' }).rootFailure.failedAt, '2026-12-07T12:00:00Z');
+});
+
+test('bounded clipboard output retains the Redis incident when optional details are trimmed', () => {
+  for (const phase of ['publish', 'roles']) {
+    const snapshotStorage = { ...snapshotBackoff, rootFailure: redisIncident };
+    const copied = api.serialize({
+      phase, diagnostics: { snapshotStorage, sourceRead: { mode: 'filtered' },
+        details: Array.from({ length: 16 }, () => ({ message: 'x'.repeat(512), reason: 'x'.repeat(512) })) }
+    });
+    assert.ok(Buffer.byteLength(copied) <= 16384);
+    const parsed = JSON.parse(copied);
+    assert.equal(parsed.truncated, true);
+    assert.deepEqual(parsed.diagnostics.snapshotStorage, snapshotStorage);
+  }
+});
+
 test('publication notice localizes limit and source, shows a different requested value, and hides unknown codes', () => {
   const source = fs.readFileSync(new URL('../../scripts/dev-proxy-server.mjs', import.meta.url), 'utf8');
   const sandbox = vm.createContext({ uiRequestDiagnostics: api, state: { language: 'ru' }, DEFAULT_PERMISSION_DENIED_TEXT: '' });
