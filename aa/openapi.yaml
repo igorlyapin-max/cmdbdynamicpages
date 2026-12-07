@@ -247,7 +247,7 @@ paths:
       summary: Текущая сессия CMDBuild
       responses:
         "200":
-          description: Отфильтрованная сессия и статус запроса в CMDBuild
+          description: Отфильтрованная сессия и непрозрачный идентификатор её непрерывности. Ответ не кэшируется.
           content:
             application/json:
               schema:
@@ -3182,7 +3182,7 @@ components:
       required: [phase, cause]
       additionalProperties: false
       properties:
-        phase: { type: string, enum: [snapshot_read, publication_baseline, snapshot_commit] }
+        phase: { type: string, enum: [snapshot_read, publication_baseline, snapshot_commit, snapshot_source_check] }
         cause: { type: string, enum: [timeout, backoff, access_denied, connection, invalid_snapshot, unavailable] }
         incidentId:
           type: string
@@ -4885,6 +4885,40 @@ components:
           type: string
           format: uuid
           description: ID операции отзыва для сверки по X-Request-ID; присутствует при snapshotRevocationPending=true.
+        diagnostics:
+          type: object
+          properties:
+            snapshotRevocation:
+              $ref: "#/components/schemas/SnapshotRevocationDiagnostic"
+    SnapshotRevocationDiagnostic:
+      type: object
+      required: [phase, cause, operationId, templateOutcome]
+      properties:
+        phase: { type: string, enum: [state_read, blocked, pending_write, finalize] }
+        cause:
+          type: string
+          enum: [timeout, connection, access_denied, unavailable, backoff, previous_revocation_pending, invalid_state, state_conflict, unexpected_reply, mutation_unconfirmed]
+        operationId: { type: string, format: uuid }
+        templateOutcome: { type: string, enum: [not_started, committed, rejected, unconfirmed] }
+        redisCommand: { type: string, enum: [GET, MSET, EVAL] }
+        markerOutcome:
+          type: string
+          enum: [not_sent, rejected, unknown]
+          description: rejected означает подтверждённый отказ MSET; unknown означает, что результат отправленной команды не доказан.
+        blockingOperationIds:
+          type: array
+          items: { type: string, format: uuid }
+        incidentId: { type: string, format: uuid }
+        timeoutMs: { type: number, minimum: 0 }
+        retryAfterMs: { type: number, minimum: 0 }
+        rootFailure:
+          type: object
+          required: [cause, incidentId, failedAt]
+          properties:
+            cause: { type: string, enum: [timeout, connection, access_denied, unavailable] }
+            incidentId: { type: string, format: uuid }
+            failedAt: { type: string, format: date-time }
+            timeoutMs: { type: number, minimum: 0 }
     TemplateListResponse:
       allOf:
         - $ref: "#/components/schemas/ApiResponse"
@@ -5098,6 +5132,10 @@ components:
         cmdbuildStatus: { type: integer }
         session:
           $ref: "#/components/schemas/SanitizedSession"
+        sessionIdentity:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Только в успешном GET /session с подтверждёнными данными сессии. Не является учётными данными или средством авторизации.
     AuthCapabilitiesResponse:
       type: object
       required: [success, cmdbuildStatus, session, capabilities, roles, currentRole, probes]

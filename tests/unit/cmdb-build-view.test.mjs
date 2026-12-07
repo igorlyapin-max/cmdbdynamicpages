@@ -182,9 +182,34 @@ test('cmdbBuildView tolerates unreadable metadata dynamically without leaking ra
   assert.doesNotMatch(result.html, /upstream-secret-text/);
 });
 
-test('cmdbBuildView propagates 401 and 403 from every catalog endpoint without rendering a partial result', async () => {
+test('cmdbBuildView falls back to original labels when translations return 403 but propagates 401', async () => {
+  const path = '/cmdbuild/services/rest/v3/translations?scope=service&limit=100000';
+  const deniedResponse = (statusCode) => ({ ok: false, statusCode });
+  const deniedError = (cmdbuildStatus) => Object.assign(new Error('CMDBuild data request failed.'), { cmdbuildStatus });
+  const config = { sections: ['classes'] };
+  for (const denial of [deniedResponse(403), deniedError(403)]) {
+    const result = await renderModel(config, {
+      [path]: denial,
+      '/cmdbuild/services/rest/v3/classes?limit=20&detailed=true': [
+        { name: 'Asset', description: 'Original asset label' }
+      ]
+    });
+    assert.match(result.html, />Original asset label<\//);
+    assert.equal(result.meta.classes, 1);
+    assert.deepEqual(result.meta.catalogIssues, []);
+  }
+  for (const denial of [deniedResponse(401), deniedError(401)]) {
+    await assert.rejects(renderModel(config, { [path]: denial }), (error) =>
+      (error.cmdbuildStatus ?? error.statusCode) === 401);
+  }
+  await assert.rejects(renderModel(config, {
+    [path]: deniedResponse(403),
+    '/cmdbuild/services/rest/v3/classes?limit=20&detailed=true': deniedResponse(403)
+  }), { statusCode: 403 });
+});
+
+test('cmdbBuildView propagates 401 and 403 from core catalog endpoints without rendering a partial result', async () => {
   const paths = [
-    '/translations?scope=service&limit=100000',
     '/classes?limit=20&detailed=true',
     '/classes/Asset/attributes?scope=service&limit=1000',
     '/domains?limit=20',

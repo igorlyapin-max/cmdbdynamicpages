@@ -181,7 +181,7 @@ async function redisFixture(t) {
   const values = new Map();
   const events = [];
   const faults = { runtimeRead: false, snapshotRead: '', timeReplyDelay: 0, beforeCommit: null, commitAck: 'normal',
-    sourceUnavailable: false, sourceTimeOffset: 0, onSourceMetadata: null, onSourceCheck: null, missPinnedSource: false };
+    sourceUnavailable: false, sourceCommitFailure: 0, sourceTimeOffset: 0, onSourceMetadata: null, onSourceCheck: null, missPinnedSource: false };
   let snapshotReads = 0;
   const sets = new Map();
   const sourceEntries = new Map();
@@ -382,6 +382,12 @@ async function redisFixture(t) {
         await faults.beforeCommit?.(attempt);
         if (ack === 'denied') {
           socket.end("-NOPERM this user has no permissions to run the 'eval' command\r\n");
+          return;
+        }
+        if (faults.sourceCommitFailure && parts[2] === '4') {
+          assert.match(parts[1], /pcall\(sourceVersionsCurrent[\s\S]*return -4[\s\S]*return -3[\s\S]*SADD/);
+          attempt.outcome = faults.sourceCommitFailure;
+          socket.end(reply(attempt.outcome));
           return;
         }
         attempt.outcome = command(parts);
@@ -3952,6 +3958,41 @@ test('shared source version changed at snapshot EVAL prevents publish and shared
   }
   assert.equal(attempts, 2);
   assert.equal(redis.commits.length, 3);
+});
+
+test('snapshot source check reports a proven pre-write failure during publish and shared refresh', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'SnapshotSourceCheckFailure';
+  const spec = { ...sourceCacheParamSpec(), publish: SHARED, cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 } };
+  const { request } = await sourceReadFixture(t, { redis, env: { ...sharedSourceEnv('Asset'), CMDP_LOG_LEVEL: 'warn',
+    CMDP_DIAGNOSTIC_MODE: 'off' }, templates: { [code]: spec }, cards: () => sourceCacheFixtureRows('') });
+  const params = { network: cacheTestNetworkA };
+  assert.equal((await publish(request, code, spec, 'editor', params)).status, 200);
+  const before = await readBaseline(request, code, params);
+  const storage = () => JSON.stringify([
+    [...redis.values].filter(([key]) => /:(snapshot|snapshot-state):/.test(key)),
+    [...redis.sets].filter(([key]) => key.includes(':snapshot-index:')).map(([key, ids]) => [key, [...ids]])
+  ]);
+  const original = storage();
+  const requestIds = ['snapshot-source-publish-denied', 'snapshot-source-refresh-unavailable'];
+  for (const [index, outcome, cause] of [[0, -4, 'access_denied'], [1, -3, 'unavailable']]) {
+    redis.faults.sourceCommitFailure = outcome;
+    const headers = { 'x-request-id': requestIds[index] };
+    const response = index === 0
+      ? await request(publishPath(code), { method: 'POST', token: 'editor', headers,
+        body: { savedSpecHash: specHash(spec), params, publishBaseline: before.json.publishBaseline } })
+      : await request(`/templates/${code}/refresh-snapshot?` + new URLSearchParams(params), { method: 'POST', token: 'editor', headers,
+        body: { expectedMode: 'shared', expectedSnapshotRevision: before.json.snapshotRevision } });
+    assert.equal(response.status, 503, JSON.stringify(response.json));
+    assert.equal(response.json.code, 'snapshot_storage_unavailable');
+    const diagnostic = response.json.diagnostics.snapshotStorage;
+    assert.equal(diagnostic.phase, 'snapshot_source_check');
+    assert.equal(diagnostic.cause, cause);
+    assert.equal(diagnostic.operation, 'EVAL');
+    assert.deepEqual(request.logs('snapshot.commit_failed').find(({ requestId }) => requestId === requestIds[index])?.snapshotStorage, diagnostic);
+    assert.equal(redis.commits.at(-1).outcome, outcome);
+    assert.equal(storage(), original);
+  }
 });
 
 test('pinned selector checks identify the stale owner and distinguish Redis unavailability', async (t) => {

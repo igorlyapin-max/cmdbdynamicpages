@@ -49,7 +49,8 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
   root.querySelectorAll('[data-cmdp-model-help]').forEach(renderHelp);
   const search = root.querySelector('[data-result-filter]');
   const inherited = root.querySelector('[data-cmdp-model-inherited-toggle]');
-  const sectionSelector = '[data-cmdp-model-section]';
+  // Published v00.00.00.33 HTML identifies these sections only by their IDs.
+  const sectionSelector = '[data-cmdp-model-section], section:is(#cmdp-build-classes, #cmdp-build-domains, #cmdp-build-lookups)';
   const sections = [...root.querySelectorAll(sectionSelector)];
   const noMatches = root.querySelector('[data-cmdp-model-no-matches]');
   const normalize = (value) => value.replace(/\s+/g, ' ').trim().toLowerCase();
@@ -59,7 +60,7 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
     parent: panel.parentElement.closest(panelSelector),
     section: panel.closest(sectionSelector),
     heading: normalize([...panel.querySelector(':scope > summary').childNodes].map((node) => node.textContent).join(' ')),
-    context: normalize([panel.dataset.filterText || '', label(panel.querySelector(':scope > .cmdp-build-related'))].join(' '))
+    context: normalize([panel.dataset.filterText ?? panel.dataset.cmdpModelSearchContext ?? '', label(panel.querySelector(':scope > .cmdp-build-related'))].join(' '))
   }]));
   const rows = [...root.querySelectorAll('[data-result-row]')].filter((node) => !panelsInfo.has(node)).map((node) => ({
     node, panel: node.closest(panelSelector), section: node.closest(sectionSelector),

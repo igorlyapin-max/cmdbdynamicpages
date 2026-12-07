@@ -9025,7 +9025,11 @@ async function redisCommand(parts, options = {}) {
       if (settled) return;
       try {
         if (commit) sendSnapshotCommand(commands[nextCommand++]);
-        else commands.forEach((command) => socket.write(encodeRedisCommand(command)));
+        else commands.forEach((command) => {
+          const encoded = encodeRedisCommand(command);
+          if (command === parts && options.markerWrite) options.markerWrite.dispatched = true;
+          socket.write(encoded);
+        });
       } catch (error) {
         finish(error);
       }
@@ -9039,7 +9043,7 @@ async function redisCommand(parts, options = {}) {
           if (!parsed) return;
           buffer = buffer.subarray(parsed.offset);
           if (dispatched) {
-            if (![-2, -1, 0, 1].includes(parsed.value)) throw new Error('Invalid Redis snapshot commit reply.');
+            if (![-4, -3, -2, -1, 0, 1].includes(parsed.value)) throw new Error('Invalid Redis snapshot commit reply.');
             finish(null, parsed.value);
           } else if (nextCommand < commands.length) {
             if (parsed.value !== 'OK') throw new Error('Invalid Redis session setup reply.');
@@ -9060,7 +9064,14 @@ async function redisCommand(parts, options = {}) {
         let offset = 0;
         const replies = [];
         while (replies.length < commands.length) {
-          const parsed = parseRedisReply(buffer, offset);
+          let parsed;
+          try {
+            parsed = parseRedisReply(buffer, offset);
+          } catch (error) {
+            if (options.markerWrite && parts[0] === 'MSET' && replies.length === commands.length - 1 &&
+                error.redisError && /^Redis error: NOPERM\b/.test(error.message)) options.markerWrite.rejected = true;
+            throw error;
+          }
           if (!parsed) return;
           replies.push(parsed.value);
           offset = parsed.offset;
@@ -9071,7 +9082,7 @@ async function redisCommand(parts, options = {}) {
       }
     });
     socket.on('error', (error) => finish(Object.assign(error, { redisFailure: { cause: 'connection' } })));
-    if (commit || options.snapshotRead || options.isolatedReportSource) {
+    if (commit || options.snapshotRead || options.isolatedReportSource || options.markerWrite) {
       socket.on('close', () => finish(redisCommandError('Redis connection closed without a complete reply.', 'connection')));
     }
   });
@@ -10493,6 +10504,23 @@ function dynamicPagesClientScript() {
       publishedPreviousRevision: 'The saved revision was published; newer changes are still in the draft.',
       publishingSnapshot: 'Publishing the saved revision...',
       snapshotRevocationPending: 'Template saved. Ask an administrator to complete revocation of the previous report before publishing again.',
+      snapshotRevocationDeleted: 'Template deleted, but revocation of the published snapshot could not be confirmed. Contact an administrator.',
+      snapshotRevocationNotStarted: 'The template was not changed.',
+      snapshotRevocationRejected: 'CMDBuild rejected the template change.',
+      snapshotRevocationUnconfirmed: 'The outcome of the template change could not be confirmed.',
+      snapshotRevocationBlocked: 'A previous snapshot revocation is still pending. Contact an administrator.',
+      snapshotRevocationTimeout: 'Redis did not respond within {timeoutMs} ms.',
+      snapshotRevocationTimeoutUnknown: 'Redis did not respond in time.',
+      snapshotRevocationAccessDenied: 'Redis denied access.',
+      snapshotRevocationConnection: 'The Redis connection failed.',
+      snapshotRevocationBackoff: 'Redis requests are paused after a failure.',
+      snapshotRevocationInvalidState: 'The snapshot revocation state is invalid.',
+      snapshotRevocationStateConflict: 'The snapshot revocation state changed.',
+      snapshotRevocationUnavailable: 'Snapshot revocation could not be confirmed.',
+      snapshotRevocationMarkerNotSent: 'The Redis write was not sent.',
+      snapshotRevocationMarkerRejected: 'Redis rejected the revocation marker write.',
+      snapshotRevocationMarkerUnknown: 'The Redis write may have completed, but was not confirmed.',
+      snapshotRevocationContact: 'Contact an administrator before repeating the operation.',
       templateVersionConflict: 'The saved revision changed. Your changes are still in the editor.',
       diagramImportSaveBusy: 'Wait for the Diagram Assistant operation to finish before saving the template.',
       changesReadyToSave: 'Changes are ready. Save the template to persist them.',
@@ -10669,6 +10697,8 @@ function dynamicPagesClientScript() {
       snapshotCommitStorageBackoffWithCause: 'The snapshot was not replaced: {reason}. Retry in {retryAfterSeconds} s.',
       snapshotCommitStorageTimeout: 'The snapshot was not replaced: Redis did not respond within {timeoutMs} ms.',
       snapshotCommitStorageAccess: 'The snapshot was not replaced: Redis denied access.',
+      snapshotSourceCheckStorageAccess: 'Snapshot write did not start: Redis denied access while checking the report source.',
+      snapshotSourceCheckStorageUnavailable: 'Snapshot write did not start: Redis was unavailable while checking the report source.',
       snapshotCommitStorageConnection: 'The snapshot was not replaced: could not connect to Redis.',
       snapshotCommitStorageTlsCa: 'The snapshot was not replaced: the Redis TLS CA file is not readable.',
       snapshotCommitStorageUnavailable: 'The snapshot was not replaced: Redis is unavailable.',
@@ -12136,6 +12166,23 @@ function dynamicPagesClientScript() {
       publishedPreviousRevision: 'Сохранённая редакция опубликована; новые правки остались в черновике.',
       publishingSnapshot: 'Публикуется сохранённая редакция…',
       snapshotRevocationPending: 'Шаблон сохранён. Перед повторной публикацией попросите администратора завершить отзыв предыдущего отчёта.',
+      snapshotRevocationDeleted: 'Шаблон удалён, но отзыв опубликованного снимка не подтверждён. Обратитесь к администратору.',
+      snapshotRevocationNotStarted: 'Шаблон не изменён.',
+      snapshotRevocationRejected: 'CMDBuild отклонил изменение шаблона.',
+      snapshotRevocationUnconfirmed: 'Не удалось подтвердить, изменился ли шаблон.',
+      snapshotRevocationBlocked: 'Предыдущий отзыв снимка ещё не завершён. Обратитесь к администратору.',
+      snapshotRevocationTimeout: 'Redis не ответил за {timeoutMs} мс.',
+      snapshotRevocationTimeoutUnknown: 'Redis не ответил вовремя.',
+      snapshotRevocationAccessDenied: 'Redis отказал в доступе.',
+      snapshotRevocationConnection: 'Не удалось установить или сохранить соединение с Redis.',
+      snapshotRevocationBackoff: 'Запросы к Redis приостановлены после сбоя.',
+      snapshotRevocationInvalidState: 'Состояние отзыва снимка некорректно.',
+      snapshotRevocationStateConflict: 'Состояние отзыва снимка изменилось.',
+      snapshotRevocationUnavailable: 'Не удалось подтвердить отзыв снимка.',
+      snapshotRevocationMarkerNotSent: 'Команда записи в Redis не отправлена.',
+      snapshotRevocationMarkerRejected: 'Redis отклонил запись маркера отзыва.',
+      snapshotRevocationMarkerUnknown: 'Запись в Redis могла выполниться, но подтверждение не получено.',
+      snapshotRevocationContact: 'Перед повтором операции обратитесь к администратору.',
       templateVersionConflict: 'Сохранённая версия изменилась. Ваши правки остались в редакторе.',
       diagramImportSaveBusy: 'Дождитесь завершения операции Ассистента диаграмм перед сохранением шаблона.',
       changesReadyToSave: 'Изменения готовы. Нажмите «Сохранить», чтобы записать их в шаблон.',
@@ -12312,6 +12359,8 @@ function dynamicPagesClientScript() {
       snapshotCommitStorageBackoffWithCause: 'Снимок не заменён: {reason}. Повторите через {retryAfterSeconds} с.',
       snapshotCommitStorageTimeout: 'Снимок не заменён: Redis не ответил за {timeoutMs} мс.',
       snapshotCommitStorageAccess: 'Снимок не заменён: Redis отказал в доступе.',
+      snapshotSourceCheckStorageAccess: 'Запись снимка не началась: Redis отказал в доступе при проверке источника отчёта.',
+      snapshotSourceCheckStorageUnavailable: 'Запись снимка не началась: Redis недоступен при проверке источника отчёта.',
       snapshotCommitStorageConnection: 'Снимок не заменён: не удалось подключиться к Redis.',
       snapshotCommitStorageTlsCa: 'Снимок не заменён: файл CA для TLS-соединения с Redis недоступен для чтения.',
       snapshotCommitStorageUnavailable: 'Снимок не заменён: Redis недоступен.',
@@ -13373,6 +13422,7 @@ function dynamicPagesClientScript() {
     language: activeLanguage,
     root: boot.root,
     session: boot.session || {},
+    sessionIdentity: '',
     schema: null,
     schemaParents: [],
     schemaPlan: null,
@@ -15840,10 +15890,40 @@ function dynamicPagesClientScript() {
     return { type: 'error', text: uiRequestDiagnostics.sanitize({ message: message }).message, diagnostic: diagnostic || null };
   }
 
+  function snapshotRevocationText(diagnostic, committedText) {
+    var revocation = diagnostic?.diagnostics?.snapshotRevocation;
+    if (!revocation) return committedText || '';
+    var outcome = revocation.templateOutcome;
+    var heading = committedText || (outcome === 'not_started' ? t('snapshotRevocationNotStarted')
+      : outcome === 'rejected' ? t('snapshotRevocationRejected')
+      : outcome === 'unconfirmed' ? t('snapshotRevocationUnconfirmed') : '');
+    function reason(failure) {
+      if (failure?.cause === 'timeout') return failure.timeoutMs
+        ? t('snapshotRevocationTimeout', { timeoutMs: failure.timeoutMs }) : t('snapshotRevocationTimeoutUnknown');
+      if (failure?.cause === 'connection') return t('snapshotRevocationConnection');
+      if (failure?.cause === 'access_denied') return t('snapshotRevocationAccessDenied');
+      return '';
+    }
+    var detail = revocation.cause === 'previous_revocation_pending' ? t('snapshotRevocationBlocked')
+      : revocation.cause === 'backoff' ? t('snapshotRevocationBackoff') + ' ' + reason(revocation.rootFailure)
+      : revocation.cause === 'invalid_state' ? t('snapshotRevocationInvalidState')
+      : revocation.cause === 'state_conflict' ? t('snapshotRevocationStateConflict')
+      : reason(revocation) || (committedText ? '' : t('snapshotRevocationUnavailable'));
+    var write = revocation.markerOutcome === 'not_sent' ? t('snapshotRevocationMarkerNotSent')
+      : revocation.markerOutcome === 'rejected' ? t('snapshotRevocationMarkerRejected')
+      : revocation.markerOutcome === 'unknown' ? t('snapshotRevocationMarkerUnknown') : '';
+    var contact = !committedText && revocation.cause !== 'previous_revocation_pending' &&
+      (outcome === 'unconfirmed' || revocation.markerOutcome === 'unknown') ? t('snapshotRevocationContact') : '';
+    return [heading, detail.trim(), write, contact].filter(Boolean).join(' ');
+  }
+
   function snapshotStorageErrorText(diagnostic) {
     if (diagnostic?.code !== 'snapshot_storage_unavailable') return '';
     var storage = diagnostic.diagnostics?.snapshotStorage;
     if (!storage) return '';
+    if (storage.phase === 'snapshot_source_check') {
+      return t(storage.cause === 'access_denied' ? 'snapshotSourceCheckStorageAccess' : 'snapshotSourceCheckStorageUnavailable');
+    }
     var commit = storage.phase === 'snapshot_commit';
     if (storage?.cause === 'timeout' && storage.timeoutMs) return t(commit ? 'snapshotCommitStorageTimeout' : 'snapshotStorageTimeout', { timeoutMs: storage.timeoutMs });
     if (storage?.cause === 'backoff' && storage.retryAfterMs) {
@@ -15982,7 +16062,7 @@ function dynamicPagesClientScript() {
 
   function renderUiErrorDiagnostics(diagnostic, templateOnly) {
     if (!uiDiagnosticIsCurrent(diagnostic, false, templateOnly)) return '';
-    var safe = diagnostic.phase === 'publish' ? diagnostic :
+    var safe = diagnostic.phase === 'publish' || diagnostic.diagnostics?.snapshotRevocation ? diagnostic :
       userFacingAssistantDiagnostics(diagnostic, (state.selectedTemplate && state.selectedTemplate.spec) || defaultSpec());
     return renderTechnicalRequestDiagnostics(safe) + assistantDiagnosticsUi.renderReference(uiRequestDiagnostics.sanitize(safe).assistantTrace);
   }
@@ -16046,11 +16126,13 @@ function dynamicPagesClientScript() {
       message = Object.assign({}, message, { text: message.text === flowFeedback.summary ? localized.summary : localized.action });
     }
     var error = message.type === 'error';
+    var revocationText = snapshotRevocationText(message.diagnostic, message.revocationDeleted ? t('snapshotRevocationDeleted') : '');
     var flowDiagnosticInEditor = message.diagnosticOwner === 'assistantFlow' &&
       (message.owner?.action !== 'assistant-flow-apply' || state.designerSection === 'assistant');
-    return '<div class="notice ' + escapeHtml(message.type || '') + '"' + (message.owner ? ' data-authoring-operation-message' : '') + (error ? ' role="alert" aria-live="assertive"' : ' aria-live="polite"') + '>' + escapeHtml(message.text) + '</div>'
-      + (flowDiagnosticInEditor ? '' : renderUiErrorDiagnostics(message.diagnostic || (!standalone && state.assistantLastTraceDiagnostic),
-        Boolean(message.diagnostic && message.templateWrite)));
+    return '<div class="notice ' + escapeHtml(message.type || '') + '"' + (message.owner ? ' data-authoring-operation-message' : '') + (error ? ' role="alert" aria-live="assertive"' : ' aria-live="polite"') + '>' + escapeHtml(revocationText || message.text) + '</div>'
+      + (message.revocationDeleted ? (message.diagnostic ? renderTechnicalRequestDiagnostics(message.diagnostic) : '') :
+        flowDiagnosticInEditor ? '' : renderUiErrorDiagnostics(message.diagnostic || (!standalone && state.assistantLastTraceDiagnostic),
+          Boolean(message.diagnostic && message.templateWrite)));
   }
 
   function renderKpi(label, value) {
@@ -28838,7 +28920,15 @@ function dynamicPagesClientScript() {
     var root = state.root;
     var rootSelection = state.rootSelectionGeneration;
     function isCurrentRoot() { return root === state.root && rootSelection === state.rootSelectionGeneration; }
+    function sessionAccessContext(session) {
+      if (!session || (!session.userId && !session.username)) return '';
+      var privileges = session.rolePrivileges || {};
+      return JSON.stringify([session.userId, session.username, session.role, session.tenant, session.multigroup, session.sessionType,
+        Object.keys(privileges).sort().map(function (key) { return [key, privileges[key]]; })]);
+    }
     var selectedBeforeReload = state.selectedTemplate;
+    var sessionBeforeReload = state.session;
+    var identityBeforeReload = state.sessionIdentity;
     updateChrome();
     app.innerHTML = '<div class="notice">' + t('loadingDesigner') + '</div>';
     clientLog('load-designer-start', state.designerSection || '');
@@ -28864,7 +28954,17 @@ function dynamicPagesClientScript() {
     ]).then(function (results) {
       if (!isCurrentRoot()) return;
       clientLog('load-designer-results', results.map(function (item) { return item.status; }).join(','));
-      state.session = results[0].json && results[0].json.session ? results[0].json.session : state.session;
+      var priorSession = state.session;
+      var pendingRevocations = state.templates.map(function (template) {
+        var key = templateWriteKey(template.code, root);
+        return { key: key, template: template, notice: state.templatePublicationNotices.get(key) };
+      }).filter(function (entry) { return entry.notice?.snapshotRevocationPending; });
+      var sessionResponse = results[0].ok && results[0].json?.success === true ? results[0].json : null;
+      state.session = sessionResponse?.session || {};
+      state.sessionIdentity = /^[0-9a-f]{64}$/.test(sessionResponse?.sessionIdentity || '') ? sessionResponse.sessionIdentity : '';
+      var sameIdentity = priorSession === sessionBeforeReload && Boolean(identityBeforeReload &&
+        identityBeforeReload === state.sessionIdentity && sessionAccessContext(priorSession) &&
+        sessionAccessContext(priorSession) === sessionAccessContext(state.session));
       state.schema = results[1].json ? results[1].json.schema : null;
       state.schemaParents = results[2].json && Array.isArray(results[2].json.parents) ? results[2].json.parents : [];
       if (!state.schemaRootDraft && state.schema && state.schema.root) state.schemaRootDraft = state.schema.root;
@@ -28880,6 +28980,16 @@ function dynamicPagesClientScript() {
         renderDesigner();
         return;
       }
+      if (sameIdentity && results[4].ok) pendingRevocations.forEach(function (entry) {
+        if (state.templatePublicationNotices.has(entry.key)) return;
+        if (!state.templates.some(function (template) {
+          return template.code === entry.template.code && String(template.id) === entry.notice.cardId && template.specHash === entry.template.specHash;
+        })) return;
+        state.templatePublicationNotices.set(entry.key, {
+          cardId: entry.notice.cardId, sessionInstance: Number(state.sessionInstance || 0),
+          snapshotRevocationPending: true, revocationDiagnostic: entry.notice.revocationDiagnostic
+        });
+      });
       if (selectedBeforeReload && selectedBeforeReload.code) {
         state.selectedTemplate = state.templates.find(function (item) { return item.code === selectedBeforeReload.code; }) || null;
       }
@@ -28895,8 +29005,10 @@ function dynamicPagesClientScript() {
       });
       var redirectedToTemplates = ensureTemplateListOnNewDesignerSession();
       var failed = results.find(function (item) { return !item.ok; });
+      var preserveNotice = !failed && sameIdentity && !redirectedToTemplates && state.message === options.preserveNotice;
       if (failed) setUiError(createRequestError(failed));
       else if (!redirectedToTemplates || !state.message) state.message = null;
+      if (preserveNotice) state.message = options.preserveNotice;
       var versionOwner = templateVersionOwner();
       return loadCatalogCache().then(function () {
         clientLog('load-designer-catalog', 'loaded');
@@ -32891,7 +33003,6 @@ function dynamicPagesClientScript() {
   function templatePublicationNotice() {
     var template = state.selectedTemplate;
     var notice = template && state.templatePublicationNotices.get(templateWriteKey(template.code, runtimeSettingsScope().root));
-    if (notice?.snapshotRevocationPending && !notice.snapshotCheck) return { type: 'warning', text: t('snapshotRevocationPending') };
     if (notice?.snapshotRead && notice.snapshotRead.specHash !== template.specHash) return;
     if (notice?.cardId && notice.cardId === String(template.id || '') && notice.sessionInstance === Number(state.sessionInstance || 0)) return notice;
   }
@@ -32900,7 +33011,10 @@ function dynamicPagesClientScript() {
     var notice = templatePublicationNotice();
     if (!notice) return '';
     // Publication belongs to the card, not to the editor instance that sent the request.
-    return renderNotice(Object.assign({}, notice, { diagnostic: null }), true) +
+    var revocation = notice.snapshotRevocationPending ?
+      renderNotice({ type: 'warning', text: snapshotRevocationText(notice.revocationDiagnostic, t('snapshotRevocationPending')) }, true) +
+        (notice.revocationDiagnostic ? renderTechnicalRequestDiagnostics(notice.revocationDiagnostic) : '') : '';
+    return revocation + renderNotice(Object.assign({}, notice, { diagnostic: null }), true) +
       (notice.diagnostic ? renderTechnicalRequestDiagnostics(notice.diagnostic) : '') +
       renderSnapshotCheck(notice.snapshotCheck) + renderPublishedSnapshotRead(notice.snapshotRead);
   }
@@ -33822,8 +33936,14 @@ function dynamicPagesClientScript() {
     if (state.pendingTemplateWrites.has(key)) return;
     var pendingCheck = publication && templatePublicationNotice()?.snapshotCheck;
     if (pendingCheck && !pendingCheck.confirmed) return;
-    var owner = uiRequestOwner();
     var sessionInstance = Number(state.sessionInstance || 0);
+    var currentNotice = state.templatePublicationNotices.get(key);
+    var revocationParams = publication?.params;
+    if (!publication && currentNotice?.snapshotRevocationPending &&
+        currentNotice.cardId === String(state.selectedTemplate?.id || '') && currentNotice.sessionInstance === sessionInstance) {
+      try { revocationParams = cloneJsonValue(readRunParams(), {}); } catch (_) { /* Save can proceed without a verification query. */ }
+    }
+    var owner = uiRequestOwner();
     var exists = Boolean(state.selectedTemplate && state.selectedTemplate.id);
     var staged = state.stagedTemplateTransfer && stagedTemplateTransfer();
     var replacement = staged && staged.replacement;
@@ -33904,14 +34024,25 @@ function dynamicPagesClientScript() {
       if (!result.ok) throw createRequestError(result);
       var savedTemplate = result.json.template;
       var revocationPending = result.json.snapshotRevocationPending === true;
-      var checkedSnapshot = state.templatePublicationNotices.get(key)?.snapshotRead;
+      var previousNotice = state.templatePublicationNotices.get(key);
+      if (previousNotice?.cardId !== String(savedTemplate.id || '')) previousNotice = null;
+      var checkedSnapshot = previousNotice?.snapshotRead;
       var replacedSnapshotTarget = checkedSnapshot && (checkedSnapshot.specHash !== savedTemplate.specHash ||
         checkedSnapshot.id !== String(savedTemplate.id || '') || savedTemplate.active === false);
-      if (replacedSnapshotTarget) state.templatePublicationNotices.delete(key);
-      if (revocationPending && !state.templatePublicationNotices.get(key)?.snapshotCheck) {
-        state.templatePublicationNotices.set(key, { snapshotRevocationPending: true });
+      if (replacedSnapshotTarget) {
+        state.templatePublicationNotices.delete(key);
+        previousNotice = previousNotice.snapshotRevocationPending ? {
+          cardId: previousNotice.cardId, sessionInstance: sessionInstance,
+          snapshotRevocationPending: true, revocationDiagnostic: previousNotice.revocationDiagnostic
+        } : null;
+        if (previousNotice) state.templatePublicationNotices.set(key, previousNotice);
       }
-      else if (state.templatePublicationNotices.get(key)?.snapshotRevocationPending) state.templatePublicationNotices.delete(key);
+      if (revocationPending) {
+        state.templatePublicationNotices.set(key, Object.assign(previousNotice || {}, {
+          cardId: String(savedTemplate.id || ''), sessionInstance: sessionInstance,
+          snapshotRevocationPending: true, revocationDiagnostic: result.diagnostic
+        }));
+      }
       if (sameTemplate()) refreshPublicationNotice();
 
       // ACK belongs to the saved list even after the editor has moved on.
@@ -33973,33 +34104,61 @@ function dynamicPagesClientScript() {
           ? { type: 'ok', text: t('savedNotExecutable') }
           : { type: 'ok', text: savedDiagramEditorState ? t('diagramImportSavedNeedsValidation') : t('saved') };
       writeNotice(saveMessage);
-      if (!publication) return;
-      if (diagramImportExecutionValidationHasMappingBlocker(executionValidation)) {
+      var unresolvedRevocation = previousNotice?.snapshotRevocationPending ? previousNotice : null;
+      var verifiedRevocationDiagnostic = unresolvedRevocation?.revocationDiagnostic;
+      if (!publication && !unresolvedRevocation) return;
+      if (publication && diagramImportExecutionValidationHasMappingBlocker(executionValidation)) {
         throw new Error(t('diagramImportPublicationIncomplete'));
       }
       if (!/^[0-9a-f]{64}$/i.test(String(savedTemplate.specHash || ''))) {
-        throw new Error(t('publishSavedSpecHashMissing'));
+        if (publication) throw new Error(t('publishSavedSpecHashMissing'));
+        return;
       }
-      writeNotice({ type: 'ok', text: t('publishingSnapshot') });
       var publishedMode = publishModelForSpec(savedTemplate.spec);
+      if (!publication && (publishedMode.mode !== 'staticSnapshot' || !publishedMode.warningAccepted || savedTemplate.active === false)) return;
+      if (publication) writeNotice({ type: 'ok', text: t('publishingSnapshot') });
+      var baselineQuery;
+      try {
+        if (publishedMode.paramsMode === 'ignore') baselineQuery = {};
+        else if (revocationParams) baselineQuery = exactReportLaunchQuery(revocationParams);
+        else return;
+      } catch (error) {
+        if (publication) throw error;
+        return;
+      }
       var target = {
         code: savedTemplate.code, id: String(savedTemplate.id || ''), specHash: savedTemplate.specHash, paramsMode: publishedMode.paramsMode,
-        query: publishedMode.paramsMode === 'ignore' ? {} : exactReportLaunchQuery(publication.params), root: saveScope.root
+        query: baselineQuery, root: saveScope.root
       };
       var publishPath = apiPrefix + '/templates/' + encodeURIComponent(savedTemplate.code) + '/publish';
       var baseline = await request(publishPath + '?' + runtimeQuery(target.query, target.root).toString(), { owner: owner, maxRetries: 0 })
         .catch(function (error) { return { ok: false, diagnostic: error.diagnostic }; });
       if (!sameEditor() || !sameDraft()) {
-        if (sameTemplate()) writeNotice({ type: 'warning', text: t('publishDraftChanged') });
+        if (publication && sameTemplate()) writeNotice({ type: 'warning', text: t('publishDraftChanged') });
         return;
       }
-      var info = baseline.ok ? baseline.json : null;
+      if (String(state.selectedTemplate.id || '') !== target.id ||
+          state.selectedTemplate.specHash !== target.specHash || state.selectedTemplate.version !== savedTemplate.version ||
+          (unresolvedRevocation && (state.templatePublicationNotices.get(key) !== unresolvedRevocation ||
+            unresolvedRevocation.revocationDiagnostic !== verifiedRevocationDiagnostic))) {
+        if (publication && sameTemplate()) writeNotice({ type: 'warning', text: t('publishDraftChanged') });
+        return;
+      }
+      var info = baseline.status === 200 ? baseline.json : null;
       if (info?.success !== true || info.action !== 'publish' || info.savedSpecHash !== target.specHash ||
           !(info.snapshotRevision === null || isSnapshotHash(info.snapshotRevision)) || !isSnapshotHash(info.publishBaseline)) {
+        if (!publication) return;
         var storageError = snapshotStorageErrorText(baseline.diagnostic);
         writeNotice({ type: 'error', text: t('snapshotBaselineUnavailable') + (storageError ? ' ' + storageError : ''), diagnostic: baseline.diagnostic });
         return;
       }
+      if (unresolvedRevocation) {
+        delete unresolvedRevocation.snapshotRevocationPending;
+        delete unresolvedRevocation.revocationDiagnostic;
+        if (!unresolvedRevocation.snapshotCheck && !unresolvedRevocation.snapshotRead && !unresolvedRevocation.text) state.templatePublicationNotices.delete(key);
+        refreshPublicationNotice();
+      }
+      if (!publication) return;
       target.snapshotRevision = info.snapshotRevision || '';
       publicationTarget = target;
       published = await request(publishPath + rootQuery, {
@@ -35696,8 +35855,13 @@ function dynamicPagesClientScript() {
     var templateCode = String(code || '').trim();
     if (!templateCode) return;
     if (!window.confirm(t('deleteTemplateConfirm', { code: templateCode }))) return;
-    request(apiPrefix + '/templates/' + encodeURIComponent(templateCode) + '?' + runtimeQuery(), { method: 'DELETE' }).then(function (result) {
+    var scope = runtimeSettingsScope();
+    return request(apiPrefix + '/templates/' + encodeURIComponent(templateCode) + '?' + runtimeQuery(), {
+      method: 'DELETE', action: 'delete-template', phase: 'delete'
+    }).then(function (result) {
+      if (!runtimeSettingsScopeIsCurrent(scope)) return;
       if (!result.ok) throw createRequestError(result);
+      state.templatePublicationNotices.delete(templateWriteKey(templateCode, scope.root));
       if (state.selectedTemplate && state.selectedTemplate.code === templateCode) {
         state.selectedTemplate = null;
         state.templateVersions = [];
@@ -35705,11 +35869,15 @@ function dynamicPagesClientScript() {
         state.result = null;
         state.paramRowsDraft = null;
       }
-      state.message = { type: 'ok', text: t('templateDeleted') };
+      var pending = result.json?.snapshotRevocationPending === true;
+      state.message = pending
+        ? { type: 'warning', text: t('snapshotRevocationDeleted'), revocationDeleted: true, diagnostic: result.diagnostic }
+        : { type: 'ok', text: t('templateDeleted') };
       state.designerSection = 'templates';
       if (window.history && window.history.pushState) window.history.pushState({ designerSection: 'templates' }, '', designerSectionUrl('templates'));
-      return loadDesigner();
+      return loadDesigner({ preserveNotice: pending ? state.message : undefined });
     }).catch(function (error) {
+      if (!runtimeSettingsScopeIsCurrent(scope)) return;
       setUiError(error);
       renderDesigner();
     });
@@ -42696,22 +42864,23 @@ function snapshotStorageErrorDetails(error) {
   return error.snapshotStorage ? { code: error.code, diagnostics: { snapshotStorage: error.snapshotStorage } } : {};
 }
 
-function snapshotCommitStorageError(error, outcomeUnknown = false) {
+function snapshotCommitStorageError(error, outcomeUnknown = false, phase = 'snapshot_commit') {
   const failure = error?.redisFailure;
   const backoff = failure?.cause === 'backoff';
   const incident = backoff ? null : error?.redisIncident || makeRedisIncident(error, 'other');
   const snapshotStorage = backoff ? {
-    phase: 'snapshot_commit', cause: 'backoff', retryAfterMs: failure.retryAfterMs,
+    phase, cause: 'backoff', retryAfterMs: failure.retryAfterMs,
     ...(failure.rootFailure ? { rootFailure: failure.rootFailure } : {})
   } : {
-    phase: 'snapshot_commit', cause: incident.cause, incidentId: incident.incidentId, operation: incident.operation,
+    phase, cause: incident.cause, incidentId: incident.incidentId, operation: incident.operation,
     ...(incident.timeoutMs !== undefined ? { timeoutMs: incident.timeoutMs } : {})
   };
   const code = outcomeUnknown ? 'snapshot_commit_outcome_unknown' : 'snapshot_storage_unavailable';
   logWarn('snapshot.commit_failed', { requestId: currentRequestId(), code, snapshotStorage });
   const message = outcomeUnknown
     ? 'The snapshot write was sent, but its outcome could not be confirmed. Reload the public report before retrying.'
-    : 'Published report storage is temporarily unavailable.';
+    : phase === 'snapshot_source_check' ? 'The report source could not be checked. No snapshot write was started.'
+      : 'Published report storage is temporarily unavailable.';
   return Object.assign(snapshotStoreError(code, message), { snapshotStorage });
 }
 
@@ -42740,11 +42909,40 @@ function decodeStoredSnapshot(value, memoryOnly, templateClass, templateCode) {
   return snapshot;
 }
 
+class InvalidSnapshotStateError extends Error {}
+
 async function readSnapshotState(key) {
   if (SNAPSHOT_MEMORY_ONLY) return snapshotStateMemory.get(key) ?? null;
-  const value = await redisCommand(['GET', key]);
-  if (value !== null && !SNAPSHOT_STATE.test(value)) throw new Error('Invalid snapshot publication state.');
+  const value = await redisCommand(['GET', key], { snapshotRead: true });
+  if (value !== null && !SNAPSHOT_STATE.test(value)) throw new InvalidSnapshotStateError('Invalid snapshot publication state.');
   return value;
+}
+
+function snapshotRevocationDiagnostic(operationId, phase, templateOutcome, details = {}) {
+  const { error, redisCommand: command, markerWrite, blockingOperationIds } = details;
+  const failure = error?.redisFailure;
+  const incident = error?.redisIncident;
+  const backoff = failure?.cause === 'backoff';
+  const cause = details.cause || (error instanceof InvalidSnapshotStateError ? 'invalid_state'
+    : backoff ? 'backoff' : incident?.cause || 'unavailable');
+  return {
+    phase, cause, operationId, templateOutcome,
+    ...(command ? { redisCommand: command } : {}),
+    ...(markerWrite ? { markerOutcome: markerWrite.rejected ? 'rejected' : markerWrite.dispatched ? 'unknown' : 'not_sent' } : {}),
+    ...(blockingOperationIds?.length ? { blockingOperationIds } : {}),
+    ...(incident ? { incidentId: incident.incidentId, ...(incident.timeoutMs !== undefined ? { timeoutMs: incident.timeoutMs } : {}) } : {}),
+    ...(backoff ? { retryAfterMs: failure.retryAfterMs, ...(failure.rootFailure ? { rootFailure: failure.rootFailure } : {}) } : {})
+  };
+}
+
+function snapshotRevocationResult(snapshotRevocation) {
+  return {
+    snapshotRevocationPending: Boolean(snapshotRevocation),
+    ...(snapshotRevocation ? {
+      snapshotRevocationOperationId: snapshotRevocation.operationId,
+      diagnostics: { snapshotRevocation }
+    } : {})
+  };
 }
 
 async function beginSnapshotRevocation(res, root, codes) {
@@ -42755,6 +42953,8 @@ async function beginSnapshotRevocation(res, root, codes) {
   const audit = { requestId: currentRequestId(), operationId, root, templateCodes: codes, stateKeys: keys };
   let reason = 'state_read_failed';
   let blockingOperationIds = [];
+  let cause;
+  const markerWrite = { dispatched: false };
   try {
     const previous = await Promise.all(keys.map(readSnapshotState));
     blockingOperationIds = [...new Set(previous.filter((state) => state?.startsWith('pending:')).map((state) => state.slice('pending:'.length)))];
@@ -42766,45 +42966,63 @@ async function beginSnapshotRevocation(res, root, codes) {
     // Redis can apply MSET even if its reply never reaches this process.
     writeStructuredLog('info', 'snapshot.revocation_attempted', audit, { force: true });
     if (SNAPSHOT_MEMORY_ONLY) keys.forEach((key) => snapshotStateMemory.set(key, pending));
-    else if (await redisCommand(['MSET', ...keys.flatMap((key) => [key, pending])]) !== 'OK') throw new Error('Revocation was not confirmed.');
+    else if (await redisCommand(['MSET', ...keys.flatMap((key) => [key, pending])], { markerWrite }) !== 'OK') {
+      cause = 'unexpected_reply';
+      throw new Error('Revocation was not confirmed.');
+    }
     writeStructuredLog('info', 'snapshot.revocation_started', audit, { force: true });
     return { keys, pending, ready, previous, operationId, audit };
-  } catch {
-    writeStructuredLog('warn', 'snapshot.revocation_unavailable', { ...audit, reason,
+  } catch (error) {
+    const phase = reason === 'previous_revocation_pending' ? 'blocked'
+      : reason === 'pending_write_unconfirmed' ? 'pending_write' : 'state_read';
+    if (markerWrite.rejected) reason = 'pending_write_rejected';
+    const snapshotRevocation = snapshotRevocationDiagnostic(operationId, phase, 'not_started', {
+      error, cause: phase === 'blocked' ? reason : cause,
+      ...(phase === 'blocked' ? { blockingOperationIds } : phase === 'pending_write'
+        ? { redisCommand: 'MSET', markerWrite } : { redisCommand: 'GET' })
+    });
+    writeStructuredLog('warn', 'snapshot.revocation_unavailable', { ...audit, reason, snapshotRevocation,
       ...(blockingOperationIds.length ? { blockingOperationIds } : {}) }, { force: true });
     sendJson(res, 503, { success: false, code: 'snapshot_revocation_unavailable', reason: 'snapshot_revocation_unavailable',
       message: 'Snapshot revocation could not be confirmed. No template write was started.',
-      ...(reason === 'pending_write_unconfirmed' ? { snapshotRevocationPending: true, snapshotRevocationOperationId: operationId } : {}) });
+      diagnostics: { snapshotRevocation },
+      ...(snapshotRevocation.markerOutcome === 'unknown' ? { snapshotRevocationPending: true, snapshotRevocationOperationId: operationId } : {}) });
     return null;
   }
 }
 
 async function finishSnapshotRevocation(revocation, response) {
-  if (!revocation) return true;
-  const { keys, pending, ready, audit } = revocation;
+  if (!revocation) return null;
+  const { keys, pending, ready, audit, operationId } = revocation;
   // Restore only for statuses that explicitly reject the write, not every 4xx.
   const mutationOutcome = response.ok ? 'committed'
     : [400, 401, 403, 409, 412, 422].includes(response.statusCode) ? 'rejected' : 'unconfirmed';
   const outcome = { ...audit, mutationOutcome, cmdbuildStatus: response.statusCode };
-  if (mutationOutcome === 'unconfirmed') {
-    writeStructuredLog('warn', 'snapshot.revocation_pending', { ...outcome, reason: 'mutation_unconfirmed' }, { force: true });
-    return false;
+  function reportPending(reason, details) {
+    const snapshotRevocation = snapshotRevocationDiagnostic(operationId, 'finalize', mutationOutcome, details);
+    writeStructuredLog('warn', 'snapshot.revocation_pending', { ...outcome, reason, snapshotRevocation }, { force: true });
+    return snapshotRevocation;
   }
+  if (mutationOutcome === 'unconfirmed') {
+    return reportPending('mutation_unconfirmed', { cause: 'mutation_unconfirmed' });
+  }
+  const markerWrite = { dispatched: false };
+  const finalizationFailure = 'state_finalization_unconfirmed';
   try {
     const nextStates = mutationOutcome === 'rejected' ? revocation.previous : keys.map(() => ready);
     if (SNAPSHOT_MEMORY_ONLY) {
-      if (keys.some((key) => snapshotStateMemory.get(key) !== pending)) throw new Error('Revocation generation changed.');
+      if (keys.some((key) => snapshotStateMemory.get(key) !== pending)) return reportPending(finalizationFailure, { cause: 'state_conflict' });
       keys.forEach((key, index) => nextStates[index] == null ? snapshotStateMemory.delete(key) : snapshotStateMemory.set(key, nextStates[index]));
     } else {
       const changed = await redisCommand(['EVAL', "for _, k in ipairs(KEYS) do if redis.call('GET', k) ~= ARGV[1] then return 0 end end; for i, k in ipairs(KEYS) do if ARGV[i+1] == '-' then redis.call('DEL', k) else redis.call('SET', k, ARGV[i+1]) end end; return 1",
-        keys.length, ...keys, pending, ...nextStates.map((state) => state ?? '-')]);
-      if (changed !== 1) throw new Error('Revocation generation changed.');
+        keys.length, ...keys, pending, ...nextStates.map((state) => state ?? '-')], { markerWrite });
+      if (changed !== 1) return reportPending(finalizationFailure, { redisCommand: 'EVAL',
+        cause: changed === 0 ? 'state_conflict' : 'unexpected_reply', ...(changed === 0 ? {} : { markerWrite }) });
     }
     writeStructuredLog('info', 'snapshot.revocation_finished', outcome, { force: true });
-    return true;
-  } catch {
-    writeStructuredLog('warn', 'snapshot.revocation_pending', { ...outcome, reason: 'state_finalization_unconfirmed' }, { force: true });
-    return false;
+    return null;
+  } catch (error) {
+    return reportPending(finalizationFailure, { error, ...(!SNAPSHOT_MEMORY_ONLY ? { redisCommand: 'EVAL', markerWrite } : {}) });
   }
 }
 
@@ -42820,7 +43038,7 @@ async function runRevokedTemplateMutation(revocation, mutation) {
   if (revocation && response.ok && (response.statusCode === 202 || response.json?.success === false)) {
     response = { ...response, ok: false };
   }
-  return { response, finalized: await finishSnapshotRevocation(revocation, response) };
+  return { response, snapshotRevocation: await finishSnapshotRevocation(revocation, response) };
 }
 
 function requireRuntimeRoot(res, requestUrl) {
@@ -43129,6 +43347,10 @@ async function writeStaticSnapshot(root, template, params, result, sessionData, 
       });
       if (stored === -1) throw executionDeadlineTimeoutError(remainingMs.timeoutMs);
       if (stored === -2) throw changedSharedReportSource();
+      if (stored === -3 || stored === -4) {
+        const failure = redisCommandError('Snapshot source validation failed.', stored === -4 ? 'access_denied' : 'unavailable');
+        throw snapshotCommitStorageError({ redisIncident: makeRedisIncident(failure, 'EVAL') }, false, 'snapshot_source_check');
+      }
       if (stored === 0) return null;
     }
   } catch (error) {
@@ -68008,12 +68230,18 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
   if (requestUrl.pathname === `${BACKEND_PREFIX}/session` || requestUrl.pathname === `${BACKEND_PREFIX}/session-probe`) {
     if (!methodAllowed(req, res, 'GET')) return;
     const session = await cmdbuildRequest('/cmdbuild/services/rest/v3/sessions/current', authToken);
+    const sessionData = sanitizeSession(session.json && session.json.data);
+    const sessionIdentity = session.ok && session.json?.success !== false && sessionData &&
+      requestUrl.pathname === `${BACKEND_PREFIX}/session`
+      ? crypto.createHmac('sha256', CSRF_SECRET).update('cmdp:designer-session-identity:v1\0').update(authToken).digest('hex')
+      : null;
     sendJson(res, session.ok ? 200 : 502, {
       success: session.ok,
       receivedCmdbuildCookie: true,
       forwardedAs: 'CMDBuild-Authorization header',
       cmdbuildStatus: session.statusCode,
-      session: sanitizeSession(session.json && session.json.data)
+      session: sessionData,
+      ...(sessionIdentity ? { sessionIdentity } : {})
     });
     return;
   }
@@ -71175,7 +71403,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         }
         const revocation = await beginSnapshotRevocation(res, root, [protectedTemplate.code]);
         if (!revocation) return;
-        const { response: deleted, finalized: revocationFinalized } = await runRevokedTemplateMutation(revocation, () => cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(found.schema.classNames.template)}/cards/${encodeURIComponent(cardId)}`, authToken, {
+        const { response: deleted, snapshotRevocation } = await runRevokedTemplateMutation(revocation, () => cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(found.schema.classNames.template)}/cards/${encodeURIComponent(cardId)}`, authToken, {
           method: 'DELETE'
         }));
         if (deleted.ok) markMutated();
@@ -71195,8 +71423,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           root: found.schema.root,
           className: found.schema.classNames.template,
           template: sanitizeTemplateCard(found.card),
-          snapshotRevocationPending: !revocationFinalized,
-          ...(!revocationFinalized ? { snapshotRevocationOperationId: revocation.operationId } : {}),
+          ...snapshotRevocationResult(snapshotRevocation),
           cacheInvalidation: cacheInvalidation && {
             runtime: cacheInvalidation[0],
             staticSnapshots: cacheInvalidation[1]
@@ -71382,7 +71609,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         const revoke = renamed || deactivated || (executionChanged && normalizePublishConfig(currentTemplate.spec).mode === 'staticSnapshot');
         const revocation = revoke ? await beginSnapshotRevocation(res, root, changedCodes) : null;
         if (revoke && !revocation) return;
-        const { response: updated, finalized: revocationFinalized } = await runRevokedTemplateMutation(revocation, () => cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(found.schema.classNames.template)}/cards/${encodeURIComponent(found.card._id)}`, authToken, {
+        const { response: updated, snapshotRevocation } = await runRevokedTemplateMutation(revocation, () => cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(found.schema.classNames.template)}/cards/${encodeURIComponent(found.card._id)}`, authToken, {
           method: 'PUT',
           body: writePayload
         }));
@@ -71417,8 +71644,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           root: found.schema.root,
           className: found.schema.classNames.template,
           template: sanitizeTemplateCard(updated.json && updated.json.data),
-          snapshotRevocationPending: !revocationFinalized,
-          ...(!revocationFinalized ? { snapshotRevocationOperationId: revocation.operationId } : {}),
+          ...snapshotRevocationResult(snapshotRevocation),
           versionLog,
           executionValidation,
           objectFlowRecovery: storageOptions.objectFlowOutcomes.map((item) => ({
@@ -71776,6 +72002,7 @@ if (isMainModule) {
       logging: loggingStatus(),
       redis: {
         enabled: REDIS_ENABLED,
+        commandTimeoutMs: REDIS_TIMEOUT_MS,
         url: sanitizeRedisUrl(REDIS_URL),
         transportSecurity: redisTransportSecurity(),
         keyPrefix: REDIS_KEY_PREFIX

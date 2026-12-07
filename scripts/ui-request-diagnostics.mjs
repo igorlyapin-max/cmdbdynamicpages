@@ -123,10 +123,10 @@ export function createUiRequestDiagnostics() {
   }
   function snapshotStorageFields(input) {
     const source = object(input);
-    if (!['snapshot_read', 'publication_baseline', 'snapshot_commit'].includes(source.phase) ||
+    if (!['snapshot_read', 'publication_baseline', 'snapshot_commit', 'snapshot_source_check'].includes(source.phase) ||
         !['timeout', 'backoff', 'access_denied', 'connection', 'invalid_snapshot', 'unavailable'].includes(source.cause)) return null;
     const result = { phase: source.phase, cause: source.cause };
-    if (source.phase === 'snapshot_commit' && source.cause !== 'backoff' && isIncidentId(source.incidentId) &&
+    if (['snapshot_commit', 'snapshot_source_check'].includes(source.phase) && source.cause !== 'backoff' && isIncidentId(source.incidentId) &&
         ['tls_ca', 'TIME', 'EVAL', 'other'].includes(source.operation)) {
       result.incidentId = source.incidentId;
       result.operation = source.operation;
@@ -140,6 +140,27 @@ export function createUiRequestDiagnostics() {
       const rootFailure = snapshotRootFailureFields(source.rootFailure);
       if (rootFailure) result.rootFailure = rootFailure;
     }
+    return result;
+  }
+  function snapshotRevocationFields(input) {
+    const source = object(input);
+    const { phase, cause, operationId, templateOutcome } = source;
+    if (!['state_read', 'blocked', 'pending_write', 'finalize'].includes(phase) ||
+        !['timeout', 'backoff', 'connection', 'access_denied', 'unavailable', 'previous_revocation_pending',
+          'invalid_state', 'state_conflict', 'unexpected_reply', 'mutation_unconfirmed'].includes(cause) ||
+        !isIncidentId(operationId) || !['not_started', 'committed', 'rejected', 'unconfirmed'].includes(templateOutcome)) return null;
+    const result = { phase, cause, operationId, templateOutcome };
+    if (['GET', 'MSET', 'EVAL'].includes(source.redisCommand)) result.redisCommand = source.redisCommand;
+    if (['not_sent', 'rejected', 'unknown'].includes(source.markerOutcome)) result.markerOutcome = source.markerOutcome;
+    if (isIncidentId(source.incidentId)) result.incidentId = source.incidentId;
+    if (Array.isArray(source.blockingOperationIds)) {
+      result.blockingOperationIds = source.blockingOperationIds.slice(0, 16).filter(isIncidentId);
+    }
+    for (const key of ['timeoutMs', 'retryAfterMs']) {
+      if (Number.isSafeInteger(source[key]) && source[key] > 0) result[key] = source[key];
+    }
+    const rootFailure = snapshotRootFailureFields(source.rootFailure);
+    if (cause === 'backoff' && rootFailure) result.rootFailure = rootFailure;
     return result;
   }
   function sourceReadFields(input) {
@@ -239,6 +260,8 @@ export function createUiRequestDiagnostics() {
     const limits = object(source.diagnostics).limits;
     const snapshotStorage = snapshotStorageFields(object(source.diagnostics).snapshotStorage);
     if (snapshotStorage) result.diagnostics.snapshotStorage = snapshotStorage;
+    const snapshotRevocation = snapshotRevocationFields(object(source.diagnostics).snapshotRevocation);
+    if (snapshotRevocation) result.diagnostics.snapshotRevocation = snapshotRevocation;
     const sourceRead = sourceReadFields(object(source.diagnostics).sourceRead);
     if (sourceRead) result.diagnostics.sourceRead = sourceRead;
     if (publication && Array.isArray(limits) && limits.length > reportLimitCount) result.truncated = true;
@@ -327,8 +350,8 @@ export function createUiRequestDiagnostics() {
     if (isPublicationRequest(safe.phase) && (safe.diagnostics.limits?.length || safe.diagnostics.omittedCount !== undefined || safe.diagnostics.sourceRead)) {
       safe.responseExcerpt = '';
       safe.errors = [];
-      const { limits, omittedCount, sourceRead, snapshotStorage } = safe.diagnostics;
-      safe.diagnostics = { limits, omittedCount, sourceRead, snapshotStorage };
+      const { limits, omittedCount, sourceRead, snapshotStorage, snapshotRevocation } = safe.diagnostics;
+      safe.diagnostics = { limits, omittedCount, sourceRead, snapshotStorage, snapshotRevocation };
       serialized = JSON.stringify(safe, null, 2);
       if (bytes(serialized) <= serializedLimit) return serialized;
       serialized = JSON.stringify(safe);
@@ -338,8 +361,8 @@ export function createUiRequestDiagnostics() {
       if (bytes(serialized) <= serializedLimit) return serialized;
     }
     // Drop optional detail before identity/context, retaining a valid JSON envelope.
-    const { snapshotStorage } = safe.diagnostics;
-    for (const [key, value] of [['responseExcerpt', ''], ['diagnostics', snapshotStorage ? { snapshotStorage } : {}], ['errors', []]]) {
+    const { snapshotStorage, snapshotRevocation } = safe.diagnostics;
+    for (const [key, value] of [['responseExcerpt', ''], ['diagnostics', { snapshotStorage, snapshotRevocation }], ['errors', []]]) {
       safe[key] = value;
       serialized = JSON.stringify(safe, null, 2);
       if (bytes(serialized) <= serializedLimit) return serialized;

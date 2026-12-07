@@ -88,7 +88,12 @@ export function reportSnapshotCommitScript(checkSources) {
     if now >= tonumber(ARGV[4]) then return -1 end
     if not matches then return 0 end
     ${checkSources ? `
-    local sourcesCurrent = sourceVersionsCurrent(KEYS[4], 8, now)
+    local checked, sourcesCurrent = pcall(sourceVersionsCurrent, KEYS[4], 8, now)
+    if not checked then
+      local failure = tostring(sourcesCurrent)
+      if string.find(failure, 'NOPERM', 1, true) or string.find(failure, 'ACL failure', 1, true) then return -4 end
+      return -3
+    end
     local checkedAt = redis.call('TIME')
     if checkedAt[1] * 1000 + math.floor(checkedAt[2] / 1000) >= tonumber(ARGV[4]) then return -1 end
     if not sourcesCurrent then return -2 end

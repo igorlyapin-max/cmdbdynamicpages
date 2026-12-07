@@ -17,6 +17,24 @@ const leafId = 'cmdp-build-class-FixtureLeaf';
 const classTitle = 'summary[data-cmdp-model-class-title]';
 const startup = "  updateChrome();\n  setupLanguageSelector();\n  if (boot.mode === 'runtime') loadRuntime();\n  else loadDesigner();";
 
+// Minimal saved v00.00.00.33 markup, including an empty section without a CSS class.
+const legacySnapshotHtml = `<section class="cmdp-build-view" data-cmdp-model-view>
+  <div class="cmdp-build-toolbar">
+    <a href="#cmdp-build-domains">Domains: 0</a>
+    <input class="result-table-filter cmdp-build-search" data-result-filter placeholder="Search in CMDBuild model">
+  </div>
+  <section id="cmdp-build-classes" class="cmdp-build-section"><h2>Classes</h2>
+    <details class="cmdp-build-panel" data-result-row open><summary>Fixture class</summary></details>
+  </section>
+  <section id="cmdp-build-domains"><h2>Domains</h2><div class="notice">No domains found.</div></section>
+  <section id="cmdp-build-lookups" class="cmdp-build-section"><h2>Lookups</h2>
+    <details id="cmdp-build-lookup-FixtureLookup" class="cmdp-build-panel" data-result-row data-cmdp-model-search-context="lookupparenttoken">
+      <summary><span class="cmdp-build-title">Fixture lookup</span><code>FixtureLookup</code></summary>
+      <table class="compact cmdp-build-table"><tbody><tr data-result-row><td>Fixture value</td></tr></tbody></table>
+    </details>
+  </section>
+</section>`;
+
 const help = [
   '<table><caption>Fixture limits</caption><tr><th colspan="2">Thresholds</th></tr>',
   '<tr><td>Minimum</td><td>42</td></tr></table>',
@@ -77,13 +95,14 @@ function modelFixture({ snapshot, incomplete, domainsUnavailable }) {
   return { template, execute };
 }
 
-async function withModelShell(mode, run, { snapshot = false, viewport, incomplete = false, domainsUnavailable = false } = {}) {
+async function withModelShell(mode, run, { snapshot = false, snapshotHtml, viewport, incomplete = false, domainsUnavailable = false } = {}) {
   const { template, execute } = modelFixture({ snapshot, incomplete, domainsUnavailable });
   const response = await execute();
   if (snapshot) Object.assign(response, {
     action: 'run', snapshotFound: true,
     cache: { scope: 'staticSnapshot', snapshotRevision: 'fixture-revision' }
   });
+  if (snapshotHtml) response.result.html = snapshotHtml;
   const isDesigner = mode === 'designer';
   const path = isDesigner ? designerPath : viewerPath;
   const runPath = isDesigner ? '/draft/preview' : (snapshot ? '/public-snapshots/' : '/templates/') + code + '/run';
@@ -269,6 +288,29 @@ test('Designer mounts the real model preview and renders Help tables without act
     assert.equal(requests[0].template.code, code);
     assert.equal(requests[0].template.spec.kind, 'cmdbBuildView');
   });
+});
+
+test('Viewer searches legacy v00.00.00.33 snapshot metadata and navigates its sections without republishing', async () => {
+  await withModelShell('runtime', async ({ page, root, requests }) => {
+    const search = root.getByPlaceholder('Search in CMDBuild model');
+    const lookup = root.locator('#cmdp-build-lookup-FixtureLookup');
+    const domains = root.locator('#cmdp-build-domains');
+    await search.fill('LookupParentToken');
+    await lookup.getByText('Fixture lookup', { exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await lookup.getAttribute('open'), '');
+    assert.equal(await lookup.getByText('Fixture value', { exact: true }).isVisible(), false);
+    assert.equal(await root.locator('#cmdp-build-classes').isVisible(), false);
+    assert.equal(await domains.isVisible(), false);
+
+    await root.getByRole('link', { name: 'Domains: 0' }).press('Enter');
+    const heading = domains.getByRole('heading', { name: 'Domains' });
+    await heading.waitFor({ state: 'visible' });
+    assert.equal(await heading.evaluate((node) => node === node.ownerDocument.activeElement), true);
+    assert.equal(await search.inputValue(), '');
+    assert.equal(await lookup.getAttribute('open'), null);
+    assert.equal(new URL(page.url()).hash, snapshotHash);
+    assert.equal(requests.length, 1);
+  }, { snapshot: true, snapshotHtml: legacySnapshotHtml });
 });
 
 test('Published snapshot supports keyboard navigation to a related domain and keeps wide Help locally scrollable on mobile', async () => {

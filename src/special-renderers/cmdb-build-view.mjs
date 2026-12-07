@@ -207,15 +207,6 @@ async function readCmdbItem(cmdbuildExecRequest, path) {
   return item;
 }
 
-async function tryReadCmdbData(cmdbuildExecRequest, path) {
-  try {
-    return await readCmdbData(cmdbuildExecRequest, path);
-  } catch (error) {
-    propagateCatalogAccessError(error);
-    return [];
-  }
-}
-
 function isCatalogAccessDenied(status) {
   return Number(status) === 401 || Number(status) === 403;
 }
@@ -226,7 +217,14 @@ function propagateCatalogAccessError(error) {
 
 async function loadTranslationMap(cmdbuildExecRequest) {
   const translations = {};
-  const rows = await tryReadCmdbData(cmdbuildExecRequest, '/cmdbuild/services/rest/v3/translations?scope=service&limit=100000');
+  let rows;
+  try {
+    rows = await readCmdbData(cmdbuildExecRequest, '/cmdbuild/services/rest/v3/translations?scope=service&limit=100000');
+  } catch (error) {
+    // Translations are optional, but an expired session must still stop the view.
+    if ([error?.cmdbuildStatus, error?.statusCode].some((status) => Number(status) === 401)) throw error;
+    return translations;
+  }
   for (const item of rows) {
     if (item && item.code && item.value) translations[item.code] = item.value;
   }

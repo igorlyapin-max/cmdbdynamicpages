@@ -224,6 +224,9 @@ test('real Redis: snapshot EVAL atomically fences shared versions, freshness and
   assert.deepEqual(await redisCli(['HPEXPIRETIME', hash, 'FIELDS', 2, `d:${id}`, metaField]), [retainUntil, retainUntil]);
   assert.equal(await commit({ current: 'original', next: 'expired-but-retained', expected: replacement }), -2);
   await assertOriginal();
+  await redisCli(['SET', hash, 'wrong-type']);
+  assert.equal(await commit({ current: 'original', next: 'invalid-source', expected: replacement }), -3);
+  await assertOriginal();
 });
 
 test('real Redis: source quota, freshness, namespace isolation and absolute expiry', {

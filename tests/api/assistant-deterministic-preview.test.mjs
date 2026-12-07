@@ -7647,13 +7647,19 @@ async function startSnapshotRedisFixture(t) {
           const now = Date.now();
           return socket.write(resp([String(Math.floor(now / 1000)), String(now % 1000 * 1000)]));
         }
-        case 'GET': return socket.end(resp(values.get(key)));
+        case 'GET':
+          if (key.includes(':snapshot-state:')) {
+            if (faults.stateRead === 'timeout') return;
+            if (faults.stateRead === 'denied') return socket.end('-NOPERM private fixture detail\r\n');
+          }
+          return socket.end(resp(values.get(key)));
         case 'MGET': return socket.end(resp([key, ...args].map((item) => values.get(item))));
         case 'SET':
           if (args[1] === 'NX' && values.has(key)) return socket.end(resp(null));
           values.set(key, args[0]);
           return socket.end('+OK\r\n');
         case 'MSET': {
+          if (faults.mset === 'denied') return socket.end("-NOPERM this user has no permissions to run the 'mset' command\r\n");
           if (faults.mset === true) return socket.end('-ERR cannot persist revocation\r\n');
           const pairs = [key, ...args];
           for (let i = 0; i < pairs.length; i += 2) values.set(pairs[i], pairs[i + 1]);
@@ -7737,19 +7743,22 @@ test('snapshot revocation with a lost MSET ACK leaves both rename markers discov
   let pending;
   await waitFor(() => (pending = [...redis.values.values()].find((value) => value.startsWith('pending:'))), 1000);
   const operationId = pending.slice('pending:'.length);
-  const [attempt] = await assertSnapshotRevocationLog(backend, requestId, operationId, ['attempted'], 2);
-  assert.deepEqual(attempt.templateCodes, [code, nextCode]);
-  assert.deepEqual(attempt.stateKeys.map((key) => redis.values.get(key)), [pending, pending]);
-
   const blocked = await saving;
   assert.equal(blocked.statusCode, 503, blocked.body);
   assert.equal(blocked.headers['x-request-id'], requestId);
   assert.equal(blocked.json.code, 'snapshot_revocation_unavailable');
   assert.equal(blocked.json.snapshotRevocationPending, true);
   assert.equal(blocked.json.snapshotRevocationOperationId, operationId);
-  const [, unavailable] = await assertSnapshotRevocationLog(backend, requestId, operationId,
+  const [attempt, unavailable] = await assertSnapshotRevocationLog(backend, requestId, operationId,
     ['attempted', 'unavailable'], 2);
+  assert.deepEqual(attempt.templateCodes, [code, nextCode]);
   assert.equal(unavailable.reason, 'pending_write_unconfirmed');
+  assert.deepEqual(blocked.json.diagnostics.snapshotRevocation, unavailable.snapshotRevocation);
+  assert.equal(unavailable.snapshotRevocation.phase, 'pending_write');
+  assert.equal(unavailable.snapshotRevocation.templateOutcome, 'not_started');
+  assert.equal(unavailable.snapshotRevocation.markerOutcome, 'unknown');
+  assert.equal(unavailable.snapshotRevocation.redisCommand, 'MSET');
+  assert.equal(unavailable.snapshotRevocation.cause, 'connection');
   assert.deepEqual(attempt.stateKeys.map((key) => redis.values.get(key)), [pending, pending]);
   assert.ok(!mock.requests.some(({ method }) => ['PUT', 'DELETE', 'POST'].includes(method)), 'no card or version write');
 
@@ -7762,6 +7771,36 @@ test('snapshot revocation with a lost MSET ACK leaves both rename markers discov
   const retry = await requestJson('POST', publishUrl, { ...publishBody, publishBaseline: baseline.json.publishBaseline }, headers);
   assert.equal(retry.statusCode, 409, retry.body);
   assert.equal(retry.json.reason, 'snapshot_revocation_pending');
+  const blockedDelete = await requestJson('DELETE', templateUrl, undefined, headers);
+  assert.equal(blockedDelete.statusCode, 503, blockedDelete.body);
+  assert.equal(blockedDelete.json.diagnostics.snapshotRevocation.cause, 'previous_revocation_pending');
+  assert.deepEqual(blockedDelete.json.diagnostics.snapshotRevocation.blockingOperationIds, [operationId]);
+  assert.ok(!mock.requests.some(({ method }) => method === 'DELETE'));
+});
+
+test('snapshot revocation reports a rejected MSET without pending markers or a CMDB write', async (t) => {
+  const code = 'DeniedRevocationMarker';
+  const spec = publishSpec();
+  const redis = await startSnapshotRedisFixture(t);
+  const { templateUrl, headers, backend, mock } = await startTemplateRace(t, code, {
+    templates: [templateCard(code, spec)]
+  }, redis.env);
+  redis.faults.mset = 'denied';
+  const requestId = 'denied-revocation-marker-fixture';
+  const result = await requestJson('PUT', templateUrl, { code: code + 'Renamed', expectedSpecHash: hashJson(spec), spec },
+    { ...headers, 'x-request-id': requestId });
+  assert.equal(result.statusCode, 503, result.body);
+  assert.equal(result.json.code, 'snapshot_revocation_unavailable');
+  assert.notEqual(result.json.snapshotRevocationPending, true);
+  const diagnostic = result.json.diagnostics.snapshotRevocation;
+  assert.equal(diagnostic.templateOutcome, 'not_started');
+  assert.equal(diagnostic.markerOutcome, 'rejected');
+  assert.equal(diagnostic.cause, 'access_denied');
+  const [attempt, failure] = await assertSnapshotRevocationLog(backend, requestId, diagnostic.operationId, ['attempted', 'unavailable'], 2);
+  assert.equal(failure.reason, 'pending_write_rejected');
+  assert.deepEqual(failure.snapshotRevocation, diagnostic);
+  assert.ok(attempt.stateKeys.every((key) => !redis.values.has(key)));
+  assert.ok(!mock.requests.some(({ method }) => method === 'PUT'));
 });
 
 test('snapshot revocation reports pending if restoration of a rejected write cannot be confirmed', async (t) => {
@@ -7788,7 +7827,121 @@ test('snapshot revocation reports pending if restoration of a rejected write can
     ['attempted', 'started', 'pending'], 1);
   assert.equal(pending.reason, 'state_finalization_unconfirmed');
   assert.equal(pending.mutationOutcome, 'rejected');
+  assert.deepEqual(rejected.json.diagnostics.snapshotRevocation, pending.snapshotRevocation);
+  assert.equal(pending.snapshotRevocation.redisCommand, 'EVAL');
+  assert.equal(pending.snapshotRevocation.templateOutcome, 'rejected');
   assert.equal(redis.values.get(attempt.stateKeys[0]), `pending:${operationId}`);
+});
+
+for (const [fault, cause] of [['timeout', 'timeout'], ['denied', 'access_denied']]) {
+  test(`snapshot revocation reports ${cause} during state read and correlates backoff`, async (t) => {
+    const code = 'RevocationReadFault';
+    const spec = publishSpec();
+    const redis = await startSnapshotRedisFixture(t);
+    const logEnv = { CMDP_LOG_LEVEL: 'info', CMDP_DIAGNOSTIC_MODE: 'off' };
+    const forwarded = [];
+    if (fault === 'denied') {
+      const collector = net.createServer((socket) => {
+        let message = '';
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk) => { message += chunk; });
+        socket.on('end', () => forwarded.push(message));
+      });
+      await listen(collector, 0);
+      t.after(() => closeServer(collector));
+      Object.assign(logEnv, { CMDP_LOG_TARGET: 'stdout,syslog', CMDP_SYSLOG_PROTOCOL: 'tcp',
+        CMDP_SYSLOG_HOST: '127.0.0.1', CMDP_SYSLOG_PORT: String(collector.address().port) });
+    }
+    const { templateUrl, headers, backend, mock } = await startTemplateRace(t, code, {
+      templates: [templateCard(code, spec)]
+    }, { ...redis.env, ...logEnv, CMDBDYNAMIC_REDIS_TIMEOUT_MS: '350', CMDBDYNAMIC_REDIS_RETRY_AFTER_MS: '5000' });
+    redis.faults.stateRead = fault;
+    const requestId = 'revocation-read-fault-fixture';
+    const result = await requestJson('DELETE', templateUrl, undefined, { ...headers, 'x-request-id': requestId });
+    assert.equal(result.statusCode, 503, result.body);
+    const diagnostic = result.json.diagnostics.snapshotRevocation;
+    assert.equal(diagnostic.phase, 'state_read');
+    assert.equal(diagnostic.cause, cause);
+    assert.equal(diagnostic.redisCommand, 'GET');
+    assert.equal(diagnostic.templateOutcome, 'not_started');
+    if (fault === 'timeout') assert.equal(diagnostic.timeoutMs, 350);
+    const [event] = await assertSnapshotRevocationLog(backend, requestId, diagnostic.operationId, ['unavailable'], 1);
+    assert.deepEqual(event.snapshotRevocation, diagnostic);
+    assert.ok(backend.testOutput.includes(`"incidentId":"${diagnostic.incidentId}"`));
+    assert.ok(backend.testOutput.includes('"commandTimeoutMs":350'));
+    assert.ok(!result.body.includes(event.stateKeys[0]) && !result.body.includes('private fixture detail'));
+    if (fault === 'denied') {
+      let message;
+      await waitFor(() => (message = forwarded.find((item) => item.includes(' snapshot.revocation_unavailable - ') && item.includes(requestId))), 1500);
+      assert.deepEqual(JSON.parse(message.slice(message.indexOf('{'))).snapshotRevocation, diagnostic);
+      assert.ok(!message.includes('private fixture detail'));
+    }
+    const retry = await requestJson('DELETE', templateUrl, undefined, headers);
+    assert.equal(retry.statusCode, 503, retry.body);
+    const backoff = retry.json.diagnostics.snapshotRevocation;
+    assert.equal(backoff.cause, 'backoff');
+    assert.equal(backoff.rootFailure.incidentId, diagnostic.incidentId);
+    assert.equal(backoff.rootFailure.cause, cause);
+    assert.ok(backoff.retryAfterMs > 0);
+    assert.ok(!mock.requests.some(({ method }) => method === 'DELETE'));
+  });
+}
+
+for (const method of ['PUT', 'DELETE']) {
+  test(`snapshot revocation reports unconfirmed finalization after a confirmed ${method}`, async (t) => {
+    const code = 'CommittedSnapshotFinalizeUnavailable';
+    const spec = publishSpec();
+    const redis = await startSnapshotRedisFixture(t);
+    const { templateUrl, headers, backend } = await startTemplateRace(t, code, { templates: [templateCard(code, spec)] }, redis.env);
+    redis.faults.finalize = true;
+    const requestId = 'committed-revocation-fixture';
+    const body = method === 'PUT' ? { code, expectedSpecHash: hashJson(spec), spec: { ...spec, publish: { mode: 'dynamicUser' } } } : undefined;
+    const result = await requestJson(method, templateUrl, body, { ...headers, 'x-request-id': requestId });
+    assert.equal(result.statusCode, 200, result.body);
+    assert.equal(result.json.snapshotRevocationPending, true);
+    const diagnostic = result.json.diagnostics.snapshotRevocation;
+    const [, , event] = await assertSnapshotRevocationLog(backend, requestId, result.json.snapshotRevocationOperationId,
+      ['attempted', 'started', 'pending'], 1);
+    assert.deepEqual(event.snapshotRevocation, diagnostic);
+    assert.equal(diagnostic.phase, 'finalize');
+    assert.equal(diagnostic.templateOutcome, 'committed');
+    assert.equal(diagnostic.markerOutcome, 'unknown');
+    assert.equal(diagnostic.redisCommand, 'EVAL');
+  });
+}
+
+test('snapshot revocation reports a finalization command blocked before dispatch', async (t) => {
+  const code = 'DelayedRevocationDelete';
+  const other = 'TriggerRevocationBackoff';
+  const spec = publishSpec();
+  const redis = await startSnapshotRedisFixture(t);
+  const writeStarted = deferredSignal();
+  const resumeWrite = deferredSignal();
+  const { templateUrl, headers } = await startTemplateRace(t, code, {
+    templates: [templateCard(code, spec), templateCard(other, spec)],
+    async responseOverride(url, req) {
+      if (req.method !== 'DELETE' || !url.pathname.endsWith(`/Cst_QueryTemplate/cards/${code}`)) return;
+      writeStarted.resolve();
+      assert.equal(await signalBeforeTimeout(resumeWrite.promise, 3500), true);
+    }
+  }, redis.env);
+  const deleting = requestJson('DELETE', templateUrl, undefined, headers);
+  let failure;
+  try {
+    assert.equal(await signalBeforeTimeout(writeStarted.promise, 1500), true);
+    redis.faults.stateRead = 'denied';
+    failure = await requestJson('DELETE', new URL(other, templateUrl).href, undefined, headers);
+  } finally {
+    resumeWrite.resolve();
+  }
+  const committed = await deleting;
+  assert.equal(failure.statusCode, 503, failure.body);
+  assert.equal(committed.statusCode, 200, committed.body);
+  const diagnostic = committed.json.diagnostics.snapshotRevocation;
+  assert.equal(diagnostic.templateOutcome, 'committed');
+  assert.equal(diagnostic.markerOutcome, 'not_sent');
+  assert.equal(diagnostic.cause, 'backoff');
+  assert.equal(diagnostic.rootFailure.incidentId, failure.json.diagnostics.snapshotRevocation.incidentId);
 });
 
 test('snapshot revocation uses the same class across root spellings and fences stale Redis payloads across restart', async (t) => {

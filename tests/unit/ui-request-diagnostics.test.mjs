@@ -116,6 +116,19 @@ const redisIncident = {
 };
 const snapshotBackoff = { phase: 'publication_baseline', cause: 'backoff', retryAfterMs: 4000 };
 
+test('clipboard distinguishes a failed snapshot source check and a rejected revocation marker', () => {
+  const snapshotStorage = { phase: 'snapshot_source_check', cause: 'access_denied', operation: 'EVAL', incidentId: redisIncident.incidentId };
+  const snapshotRevocation = { phase: 'pending_write', cause: 'access_denied', redisCommand: 'MSET', markerOutcome: 'rejected',
+    operationId: redisIncident.incidentId, templateOutcome: 'not_started' };
+  const diagnostic = api.response(result({ code: 'snapshot_storage_unavailable', diagnostics: {
+    snapshotStorage: { ...snapshotStorage, key: 'private-storage-key' },
+    snapshotRevocation: { ...snapshotRevocation, commandArgs: 'private-command-args' }
+  } }, { status: 503 }), context);
+  const copied = api.serialize(diagnostic);
+  assert.deepEqual(JSON.parse(copied).diagnostics, { snapshotStorage, snapshotRevocation });
+  assert.doesNotMatch(copied, /private-storage-key|private-command-args/);
+});
+
 test('backoff reports copy the allowlisted Redis incident without raw storage details', () => {
   for (const cause of ['timeout', 'connection', 'access_denied', 'unavailable']) {
     const diagnostic = api.response(result({ code: 'snapshot_storage_unavailable', diagnostics: {

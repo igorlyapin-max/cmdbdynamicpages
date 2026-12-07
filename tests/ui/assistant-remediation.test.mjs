@@ -65,7 +65,7 @@ async function withClient(viewport, scenario) {
       });
       const response = new Promise((resolve) => { reply = resolve; });
       expected.push({ method, pathname, receive, response, timer });
-      return { received, respond: (json, status = 200) => reply({ json, status }), fail: () => reply({ abort: true }) };
+      return { received, respond: (json, status = 200, headers) => reply({ json, status, headers }), fail: () => reply({ abort: true }) };
     };
     await context.route('**/*', async (route) => {
       const request = route.request();
@@ -85,7 +85,10 @@ async function withClient(viewport, scenario) {
       }
       if (url.origin === 'http://remediation.test' && call.method === 'GET') {
         if (url.pathname === '/cmdbuild/custom-api/csrf') return route.fulfill({ json: { success: true, token: 'mock-csrf' } });
-        if (url.pathname === '/cmdbuild/custom-api/client-log' && url.searchParams.get('stage') === 'script-loaded') return route.fulfill({ status: 204 });
+        if (url.pathname === '/cmdbuild/custom-api/client-log' &&
+            /^(?:script-loaded|load-designer-(?:start|request|response|results|catalog))$/.test(url.searchParams.get('stage'))) {
+          return route.fulfill({ status: 204 });
+        }
         if (url.pathname === '/cmdbuild/custom-api/assistant/diagnostics/status') return route.fulfill({ json: { success: true, status: { mode: 'Off' } } });
       }
       unexpected.push(call);
@@ -832,6 +835,26 @@ test('Designer distinguishes a Redis preflight failure from an unknown snapshot 
   });
 });
 
+for (const [cause, message] of [
+  ['access_denied', 'Запись снимка не началась: Redis отказал в доступе при проверке источника отчёта.'],
+  ['unavailable', 'Запись снимка не началась: Redis недоступен при проверке источника отчёта.']
+]) {
+  test(`Designer localizes a pre-write snapshot source check failure: ${cause}`, async () => {
+    await withClient(writeViewport, async ({ page, expectRequest }) => {
+      const first = await openWriteFixture(page, 'publication', typedPublishParamSpec);
+      const { baseline, specHash } = await readTypedPublishBaseline(page, expectRequest, first);
+      const publication = expectRequest('POST', writePublishPath);
+      baseline.respond(publishBaselineResponse(specHash));
+      await publication.received;
+      await page.locator('#cmdp-language').selectOption('ru');
+      const storage = { phase: 'snapshot_source_check', cause };
+      publication.respond({ ...snapshotReadTimeout(storage.phase), action: 'publish', diagnostics: { snapshotStorage: storage } }, 503);
+      await page.getByRole('alert').filter({ hasText: message }).waitFor();
+      assert.equal(await writeAction(page, 'check-current-snapshot').count(), 0);
+    });
+  });
+}
+
 test('Designer retries only the published snapshot read after a Redis timeout', async () => {
   await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
     const first = await openWriteFixture(page, 'assistant', typedPublishParamSpec);
@@ -983,16 +1006,69 @@ for (const [state, revision, message] of [
   });
 }
 
+const revocationOperationId = '66365484-af29-4ab5-b8fa-17553d11f49f';
+const revocationRequestId = '9510a774-1c86-4623-82cb-c251071a2760';
+const revocationSession = { userId: 17, username: 'designer', rolePrivileges: { admin_classes_modify: true } };
+const revocationSessionIdentity = '1'.repeat(64);
+const committedRevocation = {
+  phase: 'finalize', cause: 'timeout', operationId: revocationOperationId, templateOutcome: 'committed',
+  timeoutMs: 2000, redisCommand: 'EVAL', markerOutcome: 'unknown'
+};
+
+function expectDesignerReload(expectRequest, templates, selectedCode, sessionIdentity = revocationSessionIdentity, session = revocationSession) {
+  for (const [suffix, json] of [
+    ['/session', { session, sessionIdentity }], ['/schema', { schema: null }], ['/schema/parents', { parents: [] }],
+    ['/config', { config: { exists: true, runtimeConfig: defaultRuntimeConfig() } }],
+    ['/templates', { data: templates }], ...(selectedCode ? [['/templates/' + selectedCode + '/versions', { data: [] }]] : [])
+  ]) expectRequest('GET', '/cmdbuild/custom-api' + suffix).respond({ success: true, ...json });
+}
+
+async function seedRevocationSession(page) {
+  await page.evaluate(({ session, identity }) => {
+    window.remediation.state.session = session;
+    window.remediation.state.sessionIdentity = identity;
+  }, { session: revocationSession, identity: revocationSessionIdentity });
+}
+
+async function saveWithPendingRevocation(page, expectRequest, first) {
+  const save = expectRequest('PUT', templateApi + '/' + first.code);
+  await writeAction(page, 'publish-snapshot').click();
+  const { body } = await save.received;
+  const saved = { ...first, ...body, specHash: 'c'.repeat(64), version: 2 };
+  save.respond({ success: true, template: saved, snapshotRevocationPending: true, executionValidation: { executable: true },
+    diagnostics: { snapshotRevocation: { ...committedRevocation, stateKey: 'private-redis-key' } }
+  }, 200, { 'X-Request-ID': revocationRequestId });
+  await page.locator('#cmdp-designer-publication-notice .notice.warning').waitFor();
+  return saved;
+}
+
+async function copyRevocationDetails(page, container, expected) {
+  const technical = container.locator('[data-ui-error-diagnostics]');
+  await technical.locator('summary').click();
+  const report = technical.locator('[data-ui-diagnostic-report]');
+  await assertVisible(report, writeViewport);
+  await page.evaluate(() => {
+    window.copiedRevocationDiagnostic = null;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true,
+      value: { writeText: async (value) => { window.copiedRevocationDiagnostic = value; } } });
+  });
+  await technical.locator('[data-action="copy-error-diagnostics"]').click();
+  await page.waitForFunction(() => window.copiedRevocationDiagnostic !== null);
+  const copied = await page.evaluate(() => window.copiedRevocationDiagnostic);
+  assert.equal(copied, await report.textContent());
+  assert.doesNotMatch(copied, /private-redis-key/);
+  const diagnostic = JSON.parse(copied);
+  assert.deepEqual(diagnostic.diagnostics.snapshotRevocation, expected);
+  assert.equal(diagnostic.serverRequestId, revocationRequestId);
+}
+
 test('pending snapshot revocation keeps the Save ACK, localizes the warning and skips Publish', async () => {
   await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
     const first = await openWriteFixture(page, 'publication');
+    await seedRevocationSession(page);
     const publish = writeAction(page, 'publish-snapshot');
-    const save = expectRequest('PUT', templateApi + '/write-a');
-    await publish.click();
-    const { body } = await save.received;
-    const savedHash = 'c'.repeat(64);
-    save.respond({ success: true, template: { ...first, ...body, specHash: savedHash, version: 2 },
-      snapshotRevocationPending: true, executionValidation: { executable: true } });
+    const saved = await saveWithPendingRevocation(page, expectRequest, first);
+    const savedHash = saved.specHash;
     const warning = page.locator('#cmdp-designer-publication-notice .notice.warning');
     await warning.waitFor();
     await assertVisible(warning, writeViewport);
@@ -1004,9 +1080,25 @@ test('pending snapshot revocation keeps the Save ACK, localizes the warning and 
     }), [savedHash, 2]);
     await page.locator('#cmdp-language').selectOption('ru');
     assert.match(await warning.innerText(), /Шаблон сохранён.*завершить отзыв/);
+    assert.match(await warning.innerText(), /Redis не ответил за 2000 мс/);
+    expectDesignerReload(expectRequest, [saved], saved.code);
+    await writeAction(page, 'refresh').click();
+    await warning.waitFor();
+    await copyRevocationDetails(page, page.locator('#cmdp-designer-publication-notice'), committedRevocation);
     await openSection(page, 'cache');
     assert.equal(await warning.isVisible(), true);
     await openSection(page, 'publication');
+
+    const blockedSave = expectRequest('PUT', templateApi + '/write-a');
+    const blockedBaseline = expectRequest('GET', writePublishPath);
+    await publish.click();
+    await blockedSave.received;
+    blockedSave.respond({ success: true, template: saved, snapshotRevocationPending: false, executionValidation: { executable: true } });
+    await blockedBaseline.received;
+    blockedBaseline.respond({ success: false, code: 'snapshot_revocation_pending' }, 409);
+    await page.waitForFunction(() => window.remediation.state.pendingTemplateWrites.size === 0);
+    assert.equal(await warning.isVisible(), true);
+    assert.deepEqual(writes.map(({ method }) => method), ['PUT', 'PUT']);
 
     const retry = expectRequest('PUT', templateApi + '/write-a');
     const baseline = expectRequest('GET', writePublishPath);
@@ -1031,6 +1123,129 @@ test('pending snapshot revocation keeps the Save ACK, localizes the warning and 
     await page.getByText('Отчёт доступен по ссылке.', { exact: true }).waitFor();
     assert.equal(await warning.count(), 0);
   });
+});
+
+test('metadata Save checks revocation using the same root and typed parameters without publishing', async () => {
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    const first = await openWriteFixture(page, 'publication', typedPublishParamSpec);
+    await seedRevocationSession(page);
+    let saved = await saveWithPendingRevocation(page, expectRequest, first);
+    const container = page.locator('#cmdp-designer-publication-notice');
+    const warning = container.locator('.notice.warning');
+    for (const outcome of ['blocked', 'unavailable', 'stale', 'confirmed']) {
+      await page.evaluate(() => {
+        window.remediation.state.designerSection = 'template';
+        window.remediation.renderDesigner();
+      });
+      await page.locator('#cmdp-description').fill('Metadata: ' + outcome);
+      const save = expectRequest('PUT', templateApi + '/' + first.code);
+      const baseline = expectRequest('GET', writePublishPath);
+      await writeAction(page, 'save-template').click();
+      const { body } = await save.received;
+      assert.equal(body.expectedSpecHash, saved.specHash);
+      assert.equal(body.description, 'Metadata: ' + outcome);
+      saved = { ...saved, ...body, version: saved.version + 1 };
+      save.respond({ success: true, template: saved, snapshotRevocationPending: false, executionValidation: { executable: true } });
+      const { root, query } = await baseline.received;
+      assert.equal(root, writeRoot);
+      assert.deepEqual(JSON.parse(query.get('snapshotParams')), Object.entries(typedPublishParams));
+      if (outcome === 'blocked') baseline.respond({ success: false, code: 'snapshot_revocation_pending' }, 409);
+      else if (outcome === 'unavailable') baseline.respond({ success: false, code: 'snapshot_storage_unavailable' }, 503);
+      else baseline.respond(publishBaselineResponse(outcome === 'stale' ? first.specHash : saved.specHash));
+      await page.waitForFunction(() => window.remediation.state.pendingTemplateWrites.size === 0);
+      assert.equal(await warning.isVisible(), outcome !== 'confirmed');
+    }
+    assert.deepEqual(writes.map(({ method }) => method), Array(5).fill('PUT'));
+  });
+});
+
+for (const change of ['session', 'access context']) {
+  test(`Designer discards prior revocation details when the ${change} changes`, async () => {
+    await withClient(writeViewport, async ({ page, expectRequest }) => {
+      const first = await openWriteFixture(page, 'publication');
+      await seedRevocationSession(page);
+      const saved = await saveWithPendingRevocation(page, expectRequest, first);
+      expectDesignerReload(expectRequest, [saved], saved.code,
+        change === 'session' ? '2'.repeat(64) : revocationSessionIdentity,
+        change === 'access context' ? { ...revocationSession, tenant: 'other' } : revocationSession);
+      await writeAction(page, 'refresh').click();
+      await page.waitForFunction(() => window.remediation.state.sessionIdentity &&
+        window.remediation.state.templatePublicationNotices.size === 0);
+      assert.equal(await page.locator('#cmdp-designer-publication-notice [data-ui-error-diagnostics]').count(), 0);
+    });
+  });
+}
+
+test('pending snapshot revocation remains visible and copyable after Delete reloads the template list', async () => {
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    const first = await openWriteFixture(page, 'templates');
+    await seedRevocationSession(page);
+    await page.locator('#cmdp-language').selectOption('ru');
+    page.once('dialog', (dialog) => dialog.accept());
+    const remove = expectRequest('DELETE', templateApi + '/' + first.code);
+    const deleteButton = page.locator('[data-action="delete-template"][data-code="write-a"]');
+    await deleteButton.click();
+    await remove.received;
+    expectDesignerReload(expectRequest, []);
+    remove.respond({ success: true, snapshotRevocationPending: true,
+      diagnostics: { snapshotRevocation: committedRevocation }
+    }, 200, { 'X-Request-ID': revocationRequestId });
+    const notice = page.locator('#cmdp-designer-current-notice');
+    const warning = notice.getByText(/Шаблон удалён, но отзыв опубликованного снимка не подтверждён/);
+    await warning.waitFor();
+    await assertVisible(warning, writeViewport);
+    assert.match(await warning.innerText(), /Redis не ответил за 2000 мс/);
+    assert.equal(await deleteButton.count(), 0);
+    await copyRevocationDetails(page, notice, committedRevocation);
+    assert.deepEqual(writes.map(({ method }) => method), ['DELETE']);
+  });
+});
+
+for (const [phase, cause, templateOutcome, message, markerOutcome] of [
+  ['state_read', 'timeout', 'not_started', 'Шаблон не изменён. Redis не ответил за 2000 мс.'],
+  ['pending_write', 'access_denied', 'not_started', 'Шаблон не изменён. Redis отказал в доступе. Redis отклонил запись маркера отзыва.', 'rejected'],
+  ['blocked', 'previous_revocation_pending', 'not_started', 'Шаблон не изменён. Предыдущий отзыв снимка ещё не завершён. Обратитесь к администратору.'],
+  ['finalize', 'access_denied', 'rejected', 'CMDBuild отклонил изменение шаблона. Redis отказал в доступе.'],
+  ['finalize', 'mutation_unconfirmed', 'unconfirmed', 'Не удалось подтвердить, изменился ли шаблон. Не удалось подтвердить отзыв снимка. Перед повтором операции обратитесь к администратору.']
+]) {
+  test(`Designer distinguishes snapshot revocation ${phase}/${templateOutcome}`, async () => {
+    await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+      await openWriteFixture(page, 'publication');
+      await page.locator('#cmdp-language').selectOption('ru');
+      const save = expectRequest('PUT', templateApi + '/write-a');
+      await writeAction(page, 'publish-snapshot').click();
+      await save.received;
+      const revocation = { phase, cause, operationId: revocationOperationId, templateOutcome,
+        ...(markerOutcome ? { markerOutcome } : {}),
+        ...(cause === 'timeout' ? { timeoutMs: 2000 } : {}) };
+      save.respond({ success: false, ...(phase === 'finalize' ? {} : { code: 'snapshot_revocation_unavailable' }),
+        diagnostics: { snapshotRevocation: revocation } }, phase === 'finalize' ? 502 : 503, { 'X-Request-ID': revocationRequestId });
+      const alert = page.locator('#cmdp-designer-current-notice').getByRole('alert');
+      await alert.waitFor();
+      await assertVisible(alert, writeViewport);
+      assert.equal(await alert.innerText(), message);
+      assert.deepEqual(writes.map(({ method }) => method), ['PUT']);
+    });
+  });
+}
+
+test('copy truncation retains only allowlisted snapshot revocation fields', () => {
+  const helpers = createUiRequestDiagnostics();
+  const { timeoutMs, ...committed } = committedRevocation;
+  const rootFailure = { incidentId: revocationRequestId, cause: 'timeout', timeoutMs, failedAt: '2026-12-07T12:00:00.123Z' };
+  const expected = { ...committed, cause: 'backoff', retryAfterMs: 4000, blockingOperationIds: [revocationOperationId], rootFailure };
+  const copied = helpers.serialize({
+    method: 'DELETE', responseExcerpt: 'x'.repeat(4096),
+    diagnostics: {
+      errors: Array.from({ length: 16 }, () => ({ message: 'x'.repeat(512), limitName: 'y'.repeat(512) })),
+      snapshotRevocation: { ...expected, blockingOperationIds: ['private-redis-key', revocationOperationId],
+        rootFailure: { ...rootFailure, key: 'private-redis-key' }, stateKeys: ['private-redis-key'] }
+    }
+  });
+  assert.doesNotMatch(copied, /private-redis-key/);
+  assert.ok(Buffer.byteLength(copied) <= 16384);
+  assert.equal(JSON.parse(copied).truncated, true);
+  assert.deepEqual(JSON.parse(copied).diagnostics.snapshotRevocation, expected);
 });
 
 for (const change of ['draft', 'template']) {
