@@ -2276,8 +2276,9 @@ test('shared authoring controls keep localized, stable, and compact UI contracts
   assert.match(proxySource, /fieldPickerSearch: 'Поиск по имени, описанию или пути'/);
   assert.match(proxySource, /function renderCatalogFieldPickerRows[\s\S]*t\('fieldPickerNoMatches'\)/);
   assert.doesNotMatch(proxySource.slice(proxySource.indexOf('function renderCatalogFieldPickerRows'), proxySource.indexOf('function compactMultiSelectSummary')), />Ничего не найдено\.|>Введите минимум 1 символ|>Добавить поле</);
-  assert.match(collapsedSource, /object-selection-summary-kind/);
   assert.match(collapsedSource, /object-selection-summary-name/);
+  assert.match(collapsedSource, /objectSelectionLabel\(selection, index, spec\)/);
+  assert.doesNotMatch(collapsedSource, /object-selection-summary-kind/);
   assert.match(collapsedSource, /object-selection-summary-meta/);
   assert.match(collapsedSource, /objectSelectionRulesCount/);
   assert.doesNotMatch(collapsedSource, /addObjectGroupRule/);
@@ -2482,28 +2483,32 @@ test('Assistant extraction warns on incomplete provenance and keeps safe labels 
 
 test('Assistant-managed Object Flow aliases stay internal across deterministic and Diagram editors', () => {
   const resultLabelStart = proxySource.indexOf('function userFacingResultLabel(alias, spec)');
-  const aliasFieldStart = proxySource.indexOf('function renderResultAliasField(attribute, alias, spec)');
+  const resultHeadingStart = proxySource.indexOf('function renderFlowResultHeading(label, spec, editable)');
+  const matchingBlockStart = proxySource.indexOf('function renderObjectMatchingBlock(', resultHeadingStart);
   const priorOptionsStart = proxySource.indexOf('function renderPriorMaterializedAliasOptions(model, operationIndex, selectedName, spec)');
   const diagramStagesStart = proxySource.indexOf('function renderDiagramImportStageOptions(spec, selectedId)');
   const traceStart = proxySource.indexOf('function renderExecutionTrace(');
   const diagnosticsStart = proxySource.indexOf('function userFacingAssistantDiagnostics(value, spec, fieldName)');
 
   assert.ok(resultLabelStart > -1);
-  assert.ok(aliasFieldStart > resultLabelStart);
+  assert.ok(resultHeadingStart > -1);
+  assert.ok(matchingBlockStart > resultHeadingStart);
   assert.ok(priorOptionsStart > -1);
   assert.ok(diagramStagesStart > priorOptionsStart);
   assert.ok(traceStart > diagramStagesStart);
-  assert.ok(diagnosticsStart > aliasFieldStart);
+  assert.ok(diagnosticsStart > resultLabelStart);
 
-  const aliasFieldSource = proxySource.slice(aliasFieldStart, proxySource.indexOf('function displayTitleForResult', aliasFieldStart));
+  const headingSource = proxySource.slice(resultHeadingStart, matchingBlockStart);
+  const matchingSource = proxySource.slice(matchingBlockStart, proxySource.indexOf('\n  function ', matchingBlockStart));
   const priorOptionsSource = proxySource.slice(priorOptionsStart, proxySource.indexOf('function flowColumnOptionRows', priorOptionsStart));
   const diagramStagesSource = proxySource.slice(diagramStagesStart, proxySource.indexOf('function diagramImportStageById', diagramStagesStart));
   const traceSource = proxySource.slice(traceStart, proxySource.indexOf('function renderKeyValueTable', traceStart));
   const diagnosticsSource = proxySource.slice(diagnosticsStart, proxySource.indexOf('function displayTitleForResult', diagnosticsStart));
 
-  assert.match(aliasFieldSource, /type="hidden"/);
-  assert.match(aliasFieldSource, /result-display-name/);
-  assert.match(aliasFieldSource, /userFacingResultLabel/);
+  assert.match(headingSource, /!assistantManagedObjectFlow\(spec\)/);
+  assert.match(headingSource, /data-flow-result-name/);
+  assert.match(matchingSource, /type="hidden" data-matching-block-field="as"/);
+  assert.match(matchingSource, /renderFlowResultHeading\(label, spec, true\)/);
   assert.match(priorOptionsSource, /escapeHtml\(row\.label\)/);
   assert.doesNotMatch(priorOptionsSource, /row\.label \+ ' \[' \+ row\.alias/);
   assert.match(diagramStagesSource, /userFacingResultLabel\(stage\.alias/);
@@ -2610,7 +2615,10 @@ test('relation editor shows the persisted Assistant result label without per-ope
   assert.ok(targetStart > relationStart);
 
   const relationSource = proxySource.slice(relationStart, targetStart);
-  assert.match(relationSource, /userFacingResultLabel\(operation\.as, spec\)/);
+  assert.match(relationSource, /operationLabel\(operation, operationIndex, 0, 0, spec, model\)/);
+  assert.match(relationSource, /renderFlowResultHeading\(label, spec, true\)/);
+  assert.match(relationSource, /type="hidden" data-relation-operation-field="as"/);
+  assert.match(proxySource, /if \(assistantManagedObjectFlow\(spec\)\) return userFacingResultLabel\(operation && operation\.as, spec\)/);
   assert.doesNotMatch(relationSource, /data-relation-operation-field="columns"/);
   assert.doesNotMatch(relationSource, /data-relation-operation-field="limit"/);
   assert.doesNotMatch(proxySource, /data-exists-related-field="columns"/);

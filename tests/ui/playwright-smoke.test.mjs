@@ -1561,6 +1561,7 @@ test('Diagram editor separates element data from hierarchy correlations', { skip
       await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
       await page.locator('a[data-designer-section="object-group"]').click();
       await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
+      const hierarchyStageIds = [];
       for (let index = 0; index < 2; index += 1) {
         if (index > 0) await page.locator('button[data-action="add-object-selection"]').click();
         const selection = page.locator('[data-object-selection]').first();
@@ -1570,7 +1571,7 @@ test('Diagram editor separates element data from hierarchy correlations', { skip
           await className.locator('option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
         }
         await selection.locator('[data-object-selection-field="name"]').fill(index === 0 ? 'Родительский результат' : 'Дочерний результат');
-        await selection.locator('[data-object-selection-field="alias"]').fill(index === 0 ? 'hierarchyParent' : 'hierarchyChild');
+        hierarchyStageIds.push(await selection.getAttribute('data-object-selection-id'));
         await className.selectOption('ARM');
       }
       await page.locator('button[data-action="apply-object-group"]').click();
@@ -1707,11 +1708,11 @@ test('Diagram editor separates element data from hierarchy correlations', { skip
       await containerRow.locator('button[data-action="diagram-structure-select"]').click();
       const parentMapping = structurePanel.locator('[data-diagram-import-placement-mapping]');
       await parentMapping.locator('[data-diagram-import-placement-field="materialization.kind"]').selectOption('stage');
-      await parentMapping.locator('[data-diagram-import-placement-field="materialization.stageId"]').selectOption('selection:hierarchyParent');
+      await parentMapping.locator('[data-diagram-import-placement-field="materialization.stageId"]').selectOption(hierarchyStageIds[0]);
       await structurePanel.locator('[data-diagram-structure-tree-row][data-diagram-structure-tree-kind="node"]').first().locator('button[data-action="diagram-structure-select"]').click();
       const childMapping = structurePanel.locator('[data-diagram-import-placement-mapping]');
       await childMapping.locator('[data-diagram-import-placement-field="materialization.kind"]').selectOption('stage');
-      await childMapping.locator('[data-diagram-import-placement-field="materialization.stageId"]').selectOption('selection:hierarchyChild');
+      await childMapping.locator('[data-diagram-import-placement-field="materialization.stageId"]').selectOption(hierarchyStageIds[1]);
       await hierarchyTab.click();
       await hierarchyPanel.waitFor({ state: 'visible', timeout: 10_000 });
       const readyHierarchy = hierarchyPanel.locator('[data-diagram-import-hierarchy-row]').first();
@@ -1725,10 +1726,10 @@ test('Diagram editor separates element data from hierarchy correlations', { skip
         buttonParentStage: row.querySelector('button[data-action="diagram-import-add-hierarchy-condition"]')?.getAttribute('data-diagram-import-hierarchy-parent-stage-id')
       }));
       assert.deepEqual(hierarchyContract, {
-        childStage: 'selection:hierarchyChild',
-        parentStage: 'selection:hierarchyParent',
-        buttonChildStage: 'selection:hierarchyChild',
-        buttonParentStage: 'selection:hierarchyParent'
+        childStage: hierarchyStageIds[1],
+        parentStage: hierarchyStageIds[0],
+        buttonChildStage: hierarchyStageIds[1],
+        buttonParentStage: hierarchyStageIds[0]
       });
       await addHierarchyCondition.click();
       const hierarchyCondition = readyHierarchy.locator('[data-diagram-import-hierarchy-condition-row]').first();
@@ -3780,7 +3781,7 @@ test('Relations Apply keeps 3-stage dependency order and custom match columns', 
     await matchingBlock.locator('[data-matching-block-field="from"]').selectOption('objects');
     await matchingBlock.locator('[data-matching-block-field="with"]').selectOption('objects2');
     assert.equal(await firstBlockHandle.evaluate((node) => node.isConnected), true, 'Changing a relation source must update only its rules, without replacing the editor.');
-    await matchingBlock.locator('[data-matching-block-field="as"]').fill('matchedObjects');
+    const firstMatchAlias = await matchingBlock.locator('[data-matching-block-field="as"]').inputValue();
     await matchingBlock.locator('button[data-action="add-matching-rule-row"]').click();
     const relationPicker = matchingBlock.locator('[data-catalog-field-picker]').first();
     await relationPicker.locator('button[data-action="catalog-field-picker-toggle"]').click();
@@ -3809,23 +3810,24 @@ test('Relations Apply keeps 3-stage dependency order and custom match columns', 
     assert.ok(relationPickerLayout.top >= 0 && relationPickerLayout.bottom <= relationPickerLayout.viewportHeight, JSON.stringify(relationPickerLayout));
     await page.locator('button[data-action="add-matching-block"]').click();
     matchingBlock = page.locator('[data-matching-block]').first();
-    assert.deepEqual(await matchingBlock.locator('[data-matching-block-field="from"] option').evaluateAll((options) => options.map((option) => option.value).filter(Boolean)), ['objects', 'objects2', 'objects3', 'matchedObjects']);
-    await matchingBlock.locator('[data-matching-block-field="from"]').selectOption('matchedObjects');
+    assert.deepEqual(await matchingBlock.locator('[data-matching-block-field="from"] option').evaluateAll((options) => options.map((option) => option.value).filter(Boolean)), ['objects', 'objects2', 'objects3', firstMatchAlias]);
+    await matchingBlock.locator('[data-matching-block-field="from"]').selectOption(firstMatchAlias);
     await matchingBlock.locator('[data-matching-block-field="with"]').selectOption('objects3');
-    await matchingBlock.locator('[data-matching-block-field="as"]').fill('matchedObjects3');
+    const secondMatchAlias = await matchingBlock.locator('[data-matching-block-field="as"]').inputValue();
     await page.locator('button[data-action="add-set-operation"]').click();
     const setOperation = page.locator('[data-set-operation]').first();
-    assert.deepEqual(await setOperation.locator('[data-set-operation-field="from"] option').evaluateAll((options) => options.map((option) => option.value).filter(Boolean)), ['objects', 'objects2', 'objects3', 'matchedObjects', 'matchedObjects3']);
+    assert.deepEqual(await setOperation.locator('[data-set-operation-field="from"] option').evaluateAll((options) => options.map((option) => option.value).filter(Boolean)), ['objects', 'objects2', 'objects3', firstMatchAlias, secondMatchAlias]);
     await setOperation.locator('[data-set-operation-field="type"]').selectOption('union');
     await setOperation.locator('[data-set-operation-field="from"]').selectOption('objects');
     await setOperation.locator('[data-set-operation-field="with"]').selectOption('objects2');
-    await setOperation.locator('[data-set-operation-field="as"]').fill('allArms');
+    const unionAlias = await setOperation.locator('[data-set-operation-field="as"]').inputValue();
+    await setOperation.locator('[data-flow-result-name]').fill('All ARMs');
     assert.equal(await page.locator('[data-result-set-field="publishedAlias"]').count(), 0);
     await page.locator('button[data-action="apply-relation-expansion"]').click();
 
     await page.locator('a[data-designer-section="extraction"]').click();
     await page.waitForSelector('#cmdp-extraction-editor', { timeout: 10_000 });
-    await page.locator('#cmdp-extraction-source').selectOption('allArms');
+    await page.locator('#cmdp-extraction-source').selectOption(unionAlias);
 
     await page.locator('a[data-designer-section="assistant"]').click();
     await page.route('**/cmdbuild/custom-api/draft/preview?*', async (route) => {
@@ -3855,12 +3857,12 @@ test('Relations Apply keeps 3-stage dependency order and custom match columns', 
     }
     const payload = previewRequest.postDataJSON();
     const spec = payload?.template?.spec || {};
-    assert.deepEqual(spec.steps?.map((step) => step.as), ['objects', 'objects2', 'objects3', 'matchedObjects', 'matchedObjects3', 'allArms']);
+    assert.deepEqual(spec.steps?.map((step) => step.as), ['objects', 'objects2', 'objects3', firstMatchAlias, secondMatchAlias, unionAlias]);
     assert.equal(spec.steps?.some((step) => Object.hasOwn(step, 'includeSource')), false);
     assert.equal(spec.steps?.some((step) => Object.hasOwn(step, 'deduplicateCards')), false);
-    assert.equal(spec.steps?.find((step) => step.as === 'matchedObjects3')?.from, 'matchedObjects');
-    assert.equal(spec.steps?.find((step) => step.as === 'matchedObjects3')?.with, 'objects3');
-    const finalTable = spec.result?.tables?.find((table) => table.name === 'matchedObjects3');
+    assert.equal(spec.steps?.find((step) => step.as === secondMatchAlias)?.from, firstMatchAlias);
+    assert.equal(spec.steps?.find((step) => step.as === secondMatchAlias)?.with, 'objects3');
+    const finalTable = spec.result?.tables?.find((table) => table.name === secondMatchAlias);
     assert.deepEqual(finalTable?.columns, [], JSON.stringify(finalTable));
     const previewStatus = previewResponse.status();
     assert.equal(previewStatus, 200, previewStatus === 200 ? '' : await previewResponse.text());
@@ -4105,7 +4107,7 @@ test('Diagram Assistant applies valid D2 mappings partially and previews only co
         await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
       }
       await selection.locator('[data-object-selection-field="name"]').fill('Workstations');
-      await selection.locator('[data-object-selection-field="alias"]').fill('workstations');
+      const workstationStage = await selection.getAttribute('data-object-selection-id');
       await selection.locator('[data-object-selection-field="className"]').selectOption('ARM');
       await page.locator('button[data-action="apply-object-group"]').click();
       await page.locator('a[data-designer-section="diagram-assistant"]').click();
@@ -4151,7 +4153,7 @@ test('Diagram Assistant applies valid D2 mappings partially and previews only co
           if (role.visualKind === 'container') {
             return [{ structureItemId: item.id, roleId: item.roleId, source: {}, mapping: { materialization: { kind: 'structural', stageId: '' } } }];
           }
-          return [{ structureItemId: item.id, roleId: item.roleId, source: { stageId: 'selection:workstations' }, mapping: { materialization: { kind: 'stage', stageId: 'selection:workstations' } } }];
+          return [{ structureItemId: item.id, roleId: item.roleId, source: { stageId: workstationStage }, mapping: { materialization: { kind: 'stage', stageId: workstationStage } } }];
         });
         await route.fulfill({
           status: 200,
@@ -4353,7 +4355,7 @@ test('Diagram Assistant continues a staged D2 mapping through bounded correction
       await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
     }
     await selection.locator('[data-object-selection-field="name"]').fill('Workstations');
-    await selection.locator('[data-object-selection-field="alias"]').fill('workstations');
+    const workstationStage = await selection.getAttribute('data-object-selection-id');
     await selection.locator('[data-object-selection-field="className"]').selectOption('ARM');
     await page.locator('button[data-action="apply-object-group"]').click();
     await page.locator('a[data-designer-section="diagram-assistant"]').click();
@@ -4419,11 +4421,11 @@ test('Diagram Assistant continues a staged D2 mapping through bounded correction
         const role = rolesById.get(String(item.roleId || '')) || {};
         const materialization = role.visualKind === 'container'
           ? { kind: 'structural', stageId: '' }
-          : { kind: 'stage', stageId: 'selection:workstations' };
+          : { kind: 'stage', stageId: workstationStage };
         return {
           structureItemId: item.id,
           roleId: item.roleId,
-          source: materialization.kind === 'stage' ? { stageId: 'selection:workstations' } : {},
+          source: materialization.kind === 'stage' ? { stageId: workstationStage } : {},
           mapping: { materialization }
         };
       });
@@ -4600,7 +4602,7 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
       await firstSelection.locator('[data-object-selection-field="className"] option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
     }
     await firstSelection.locator('[data-object-selection-field="name"]').fill('Workstations');
-    await firstSelection.locator('[data-object-selection-field="alias"]').fill('workstations');
+    const workstationStage = await firstSelection.getAttribute('data-object-selection-id');
     await firstSelection.locator('[data-object-selection-field="className"]').selectOption('ARM');
     await page.locator('button[data-action="apply-object-group"]').click();
     await page.locator('a[data-designer-section="diagram-assistant"]').click();
@@ -4703,11 +4705,11 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
         return {
           structureItemId: item.id,
           roleId: item.roleId,
-          source: structural ? {} : { stageId: 'selection:workstations' },
+          source: structural ? {} : { stageId: workstationStage },
           mapping: {
             materialization: structural
               ? { kind: 'structural', stageId: '' }
-              : { kind: 'stage', stageId: 'selection:workstations' }
+              : { kind: 'stage', stageId: workstationStage }
           }
         };
       });
@@ -4855,7 +4857,7 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
     await appliedWorkstationMapping.waitFor({ state: 'visible', timeout: 10_000 });
     assert.equal(await appliedWorkstationMapping.locator('[data-diagram-import-placement-field="showEmpty"]').count(), 0, 'Nodes must not expose a container visibility policy.');
     assert.equal(await appliedWorkstationMapping.locator('[data-diagram-import-placement-field="materialization.kind"]').inputValue(), 'stage');
-    assert.equal(await appliedWorkstationMapping.locator('[data-diagram-import-placement-field="materialization.stageId"]').inputValue(), 'selection:workstations');
+    assert.equal(await appliedWorkstationMapping.locator('[data-diagram-import-placement-field="materialization.stageId"]').inputValue(), workstationStage);
     assert.equal(await appliedWorkstationMapping.locator('[data-diagram-import-placement-field="primary.className"]').count(), 0, 'CMDBuild class is derived from the selected Object Flow result and is not an editable field.');
     const appliedLabelTemplate = appliedWorkstationMapping.locator('[data-diagram-import-placement-field="primary.labelTemplate"]');
     await appliedLabelTemplate.fill('${Code');
@@ -4988,8 +4990,8 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
       await refreshedWorkstationTreeRow.locator('button[data-action="diagram-structure-select"]').click();
       const sourceStage = refreshedStructurePanel.locator('[data-diagram-import-placement-mapping] [data-diagram-import-placement-field="materialization.stageId"]');
       const sourceOptions = await sourceStage.locator('option').evaluateAll((options) => options.map((option) => option.value).filter(Boolean));
-      assert.ok(sourceOptions.includes('selection:workstations'), `Workstation selection is absent from D2 tree sources: ${JSON.stringify(sourceOptions)}`);
-      await sourceStage.selectOption('selection:workstations');
+      assert.ok(sourceOptions.includes(workstationStage), `Workstation selection is absent from D2 tree sources: ${JSON.stringify(sourceOptions)}`);
+      await sourceStage.selectOption(workstationStage);
     }
     await refreshedWorkstationTreeRows.first().locator('button[data-action="diagram-structure-select"]').click();
     const workstationMapping = refreshedStructurePanel.locator('[data-diagram-import-placement-mapping]');

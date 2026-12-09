@@ -265,6 +265,24 @@ test('canonical Object Flow contract materializes legacy blocks and rejects unre
   assert.throws(() => objectFlowResultOutputs(invalid), { code: 'object_flow_invalid' });
 });
 
+test('operation result names survive normalization without changing executable steps', () => {
+  const flow = validFlow();
+  flow.operations.unshift({
+    type: 'relation', from: flow.selections[0].alias, as: 'linked',
+    targetClass: 'Room', domain: 'AssetRoom', direction: 'source'
+  });
+  const base = { version: 1, steps: [], result: { tables: [] } };
+  const before = compileObjectFlowToSpec(base, flow);
+  const names = ['Связанные комнаты', 'Matched rooms'];
+  flow.operations[0].name = '  ' + names[0] + ' ';
+  flow.operations[1].name = names[1];
+  const normalized = normalizeObjectFlow(flow);
+  assert.deepEqual(normalized.operations.slice(0, 2).map(({ name }) => name), names);
+  assert.deepEqual(compileObjectFlowToSpec(base, normalized).steps, before.steps);
+  assert.deepEqual(normalized.operations.slice(0, 2).map(({ as }) =>
+    objectFlowResultOutputs(normalized).find(({ alias }) => alias === as).label), names);
+});
+
 test('validateObjectFlow reports ids, aliases, operation references, actions, and operators', () => {
   const flow = normalizeObjectFlow(validFlow());
   flow.selections[1].id = flow.selections[0].id;

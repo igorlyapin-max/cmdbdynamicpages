@@ -40,6 +40,7 @@ const names = [
   'catalogFieldPickerSelectedLabel', 'renderCatalogFieldPickerPrompt', 'renderCompactMultiSelect', 'compactMultiSelectSummary',
   'catalogFieldPickerOptions', 'catalogFieldPickerMatches', 'renderCatalogFieldPickerRows', 'selectCatalogFieldPickerField',
   'catalogFieldReadable', 'viewColumnQueryText', 'catalogPickerSearchQuery', 'viewColumnSearchContext',
+  'designerColumnCaption', 'objectSelectionPrefixForColumn',
   'viewColumnSearchOptions', 'pagedCatalogPickerRows', 'renderMatchingFieldPage', 'matchingDirectField', 'matchingExactCatalogField',
   'syncCompactMultiSelectOption', 'handleViewLargeTableChange', 'markViewLargeTableEdited', 'readViewLargeTableDraft',
   'readViewLargeSelectorDraft', 'captureViewLargeSelectorDrafts', 'rebindViewLargeTableSource',

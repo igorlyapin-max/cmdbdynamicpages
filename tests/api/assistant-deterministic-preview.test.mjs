@@ -913,6 +913,47 @@ test('template read recovers incomplete Assistant labels without LiteLLM when LL
   assert.equal(backend.exitCode, null);
 });
 
+test('saving manual Object Flow names preserves executable references', async (t) => {
+  const code = 'NamedManualFlow';
+  const spec = compileObjectFlowToSpec({ version: 1, steps: [], result: { tables: [] } }, {
+    selections: [{ alias: 'assets', name: 'Assets', className: 'ARM', columns: ['Code'],
+      rules: [{ action: 'include', path: 'Code', op: 'equals', value: 'ARM-1', caseSensitive: true }] }],
+    operations: [
+      { type: 'relation', as: 'linked', from: 'assets', domain: 'AssetRoom', targetClass: 'Room', direction: 'source' },
+      { type: 'match', as: 'matched', from: 'linked', with: 'assets',
+        rules: [{ action: 'include', operator: 'equals', leftColumn: 'Code', rightColumn: 'Code' }] }
+    ],
+    publishedAlias: 'matched'
+  });
+  const mock = await startMockCmdbuild(t, { templates: [templateCard(code, spec, { canUpdate: true })] });
+  const port = await freePort();
+  await startBackend(t, port, mock.origin);
+  const origin = `http://127.0.0.1:${port}`;
+  const api = origin + '/cmdbuild/custom-api';
+  const cookie = 'CMDBuild-Authorization=manual-names-token';
+  const csrf = await requestJson('GET', api + '/csrf', undefined, { cookie });
+  const headers = { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token };
+  const readTemplate = async () => {
+    const response = await requestJson('GET', api + '/templates?root=Cst_QueryTool', undefined, { cookie });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json.data.find((item) => item.code === code);
+  };
+  const before = await readTemplate();
+  const draft = structuredClone(before.spec);
+  const names = new Map([['linked', 'Связанные комнаты'], ['matched', 'Matched rooms']]);
+  const model = draft.visualModels.find(({ mode }) => mode === 'objectMatching');
+  for (const operation of model.operations) operation.name = names.get(operation.as);
+  for (const output of model.outputs) if (names.has(output.alias)) output.label = names.get(output.alias);
+  const saved = await requestJson('PUT', api + '/templates/' + code, {
+    code, expectedSpecHash: before.specHash, spec: draft
+  }, headers);
+  assert.equal(saved.statusCode, 200, saved.body);
+  const persisted = await readTemplate();
+  const persistedModel = persisted.spec.visualModels.find(({ mode }) => mode === 'objectMatching');
+  assert.deepEqual(persistedModel.operations.map(({ as, name }) => [as, name]), [...names]);
+  assert.deepEqual(persisted.spec.steps, before.spec.steps);
+});
+
 test('Object Flow uses a template prompt override from currentSpec and falls back after reset', async (t) => {
   const globalPrompt = 'GLOBAL OBJECT FLOW SEMANTIC PROMPT';
   const templatePrompt = 'TEMPLATE OBJECT FLOW SEMANTIC PROMPT';

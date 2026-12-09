@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { defaultRuntimeConfig, executeExpandRelations, executeMatchRows, executeSelectCards, renderDynamicPagesShell } from '../../scripts/dev-proxy-server.mjs';
+import { defaultRuntimeConfig, executeExpandRelations, executeMatchRows, executeSelectCards, executeUnionRows, renderDynamicPagesShell } from '../../scripts/dev-proxy-server.mjs';
 
 const origin = 'https://designer-source-read.test';
 const api = '/cmdbuild/custom-api';
@@ -126,6 +126,88 @@ test('Designer persists the creation default without rewriting saved or imported
       if (expected === undefined) assert.equal(Object.hasOwn(body.spec, 'execution'), false);
     }
   });
+});
+
+test('Object group rules stay empty until added and deleting the last rule survives save and reopen', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const source = template({ id: 1, parameterized: false });
+  source.spec.steps[0].filters = [{ path: 'Code', op: 'equals', value: 'EXISTING' }];
+  const catalog = { limits: { includeAttributes: true }, classes: [{ name: 'Asset', attributes: [{ name: 'Code', type: 'string' }] }] };
+  await withDesigner(viewport, 'en', async ({ page, seed, calls }) => {
+    await seed(source, 'object-group');
+    await action(page, 'add-object-selection').click();
+    const group = page.locator('[data-object-selection][data-object-selection-index="1"]');
+    const rows = group.locator('[data-object-scope-row]');
+    const add = action(group, 'add-object-scope-row');
+    const apply = action(page, 'apply-object-group');
+    const save = action(page, 'save-template');
+    const notice = page.locator('#cmdp-designer-current-notice');
+    const field = (name) => rows.locator(`[data-object-scope-field="${name}"]`);
+    const applyRules = async () => {
+      await apply.click();
+      await assertVisible(notice.getByText(/Object group spec applied/), viewport.width);
+      assert.equal(await save.isEnabled(), true);
+    };
+    const addBlank = async () => {
+      await add.click();
+      assert.equal(await rows.count(), 1);
+      await assertVisible(field('rightExpression'), viewport.width);
+      assert.equal(await field('path').inputValue(), '');
+      assert.equal(await field('rightExpression').inputValue(), '');
+    };
+
+    await assertVisible(add, viewport.width);
+    assert.equal(await rows.count(), 0, 'new groups must not have an implicit rule');
+    const groupId = await group.getAttribute('data-object-selection-id');
+    const groupAlias = await group.locator('[data-object-selection-field="alias"]').inputValue();
+    await addBlank();
+    await applyRules();
+    assert.equal(await rows.count(), 0, 'an untouched blank row is not a filter');
+
+    await addBlank();
+    await field('rightExpression').fill('ASSET-1');
+    await apply.click();
+    await assertVisible(notice.getByText(/requires an attribute\/path/i), viewport.width);
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await field('rightExpression').inputValue(), 'ASSET-1');
+
+    await field('rightExpression').fill('');
+    const picker = rows.locator('[data-catalog-field-picker-kind="scope"]');
+    await action(picker, 'catalog-field-picker-toggle').click();
+    await picker.getByRole('searchbox').fill('Code');
+    await picker.getByRole('option').and(picker.locator('[data-catalog-field-picker-value="Code"]')).click();
+    await apply.click();
+    await assertVisible(notice.getByText(/requires a value or regular expression/i), viewport.width);
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await field('path').inputValue(), 'Code');
+    assert.deepEqual(calls, [], 'partial rules must not write a template');
+
+    await field('rightExpression').fill('ASSET-1');
+    await applyRules();
+    const remove = action(rows, 'clear-object-scope-row');
+    await assertVisible(remove, viewport.width);
+    const deleteRuleLabel = await remove.innerText();
+    await remove.click();
+    assert.equal(await rows.count(), 0);
+    assert.equal(await save.isDisabled(), true, 'deleting a rule requires Apply');
+    await applyRules();
+
+    const saving = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname.startsWith(api + '/templates/'));
+    await save.click();
+    const { template: saved } = await (await saving).json();
+    const selection = saved.spec.visualModels.find(({ mode }) => mode === 'objectGroup').selections.find(({ alias }) => alias === groupAlias);
+    assert.deepEqual(selection.scopeRules, []);
+    assert.deepEqual(saved.spec.steps.find(({ as }) => as === groupAlias).filters, []);
+    assert.equal(saved.spec.steps.find(({ as }) => as === alias).filters.length, 1, 'another group keeps its rule');
+
+    await seed(saved, 'object-group');
+    if (!await add.isVisible()) {
+      await page.locator(`[data-action="object-selection-expand"][data-object-selection-id="${groupId}"]`).click();
+    }
+    await assertVisible(add, viewport.width);
+    assert.equal(await rows.count(), 0, 'reopening must not regenerate a rule');
+    assert.equal(deleteRuleLabel, 'Delete rule');
+  }, { catalog });
 });
 
 test('Object groups round-trip explicit reference ID matching through visual rules and preview', async () => {
@@ -299,7 +381,10 @@ test('Unapplied Object group blocks Save and Publish across sections and keeps d
   await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed, calls }) => {
     await seed(source, 'relations');
     await action(page, 'add-matching-block').click();
-    await page.locator('[data-matching-block-field="as"]').fill('unsavedMatch');
+    const matchAlias = page.locator('[data-matching-block-field="as"]');
+    const matchName = page.locator('[data-flow-result-name]');
+    const originalMatchAlias = await matchAlias.inputValue();
+    await matchName.fill('Unsaved match title');
     await page.locator('[data-matching-block-field="with"]').selectOption('assets');
     await section(page, 'final-view').click();
     await page.locator('#cmdp-view-source').selectOption('assets');
@@ -308,16 +393,20 @@ test('Unapplied Object group blocks Save and Publish across sections and keeps d
     await page.locator('[data-action="object-selection-expand"][data-object-selection-id="selection:assets"]').click();
     await page.locator('[data-object-selection-field="from"]').selectOption('anchors');
     assert.equal(await action(page, 'save-template').isDisabled(), true);
-    await page.locator('[data-object-selection-field="alias"]').fill('renamedAssets');
+    const currentAlias = page.locator('[data-object-selection-field="alias"]');
+    const injectLegacyAlias = (value) => currentAlias.evaluate((input, alias) => {
+      input.value = alias;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }, value);
+    await injectLegacyAlias('renamedAssets');
     const expand = (alias) => page.locator(`[data-action="object-selection-expand"][data-object-selection-id="selection:${alias}"]`).click();
     await expand('anchors');
-    const currentAlias = page.locator('[data-object-selection-field="alias"]');
     const notice = page.locator('#cmdp-designer-current-notice');
-    await currentAlias.fill('newAnchors');
+    await injectLegacyAlias('newAnchors');
     await action(page, 'apply-object-group').click();
     await notice.getByText(/earlier selection/).waitFor();
     assert.equal(await action(page, 'save-template').isDisabled(), true);
-    await currentAlias.fill('anchors');
+    await injectLegacyAlias('anchors');
     await section(page, 'publication').click();
     for (const name of ['save-template', 'publish-snapshot']) {
       const button = action(page, name);
@@ -336,7 +425,8 @@ test('Unapplied Object group blocks Save and Publish across sections and keeps d
     await action(page, 'apply-view-composer').click();
     await notice.getByText(/Final data requires a result source/).waitFor();
     await section(page, 'relations').click();
-    assert.equal(await page.locator('[data-matching-block-field="as"]').inputValue(), 'unsavedMatch');
+    assert.equal(await matchName.inputValue(), 'Unsaved match title');
+    assert.equal(await matchAlias.inputValue(), originalMatchAlias);
     assert.equal(await page.locator('[data-matching-block-field="with"]').inputValue(), 'assets');
     assert.match(await page.locator('[data-matching-block-field="with"] option:checked').innerText(), /Unavailable source/);
     await action(page, 'apply-relation-expansion').click();
@@ -548,6 +638,106 @@ test('Designer offers optional-parameter skipping per rule and preserves it on s
   });
 });
 
+test('Manual match and relation result titles survive Apply, Preview and Save without changing aliases', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const relation = { id: 'relation:room_graph', type: 'relation', from: 'assets', as: 'room_graph',
+    domain: 'AssetRoom', targetClass: 'Room', direction: 'source' };
+  const match = { id: 'match:room_join', type: 'match', from: relation.as, with: 'targets', as: 'room_join',
+    rules: [{ action: 'include', operator: 'equals', leftColumn: 'Code', rightColumn: 'Code' }] };
+  const selections = [
+    { alias: 'assets', name: 'Source assets', className: 'Asset' },
+    { alias: 'targets', name: 'Target rooms', className: 'Room' }
+  ];
+  const source = { id: 1, active: true, code: 'manual-flow-titles', spec: {
+    version: 1,
+    visualModels: [{ mode: 'objectGroup', selections }, {
+      mode: 'objectMatching', selections, operations: [relation, match], output: { alias: match.as },
+      outputs: [{ alias: relation.as, label: 'Previously named rooms' }, { alias: match.as, label: 'Final result' }]
+    }],
+    steps: [
+      ...selections.map(({ alias: as, className }) => ({ type: 'selectCards', as, className })),
+      { type: 'expandRelations', purpose: 'objectMatching', from: relation.from, as: relation.as,
+        domain: relation.domain, targetClass: relation.targetClass, direction: relation.direction },
+      { type: 'matchRows', purpose: 'objectMatching', from: match.from, with: match.with, as: match.as,
+        rules: [{ action: 'include', operator: 'equals', left: { column: 'Code' }, right: { column: 'Code' } }] }
+    ],
+    result: { tables: [{ name: match.as, columns: ['Code'] }] }
+  } };
+  const catalog = {
+    classes: ['Asset', 'Room'].map((name) => ({ name, attributes: [{ name: 'Code', type: 'string' }] })),
+    domains: [{ name: relation.domain, source: 'Asset', destination: 'Room' }], limits: { includeAttributes: true }
+  };
+  const edits = [
+    { operation: relation, aliasField: 'data-relation-operation-field', title: 'Связанные комнаты' },
+    { operation: match, aliasField: 'data-matching-block-field', title: 'Matched room inventory' }
+  ];
+
+  await withDesigner(viewport, 'en', async ({ page, seed, calls }) => {
+    const openHeader = async ({ operation, aliasField }) => {
+      const card = page.locator(`[data-flow-operation="${operation.type}"]`);
+      if (!await card.isVisible()) {
+        await page.locator(`[data-action="relation-operation-expand"][data-relation-operation-id="${operation.id}"]`).click();
+      }
+      const header = card.locator('.section-title-row [data-flow-result-name]');
+      await assertVisible(header, viewport.width);
+      const aliasInput = card.locator(`[${aliasField}="as"]`);
+      assert.equal(await aliasInput.getAttribute('type'), 'hidden');
+      assert.equal(await aliasInput.inputValue(), operation.as);
+      return header;
+    };
+    const assertPreviewOptions = async () => {
+      await section(page, 'extraction').click();
+      const preview = page.locator('#cmdp-extraction-source');
+      await assertVisible(preview, viewport.width);
+      for (const { operation, title } of edits) {
+        await preview.selectOption({ label: title });
+        assert.equal(await preview.inputValue(), operation.as);
+        assert.equal(await preview.locator('option:checked').innerText(), title);
+      }
+    };
+
+    await seed({ ...source, spec: { ...source.spec, visualModels: source.spec.visualModels.slice(0, 1), steps: source.spec.steps.slice(0, 2) } }, 'relations');
+    await action(page, 'add-relation-operation').click();
+    assert.equal(await page.locator('[data-flow-result-name]').inputValue(), 'Related objects 1');
+    await action(page, 'add-matching-block').click();
+    assert.equal(await page.locator('[data-flow-result-name]').inputValue(), 'Matching block 1');
+
+    await seed(source, 'relations');
+    assert.equal(await (await openHeader(edits[0])).inputValue(), 'Previously named rooms');
+    assert.equal(await (await openHeader(edits[1])).inputValue(), match.as);
+    for (const edit of edits) await (await openHeader(edit)).fill(edit.title);
+    assert.equal(await page.locator('[data-flow-operation-summary] strong').innerText(), edits[0].title);
+    assert.equal(await page.locator('[data-matching-block-field="from"] option:checked').innerText(), edits[0].title);
+    await action(page, 'apply-relation-expansion').click();
+    await assertVisible(page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }), viewport.width);
+    assert.deepEqual(calls, [], 'Apply only changes the local draft');
+    await assertPreviewOptions();
+    await section(page, 'final-view').click();
+    assert.equal(await page.locator('#cmdp-view-source option:checked').innerText(), edits[1].title);
+
+    const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
+      new URL(response.url()).pathname === api + '/templates/' + source.code);
+    await action(page, 'save-template').click();
+    const response = await saving;
+    assert.equal(response.status(), 200);
+    const { template: saved } = await response.json();
+    const savedOperations = saved.spec.visualModels.find(({ mode }) => mode === 'objectMatching').operations;
+    assert.deepEqual(savedOperations.map(({ as, from, with: right }) => [as, from, right]), [
+      [relation.as, relation.from, undefined], [match.as, match.from, match.with]
+    ]);
+    assert.deepEqual(saved.spec.steps.filter(({ type }) => type !== 'selectCards').map(({ type, as, from, with: right }) => [type, as, from, right]), [
+      ['expandRelations', relation.as, relation.from, undefined], ['matchRows', match.as, match.from, match.with]
+    ]);
+    await seed(saved, 'relations');
+    for (const edit of edits) assert.equal(await (await openHeader(edit)).inputValue(), edit.title);
+    await assertPreviewOptions();
+    await section(page, 'relations').click();
+    await (await openHeader(edits[1])).fill('');
+    await action(page, 'apply-relation-expansion').click();
+    assert.equal(await (await openHeader(edits[1])).inputValue(), 'Matching block 1');
+  }, { catalog });
+});
+
 test('Designer materializes a preserved relation source path on the original card and matches its actual value', async () => {
   const classes = [
     { name: 'Asset', attributes: [{ name: 'Hub', type: 'reference', targetClass: 'Hub' }] },
@@ -585,12 +775,16 @@ test('Designer materializes a preserved relation source path on the original car
     const expandMatch = page.locator('[data-action="relation-operation-expand"][data-relation-operation-id="match:matches"]');
     await expandMatch.click();
     const picker = rule.locator('..');
+    assert.equal(await rule.inputValue(), projection);
     await action(picker, 'catalog-field-picker-toggle').click();
+    await picker.locator('[data-catalog-field-picker-scope="related"]').click();
     await picker.getByRole('searchbox').fill('Site tag');
-    const choice = picker.locator('[role="option"][data-catalog-field-picker-value="' + projection + '"]');
-    await choice.waitFor();
-    await picker.getByRole('searchbox').fill(projection);
-    await choice.click();
+    const pathOption = (value) => picker.locator(`[role="option"][data-catalog-field-picker-value="${value}"]`);
+    await assertVisible(pathOption('Hub.Tag'), 1280);
+    const sourcePath = pathOption(projection);
+    await assertVisible(sourcePath, 1280);
+    await sourcePath.click();
+    assert.equal(await rule.inputValue(), projection, 'the original card path remains distinct from the current card path');
     await action(page, 'apply-relation-expansion').click();
     await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
     const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
@@ -635,6 +829,331 @@ test('Designer materializes a preserved relation source path on the original car
     const result = await executeMatchRows(step('matches'), {}, context, limits);
     assert.deepEqual(result.rows.map((row) => String(row.SourceId)), ['1']);
   }, { catalog });
+});
+
+test('Matching a NAT relation separates direct, source and related picker fields', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const relation = { id: 'relation:natRules', type: 'relation', as: 'natRules', from: 'gateways',
+    domain: 'GatewayNat', targetClass: 'NatRule', direction: 'source', sourcePrefix: 'Gateway_' };
+  const match = { id: 'match:natMatches', type: 'match', as: 'natMatches', from: relation.as, with: 'endpoints',
+    rules: [{ action: 'include', operator: 'equals', leftColumn: 'Address', rightColumn: 'Address' }] };
+  const union = { id: 'set:natRoles', type: 'union', as: 'natRoles', from: relation.as, with: relation.as,
+    on: [{ left: 'SourceId', right: 'SourceId' }, { left: 'RelatedId', right: 'RelatedId' }] };
+  const selections = [
+    { alias: 'gateways', name: 'Gateways', className: 'Gateway' },
+    { alias: 'endpoints', name: 'Endpoints', className: 'Endpoint' }
+  ];
+  const source = { id: 1, active: true, code: 'nat-matching-scopes', spec: {
+    version: 1,
+    visualModels: [{ mode: 'objectGroup', selections }, {
+      mode: 'objectMatching', selections, operations: [relation, match, union], output: { alias: union.as }
+    }],
+    steps: [
+      ...selections.map(({ alias: as, className }) => ({ type: 'selectCards', as, className })),
+      { ...relation, type: 'expandRelations', purpose: 'objectMatching' },
+      { ...match, type: 'matchRows', purpose: 'objectMatching',
+        rules: [{ operator: 'equals', left: { column: 'Address' }, right: { column: 'Address' } }] },
+      { ...union, type: 'unionRows' }
+    ],
+    result: { tables: [{ name: union.as, columns: [] }] }
+  } };
+  const address = (description) => ({ name: 'Address', type: 'ipAddress', description });
+  const catalog = {
+    classes: [
+      { name: 'Gateway', attributes: [address('Gateway address')] },
+      { name: 'NatRule', attributes: [address('Translated address'), { name: 'Pool', type: 'reference', targetClass: 'AddressPool' }] },
+      { name: 'Endpoint', attributes: [address('Endpoint address')] },
+      { name: 'AddressPool', attributes: [] }
+    ],
+    domains: [{ name: relation.domain, source: 'Gateway', destination: 'NatRule' }],
+    limits: { includeAttributes: true }, warnings: { attributeErrors: [{ className: 'AddressPool' }] }
+  };
+  await withDesigner(viewport, 'en', async ({ page, seed, calls }) => {
+    await seed(source, 'relations');
+    await page.locator(`[data-action="relation-operation-expand"][data-relation-operation-id="${match.id}"]`).click();
+    const field = page.locator('[data-matching-rule-field="leftColumn"]');
+    const picker = field.locator('..');
+    const search = picker.getByRole('searchbox');
+    const scope = (value) => picker.locator(`[data-catalog-field-picker-scope="${value}"]`);
+    const option = (value) => picker.getByRole('option').and(picker.locator(`[data-catalog-field-picker-value="${value}"]`));
+    await action(picker, 'catalog-field-picker-toggle').click();
+    for (const value of ['direct', 'source', 'related']) await assertVisible(scope(value), viewport.width);
+
+    const direct = option('Address');
+    const fromGateway = option('Gateway_Address');
+    const related = option('Pool.Address');
+    assert.equal(await search.inputValue(), '');
+    await assertVisible(direct.getByText('Translated address', { exact: true }), viewport.width);
+    assert.equal(await fromGateway.count(), 0);
+    assert.equal(await related.count(), 0);
+
+    await search.fill('Address');
+    await scope('source').click();
+    assert.equal(await search.inputValue(), 'Address');
+    await assertVisible(fromGateway.getByText(/Gateway address/), viewport.width);
+    assert.equal(await direct.count(), 0);
+    assert.equal(await related.count(), 0);
+    assert.deepEqual(calls, [], 'direct and source fields must not fetch related metadata');
+
+    await scope('related').click();
+    assert.equal(await search.inputValue(), 'Address');
+    await search.fill('Pool.Address');
+    await assertVisible(related.getByText(/Pool address/), viewport.width);
+    assert.equal(await direct.count(), 0);
+    assert.equal(await fromGateway.count(), 0);
+    assert.ok(calls.some(({ pathname }) => pathname === api + '/model/classes/AddressPool/attributes'));
+    assert.equal(await field.inputValue(), 'Address', 'switching scopes alone does not change the rule');
+    await related.click();
+    assert.equal(await field.inputValue(), 'Pool.Address');
+    await assertVisible(picker.locator('[data-matching-picker-detail]').filter({ hasText: 'Pool.Address' }), viewport.width);
+
+    await page.locator('[data-matching-block-field="from"]').selectOption('gateways');
+    await action(picker, 'catalog-field-picker-toggle').click();
+    await scope('source').waitFor({ state: 'hidden' });
+    await scope('direct').click();
+    await search.fill('Address');
+    await assertVisible(direct.getByText('Gateway address', { exact: true }), viewport.width);
+    assert.equal(await related.count(), 0);
+
+    await seed(source, 'relations');
+    await page.locator(`[data-action="relation-operation-expand"][data-relation-operation-id="${union.id}"]`).click();
+    const unionRows = page.locator('[data-flow-operation="union"] [data-set-operation-key]');
+    for (const [index, value, label] of [
+      [0, 'SourceId', 'Gateways \u2192 Card ID'], [1, 'RelatedId', 'NatRule \u2192 Related card ID']
+    ]) {
+      const key = unionRows.nth(index).locator('[data-set-operation-key-field="left"]');
+      const keyPicker = key.locator('..');
+      const toggle = action(keyPicker, 'catalog-field-picker-toggle');
+      await assertVisible(toggle.filter({ hasText: label }), viewport.width);
+      await toggle.click();
+      const choice = keyPicker.locator(`[role="option"][data-catalog-field-picker-value="${value}"]`);
+      await assertVisible(choice.getByText(label, { exact: true }), viewport.width);
+      await choice.click();
+      assert.equal(await key.inputValue(), value);
+    }
+  }, { catalog, attributes: { AddressPool: [address('Pool address')] } });
+});
+
+test('Set keys wait for operand attributes and expose saved projection aliases with accessible sides', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const selections = [
+    { alias: 'keyLeft', name: 'Incoming', className: 'Asset' },
+    { alias: 'keyRight', name: 'Existing', className: 'Target' }
+  ];
+  const operation = { id: 'set:different', type: 'difference', as: 'different', from: 'keyLeft', with: 'keyRight',
+    on: [{ left: 'CheckedCode', right: 'Code' }] };
+  const projected = { path: 'Owner.Code', as: 'OwnerCode' };
+  const source = { id: 1, active: true, code: 'operand-key-metadata', spec: {
+    version: 1,
+    visualModels: [{ mode: 'objectGroup', selections }, { mode: 'objectMatching', selections, operations: [operation] }],
+    steps: [
+      { type: 'selectCards', as: 'keyLeft', className: 'Asset', columns: [projected] },
+      { type: 'selectCards', as: 'keyRight', className: 'Target' },
+      { ...operation, type: 'differenceRows', purpose: 'objectMatching' }
+    ],
+    result: { tables: [{ name: operation.as, columns: [] }] }
+  } };
+  const catalog = {
+    classes: [{ name: 'Asset', attributes: [] }, { name: 'Target', attributes: [] }, { name: 'Owner', attributes: [] }],
+    limits: { includeAttributes: true },
+    warnings: { attributeErrors: [{ className: 'Asset' }, { className: 'Owner' }] }
+  };
+  let release;
+  const attributes = new Promise((resolve) => { release = () => resolve([{ name: 'CheckedCode', description: 'Checked code' }]); });
+  await withDesigner(viewport, 'en', async ({ page, seed, calls }) => {
+    try {
+      await seed(source, 'relations');
+      const card = page.locator('[data-flow-operation="difference"]');
+      if (!await card.isVisible()) {
+        await page.locator('[data-action="relation-operation-expand"][data-relation-operation-id="set:different"]').click();
+      }
+      const left = card.getByRole('button', { name: /^Left column / });
+      const right = card.getByRole('button', { name: /^Right column Existing/ });
+      await assertVisible(left.filter({ hasText: /Loading/ }), viewport.width);
+      assert.equal(await left.getAttribute('aria-invalid'), null);
+      await assertVisible(right, viewport.width);
+      await action(page, 'apply-relation-expansion').click();
+      await page.getByRole('alert').getByText(/Apply again when loading finishes/i).waitFor();
+      release();
+      await assertVisible(left.filter({ hasText: /Checked code/ }), viewport.width);
+      await left.click();
+      const search = card.getByRole('searchbox');
+      await search.fill('OwnerCode');
+      const savedProjection = card.getByRole('option').and(card.locator('[data-catalog-field-picker-value="OwnerCode"]'));
+      await assertVisible(savedProjection, viewport.width);
+      const choices = card.locator('[role="option"][data-catalog-field-picker-value]');
+      assert.deepEqual(await choices.evaluateAll((options) => options.map((option) => option.dataset.catalogFieldPickerValue)),
+        [projected.as], 'saved projection is exposed by its output alias, not its source path');
+      await savedProjection.click();
+      assert.equal(await card.locator('[data-set-operation-key-field="left"]').inputValue(), 'OwnerCode');
+      assert.deepEqual(calls.map(({ pathname }) => pathname), [api + '/model/classes/Asset/attributes']);
+      await action(page, 'apply-relation-expansion').click();
+      await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
+      await assertVisible(left.filter({ hasText: /OwnerCode/ }), viewport.width);
+      const save = page.waitForRequest((request) =>
+        request.method() === 'PUT' && new URL(request.url()).pathname === api + '/templates/' + source.code);
+      await action(page, 'save-template').click();
+      const steps = (await save).postDataJSON().spec.steps;
+      assert.ok(steps.find(({ as }) => as === 'keyLeft').columns.some(({ as, path }) => as === projected.as && path === projected.path));
+      assert.equal(steps.find(({ as }) => as === operation.as).on[0].left, projected.as);
+    } finally {
+      release();
+    }
+  }, { catalog, attributes: { Asset: () => attributes } });
+});
+
+test('NAT union keys show the owning selection without changing execution aliases or loading the graph', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const branches = [
+    { raw: 'inbound_raw', nat: 'nat_a', matched: 'match_a', prefix: 'Selection2.', owner: 'Inbound NAT inventory', title: 'Matched inbound' },
+    { raw: 'outbound_raw', nat: 'nat_b', matched: 'match_b', prefix: 'Selection4.', owner: 'Outbound NAT inventory', title: 'Matched outbound' }
+  ];
+  const on = [{ left: branches[0].prefix + '_id', right: branches[1].prefix + '_id' }, { left: '_id', right: '_id' }];
+  const union = { id: 'set:nat_union', type: 'union', as: 'nat_union', from: branches[0].matched, with: branches[1].matched, on };
+  const selections = branches.flatMap(({ raw, nat, owner }, index) => [
+    { alias: raw, name: index ? 'Raw outbound' : 'Raw inbound', className: 'Endpoint' },
+    { alias: nat, name: owner, className: 'NatRule' }
+  ]);
+  const matches = branches.map(({ raw, nat, matched, prefix }) => ({
+    id: 'match:' + matched, type: 'match', as: matched, from: raw, with: nat, rightPrefix: prefix,
+    rules: [{ action: 'include', operator: 'equals', leftColumn: 'Code', rightColumn: 'Code' }]
+  }));
+  const source = { id: 1, active: true, code: 'nat-union-keys', spec: {
+    version: 1,
+    visualModels: [{ mode: 'objectGroup', selections }, {
+      mode: 'objectMatching', selections, operations: [...matches, union], output: { alias: union.as },
+      outputs: branches.map(({ matched, title }) => ({ alias: matched, label: title }))
+    }],
+    steps: [
+      ...selections.map(({ alias: as, className }) => ({ type: 'selectCards', as, className })),
+      ...matches.map((match) => ({ ...match, type: 'matchRows', purpose: 'objectMatching',
+        rules: [{ operator: 'equals', left: { column: 'Code' }, right: { column: 'Code' } }] })),
+      { ...union, type: 'unionRows', purpose: 'objectMatching' }
+    ],
+    result: { tables: [{ name: union.as, columns: [] }] }
+  } };
+  const catalog = {
+    classes: [
+      { name: 'Endpoint', attributes: [{ name: 'Code', type: 'string' }] },
+      { name: 'NatRule', attributes: [{ name: 'Code', type: 'string' }, { name: 'Pool', type: 'reference', targetClass: 'AddressPool' }] },
+      { name: 'AddressPool', attributes: [] }
+    ],
+    domains: [{ name: 'NatPool', source: 'NatRule', destination: 'AddressPool' }],
+    limits: { includeAttributes: true }, warnings: { attributeErrors: [{ className: 'AddressPool' }] }
+  };
+
+  await withDesigner(viewport, 'en', async ({ page, seed, calls }) => {
+    const card = page.locator('[data-flow-operation="union"]');
+    const openUnion = async () => {
+      if (!await card.isVisible()) {
+        await page.locator(`[data-action="relation-operation-expand"][data-relation-operation-id="${union.id}"]`).click();
+      }
+    };
+    const sourceField = (side) => card.locator(`[data-set-operation-field="${side}"]`);
+    const natKeyRow = card.locator('[data-set-operation-key]').first();
+    const keySelector = (side) => `[data-set-operation-key-field="${side}"]`;
+    const keyField = (side) => natKeyRow.locator(keySelector(side));
+    const picker = (side) => natKeyRow.locator('[data-catalog-field-picker-set-key]').filter({ has: page.locator(keySelector(side)) });
+    const option = (host, key) => host.getByRole('option').and(host.locator(`[data-catalog-field-picker-value="${key}"]`));
+    const expectKey = async (side, owner) => {
+      const key = on[0][side];
+      const host = picker(side);
+      await action(host, 'catalog-field-picker-toggle').click();
+      const search = host.getByRole('searchbox');
+      assert.equal(await search.inputValue(), '');
+      const choice = option(host, key);
+      const label = owner + ' \u2192 Card ID';
+      const options = await host.getByRole('option').evaluateAll((nodes) =>
+        nodes.map((node) => [node.dataset.catalogFieldPickerValue, node.querySelector('span')?.textContent]));
+      assert.equal(options.find(([value]) => value === key)?.[1], label, JSON.stringify(options));
+      await assertVisible(choice.getByText(label, { exact: true }), viewport.width);
+      for (const query of [label, key]) {
+        await search.fill(query);
+        await assertVisible(choice.getByText(label, { exact: true }), viewport.width);
+      }
+      await search.fill('Pool.Address');
+      await assertVisible(host.getByText('No matching fields.', { exact: true }), viewport.width);
+      await search.fill(key);
+      await choice.click();
+      assert.equal(await keyField(side).inputValue(), key);
+    };
+    const notice = page.locator('#cmdp-designer-current-notice');
+    const apply = action(page, 'apply-relation-expansion');
+    await seed(source, 'relations');
+    await openUnion();
+    assert.equal(await sourceField('from').inputValue(), union.from);
+    assert.equal(await sourceField('with').inputValue(), union.with);
+    assert.equal(await sourceField('from').locator('option:checked').innerText(), branches[0].title);
+    assert.equal(await sourceField('with').locator('option:checked').innerText(), branches[1].title);
+    await expectKey('left', branches[0].owner);
+    await expectKey('right', branches[1].owner);
+
+    await section(page, 'object-group').click();
+    const renamed = 'Renamed inbound inventory';
+    const selection = page.locator(`[data-object-selection-id="selection:${branches[0].nat}"][data-object-selection]`);
+    if (!await selection.isVisible()) {
+      await page.locator(`[data-action="object-selection-expand"][data-object-selection-id="selection:${branches[0].nat}"]`).click();
+    }
+    const selectionAlias = selection.locator('[data-object-selection-field="alias"]');
+    assert.equal(await selectionAlias.getAttribute('type'), 'hidden');
+    assert.equal(await selectionAlias.inputValue(), branches[0].nat);
+    await selection.locator('[data-object-selection-field="name"]').fill(renamed);
+    assert.equal(await selectionAlias.inputValue(), branches[0].nat);
+    await action(page, 'apply-object-group').click();
+    await assertVisible(notice.getByText(/Object group spec applied/), viewport.width);
+    await section(page, 'relations').click();
+    await openUnion();
+    await expectKey('left', renamed);
+    await expectKey('right', branches[1].owner);
+    await apply.click();
+    await assertVisible(notice.getByText('Object matching spec applied.', { exact: true }), viewport.width);
+    assert.deepEqual(calls, [], 'key picker and Apply must not request the catalog graph');
+
+    const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
+      new URL(response.url()).pathname === api + '/templates/' + source.code);
+    await action(page, 'save-template').click();
+    const { template: saved } = await (await saving).json();
+    const model = saved.spec.visualModels.find(({ mode }) => mode === 'objectMatching');
+    assert.equal(model.selections.find(({ alias }) => alias === branches[0].nat).name, renamed);
+    for (const { raw, nat, matched, prefix } of branches) {
+      const step = saved.spec.steps.find(({ as }) => as === matched);
+      assert.deepEqual([step.from, step.with, step.rightPrefix], [raw, nat, prefix]);
+    }
+    const step = saved.spec.steps.find(({ as }) => as === union.as);
+    assert.deepEqual([step.from, step.with, step.on], [union.from, union.with, on]);
+
+    const cards = (...ids) => ({ rows: ids.map((_id) => ({ _id, Code: 'shared' })) });
+    const context = { inbound_raw: cards(7, 8), outbound_raw: cards(7), nat_a: cards(101), nat_b: cards(101, 102) };
+    const limits = { maxRows: 20 };
+    for (const { matched } of branches) {
+      context[matched] = await executeMatchRows(saved.spec.steps.find(({ as }) => as === matched), {}, context, limits);
+    }
+    assert.deepEqual(branches.map(({ matched }) => context[matched].rows.length), [2, 2]);
+    const result = executeUnionRows(step, context, limits);
+    assert.equal(result.truncated, false);
+    assert.deepEqual(result.rows.map((row) => [row._id, row[on[0].left] ?? row[on[0].right]]),
+      [[7, 101], [8, 101], [7, 102]], 'Union keeps one row per IS/NAT pair, not one row per IS or NAT alone');
+
+    await seed(saved, 'relations');
+    await openUnion();
+    await expectKey('left', renamed);
+    await expectKey('right', branches[1].owner);
+    for (const [side, operand, branch] of [['left', 'from', branches[0]], ['right', 'with', branches[1]]]) {
+      const key = on[0][side];
+      await sourceField(operand).selectOption(branch.raw);
+      const host = picker(side);
+      await assertVisible(action(host, 'catalog-field-picker-toggle').filter({ hasText: /key unavailable/i }), viewport.width);
+      await action(host, 'catalog-field-picker-toggle').click();
+      const search = host.getByRole('searchbox');
+      await search.fill(key);
+      await assertVisible(host.getByText('No matching fields.', { exact: true }), viewport.width);
+      assert.equal(await option(host, key).count(), 0, 'a raw group has no NAT projection');
+      await search.press('Escape');
+    }
+    await apply.click();
+    await assertVisible(notice.getByRole('alert').getByText(/select a key column available/i), viewport.width);
+    assert.deepEqual(calls.map(({ method }) => method), ['PUT'], 'an incompatible key must not write or query the graph');
+  }, { catalog, attributes: { AddressPool: [{ name: 'Address', type: 'ipAddress' }] } });
 });
 
 test('Object matching searches named sources, pages readable fields and round-trips rule labels', async () => {
@@ -705,7 +1224,7 @@ test('Object matching searches named sources, pages readable fields and round-tr
     const right = picker('right');
     const toggle = (host) => action(host, 'catalog-field-picker-toggle');
     const search = (host) => host.locator('[data-catalog-field-picker-search]');
-    const group = (host, name) => host.getByRole('group', { name, exact: true });
+    const related = (host) => host.locator('[data-catalog-field-picker-scope="related"]');
     const option = (host, value) => host.getByRole('option').and(host.locator(
       `[data-catalog-field-picker-value=${JSON.stringify(value)}]`
     ));
@@ -726,40 +1245,47 @@ test('Object matching searches named sources, pages readable fields and round-tr
     assert.equal(await selection('with').innerText(), rightName);
     await assertRule('Code', denied.name, 'Code', 'Unavailable: ' + denied.name);
     await toggle(left).click();
-    await search(left).fill('  ');
-    await left.getByText('Enter at least 1 character to search.', { exact: true }).waitFor();
-    assert.deepEqual(await values(left), [], 'empty search must not enumerate the catalog');
-    assert.deepEqual(calls, [], 'do not load related attributes before the first query');
+    assert.equal(await search(left).inputValue(), '');
+    await assertVisible(option(left, 'SiteTag'), viewport.width);
+    assert.ok(!(await values(left)).includes('Hub.SiteTag'), 'default empty search only lists direct fields');
+    assert.deepEqual(calls, [], 'opening direct fields must not load related attributes');
+
+    await search(left).fill('Code');
+    await option(left, largeFieldNames[0]).waitFor();
+    assert.equal((await values(left))[0], 'Code', 'exact Code must rank before fields that contain Code');
 
     await search(left).fill('North Assets.SiteTag');
-    const leftDirect = group(left, 'Attributes');
-    const leftRelated = group(left, 'Related fields');
-    const siteOption = option(leftDirect, 'SiteTag');
+    const siteOption = option(left, 'SiteTag');
     await siteOption.getByText('Site tag', { exact: true }).waitFor();
     await siteOption.getByText(leftName, { exact: true }).waitFor();
-    await option(leftRelated, 'Hub.SiteTag').waitFor();
-    assert.deepEqual((await values(left)).sort(), ['Hub.SiteTag', 'SiteTag']);
+    assert.deepEqual(await values(left), ['SiteTag']);
     await search(left).fill('ProbeCode');
     const range = (label) => left.getByRole('status').filter({ hasText: label });
     await assertVisible(range(/^1\u201360 of 64$/), viewport.width);
-    const firstPage = await values(leftDirect);
+    const firstPage = await values(left);
     assert.equal(firstPage.length, 60);
     await next.click();
     await assertVisible(range(/^61\u201364 of 64$/), viewport.width);
-    const secondPage = await values(leftDirect);
+    const secondPage = await values(left);
     assert.deepEqual([...firstPage, ...secondPage].sort(), largeFieldNames);
     assert.equal(await next.isDisabled(), true);
     await left.locator('[data-catalog-field-picker-page="previous"]').click();
-    assert.deepEqual(await values(leftDirect), firstPage);
+    assert.deepEqual(await values(left), firstPage);
     await next.click();
     const leftValue = secondPage.at(-1);
     const leftLabel = 'Telemetry ' + leftValue;
-    await option(leftDirect, leftValue).click();
+    await option(left, leftValue).click();
 
     await toggle(right).click();
+    await right.locator('[data-catalog-field-picker-scope="source"]').waitFor({ state: 'hidden' });
     await search(right).fill('West Roo');
-    await option(group(right, 'Attributes'), 'SiteTag').waitFor();
-    await option(group(right, 'Related fields'), path).waitFor();
+    await option(right, 'SiteTag').waitFor();
+    assert.ok(!(await values(right)).includes(path));
+    assert.deepEqual(calls, [], 'direct queries must not load related attributes');
+    await related(right).click();
+    assert.equal(await search(right).inputValue(), 'West Roo');
+    await option(right, path).waitFor();
+    assert.ok(!(await values(right)).includes('SiteTag'));
     assert.ok((await values(right)).every((value) => !/Denied|ProbeCode/.test(value)),
       'right-side prefix search must exclude denied attributes, hops, and left fields');
     assert.ok(calls.some(({ pathname }) => pathname === api + '/model/classes/Zone/attributes'),
@@ -773,14 +1299,18 @@ test('Object matching searches named sources, pages readable fields and round-tr
     }
     await search(right).fill(rightName + '.' + path);
     const rightLabel = 'Assigned zone -> Site tag';
-    const choice = option(group(right, 'Related fields'), path);
+    const choice = option(right, path);
     await choice.getByText(rightLabel, { exact: true }).waitFor();
     await choice.getByText(rightName, { exact: true }).waitFor();
     assert.deepEqual(await values(right), [path]);
     assert.equal(await choice.getAttribute('title'), path);
-    assert.ok(!(await choice.innerText()).includes(path), 'technical path belongs only in the tooltip');
+    const pathDetail = 'Zone \u00b7 ' + path;
+    await assertVisible(choice.getByText(pathDetail, { exact: true }), viewport.width);
     await choice.click();
     await assertRule(leftValue, path, leftLabel, rightLabel);
+    const selectedDetail = right.locator('[data-matching-picker-detail]');
+    await assertVisible(selectedDetail, viewport.width);
+    assert.equal(await selectedDetail.innerText(), pathDetail);
 
     await action(page, 'apply-relation-expansion').click();
     await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
@@ -804,18 +1334,21 @@ test('Object matching searches named sources, pages readable fields and round-tr
     await page.setViewportSize({ width: 390, height: 844 });
     await seed(reopened, 'relations', false, 'ru');
     await assertRule(leftValue, path, leftLabel, rightLabel);
+    await assertVisible(selectedDetail, 390);
+    assert.equal(await selectedDetail.innerText(), pathDetail);
     await toggle(right).click();
     await search(right).fill('SiteTag');
-    await option(group(right, 'Атрибуты'), 'SiteTag').waitFor();
-    await option(group(right, 'Поля по связям'), path).waitFor();
+    await option(right, 'SiteTag').waitFor();
+    await related(right).click();
+    await search(right).fill('SiteTag');
+    await option(right, path).waitFor();
     await assertVisible(search(right), 390);
     const unqualifiedDefault = [];
     for (const prefix of ['вы', 'выбор']) {
       await search(right).fill('');
       await right.locator('[data-catalog-field-picker-results]').getByRole('option').first().waitFor({ state: 'detached' });
       await search(right).fill(prefix);
-      await option(group(right, 'Атрибуты'), 'SiteTag').waitFor();
-      await option(group(right, 'Поля по связям'), path).waitFor();
+      await option(right, path).waitFor();
       unqualifiedDefault.push((await values(right)).sort());
     }
     assert.deepEqual(unqualifiedDefault[0], unqualifiedDefault[1], 'both prefixes constrain the same renamed selection without filtering its fields');
@@ -824,34 +1357,99 @@ test('Object matching searches named sources, pages readable fields and round-tr
     await page.locator('[data-matching-block-field="with"]').selectOption(leftAlias);
     await assertRule(leftValue, path, leftLabel, 'Недоступно: ' + path);
     await toggle(right).click();
+    await related(right).click();
     await search(right).fill('SiteTag');
-    await option(group(right, 'Поля по связям'), 'Hub.SiteTag').waitFor();
-    assert.deepEqual((await values(right)).sort(), ['Hub.SiteTag', 'SiteTag'], 'changing source cannot offer the old path');
+    await option(right, 'Hub.SiteTag').waitFor();
+    assert.deepEqual(await values(right), ['Hub.SiteTag'], 'changing source cannot offer the old path');
 
-    await seed(savedTemplate, 'relations');
+    const renamedSelections = selections.map((selection) => ({ ...selection,
+      name: selection.alias === leftAlias ? leftName : rightName }));
+    await seed({ ...savedTemplate, spec: { ...savedTemplate.spec,
+      visualModels: savedTemplate.spec.visualModels.map((model) => ({ ...model, selections: renamedSelections })) } }, 'relations');
     let release;
     zoneDelay = new Promise((resolve) => { release = resolve; });
     const zoneLookup = (request) => new URL(request.url()).pathname === api + '/model/classes/Zone/attributes';
     try {
       await toggle(right).click();
       const pending = page.waitForRequest(zoneLookup);
+      await related(right).click();
       await search(right).fill('SiteTag');
       await pending;
       await search(right).press('Escape');
       await page.locator('[data-matching-block-field="with"]').selectOption(leftAlias);
       await toggle(right).click();
+      await related(right).click();
       await search(right).fill('SiteTag');
-      await option(group(right, 'Related fields'), 'Hub.SiteTag').getByText(leftAlias, { exact: true }).waitFor();
+      await option(right, 'Hub.SiteTag').getByText(leftName, { exact: true }).waitFor();
       const response = page.waitForResponse(zoneLookup);
       release();
       await (await response).finished();
       await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-      assert.deepEqual((await values(right)).sort(), ['Hub.SiteTag', 'SiteTag'], 'late Zone metadata cannot replace the new source results');
+      assert.deepEqual(await values(right), ['Hub.SiteTag'], 'late Zone metadata cannot replace the new source results');
     } finally {
       release();
       zoneDelay = null;
     }
   }, { catalog, attributes: { Zone: async () => { await zoneDelay; return [site, denied]; } } });
+});
+
+test('Designer saves a common union column and rejects a branch-only key in the next operation', async () => {
+  const selections = [
+    { alias: 'inbound', name: 'Inbound NAT', className: 'Inbound' },
+    { alias: 'outbound', name: 'Outbound NAT', className: 'Outbound' },
+    { alias: 'remaining', name: 'Remaining NAT', className: 'Remaining' }
+  ];
+  const first = { id: 'set:combined', type: 'union', from: 'inbound', with: 'outbound', as: 'combined',
+    on: [{ left: 'InboundId', right: 'OutboundId' }] };
+  const second = { id: 'set:allnat', type: 'union', from: 'combined', with: 'remaining', as: 'allnat',
+    on: [{ left: 'InboundId', right: 'NatId' }] };
+  const source = { id: 1, active: true, code: 'common-union-key', spec: {
+    version: 1,
+    visualModels: [{ mode: 'objectGroup', selections }, {
+      mode: 'objectMatching', selections, operations: [first, second], output: { alias: second.as }
+    }],
+    steps: [
+      ...selections.map(({ alias: as, className }) => ({ type: 'selectCards', as, className })),
+      ...[first, second].map((operation) => ({ ...operation, type: 'unionRows', purpose: 'objectMatching' }))
+    ],
+    result: { tables: [{ name: second.as, columns: [] }] }
+  } };
+  const catalog = { classes: selections.map(({ className }, index) => ({
+    name: className, attributes: [{ name: ['InboundId', 'OutboundId', 'NatId'][index], type: 'string' }]
+  })), limits: { includeAttributes: true } };
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    await seed(source, 'relations');
+    const apply = action(page, 'apply-relation-expansion');
+    const forOperation = (operation) => page.locator(`[data-set-operation-id="${operation.id}"]`);
+    const expand = async (operation) => {
+      const button = page.locator(`[data-action="relation-operation-expand"][data-relation-operation-id="${operation.id}"]`);
+      if (!await forOperation(operation).isVisible()) await button.click();
+    };
+    await apply.click();
+    await page.getByRole('alert').getByText(/not supplied by every branch/).waitFor();
+    await expand(first);
+    await forOperation(first).getByRole('textbox', { name: 'Common output column' }).fill('NatId');
+    await expand(second);
+    const card = forOperation(second);
+    await card.getByRole('button', { name: /^Left column / }).click();
+    await card.getByRole('searchbox').fill('NatId');
+    await card.getByRole('option').and(card.locator('[data-catalog-field-picker-value="NatId"]')).click();
+    await apply.click();
+    await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
+    const save = page.waitForRequest((request) =>
+      request.method() === 'PUT' && new URL(request.url()).pathname === api + '/templates/' + source.code);
+    await action(page, 'save-template').click();
+    const savedSpec = (await save).postDataJSON().spec;
+    const saved = savedSpec.steps;
+    assert.deepEqual(saved.find(({ as }) => as === first.as).on, [{ left: 'InboundId', right: 'OutboundId', output: 'NatId' }]);
+    assert.deepEqual(saved.find(({ as }) => as === second.as).on, [{ left: 'NatId', right: 'NatId' }]);
+    await seed({ ...source, spec: savedSpec }, 'final-view');
+    await page.locator('#cmdp-view-source').selectOption(first.as);
+    await page.locator('#cmdp-view-large-mode').selectOption('key');
+    const finalFilter = page.locator('#cmdp-view-large-simple-field');
+    await finalFilter.selectOption('NatId');
+    assert.equal(await finalFilter.inputValue(), 'NatId');
+  }, { catalog });
 });
 
 test('Extraction shows safe localized source reads and blocked reasons on desktop and mobile', async () => {
@@ -893,7 +1491,10 @@ test('Extraction shows safe localized source reads and blocked reasons on deskto
         reply({ success: false, code, message: 'UNLOCALIZED FAILURE', result: {
           trace: [{ as: alias, status: 'error', sourceRead: read('broad', 0, 0, reason) }]
         }, diagnostics: { sourceRead: {
-          ...read('broad', 0, 0, reason), stepAlias: alias, stepType: 'selectCards', field: 'Owner', operator: 'equals', value: 'PRIVATE-FILTER'
+          ...read('broad', 0, 0, reason), stepAlias: alias, stepType: 'selectCards', field: 'Owner', operator: 'equals', value: 'PRIVATE-FILTER',
+          ...(reason === 'unsupported_filter' ? { conditionIndex: 2, skippedCondition: {
+            conditionIndex: 1, field: 'Rank', operator: 'equals', parameterName: 'cardId', value: 'PRIVATE-FILTER'
+          } } : {})
         } } }, 422);
         await preview.click();
         const status = page.locator('[data-extraction-state="error"]').filter({ hasText: locale === 'en' ? en : ru });
@@ -907,6 +1508,13 @@ test('Extraction shows safe localized source reads and blocked reasons on deskto
         await page.locator('[data-ui-error-diagnostics] summary').click();
         const diagnostic = JSON.parse(await page.locator('[data-ui-diagnostic-report]').innerText());
         assert.equal(diagnostic.diagnostics.sourceRead.reason, reason);
+        if (reason === 'unsupported_filter') {
+          const blockedRow = grid.locator('[data-source-read-mode="blocked"]');
+          await blockedRow.getByText(/Owner/).waitFor();
+          await blockedRow.getByText(/Rank.*cardId/).waitFor();
+          assert.deepEqual(diagnostic.diagnostics.sourceRead.skippedCondition,
+            { conditionIndex: 1, field: 'Rank', operator: 'equals', parameterName: 'cardId' });
+        }
         assert.doesNotMatch(JSON.stringify(diagnostic), /PRIVATE-FILTER/);
       }
     });

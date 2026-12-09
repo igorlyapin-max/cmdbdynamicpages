@@ -32,6 +32,7 @@
  */
 /**
  * @typedef {object} ObjectFlowMatchBlock
+ * @property {string=} name
  * @property {string} id
  * @property {string} from
  * @property {string} with
@@ -42,6 +43,7 @@
  */
 /**
  * @typedef {object} ObjectFlowSemiJoinOperation
+ * @property {string=} name
  * @property {string} id
  * @property {'semiJoin'} type
  * @property {string} from
@@ -52,17 +54,19 @@
  */
 /**
  * @typedef {object} ObjectFlowSetOperation
+ * @property {string=} name
  * @property {string} id
  * @property {string} type
  * @property {string} from
  * @property {string} with
  * @property {string} as
- * @property {Array<{left: string, right: string}>} on
+ * @property {Array<{left: string, right: string, output?: string}>} on
  * @property {boolean} distinct
  * @property {boolean} caseSensitive
  */
 /**
  * @typedef {object} ObjectFlowRelationOperation
+ * @property {string=} name
  * @property {string} id
  * @property {'relation'} type
  * @property {string} from
@@ -79,6 +83,7 @@
  * least one related card satisfies a rule against a row from `with`.
  *
  * @typedef {object} ObjectFlowExistsRelatedOperation
+ * @property {string=} name
  * @property {string} id
  * @property {'existsRelated'} type
  * @property {string} from
@@ -458,6 +463,7 @@ function normalizeMatchBlock(value) {
     : null;
   return {
     id: text(block.id) || `match:${outputAlias}`,
+    ...(typeof block.name === 'string' ? { name: text(block.name) } : {}),
     from: text(block.from),
     with: rightAlias,
     as: outputAlias,
@@ -479,6 +485,7 @@ function normalizeSemiJoinOperation(value) {
   return {
     id: text(operation.id) || `semiJoin:${as}`,
     type: 'semiJoin',
+    ...(typeof operation.name === 'string' ? { name: text(operation.name) } : {}),
     from: text(operation.from),
     with: text(operation.with),
     as,
@@ -489,7 +496,7 @@ function normalizeSemiJoinOperation(value) {
 
 /**
  * @param {unknown} value
- * @returns {Array<{left: string, right: string}>}
+ * @returns {Array<{left: string, right: string, output?: string}>}
  */
 function normalizeSetOperationKeys(value) {
   const source = Array.isArray(value) ? value : [value];
@@ -504,7 +511,8 @@ function normalizeSetOperationKeys(value) {
       continue;
     }
     if (isRecord(item)) {
-      keys.push({ left: text(item.left || item.leftColumn || item.from || item.column), right: text(item.right || item.rightColumn || item.with || item.column) });
+      keys.push({ left: text(item.left || item.leftColumn || item.from || item.column), right: text(item.right || item.rightColumn || item.with || item.column),
+        ...(item.output !== undefined ? { output: text(item.output) } : {}) });
     }
   }
   return keys.filter((item) => item.left && item.right);
@@ -520,6 +528,7 @@ function normalizeSetOperation(value) {
   const type = text(operation.type || operation.operation).toLowerCase() || 'union';
   return {
     id: text(operation.id) || `set:${as}`,
+    ...(typeof operation.name === 'string' ? { name: text(operation.name) } : {}),
     // Keep a supplied unknown type intact so deterministic validation rejects
     // it instead of silently changing the requested set operation to union.
     type,
@@ -543,6 +552,7 @@ function normalizeRelationOperation(value) {
   return {
     id: text(operation.id) || `relation:${as}`,
     type: 'relation',
+    ...(typeof operation.name === 'string' ? { name: text(operation.name) } : {}),
     from: text(operation.from || operation.sourceAlias || operation.source),
     as,
     domain: text(operation.domain || operation.domainName || operation.domainCode),
@@ -565,6 +575,7 @@ function normalizeExistsRelatedOperation(value) {
   return {
     id: text(operation.id) || `existsRelated:${as}`,
     type: 'existsRelated',
+    ...(typeof operation.name === 'string' ? { name: text(operation.name) } : {}),
     from: text(operation.from || operation.sourceAlias || operation.source),
     with: text(operation.with || operation.comparisonAlias || operation.comparisonSource),
     as,
@@ -725,7 +736,7 @@ function operationOutputColumns(operation, materializedColumns) {
     return uniqueStrings(leftColumns.concat(rightColumns.map((column) => `${operation.rightPrefix}${column}`)));
   }
   if (operation.type === 'semiJoin' || operation.type === 'existsRelated') return leftColumns.slice();
-  return operation.type === 'union' ? uniqueStrings(leftColumns.concat(rightColumns)) : leftColumns.slice();
+  return operation.type === 'union' ? uniqueStrings(leftColumns.concat(rightColumns, operation.on.map((key) => key.output))) : leftColumns.slice();
 }
 
 /**
@@ -1007,12 +1018,20 @@ export function validateObjectFlow(flow) {
         }
       });
     } else if (operation.type !== 'relation') {
+      const usedOutputs = new Set([...(leftColumns || []), ...(rightColumns || [])]);
       operation.on.forEach((key, keyIndex) => {
         if (leftColumns && !isRuntimeMaterializedObjectFlowColumn(leftColumns, key.left)) {
           addError(errors, `${path}.on[${keyIndex}].left`, `Set operation key ${key.left} is not materialized by source ${operation.from}.`);
         }
         if (rightColumns && !isRuntimeMaterializedObjectFlowColumn(rightColumns, key.right)) {
           addError(errors, `${path}.on[${keyIndex}].right`, `Set operation key ${key.right} is not materialized by source ${operation.with}.`);
+        }
+        if (key.output !== undefined) {
+          if (operation.type !== 'union' || !IDENTIFIER_PATTERN.test(key.output) || key.output.startsWith('__') ||
+              Object.hasOwn(Object.prototype, key.output) || usedOutputs.has(key.output)) {
+            addError(errors, `${path}.on[${keyIndex}].output`, 'Common union key must use a unique new column identifier.');
+          }
+          usedOutputs.add(key.output);
         }
       });
     }
@@ -1275,7 +1294,7 @@ function compileObjectFlowSteps(flow) {
       purpose: 'objectMatching',
       from: operation.from,
       with: operation.with,
-      on: operation.on.map((key) => ({ left: key.left, right: key.right })),
+      on: operation.on.map((key) => ({ ...key })),
       distinct: operation.distinct,
       caseSensitive: operation.caseSensitive,
       as: operation.as
@@ -1598,19 +1617,19 @@ export function objectFlowResultOutputs(flow, outputMetadata = []) {
       label = text(stage.item.name) || alias;
     } else if (stage.item.type === 'match') {
       matchIndex += 1;
-      label = `Сопоставление ${matchIndex}`;
+      label = stage.item.name || `Сопоставление ${matchIndex}`;
     } else if (stage.item.type === 'semiJoin') {
       semiJoinIndex += 1;
-      label = `Полусоединение ${semiJoinIndex}`;
+      label = stage.item.name || `Полусоединение ${semiJoinIndex}`;
     } else if (stage.item.type === 'relation') {
       relationIndex += 1;
-      label = stage.item.domain ? `Связь ${relationIndex}: ${stage.item.domain}` : `Связь ${relationIndex}`;
+      label = stage.item.name || (stage.item.domain ? `Связь ${relationIndex}: ${stage.item.domain}` : `Связь ${relationIndex}`);
     } else if (stage.item.type === 'existsRelated') {
       existsRelatedIndex += 1;
-      label = `Отбор по связям ${existsRelatedIndex}`;
+      label = stage.item.name || `Отбор по связям ${existsRelatedIndex}`;
     } else {
       setIndex += 1;
-      label = `Операция множеств ${setIndex}`;
+      label = stage.item.name || `Операция множеств ${setIndex}`;
     }
     const metadata = metadataByAlias.get(alias);
     outputs.push({

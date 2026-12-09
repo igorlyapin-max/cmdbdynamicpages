@@ -163,7 +163,7 @@ export function createUiRequestDiagnostics() {
     if (cause === 'backoff' && rootFailure) result.rootFailure = rootFailure;
     return result;
   }
-  function sourceReadFields(input) {
+  function sourceReadFields(input, includeSkippedCondition = true) {
     const source = object(input);
     if (!['filtered', 'anchored', 'bounded', 'broad'].includes(source.mode)) return null;
     const result = { mode: source.mode };
@@ -183,6 +183,12 @@ export function createUiRequestDiagnostics() {
     if (Number.isSafeInteger(source.conditionIndex) && source.conditionIndex > 0) result.conditionIndex = source.conditionIndex;
     if (['equals', 'in', 'exists', 'contains', 'startsWith', 'endsWith', 'matches', 'isIpv4', 'isIpv4Network',
       'ipv4InCidr', 'ipv4InRange', 'ipv4CidrOverlaps', 'ipv4CidrContains'].includes(source.operator)) result.operator = source.operator;
+    if (includeSkippedCondition && source.skippedCondition && typeof source.skippedCondition === 'object') {
+      const { conditionIndex, field, operator, parameterName } = sourceReadFields({
+        ...source.skippedCondition, mode: 'broad', reason: 'optional_parameter_skipped'
+      }, false);
+      if (conditionIndex) result.skippedCondition = { conditionIndex, field, operator, parameterName };
+    }
     return result;
   }
   function reportLimitFields(input) {

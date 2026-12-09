@@ -1282,11 +1282,25 @@ test('transfer replacement checks active static readiness before revoking a publ
   const original = makeSpec([{ path: 'Code', op: 'equals', value: 'original', caseSensitive: true }]);
   const valid = makeSpec([{ path: 'Code', op: 'equals', value: 'replacement', caseSensitive: true }]);
   const invalid = makeSpec([]);
+  const exact = { path: 'Code', op: 'equals', value: 'original', caseSensitive: true, scope: 'include' };
+  const withIdOperand = (operand) => ({
+    ...original, params: { cardId: { type: 'integer', required: false } },
+    steps: [
+      { ...SELECT, filterJoin: 'any', filters: [
+        { path: 'Code', op: 'contains', valueParam: 'cardId', scope: 'include', skipIfParamMissing: true }, exact
+      ] },
+      { ...SELECT, as: 'dependent', from: SELECT.as, filterJoin: 'all', filters: [
+        { path: '_id', op: 'equals', ...operand }, exact
+      ] }
+    ],
+    result: { tables: [{ ...TABLE, name: 'dependent' }] }
+  });
   const templates = {
     [code]: templateCard(code, original, true),
     [inactiveCode]: { ...templateCard(inactiveCode, original, true), Active: false }
   };
   const writes = [];
+  let reportCardReads = 0;
   const mock = await upstream(t, {}, async (url, token, req) => {
     const { pathname, searchParams } = url;
     if (pathname.endsWith('/Cst_QueryTemplate/cards')) return { data: Object.values(templates) };
@@ -1305,6 +1319,7 @@ test('transfer replacement checks active static readiness before revoking a publ
       return { data: { _id: 1 }, status: 201 };
     }
     if (pathname.endsWith('/Asset/cards')) {
+      reportCardReads++;
       const terms = [];
       const filter = searchParams.get('filter');
       if (!filter) return { status: 400 };
@@ -1316,13 +1331,16 @@ test('transfer replacement checks active static readiness before revoking a publ
   const editor = { token: 'editor' };
   const templatePath = (targetCode) => '/templates/' + targetCode;
   const publicPath = '/public-snapshots/' + code + '/run?json=true';
-  const prepare = async (targetCode, spec) => {
+  const prepare = async (targetCode, spec, executionReady) => {
     const exported = await request('/template-transfer/export', { ...editor, method: 'POST', body: { template: { code: 'ReplacementSource', spec } } });
     assert.equal(exported.status, 200, JSON.stringify(exported.json));
     const prepared = await request('/template-transfer/prepare', { ...editor, method: 'POST', body: {
       package: exported.json.package, mode: 'replace', targetCode, baseSpecHash: specHash(original)
     } });
     assert.equal(prepared.status, 200, JSON.stringify(prepared.json));
+    if (executionReady !== undefined) {
+      assert.equal(prepared.json.checks.executionReady, executionReady, JSON.stringify(prepared.json));
+    }
     const { template, changes } = prepared.json;
     return { code: template.code, spec: template.spec, description: template.description,
       transferReplace: { targetId: changes.targetId, revision: changes.targetRevision } };
@@ -1333,6 +1351,7 @@ test('transfer replacement checks active static readiness before revoking a publ
   const before = await request(publicPath);
   assert.equal(before.status, 200, JSON.stringify(before.json));
   assert.deepEqual(before.json.tables[0].rows, [{ Code: 'original' }]);
+  const readsAfterPublication = reportCardReads;
 
   const replacement = await prepare(code, valid);
   const rejected = await replace({ ...replacement, spec: invalid });
@@ -1346,6 +1365,28 @@ test('transfer replacement checks active static readiness before revoking a publ
   assert.equal(unchanged.status, 200, JSON.stringify(unchanged.json));
   assert.equal(unchanged.json.template.specHash, specHash(original));
   assert.deepEqual(await request(publicPath), before);
+
+  for (const operand of [{ valueParam: 'cardId' }, { valueExpression: '${param.cardId}' }]) {
+    const omitted = await prepare(code, withIdOperand(operand), false);
+    const incompatibleReplacement = await replace(omitted);
+    assert.equal(incompatibleReplacement.status, 422, JSON.stringify(incompatibleReplacement.json));
+    assert.equal(incompatibleReplacement.json.code, 'template_transfer_incomplete');
+    assert.ok(incompatibleReplacement.json.issues.some(({ code, path }) =>
+      code === 'report_source_restriction_required' && path === '$.spec.steps[1]'), JSON.stringify(incompatibleReplacement.json));
+  }
+  await prepare(code, withIdOperand({ valueParam: 'cardId', skipIfParamMissing: true }), true);
+  await prepare(code, {
+    ...original,
+    steps: [...original.steps, { ...original.steps[0], as: 'other' }, {
+      type: 'unionRows', from: SELECT.as, with: 'other', as: 'combined',
+      on: [{ left: 'Code', right: 'Description', output: 'CommonKey' }]
+    }],
+    result: { tables: [{ ...TABLE, name: 'combined', columns: ['CommonKey'] }] }
+  }, true);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(redis.snapshotRevocations, []);
+  assert.deepEqual(await request(publicPath), before);
+  assert.equal(reportCardReads, readsAfterPublication, 'transfer validation must not read report cards');
 
   const accepted = await replace(replacement);
   assert.equal(accepted.status, 200, JSON.stringify(accepted.json));
@@ -3424,6 +3465,42 @@ test('selectCards optional parameter: omits only the missing exclude rule', asyn
     assertSourceRead(response.json.result, 'items', 'filtered', 3, codes.length);
   }
   assert.deepEqual(reads.map(({ terms }) => terms), [[['Rank', '7']], [['Rank', '7']]]);
+});
+
+test('selectCards with no filters obeys the source read policy', async (t) => {
+  const { reads, draft } = await sourceReadFixture(t, { cards: () => [
+    { _id: 501, Code: 'first' }, { _id: 502, Code: '' }
+  ] });
+  const steps = [{ ...SELECT, filters: [] }];
+
+  const blocked = await draft('preview', sourceSpec(steps));
+  assert.equal(blocked.status, 422, JSON.stringify(blocked.json));
+  assert.equal(blocked.json.code, 'report_source_restriction_required');
+  assert.deepEqual(reads, []);
+
+  const allowed = await draft('preview', sourceSpec(steps, { requireSourceRestriction: false }));
+  assert.equal(allowed.status, 200, JSON.stringify(allowed.json));
+  assert.deepEqual(allowed.json.result.tables[0].rows, [{ Code: 'first' }, { Code: '' }]);
+  assertSourceRead(allowed.json.result, 'items', 'broad', 2, 2);
+  assert.deepEqual(reads.map(({ rawFilter }) => rawFilter), [null]);
+});
+
+test('selectCards strict diagnostics separates an omitted exclude from a blocking predicate', async (t) => {
+  const { reads, draft } = await sourceReadFixture(t, { cards: () => [] });
+  const response = await draft('preview', { ...sourceSpec([{ ...SELECT, filters: [
+    { path: 'Rank', op: 'equals', scope: 'exclude', valueParam: 'cardId', skipIfParamMissing: true },
+    { path: 'Code', op: 'equals', value: 'private-fixture-value' }
+  ] }]), params: optionalCardId });
+  assert.equal(response.status, 422, JSON.stringify(response.json));
+  assert.equal(response.json.code, 'report_source_restriction_required');
+  const sourceRead = response.json.diagnostics.sourceRead;
+  const { reason, field, operator, conditionIndex, skippedCondition } = sourceRead;
+  assert.deepEqual({ reason, field, operator, conditionIndex }, {
+    reason: 'case_insensitive_text', field: 'Code', operator: 'equals', conditionIndex: 2
+  });
+  assert.deepEqual(skippedCondition, { field: 'Rank', operator: 'equals', conditionIndex: 1, parameterName: 'cardId' });
+  assert.doesNotMatch(JSON.stringify(sourceRead), /private-fixture-value/);
+  assert.deepEqual(reads, []);
 });
 
 test('selectCards optional parameter: preserves source policy, defaults and filtered misses', async (t) => {

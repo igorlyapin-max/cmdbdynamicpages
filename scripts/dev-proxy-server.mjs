@@ -10032,6 +10032,7 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     .model{display:grid;gap:10px;max-height:520px;overflow:auto}.muted{color:var(--muted)}pre{white-space:pre-wrap;background:#f8fafc;border:1px solid var(--line);padding:8px;overflow:auto}
     .diagram-import-label-template{position:relative}.diagram-import-label-autocomplete{position:absolute;z-index:45;top:calc(100% + 3px);left:0;right:0;max-height:260px;overflow:auto;border:1px solid var(--line);background:#fff;box-shadow:0 8px 22px rgba(15,23,42,.18)}.diagram-import-label-autocomplete[hidden]{display:none}.diagram-import-label-autocomplete button{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;width:100%;border:0;border-bottom:1px solid #edf2f7;background:#fff;padding:7px 8px;text-align:left;color:var(--text);font:inherit}.diagram-import-label-autocomplete button:last-child{border-bottom:0}.diagram-import-label-autocomplete button:hover,.diagram-import-label-autocomplete button[aria-selected="true"]{background:#edf7f6}.diagram-import-label-token{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#07575b;overflow-wrap:anywhere}.diagram-import-label-description{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.diagram-import-label-error{margin:0;color:var(--danger);font-size:12px}.diagram-import-condition-picker,.catalog-field-picker{position:relative;min-width:0}.diagram-import-condition-picker-toggle,.catalog-field-picker-toggle{display:block;width:100%;min-height:32px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.diagram-import-condition-picker-menu,.catalog-field-picker-menu{position:absolute;z-index:45;top:calc(100% + 3px);left:0;min-width:min(520px,78vw);max-width:min(720px,88vw);border:1px solid var(--line);background:#fff;box-shadow:0 8px 22px rgba(15,23,42,.18);padding:6px}.diagram-import-condition-picker-menu[hidden],.catalog-field-picker-menu[hidden]{display:none}.diagram-import-condition-picker-menu input,.catalog-field-picker-menu input{width:100%;margin-bottom:5px}.diagram-import-condition-picker-menu [role="listbox"],.catalog-field-picker-menu [role="listbox"]{max-height:260px;overflow:auto}.diagram-import-condition-picker-menu button,.catalog-field-picker-menu button{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;width:100%;border:0;border-bottom:1px solid #edf2f7;background:#fff;padding:7px 8px;text-align:left;color:var(--text);font:inherit}.diagram-import-condition-picker-menu button:last-child,.catalog-field-picker-menu button:last-child{border-bottom:0}.diagram-import-condition-picker-menu button:hover,.diagram-import-condition-picker-menu button:focus-visible,.catalog-field-picker-menu button:hover,.catalog-field-picker-menu button:focus-visible,.catalog-field-picker-menu button[aria-selected="true"]{background:#edf7f6}.diagram-import-condition-picker-path,.diagram-import-condition-picker-empty,.catalog-field-picker-path,.catalog-field-picker-empty,.catalog-field-picker-summary{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:var(--muted);overflow-wrap:anywhere}.diagram-import-condition-picker-empty,.catalog-field-picker-empty,.catalog-field-picker-summary{padding:8px}.catalog-field-picker-summary{padding:5px 8px;border-bottom:1px solid #edf2f7}
     .catalog-field-picker-selected-values{display:flex;gap:4px;flex-wrap:wrap;margin:0 0 5px}.catalog-field-picker-selected-values .diagram-token-pill{gap:4px;max-width:100%}.catalog-field-picker-selected-values .icon-button{width:18px;height:18px;min-height:18px;padding:0;border:0;background:transparent;color:var(--muted);font-size:15px;line-height:1}
+    [data-catalog-field-picker-matching]>.catalog-field-picker-menu:not([hidden]){grid-template-rows:auto auto auto minmax(0,1fr) auto}.matching-picker-scopes{display:flex;gap:4px;margin:4px 0 6px}.matching-picker-scopes button{display:block;flex:1;min-width:0;min-height:32px;border:1px solid var(--line);border-radius:4px;text-align:center;overflow-wrap:anywhere}.matching-picker-scopes button:last-child{border-bottom:1px solid var(--line)}.matching-picker-scopes button[hidden]{display:none}.matching-picker-scopes button[aria-pressed="true"]{background:#edf7f6;border-color:var(--accent);font-weight:600}.matching-picker-detail{display:block;min-height:1.2em;margin-top:3px}@media(max-width:600px){.matching-picker-scopes button{min-height:44px}}
     .compact-multi-select{position:relative;min-width:0}.compact-multi-select-toggle{display:block;width:100%;min-height:32px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.compact-multi-select-menu{position:fixed;z-index:60;top:var(--field-picker-top,8px);left:var(--field-picker-left,8px);width:var(--field-picker-width,min(420px,calc(100vw - 16px)));min-width:0;max-width:calc(100vw - 16px);max-height:var(--field-picker-max-height,min(70vh,520px));box-sizing:border-box;display:grid;grid-template-rows:auto minmax(0,1fr);border:1px solid var(--line);background:#fff;box-shadow:0 8px 22px rgba(15,23,42,.18);padding:6px}.compact-multi-select-menu[hidden]{display:none}.compact-multi-select-search{width:100%;min-width:0;margin-bottom:5px}.compact-multi-select-options{display:grid;min-height:0;max-height:none;overflow:auto}.compact-multi-select-option{display:grid!important;grid-template-columns:18px minmax(0,1fr);align-items:start;gap:7px;padding:7px 8px;border-bottom:1px solid #edf2f7;color:var(--text)!important;font-size:13px!important;cursor:pointer}.compact-multi-select-option:last-child{border-bottom:0}.compact-multi-select-option:hover,.compact-multi-select-option:focus-within{background:#edf7f6}.compact-multi-select-option input{width:auto;margin:2px 0 0}.compact-multi-select-empty{padding:8px;color:var(--muted)}
     .diagram-import-condition-picker-menu,.catalog-field-picker-menu{position:fixed;z-index:60;top:var(--field-picker-top,8px);left:var(--field-picker-left,8px);width:var(--field-picker-width,min(780px,calc(100vw - 16px)));min-width:0;max-width:calc(100vw - 16px);max-height:var(--field-picker-max-height,min(70vh,640px));box-sizing:border-box;display:grid;grid-template-rows:auto minmax(0,1fr)}.diagram-import-condition-picker-menu input,.catalog-field-picker-menu input{min-width:0}.diagram-import-condition-picker-menu [role="listbox"],.catalog-field-picker-menu [role="listbox"]{min-height:0;max-height:none}
     .visual-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px}.visual-grid label{min-width:0}.visual-grid input,.visual-grid select{width:100%}.visual-grid .setting-field{display:grid;gap:4px;min-width:0}.visual-grid .setting-field>input{width:100%;min-width:0}.diagram-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px}.diagram-grid label{min-width:0}.diagram-grid input,.diagram-grid select{width:100%;min-width:0}.diagram-editor-sections{display:grid;gap:12px}.diagram-editor-block{display:grid;gap:8px;border-top:1px solid var(--line);padding-top:10px}.diagram-editor-block:first-child{border-top:0;padding-top:0}.diagram-editor-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}.diagram-editor-block h4{margin:0;color:#334e68;font-size:12px}.diagram-mapping-table{table-layout:fixed}.diagram-mapping-table th,.diagram-mapping-table td{overflow-wrap:break-word}.diagram-mapping-table select,.diagram-mapping-table input{width:100%;min-width:0}.diagram-mapping-table select[multiple]{min-height:70px}.diagram-mapping-table .diagram-action-cell{width:44px;text-align:right}.diagram-mapping-detail-cell{background:#fbfdff}.diagram-mapping-detail{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;align-items:end}.diagram-mapping-detail label{min-width:0}.diagram-template-field{grid-column:span 2}.diagram-template-suggestions,.diagram-derived-fields{display:grid;gap:4px;align-self:start}.diagram-token-list{display:flex;gap:4px;flex-wrap:wrap}.diagram-token-button,.diagram-token-pill{display:inline-flex;align-items:center;max-width:180px;border:1px solid var(--line);border-radius:999px;padding:2px 7px;background:#fff;color:#334e68;font-size:12px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.diagram-token-button{cursor:pointer}.diagram-token-button:hover{border-color:#9fb3c8;background:#f8fafc}.diagram-add-button{min-width:32px;padding:4px 8px;font-weight:700}.segmented-control{display:inline-flex;align-items:center;gap:0;border:1px solid var(--line);border-radius:6px;overflow:hidden;background:#fff}.segmented-control label{margin:0;display:inline-flex;align-items:center;min-height:32px;padding:0 10px;border-right:1px solid var(--line);font-size:13px;cursor:pointer}.segmented-control label:last-child{border-right:0}.segmented-control input{position:absolute;opacity:0;pointer-events:none}.segmented-control label:has(input:checked){background:#e6f4f1;color:#07575b;font-weight:700}.assistant-grid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(300px,.65fr);gap:12px}.assistant-status-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px}.assistant-draft-preview pre{max-height:360px;overflow:auto}.assistant-busy{display:grid;gap:6px;border:1px solid #b7d8d4;background:#f2faf8;padding:8px 10px;margin:0 0 10px}.assistant-busy-head{display:flex;align-items:center;gap:8px;justify-content:space-between;flex-wrap:wrap}.assistant-busy-title{display:inline-flex;align-items:center;gap:8px;font-weight:700;color:#07575b}.assistant-busy-spinner{width:14px;height:14px;border:2px solid #b7d8d4;border-top-color:#236c91;border-radius:50%;animation:cmdp-spin .8s linear infinite}.assistant-busy-elapsed{font-variant-numeric:tabular-nums;color:#334e68;font-size:12px}.assistant-draft-preview[aria-busy="true"]{position:relative}button[disabled]{opacity:.58;cursor:not-allowed}@media(max-width:1100px){.assistant-grid{grid-template-columns:1fr}}.visualization-table{table-layout:fixed}.visualization-table th,.visualization-table td{overflow-wrap:anywhere}.visualization-table th:nth-child(1){width:30%}.visualization-table th:nth-child(2){width:14%}.visualization-table th:nth-child(3){width:15%}.visualization-table th:nth-child(4){width:26%}.visualization-table th:nth-child(5){width:15%}.visualization-table input,.visualization-table select{width:100%;min-width:0}.visualization-link-table{table-layout:fixed}.visualization-link-table th,.visualization-link-table td{overflow-wrap:anywhere}.visualization-link-table input,.visualization-link-table select{width:100%;min-width:0}.visual-row-groups{margin-top:10px;display:grid;gap:6px}.visual-row-group{display:flex;gap:8px;align-items:end;flex-wrap:wrap}.visual-row-group label{flex:1 1 240px;min-width:0}.visual-row-group select{width:100%;min-width:0}.result-table-wrap{margin-top:8px}.result-table-toolbar{display:flex;align-items:center;justify-content:flex-end;gap:6px;min-height:30px;margin:0 0 2px}.result-table-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 4px;min-height:30px;flex-wrap:wrap}.result-table-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:0 0 auto;flex-wrap:wrap;min-width:30px}.cmdp-d2-svg{overflow:auto;background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:6px}.cmdp-d2-svg svg{max-width:100%;height:auto;display:block}.result-table-filter{width:240px;max-width:min(52vw,320px);height:30px;padding:4px 7px}.runtime-cache-control{position:relative;display:inline-flex;align-items:center}.runtime-cache-button{width:30px;height:30px;display:inline-flex;align-items:center;justify-content:center;padding:0;font-size:18px;line-height:1}.runtime-cache-button[data-disabled="true"]{opacity:.55;cursor:default}.runtime-cache-button.refreshing{animation:cmdp-spin 1s linear infinite}.runtime-cache-tooltip{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:50;min-width:250px;max-width:min(86vw,420px);padding:8px 10px;border:1px solid var(--line);background:#1f2933;color:#fff;box-shadow:0 8px 22px rgba(15,23,42,.18);font-size:12px;line-height:1.35;text-align:left}.runtime-cache-tooltip span{display:block;white-space:nowrap}.runtime-cache-control:hover .runtime-cache-tooltip,.runtime-cache-control:focus-within .runtime-cache-tooltip{display:block}.runtime-notice-shell{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin:0 0 8px}.runtime-notice-shell .notice{flex:1 1 auto;min-width:160px;overflow-wrap:normal;word-break:normal}.runtime-notice-actions{display:flex;justify-content:flex-end;flex:0 0 auto}.result-table-title{display:flex;align-items:center;gap:8px;flex:1 1 16rem;flex-wrap:wrap;min-width:160px;margin:0}.result-table-title h3{margin:0;font-size:13px;overflow-wrap:normal;word-break:normal;white-space:normal}.result-subtitle{font-size:12px;color:var(--muted);margin:10px 0 4px}.table-sort{border:0;background:transparent;padding:0;color:inherit;font:inherit;text-align:left}.table-sort:after{content:" ↕";font-size:10px;color:var(--muted)}.cmdp-density-compact th,.cmdp-density-compact td{padding:4px 6px}.cmdp-font-small{font-size:12px}.cmdp-font-normal{font-size:13px}.cmdp-font-large{font-size:15px}.cmdp-zebra tbody tr:nth-child(even) td{background:#fbfdff}.cmdp-row-group-cell{background:#f8fafc;font-weight:600;vertical-align:top}@media(max-width:700px){.diagram-template-field{grid-column:span 1}.object-selection-summary-button{grid-template-columns:16px minmax(0,1fr) auto}.object-selection-summary-kind{display:none}.field-help-button{width:44px;height:44px;min-height:44px}}@media(max-width:420px){.result-table-title{flex-basis:100%;min-width:0}.runtime-notice-shell .notice{min-width:0}.object-selection-summary-meta{display:none}}@keyframes cmdp-spin{to{transform:rotate(360deg)}}
@@ -10436,6 +10437,19 @@ function dynamicPagesClientScript() {
       fieldPickerNoMatches: 'No matching fields.',
       viewColumnAttributes: 'Attributes',
       viewColumnRelatedFields: 'Related fields',
+      matchingPickerDirect: 'Direct',
+      matchingPickerSource: 'Source card',
+      matchingPickerRelated: 'Related paths',
+      matchingPickerScope: 'Field scope',
+      setKeyCardId: 'Card ID',
+      setKeyRelatedId: 'Related card ID',
+      setKeyUnavailable: 'Key unavailable for {source}',
+      setKeyMetadataLoading: 'Loading key columns for {source}. Apply again when loading finishes.',
+      setKeyMetadataUnavailable: 'Could not load key columns for {source}. Retry the column picker.',
+      setKeyInvalid: 'Select a key column available in {source}.',
+      unionKeyOutput: 'Common output column',
+      unionKeyOutputInvalid: 'Use a unique new column name for each common output key.',
+      unionKeyOutputSparse: 'Key {field} is not supplied by every branch of {source}. Select a common output column.',
       viewColumnMetadataIncomplete: 'Some field metadata is unavailable. Check the catalog and try again.',
       fieldPickerPrompt: 'Enter at least 1 character to search.',
       fieldPickerChoose: 'Choose field',
@@ -11496,6 +11510,7 @@ function dynamicPagesClientScript() {
       objectGroupRegexExample: 'Example',
       objectGroupRegexMeaning: 'Use case',
       addObjectGroupRule: 'Add rule',
+      removeObjectGroupRule: 'Delete rule',
       applyObjectGroup: 'Apply object group',
       objectGroupApplied: 'Object group spec applied.',
       objectGroupUnapplied: 'Apply changes in Object group before saving or publishing.',
@@ -11554,6 +11569,7 @@ function dynamicPagesClientScript() {
       appendRelationPath: 'Add selected path',
       relationPathRequired: 'Select a source result and a catalog domain path.',
       addMatchingBlock: 'Add matching block',
+      flowResultName: 'Result name',
       matchingBlock: 'Matching block {number}',
       matchingFirstPair: 'First pair of selections',
       matchingPreviousResult: 'Previous result',
@@ -12135,6 +12151,19 @@ function dynamicPagesClientScript() {
       fieldPickerNoMatches: 'Подходящих полей нет.',
       viewColumnAttributes: 'Атрибуты',
       viewColumnRelatedFields: 'Поля по связям',
+      matchingPickerDirect: 'Прямые',
+      matchingPickerSource: 'Исходная карточка',
+      matchingPickerRelated: 'По связям',
+      matchingPickerScope: 'Область поиска',
+      setKeyCardId: 'ID карточки',
+      setKeyRelatedId: 'ID связанной карточки',
+      setKeyUnavailable: 'Ключ недоступен для «{source}»',
+      setKeyMetadataLoading: 'Загружаются колонки для «{source}». Повторите применение после загрузки.',
+      setKeyMetadataUnavailable: 'Не удалось загрузить колонки для «{source}». Откройте список колонок повторно.',
+      setKeyInvalid: 'Выберите колонку ключа, доступную в «{source}».',
+      unionKeyOutput: 'Общая выходная колонка',
+      unionKeyOutputInvalid: 'Для каждого общего ключа укажите новое уникальное имя колонки.',
+      unionKeyOutputSparse: 'Ключ «{field}» заполняется не всеми ветками «{source}». Выберите общую выходную колонку.',
       viewColumnMetadataIncomplete: 'Метаданные части полей недоступны. Проверьте каталог и повторите поиск.',
       fieldPickerPrompt: 'Введите минимум 1 символ для поиска.',
       fieldPickerChoose: 'Выберите поле',
@@ -13195,6 +13224,7 @@ function dynamicPagesClientScript() {
       objectGroupRegexExample: 'Пример',
       objectGroupRegexMeaning: 'Назначение',
       addObjectGroupRule: 'Добавить правило',
+      removeObjectGroupRule: 'Удалить правило',
       applyObjectGroup: 'Применить группу объектов',
       objectGroupApplied: 'Спецификация группы объектов применена.',
       objectGroupUnapplied: 'Перед сохранением или публикацией примените изменения в разделе «Группа объектов».',
@@ -13253,6 +13283,7 @@ function dynamicPagesClientScript() {
       appendRelationPath: 'Добавить выбранный путь',
       relationPathRequired: 'Выберите исходный результат и каталожный путь по домену.',
       addMatchingBlock: 'Добавить блок сопоставления',
+      flowResultName: 'Название результата',
       matchingBlock: 'Блок сопоставления {number}',
       matchingFirstPair: 'Первая пара выборок',
       matchingPreviousResult: 'Предыдущий результат',
@@ -16666,7 +16697,7 @@ function dynamicPagesClientScript() {
       return forView ? directCount >= resultLimit && relatedCount >= resultLimit : result.length >= resultLimit;
     }
 
-    function add(value, label, type, relation, related) {
+    function add(value, label, type, relation, related, owner) {
       var text = String(value || '').trim();
       if (!text || seen[text] || full() || (forView && scanned >= searchCandidateLimit)) return;
       seen[text] = true;
@@ -16681,6 +16712,7 @@ function dynamicPagesClientScript() {
       result.push({
         value: text,
         label: label || text,
+        ...(matchingPaths && owner ? { classLabel: owner.description || owner.name } : {}),
         ...(forView ? { group: related ? 'viewColumnRelatedFields' : 'viewColumnAttributes' } : {}),
         type: type || '',
         domain: relation.domain || '',
@@ -16705,7 +16737,7 @@ function dynamicPagesClientScript() {
         var path = prefix + attribute.name;
         var attributeLabel = matchingPaths ? (attribute.description || attribute.name) : catalogAttributeLabel(attribute);
         if (forView) {
-          add(path, (prefix && displayPrefix ? displayPrefix + ' -> ' : '') + attributeLabel, attribute.type, relation, Boolean(prefix));
+          add(path, (prefix && displayPrefix ? displayPrefix + ' -> ' : '') + attributeLabel, attribute.type, relation, Boolean(prefix), owner);
           return;
         }
         var label = (displayPrefix ? displayPrefix + ' -> ' : '') + attributeLabel + ' [' + path + ']';
@@ -17320,7 +17352,8 @@ function dynamicPagesClientScript() {
       item = item && typeof item === 'object' ? item : {};
       return {
         left: String(item.left || item.leftColumn || item.from || item.column || '').trim(),
-        right: String(item.right || item.rightColumn || item.with || item.column || '').trim()
+        right: String(item.right || item.rightColumn || item.with || item.column || '').trim(),
+        ...(typeof item.output === 'string' && item.output.trim() ? { output: item.output.trim() } : {})
       };
     }).filter(function (item) { return item.left && item.right; });
   }
@@ -17363,6 +17396,7 @@ function dynamicPagesClientScript() {
     return {
       id: explicit(['id'], fallback.id),
       type: type,
+      ...(has('name') ? { name: explicit(['name'], '') } : {}),
       from: explicit(['from', 'leftAlias'], fallback.from),
       with: explicit(['with', 'rightAlias'], fallback.with),
       as: explicit(['as', 'alias', 'outputAlias'], fallback.as),
@@ -17401,6 +17435,7 @@ function dynamicPagesClientScript() {
     return {
       id: value(['id'], 'relation:' + (alias || fallback.as)),
       type: 'relation',
+      ...(has('name') ? { name: value(['name'], '') } : {}),
       from: value(['from', 'sourceAlias', 'source'], fallback.from),
       as: alias,
       domain: value(['domain', 'domainName', 'domainCode'], ''),
@@ -17447,6 +17482,7 @@ function dynamicPagesClientScript() {
     return {
       id: value(['id'], 'existsRelated:' + (alias || fallback.as)),
       type: 'existsRelated',
+      ...(has('name') ? { name: value(['name'], '') } : {}),
       from: value(['from', 'sourceAlias', 'source'], fallback.from),
       with: value(['with', 'comparisonAlias', 'comparisonSource'], fallback.with),
       as: alias,
@@ -17493,6 +17529,7 @@ function dynamicPagesClientScript() {
     return {
       id: explicit(['id'], 'match:' + (alias || fallback.as)),
       type: 'match',
+      ...(has('name') ? { name: explicit(['name'], '') } : {}),
       from: explicit(['from', 'leftAlias'], fallback.from),
       with: withAlias,
       as: alias,
@@ -17545,6 +17582,26 @@ function dynamicPagesClientScript() {
     return label && label !== String(alias || '').trim() ? label : '';
   }
 
+  function hasEditableFlowName(kind) {
+    return ['match', 'relation', 'semiJoin', 'existsRelated', 'set'].includes(kind);
+  }
+
+  function namedFlowStepKind(step) {
+    return ({ matchRows: 'match', expandRelations: 'relation', semiJoinRows: 'semiJoin', existsRelatedRows: 'existsRelated',
+      unionRows: 'set', differenceRows: 'set', intersectRows: 'set' })[step?.type] || '';
+  }
+
+  function flowResultLabel(kind, operation, index, storedLabel, tableTitle) {
+    var fallback = objectFlowNeutralLabel(kind, operation, index);
+    if (Object.prototype.hasOwnProperty.call(operation, 'name')) return operation.name || fallback;
+    var alias = String(operation.as || '').trim();
+    var summaries = /^(?:Final result|(?:Конечный|Итоговый) результат|(?:Matching block|Related objects|Set operation|Semi-join|Exists related|Блок сопоставления|Связанные объекты|Сопоставление|Операция множеств|Полусоединение|Отбор по связям) \d+|Связь \d+(?:: .+)?)$/i;
+    var meaningful = [storedLabel, tableTitle].map(function (value) {
+      return objectFlowStoredLabel(value, alias);
+    }).find(function (value) { return value && !summaries.test(value); });
+    return meaningful || (/^(?:matchedObjects|relatedObjects|set|semiJoin|existsRelated)\d*$/i.test(alias) ? '' : alias) || fallback;
+  }
+
   function objectMatchingPresentationOutputs(model, spec, metadataSource) {
     model = model || {};
     spec = spec || defaultSpec();
@@ -17581,7 +17638,9 @@ function dynamicPagesClientScript() {
       var editedSelectionLabel = stage.kind === 'selection' && !(existing && existing.assistantManaged === true)
         ? String(stage.item && (stage.item.name || stage.item.title) || '').trim()
         : '';
-      var label = objectFlowStoredLabel(editedSelectionLabel, stage.alias)
+      var label = hasEditableFlowName(stage.kind) && !existing?.assistantManaged
+        ? flowResultLabel(stage.kind, stage.item, index, existing?.label, table?.title || table?.label)
+        : objectFlowStoredLabel(editedSelectionLabel, stage.alias)
         || objectFlowStoredLabel(existing && existing.label, stage.alias)
         || objectFlowStoredLabel(table && (table.title || table.label), stage.alias)
         || objectFlowNeutralLabel(stage.kind, stage.item, index);
@@ -17797,8 +17856,8 @@ function dynamicPagesClientScript() {
 
   function formatObjectSelectionColumnLabel(spec, alias, field) {
     var text = String(field || '').trim();
-    var prefix = objectSelectionDisplayNameForAlias(spec || defaultSpec(), alias);
-    return prefix + (text ? '.' + text : '');
+    var prefix = userFacingResultLabel(alias, spec || defaultSpec());
+    return prefix && text ? prefix + '.' + text : prefix || text;
   }
 
   function matchingSelectionsForSpec(spec) {
@@ -17832,7 +17891,7 @@ function dynamicPagesClientScript() {
       className: className || state.selectedClass || '',
       from: '',
       columns: [],
-      rules: [{ action: 'include', path: 'Code', rightExpression: '.*' }]
+      rules: []
     };
   }
 
@@ -17915,7 +17974,7 @@ function dynamicPagesClientScript() {
       limit: rawLimit == null || rawLimit === '' ? undefined : Number(rawLimit),
       filterJoin: selection.filterJoin === 'all' ? 'all' : 'any',
       columns: normalizeObjectSelectionColumns(selection.columns || selection.source && selection.source.columns || selection.output && selection.output.columns),
-      rules: rules.length ? rules.map(normalizeObjectSelectionRule) : [normalizeObjectSelectionRule({ action: 'include', path: 'Code', regex: '.*' })]
+      rules: rules.map(normalizeObjectSelectionRule)
     };
   }
 
@@ -18042,10 +18101,10 @@ function dynamicPagesClientScript() {
           name: visual.output && visual.output.title || defaultObjectSelectionName(0),
           alias: visual.output && visual.output.alias || 'objects',
           className: visual.source && visual.source.className || '',
-          rules: visualRules.length ? visualSelectionRules(visual.output?.alias || 'objects', visualRules) : [{ action: 'include', path: 'Code', regex: '.*' }]
+          rules: visualSelectionRules(visual.output?.alias || 'objects', visualRules)
         }, 0)],
         className: visual.source && visual.source.className || '',
-        rules: visualRules.length ? visualRules : [{ action: 'include', path: 'Code', regex: '.*' }]
+        rules: visualRules
       };
     }
 
@@ -18075,7 +18134,7 @@ function dynamicPagesClientScript() {
 
     var model = {
       className: getSpecClassFallback(spec) || state.selectedClass || '',
-      rules: [{ action: 'include', path: 'Code', rightExpression: '.*' }]
+      rules: []
     };
     model.selections = [normalizeObjectSelection({
       name: defaultObjectSelectionName(0),
@@ -18110,7 +18169,7 @@ function dynamicPagesClientScript() {
       return viewColumnQueryText(title) === prefix + (index + 1);
     });
     if (title && !generated) return title;
-    return objectSelectionIndexFromAlias(alias) < 0 ? alias : objectSelectionDisplayName(index || 0);
+    return defaultObjectSelectionName(index || 0);
   }
 
   function selectionOptionRows(spec, selectedName) {
@@ -18235,10 +18294,14 @@ function dynamicPagesClientScript() {
 
   function renderCatalogFieldPickerRows(options, selectedName, query) {
     var matchingColumns = Boolean(options.matchingColumns);
-    var matches = catalogFieldPickerMatches(options, selectedName, matchingColumns ? '' : query);
+    var scoped = Boolean(options.matchingScope);
+    var matches = scoped ? options : catalogFieldPickerMatches(options, selectedName, matchingColumns ? '' : query);
     var visible = matches.slice(0, 60);
     var groups = [];
-    if (matchingColumns) {
+    if (scoped) {
+      groups = [{ name: options.matchingScope === 'related' ? 'viewColumnRelatedFields'
+        : options.matchingScope === 'source' ? 'matchingPickerSource' : 'viewColumnAttributes', fields: visible }];
+    } else if (matchingColumns) {
       groups = [
         { name: 'viewColumnAttributes', fields: matches.filter(function (item) { return item.group !== 'viewColumnRelatedFields'; }) },
         { name: 'viewColumnRelatedFields', fields: matches.filter(function (item) { return item.group === 'viewColumnRelatedFields'; }) }
@@ -18261,9 +18324,10 @@ function dynamicPagesClientScript() {
       return '<button type="button" role="option" data-action="catalog-field-picker-select" data-catalog-field-picker-value="' + escapeHtml(value) + '"' +
         (Array.isArray(item && item.path) ? ' data-catalog-field-picker-path="' + escapeHtml(JSON.stringify(item.path)) + '"' : '') +
         (value === String(selectedName || '') ? ' aria-selected="true"' : '') + ' data-catalog-field-picker-index="' + escapeHtml(String(index)) + '"' +
-        (matchingColumns ? ' title="' + escapeHtml(value) + '"' : '') + '><span>' +
+        (matchingColumns ? ' title="' + escapeHtml(options.matchingScope === 'keys' ? item.label : item.displayPath || value) + '"' : '') + '><span>' +
         escapeHtml(String(item && item.label || value)) + '</span><span class="catalog-field-picker-path">' +
-        escapeHtml(matchingColumns ? (item.source || '') : value) + '</span></button>';
+        escapeHtml(options.matchingScope === 'keys' ? '' : matchingColumns ? (item.source || '') : value) + '</span>' +
+        (scoped && options.matchingScope !== 'keys' ? '<span class="catalog-field-picker-path">' + escapeHtml(matchingPickerFieldDetail(item, value)) + '</span>' : '') + '</button>';
     }
     if (!visible.length) return summary + '<div class="catalog-field-picker-empty">' + escapeHtml(t('fieldPickerNoMatches')) + '</div>';
     if (!matchingColumns && !options.objectGroupPaths) return summary + visible.map(row).join('');
@@ -18317,7 +18381,7 @@ function dynamicPagesClientScript() {
     var selected = String(selectedName || '');
     var label = catalogFieldPickerSelectedLabel(initialOptions, selected);
     var disabled = Boolean(context.disabled);
-    var paged = context.matching || ['view', 'viewLargeResult', 'viewLargeMatch', 'viewLargeAttribute'].includes(context.kind);
+    var paged = context.matching || ['set-key', 'view', 'viewLargeResult', 'viewLargeMatch', 'viewLargeAttribute'].includes(context.kind);
     var contextAttributes = Object.keys(context).map(function (key) {
       if (key === 'disabled' || key === 'labelledby' || key === 'describedby') return '';
       return ' data-catalog-field-picker-' + escapeHtml(key) + '="' + escapeHtml(String(context[key] || '')) + '"';
@@ -18325,8 +18389,24 @@ function dynamicPagesClientScript() {
     return '<div class="catalog-field-picker" data-catalog-field-picker' + (paged ? ' data-catalog-field-picker-paged' : '') + contextAttributes + '>' +
       '<input type="hidden" data-catalog-field-picker-value data-catalog-field-picker-selected-label="' + escapeHtml(label) + '" ' + fieldAttribute + ' value="' + escapeHtml(selected) + '"' + (disabled ? ' disabled' : '') + '>' +
       '<button type="button" class="catalog-field-picker-toggle" data-action="catalog-field-picker-toggle" aria-expanded="false"' + (context.labelledby ? ' id="' + escapeHtml(context.labelledby + '-value') + '" aria-labelledby="' + escapeHtml(context.labelledby + ' ' + context.labelledby + '-value') + '"' : '') + (context.describedby ? ' aria-describedby="' + escapeHtml(context.describedby) + '"' : '') + (disabled ? ' disabled' : '') + '>' + escapeHtml(label || t('fieldPickerChoose')) + '</button>' +
-      '<div class="catalog-field-picker-menu" data-catalog-field-picker-menu hidden><input type="search" data-catalog-field-picker-search placeholder="' + escapeHtml(t('fieldPickerSearch')) + '" autocomplete="off" aria-label="' + escapeHtml(t('fieldPickerSearchAria')) + '"><div role="listbox" data-catalog-field-picker-results>' +
+      (context.matching ? '<small class="catalog-field-picker-path matching-picker-detail" data-matching-picker-detail>' + escapeHtml(selected) + '</small>' : '') +
+      '<div class="catalog-field-picker-menu" data-catalog-field-picker-menu hidden>' +
+      (context.matching ? renderMatchingPickerScopes() : '') +
+      '<input type="search" data-catalog-field-picker-search placeholder="' + escapeHtml(t('fieldPickerSearch')) + '" autocomplete="off" aria-label="' + escapeHtml(t('fieldPickerSearchAria')) + '"><div role="listbox" data-catalog-field-picker-results>' +
       renderCatalogFieldPickerPrompt() + '</div>' + (paged ? '<div data-catalog-field-picker-pages></div>' : '') + '</div></div>';
+  }
+
+  function renderMatchingPickerScopes() {
+    return '<div class="catalog-field-picker-summary" data-matching-picker-caption></div>' +
+      '<div class="matching-picker-scopes" role="group" aria-label="' + escapeHtml(t('matchingPickerScope')) + '">' +
+      [['direct', 'matchingPickerDirect'], ['source', 'matchingPickerSource'], ['related', 'matchingPickerRelated']].map(function (item) {
+        return '<button type="button" data-action="catalog-field-picker-scope" data-catalog-field-picker-scope="' + item[0] +
+          '" aria-pressed="' + (item[0] === 'direct') + '"' + (item[0] === 'source' ? ' hidden' : '') + '>' + escapeHtml(t(item[1])) + '</button>';
+      }).join('') + '</div>';
+  }
+
+  function matchingPickerFieldDetail(item, value) {
+    return [item?.classLabel, item?.displayPath || value].filter(Boolean).join(' · ');
   }
 
   function renderCatalogFieldMultiPicker(fieldAttribute, selectedNames, initialOptions, context) {
@@ -18458,7 +18538,7 @@ function dynamicPagesClientScript() {
     function add(item, source, group) {
       if (seen.has(item.value) || projected && !projected.has(item.value) || exact !== undefined && exact !== item.value) return;
       seen.add(item.value);
-      options.push({ value: item.value, label: item.label, source: source.label, group: group });
+      options.push({ value: item.value, label: designerColumnCaption(spec, item.label), source: source.label, group: group });
     }
     var step = (spec.steps || []).find(function (item) { return item && item.as === alias; });
     // New paths without a projection can only be read from the primary card.
@@ -18702,8 +18782,57 @@ function dynamicPagesClientScript() {
     var operationIndex = Number(node && node.getAttribute('data-flow-operation-index') || 0);
     var alias = picker.getAttribute('data-catalog-field-picker-source') || '';
     var query = matchingPickerQuery(model, spec, alias, operationIndex, text);
+    if (exact === undefined) query.scope = picker._matchingPickerScope || 'direct';
     var rows = flowColumnOptionRows(model, spec, alias, operationIndex, {}, true, '', query, exact);
     return { rows: rows, query: query };
+  }
+
+  function matchingPickerClassLabel(className) {
+    return catalogClassByName(className)?.description || className || '';
+  }
+
+  function matchingPickerHasSourceCard(operations, alias, seen) {
+    if (!alias || seen.has(alias)) return false;
+    seen.add(alias);
+    var step = operations.find(function (item) { return item.as === alias; });
+    if (!step) return false;
+    return step.type === 'relation' || matchingPickerHasSourceCard(operations, step.from, seen) ||
+      ((step.type === 'match' || step.type === 'union') && matchingPickerHasSourceCard(operations, step.with, seen));
+  }
+
+  function syncMatchingPickerScopes(picker) {
+    var node = picker.closest('[data-flow-operation]');
+    var index = Number(node?.getAttribute('data-flow-operation-index') || 0);
+    var model = captureRelationDraftFromDom();
+    var spec = readCurrentSpec();
+    var alias = picker.getAttribute('data-catalog-field-picker-source');
+    var rows = priorMaterializedAliasRows(model, index, spec);
+    var operations = flowOperations(model).slice(0, index);
+    var className = operations.find(function (item) { return item.type === 'relation' && item.as === alias; })?.targetClass ||
+      model.selections?.find(function (item) { return item.alias === alias; })?.className || sourceClassForAlias(spec, alias);
+    var field = picker.querySelector('[data-catalog-field-picker-value]');
+    var side = field.matches('[data-matching-rule-field="leftColumn"]') ? 'matchingLeftAttribute' : 'matchingRightAttribute';
+    picker.querySelector('[data-matching-picker-caption]').textContent =
+      [t(side), rows.find(function (row) { return row.alias === alias; })?.label, matchingPickerClassLabel(className)].filter(Boolean).join(' · ');
+    picker.querySelectorAll('[data-catalog-field-picker-scope]').forEach(function (button) {
+      var value = button.getAttribute('data-catalog-field-picker-scope');
+      button.hidden = value === 'source' && !matchingPickerHasSourceCard(operations, alias, new Set());
+      button.setAttribute('aria-pressed', String(value === picker._matchingPickerScope));
+    });
+  }
+
+  function changeMatchingPickerScope(button) {
+    var picker = button.closest('[data-catalog-field-picker-matching]');
+    var input = picker?.querySelector('[data-catalog-field-picker-search]');
+    if (!input || button.hidden) return;
+    if (input._catalogFieldPickerRefreshTimer) {
+      window.clearTimeout(input._catalogFieldPickerRefreshTimer);
+      input._catalogFieldPickerRefreshTimer = null;
+    }
+    picker._matchingPickerScope = button.getAttribute('data-catalog-field-picker-scope');
+    syncMatchingPickerScopes(picker);
+    refreshCatalogFieldPickerResults(input);
+    picker.querySelector('[data-catalog-field-picker-results]').scrollTop = 0;
   }
 
   function pagedCatalogPickerRows(picker, spec, text, exact) {
@@ -18713,7 +18842,18 @@ function dynamicPagesClientScript() {
     var kind = picker.getAttribute('data-catalog-field-picker-kind');
     var alias = picker.getAttribute('data-catalog-field-picker-source');
     var rows;
-    if (kind === 'viewLargeAttribute') {
+    if (kind === 'set-key') {
+      var model = captureRelationDraftFromDom();
+      var index = Number(picker.closest('[data-flow-operation]')?.getAttribute('data-flow-operation-index') || 0);
+      var needle = viewColumnQueryText(text);
+      var columns = setOperationColumnRows(spec, model, index, alias);
+      rows = columns.filter(function (item) {
+        return exact !== undefined ? item.value === exact : !needle ||
+          viewColumnQueryText(item.label + ' ' + item.value).includes(needle);
+      });
+      return { rows: rows, query: { scope: 'keys', needle: needle, missing: columns.missingClasses,
+        source: operationLabelForInput(model, index, alias, spec) } };
+    } else if (kind === 'viewLargeAttribute') {
       var className = picker.getAttribute('data-catalog-field-picker-class');
       var owner = catalogClassByName(className);
       var loaded = state.catalogAttributeLoaded[catalogAttributeLoadKey(className)];
@@ -18745,7 +18885,9 @@ function dynamicPagesClientScript() {
 
   function hydrateMatchingFieldLabels(container) {
     if (!container) return;
-    var pickers = Array.from(container.querySelectorAll('[data-catalog-field-picker-paged]')).filter(function (picker) {
+    var candidates = container.matches?.('[data-catalog-field-picker-paged]') ? [container]
+      : Array.from(container.querySelectorAll('[data-catalog-field-picker-paged]'));
+    var pickers = candidates.filter(function (picker) {
       return Boolean(picker.querySelector('[data-catalog-field-picker-value]')?.value);
     });
     if (!pickers.length) return;
@@ -18760,11 +18902,24 @@ function dynamicPagesClientScript() {
         if (!picker.isConnected || state.sessionInstance !== sessionInstance || field.value !== selected || !toggle) return;
         var result = pagedCatalogPickerRows(picker, spec, '', selected);
         var option = result.rows.find(function (row) { return row.value === selected; });
-        var load = loadMatchingPickerFields(result.query.missing, attempts);
-        var label = load ? t('fieldPickerLoading') : option?.label || t('matchingFieldUnavailable', { field: selected });
+        var setKey = result.query.scope === 'keys';
+        var load = setKey && option ? null : loadMatchingPickerFields(result.query.missing, attempts);
+        var label = load ? t('fieldPickerLoading') : option?.label || (setKey
+          ? t(result.query.missing.size ? 'setKeyMetadataUnavailable' : 'setKeyUnavailable', {
+            source: result.query.source
+          })
+          : t('matchingFieldUnavailable', { field: selected }));
         field.setAttribute('data-catalog-field-picker-selected-label', label);
         toggle.textContent = label;
-        toggle.title = !load && option ? option.label + ' (' + selected + ')' : label;
+        toggle.title = !setKey && !load && option ? option.label + ' (' + (option.displayPath || selected) + ')' : label;
+        if (setKey) {
+          if (option || result.query.missing.size) toggle.removeAttribute('aria-invalid');
+          else toggle.setAttribute('aria-invalid', 'true');
+          if (load) toggle.setAttribute('aria-busy', 'true');
+          else toggle.removeAttribute('aria-busy');
+        }
+        var detail = picker.querySelector('[data-matching-picker-detail]');
+        if (detail) detail.textContent = matchingPickerFieldDetail(option, selected);
         if (load) load.then(hydrate);
       }
       hydrate();
@@ -18774,7 +18929,16 @@ function dynamicPagesClientScript() {
   function renderMatchingFieldPage(picker, results, rows, query, selected, search) {
     var pageSize = 60;
     var ordered = search.ordered;
-    if (!ordered) {
+    if (!ordered && query.scope) {
+      var exact = viewColumnQueryText(query.needle);
+      ordered = search.ordered = catalogFieldPickerMatches(rows, selected, '').sort(function (left, right) {
+        if (!exact) return 0;
+        var rank = function (item) {
+          return viewColumnQueryText(item.value) === exact ? 0 : viewColumnQueryText(item.field || item.label) === exact ? 1 : 2;
+        };
+        return rank(left) - rank(right);
+      });
+    } else if (!ordered) {
       var matches = catalogFieldPickerMatches(rows, selected, '');
       var direct = matches.filter(function (item) { return item.group !== 'viewColumnRelatedFields'; });
       var related = matches.filter(function (item) { return item.group === 'viewColumnRelatedFields'; });
@@ -18795,6 +18959,7 @@ function dynamicPagesClientScript() {
     var first = page * pageSize;
     var visible = ordered.slice(first, first + pageSize);
     visible.matchingColumns = true;
+    visible.matchingScope = query.scope;
     visible.metadataIncomplete = query.missing.size > 0;
     visible.searchTruncated = query.searchTruncated;
     visible.searchCandidateLimit = query.searchCandidateLimit;
@@ -18810,16 +18975,22 @@ function dynamicPagesClientScript() {
 
   function refreshMatchingFieldPicker(picker, input, field, results, text) {
     var search = picker._matchingFieldSearch;
-    if (!search || search.text !== text || search.sessionInstance !== state.sessionInstance) {
-      search = picker._matchingFieldSearch = { text: text, attempts: new Set(), page: 0, pending: false, sessionInstance: state.sessionInstance };
+    var scope = picker._matchingPickerScope;
+    if (!search || search.text !== text || search.scope !== scope || search.sessionInstance !== state.sessionInstance) {
+      search = picker._matchingFieldSearch = { text: text, scope: scope, attempts: new Set(), page: 0, pending: false, sessionInstance: state.sessionInstance };
     }
-    if (!text) {
+    if (!text && scope !== 'direct' && scope !== 'source' && scope !== 'keys') {
       results.innerHTML = renderCatalogFieldPickerPrompt();
       picker.querySelector('[data-catalog-field-picker-pages]').replaceChildren();
       picker._catalogFieldPickerOptions = [];
       return;
     }
     if (search.pending) return;
+    if (scope === 'keys' && search.catalogRevision !== state.catalogRevision) {
+      search.catalogRevision = state.catalogRevision;
+      search.result = null;
+      search.ordered = null;
+    }
     if (search.result) {
       renderMatchingFieldPage(picker, results, search.result.rows, search.result.query, field.value, search);
       scheduleFieldPickerMenuPosition(picker);
@@ -18835,6 +19006,7 @@ function dynamicPagesClientScript() {
       results.innerHTML = '<div class="catalog-field-picker-empty" role="status">' + escapeHtml(t('fieldPickerLoading')) + '</div>';
       load.then(function () {
         search.pending = false;
+        if (scope === 'keys' && picker.isConnected && search.sessionInstance === state.sessionInstance) hydrateMatchingFieldLabels(picker);
         if (picker.isConnected && picker._matchingFieldSearch === search && input.value.trim() === text && !fieldPickerMenu(picker).hidden) {
           refreshCatalogFieldPickerResults(input);
         }
@@ -18934,6 +19106,14 @@ function dynamicPagesClientScript() {
       if (pages) pages.replaceChildren();
       var results = picker.querySelector('[data-catalog-field-picker-results]');
       if (results) results.innerHTML = renderCatalogFieldPickerPrompt();
+      if (picker.hasAttribute('data-catalog-field-picker-matching')) {
+        picker._matchingPickerScope = 'direct';
+        syncMatchingPickerScopes(picker);
+        refreshCatalogFieldPickerResults(input);
+      } else if (picker.hasAttribute('data-catalog-field-picker-set-key')) {
+        picker._matchingPickerScope = 'keys';
+        refreshCatalogFieldPickerResults(input);
+      }
       scheduleFieldPickerMenuPosition(picker);
       window.setTimeout(function () { input.focus(); }, 0);
     }
@@ -19094,7 +19274,16 @@ function dynamicPagesClientScript() {
     var selectedLabel = String(target.querySelector('span') && target.querySelector('span').textContent || hidden.value || t('fieldPickerChoose')).trim();
     hidden.setAttribute('data-catalog-field-picker-selected-label', selectedLabel);
     toggle.textContent = selectedLabel;
-    if (picker.hasAttribute('data-catalog-field-picker-paged')) toggle.title = selectedLabel + ' (' + value + ')';
+    var selectedOption = (picker._catalogFieldPickerOptions || []).find(function (item) { return item.value === value; });
+    if (picker.hasAttribute('data-catalog-field-picker-set-key')) {
+      toggle.title = selectedLabel;
+      toggle.removeAttribute('aria-invalid');
+      toggle.removeAttribute('aria-busy');
+    } else if (picker.hasAttribute('data-catalog-field-picker-paged')) toggle.title = selectedLabel + ' (' + (selectedOption?.displayPath || value) + ')';
+    var detail = picker.querySelector('[data-matching-picker-detail]');
+    if (detail) {
+      detail.textContent = matchingPickerFieldDetail(selectedOption, value);
+    }
     closeCatalogFieldPickers();
     clearDraftExecutionState({ clearExtractionSource: true });
     hidden.dispatchEvent(new Event('change', { bubbles: true }));
@@ -19126,6 +19315,8 @@ function dynamicPagesClientScript() {
       toggle.textContent = t('fieldPickerChoose');
       toggle.removeAttribute('title');
     }
+    var detail = picker?.querySelector('[data-matching-picker-detail]');
+    if (detail) detail.textContent = '';
   }
 
   function matchingLeftColumnOptions(spec, model, blockIndex, block, includeCatalogPaths) {
@@ -19471,7 +19662,7 @@ function dynamicPagesClientScript() {
         renderFieldHelp(skipId, t('objectGroupSkipMissing'), t('objectGroupSkipMissingHelp'), true) + '</div>' +
         '<small class="muted" role="status" data-object-group-skip-missing-invalid' + (rule.skipIfParamMissing && !canSkip ? '' : ' hidden') + '>' +
         escapeHtml(t('objectGroupSkipMissingInvalid')) + '</small></div></td>',
-      '<td><button data-action="clear-object-scope-row">' + t('clear') + '</button></td>',
+      '<td><button type="button" data-action="clear-object-scope-row">' + t('removeObjectGroupRule') + '</button></td>',
       '</tr>'
     ].join('');
   }
@@ -19682,8 +19873,7 @@ function dynamicPagesClientScript() {
     return '<div class="object-selection object-selection-summary" data-object-selection-summary="' + escapeHtml(id) + '">' +
       '<button type="button" class="object-selection-summary-button" data-action="object-selection-expand" data-object-selection-id="' + escapeHtml(id) + '">' +
       '<span class="object-selection-summary-marker" aria-hidden="true">›</span>' +
-      '<span class="object-selection-summary-kind">' + escapeHtml(t('objectSelectionSummaryKind', { number: index + 1 })) + '</span>' +
-      '<span class="object-selection-summary-name">' + escapeHtml(selection && selection.name || defaultObjectSelectionName(index)) + '</span>' +
+      '<span class="object-selection-summary-name" style="grid-column:2/-2">' + escapeHtml(objectSelectionLabel(selection, index, spec)) + '</span>' +
       '<span class="object-selection-summary-meta">' + escapeHtml((className || t('objectGroupSourceClass')) + ' · ' + t('objectSelectionRulesCount', { count: rules })) + '</span>' +
       '</button></div>';
   }
@@ -19718,11 +19908,13 @@ function dynamicPagesClientScript() {
     var help = t('objectSelectionLimitHelp') + ' ' + rowHelp + ' ' + reportRowRecommendationHelp();
     return [
       '<div class="object-selection" data-object-selection data-object-selection-index="' + index + '" data-object-selection-id="' + escapeHtml(selection.id || ('selection:' + selection.alias)) + '" data-object-filter-join="' + escapeHtml(selection.filterJoin) + '">',
-      '<div class="section-title-row"><h3>' + escapeHtml(t('objectSelectionSummaryKind', { number: index + 1 }) + ': ' + (selection.name || defaultObjectSelectionName(index))) + '</h3>',
+      '<div class="section-title-row">' + (assistantManagedObjectFlow(spec)
+        ? '<h3>' + escapeHtml(objectSelectionLabel(selection, index, spec)) + '</h3>'
+        : '<h3 style="min-width:0"><input data-object-selection-field="name" aria-label="' + escapeHtml(t('objectSelectionTitle')) +
+          '" style="width:100%;min-width:0;font:inherit" value="' + escapeHtml(objectSelectionLabel(selection, index, spec)) + '"></h3>'),
       '<div><button data-action="add-object-scope-row">' + t('addObjectGroupRule') + '</button><button data-action="remove-object-selection" data-object-selection-index="' + index + '"' + (dependencies.length ? ' disabled title="' + escapeHtml(t('objectSelectionDeleteDependencies', { items: dependencies.join(', ') })) + '"' : '') + '>' + escapeHtml(t('removeObjectSelection')) + '</button></div></div>',
       '<div class="settings-grid">',
-      '<label>' + t('objectSelectionTitle') + '<input data-object-selection-field="name" value="' + escapeHtml(selection.name || defaultObjectSelectionName(index)) + '"></label>',
-      renderResultAliasField('data-object-selection-field="alias"', selection.alias || objectSelectionAlias(index), spec),
+      '<input type="hidden" data-object-selection-field="alias" value="' + escapeHtml(selection.alias || objectSelectionAlias(index)) + '">',
       '<label>' + t('objectGroupSourceClass') + '<select' + classId + ' data-object-selection-field="className">' + renderObjectGroupSourceClassOptions(selection.className) + '</select></label>',
       '<div class="setting-field"><div class="field-label-row"><label for="' + sourceFieldId + '">' + t('objectSelectionFrom') + '</label>' +
         renderFieldHelp(sourceFieldId, t('objectSelectionFrom'), t('objectSelectionFromHelp'), true) + '</div>' +
@@ -19838,11 +20030,16 @@ function dynamicPagesClientScript() {
     return model && Array.isArray(model.operations) ? model.operations : [];
   }
 
-  function operationLabel(operation, index, matchIndex, setIndex, spec) {
+  function operationLabel(operation, index, matchIndex, setIndex, spec, model) {
     if (assistantManagedObjectFlow(spec)) return userFacingResultLabel(operation && operation.as, spec);
-    if (operation && operation.type === 'match') return t('matchingBlock', { number: matchIndex + 1 });
+    if (operation) {
+      var kind = objectFlowOperationKind(operation);
+      var table = findResultTableByName(spec, operation.as);
+      var saved = getStoredVisualModel(spec, 'objectMatching')?.outputs?.find(function (output) { return output.alias === operation.as; });
+      var number = flowOperations(model).slice(0, index).filter(function (item) { return objectFlowOperationKind(item) === kind; }).length;
+      return flowResultLabel(kind, operation, number, saved?.label, table?.title || table?.label);
+    }
     if (operation && operation.type === 'semiJoin') return t('semiJoinOperation', { number: index + 1 });
-    if (operation && operation.type === 'relation') return String(operation.label || operation.name || operation.as || '').trim() || t('relationOperation', { number: index + 1 });
     if (operation && operation.type === 'existsRelated') return t('existsRelatedOperation', { number: index + 1 });
     return t('setOperation', { number: setIndex + 1 });
   }
@@ -19856,7 +20053,7 @@ function dynamicPagesClientScript() {
       var earlier = flowOperations(model).slice(0, index);
       var matchIndex = earlier.filter(function (item) { return item.type === 'match'; }).length;
       var setIndex = earlier.length - matchIndex;
-      rows.push({ alias: operation.as, label: operationLabel(operation, index, matchIndex, setIndex, spec) });
+      rows.push({ alias: operation.as, label: operationLabel(operation, index, matchIndex, setIndex, spec, model) });
     });
     return rows.filter(function (row, index) {
       return row.alias && rows.findIndex(function (candidate) { return candidate.alias === row.alias; }) === index;
@@ -19876,7 +20073,7 @@ function dynamicPagesClientScript() {
     return ['Class', '_id', 'Code', 'Description'].includes(name) ? { name: name } : null;
   }
 
-  function matchingExactCatalogField(owner, value, parts, query) {
+  function matchingExactCatalogField(owner, value, parts, query, details) {
     if (!catalogFieldReadable(owner)) return '';
     if (!state.catalogAttributeLoaded[catalogAttributeLoadKey(owner.name)]) {
       query.missing.add(owner.name);
@@ -19911,6 +20108,7 @@ function dynamicPagesClientScript() {
     }
     var item = matchingDirectField(owner, terminal);
     if (!item) return '';
+    if (details) details.classLabel = owner.description || owner.name;
     parts.push(item.description || item.name);
     return parts.join(' -> ');
   }
@@ -19927,6 +20125,7 @@ function dynamicPagesClientScript() {
   }
 
   function matchingCatalogFieldRows(className, alias, query, exact, prefix) {
+    if (query.scope === 'source' && exact === undefined) return [];
     var owner = catalogClassByName(className);
     if ((!owner || catalogFieldReadable(owner)) && className && !state.catalogAttributeLoaded[catalogAttributeLoadKey(className)]) {
       query.missing.add(className);
@@ -19934,13 +20133,14 @@ function dynamicPagesClientScript() {
     }
     if (!catalogFieldReadable(owner)) return [];
     var caption = query.labels.get(alias) || alias;
-    function row(value, label, group) {
-      return { value: value, label: label, source: caption, group: group };
+    function row(value, label, group, classLabel) {
+      return { value: value, label: label, source: caption, classLabel: classLabel || owner.description || owner.name, displayPath: value, group: group };
     }
     if (exact !== undefined) {
       if (!exact) return [];
-      var label = matchingExactCatalogField(owner, exact, [], query);
-      return label ? [row(exact, label, exact.includes('.') ? 'viewColumnRelatedFields' : 'viewColumnAttributes')] : [];
+      var details = {};
+      var label = matchingExactCatalogField(owner, exact, [], query, details);
+      return label ? [row(exact, label, exact.includes('.') ? 'viewColumnRelatedFields' : 'viewColumnAttributes', details.classLabel)] : [];
     }
     var fields = [];
     var needle = matchingPathNeedle(query.needle, prefix);
@@ -19948,24 +20148,25 @@ function dynamicPagesClientScript() {
     function matches(value, label, technical) {
       return !query.needle || viewColumnQueryText(value + ' ' + label + ' ' + technical).includes(query.needle);
     }
-    var attributes = new Map(['Class', '_id', 'Code', 'Description'].map(function (name) { return [name, { name: name }]; }));
-    (owner.attributes || []).forEach(function (item) { if (item?.name) attributes.set(item.name, item); });
-    attributes.forEach(function (item, name) {
-      if (!catalogFieldReadable(item)) return;
-      var label = item.description || item.name;
-      var technical = prefix && prefix.endsWith('Source_') && Object.hasOwn(sourceFields, name)
-        ? prefix.slice(0, -7) + sourceFields[name] : (prefix || '') + name;
-      if (matches(name, label, technical)) {
-        fields.push(row(name, label, 'viewColumnAttributes'));
-      }
-    });
+    if (query.scope !== 'related') {
+      var attributes = new Map(['Class', '_id', 'Code', 'Description'].map(function (name) { return [name, { name: name }]; }));
+      (owner.attributes || []).forEach(function (item) { if (item?.name) attributes.set(item.name, item); });
+      attributes.forEach(function (item, name) {
+        if (!catalogFieldReadable(item)) return;
+        var label = item.description || item.name;
+        var technical = prefix && prefix.endsWith('Source_') && Object.hasOwn(sourceFields, name)
+          ? prefix.slice(0, -7) + sourceFields[name] : (prefix || '') + name;
+        if (matches(name, label, technical)) fields.push(row(name, label, 'viewColumnAttributes'));
+      });
+    }
+    if (query.scope === 'direct') return fields;
     var paths = catalogScopePathOptions(className, needle, true, true);
     (paths.missingClasses || []).forEach(function (name) { query.missing.add(name); });
     query.searchTruncated = query.searchTruncated || paths.searchTruncated;
     query.searchCandidateLimit = paths.searchCandidateLimit;
     return fields.concat(paths.filter(function (item) {
       return matches(item.value, item.label, (prefix || '') + item.value);
-    }).map(function (item) { return row(item.value, item.label, item.group); }));
+    }).map(function (item) { return row(item.value, item.label, item.group, item.classLabel); }));
   }
 
   function matchingPickerQuery(model, spec, alias, operationIndex, query) {
@@ -19998,11 +20199,14 @@ function dynamicPagesClientScript() {
       ? (Object.hasOwn(sourceFields, exact) ? sourceFields[exact]
         : derivedSource && exact.startsWith(relationPrefix) ? exact.slice(relationPrefix.length) : '') : exact;
     var prefixSoFar = technicalPrefix || '';
-    var left = matching && leftKey === '' || relation && !derivedSource ? []
-      : flowColumnOptionRows(model, spec, operation.from, operationIndex, seenAliases, includeCatalogPaths, searchQuery, matching, leftKey,
+    var scope = matching?.scope;
+    var sourceQuery = relation && scope === 'source' ? { ...matching, scope: 'direct' } : matching;
+    var left = matching && leftKey === '' || relation && (!derivedSource || scope === 'direct') ? []
+      : flowColumnOptionRows(model, spec, operation.from, operationIndex, seenAliases, includeCatalogPaths, searchQuery, sourceQuery, leftKey,
         prefixSoFar + relationPrefix);
     if (relation) {
-      var relationColumns = ['Domain', 'RelationId', 'RelationDirection', 'RelationSourceSide', 'RelatedClass', 'RelatedId']
+      var relationColumns = (scope === 'source' || scope === 'related' ? [] :
+        ['Domain', 'RelationId', 'RelationDirection', 'RelationSourceSide', 'RelatedClass', 'RelatedId'])
         .concat(matching ? [] : ['Class', '_id', 'Code', 'Description']).map(function (column) {
         return { value: column, label: column };
       });
@@ -20017,17 +20221,20 @@ function dynamicPagesClientScript() {
               : value === 'Description' ? 'SourceDescription'
                 : relationPrefix + value;
         if (!relationColumns.some(function (candidate) { return candidate.value === target; })) {
-          relationColumns.push({ value: target, label: t('sourceCardFieldLabel', { field: String(item.label || value) }), group: item.group, source: item.source });
+          var origin = item.source || querySourceLabel();
+          relationColumns.push({ value: target, label: [origin, value === '_id' ? t('setKeyCardId') : item.label || value].filter(Boolean).join(' → '),
+            group: item.group, source: origin, classLabel: item.classLabel, displayPath: item.displayPath || value });
         }
       });
-      Object.keys(sourceFields).forEach(function (column) {
+      if (!scope || scope === 'source') Object.keys(sourceFields).forEach(function (column) {
         if (!relationColumns.some(function (candidate) { return candidate.value === column; })) {
-          relationColumns.push({ value: column, label: t('sourceCardFieldLabel', { field: sourceFields[column] }),
-            source: matching?.labels.get(operation.from) || operation.from });
+          relationColumns.push({ value: column, label: [querySourceLabel(), column === 'SourceId' ? t('setKeyCardId') : sourceFields[column]].filter(Boolean).join(' → '),
+            source: querySourceLabel(), displayPath: sourceFields[column],
+            classLabel: matchingPickerClassLabel(sourceClassForAlias(spec, operation.from)) });
         }
       });
       if (matching) {
-        matchingCatalogFieldRows(operation.targetClass || sourceClassForAlias(spec, name), name, matching, exact, technicalPrefix).forEach(function (item) {
+        if (scope !== 'source') matchingCatalogFieldRows(operation.targetClass || sourceClassForAlias(spec, name), name, matching, exact, technicalPrefix).forEach(function (item) {
           if (!relationColumns.some(function (candidate) { return candidate.value === item.value; })) relationColumns.push(item);
         });
         return relationColumns.filter(function (item) {
@@ -20048,7 +20255,7 @@ function dynamicPagesClientScript() {
       if (matching && exact !== undefined && !exact.startsWith(prefix)) return left;
       flowColumnOptionRows(model, spec, operation.with, operationIndex, seenAliases, includeCatalogPaths, searchQuery, matching, exact === undefined ? undefined : exact.slice(prefix.length), prefixSoFar + prefix).forEach(function (item) {
         var value = prefix + item.value;
-        if (!left.some(function (existing) { return existing.value === value; })) left.push({ value: value, label: matching ? item.label : prefix + item.label, group: item.group, source: item.source });
+        if (!left.some(function (existing) { return existing.value === value; })) left.push({ ...item, value: value, label: matching ? item.label : prefix + item.label });
       });
       return left;
     }
@@ -20059,6 +20266,10 @@ function dynamicPagesClientScript() {
       });
     }
     return left;
+
+    function querySourceLabel() {
+      return matching?.labels.get(operation.from) || userFacingResultLabel(operation.from, spec);
+    }
   }
 
   // All editable Object Flow fields are derived from the retained card
@@ -20095,6 +20306,13 @@ function dynamicPagesClientScript() {
     return classes;
   }
 
+  function renderFlowResultHeading(label, spec, editable) {
+    return editable && !assistantManagedObjectFlow(spec)
+      ? '<h3 style="min-width:0"><input data-flow-result-name aria-label="' + escapeHtml(t('flowResultName')) +
+        '" style="width:100%;min-width:0;font:inherit" value="' + escapeHtml(label) + '"></h3>'
+      : '<h3>' + escapeHtml(label) + '</h3>';
+  }
+
   function renderObjectMatchingBlock(block, operationIndex, matchIndex, model, spec) {
     var isSemiJoin = block && block.type === 'semiJoin';
     block = isSemiJoin
@@ -20103,14 +20321,15 @@ function dynamicPagesClientScript() {
     var rows = (block.rules && block.rules.length ? block.rules : [defaultMatchingRule()]).map(function (rule) {
       return renderMatchingOutputRule(rule, block);
     }).join('');
+    var label = operationLabel(block, operationIndex, matchIndex, 0, spec, model);
     return [
       '<div class="matching-block" data-flow-operation="' + (isSemiJoin ? 'semiJoin' : 'match') + '" data-flow-operation-index="' + operationIndex + '" data-matching-block data-matching-block-id="' + escapeHtml(block.id || ((isSemiJoin ? 'semiJoin:' : 'match:') + block.as)) + '">',
-      '<div class="section-title-row"><h3>' + escapeHtml(assistantManagedObjectFlow(spec) ? userFacingResultLabel(block.as, spec) : (isSemiJoin ? t('semiJoinOperation', { number: operationIndex + 1 }) : t('matchingBlock', { number: matchIndex + 1 }))) + '</h3>',
-      '<div><button data-action="add-matching-rule-row">' + t('addMatchingRule') + '</button><button data-action="clear-matching-block" type="button" aria-label="' + escapeHtml(t('clearMatchingBlock') + ': ' + (assistantManagedObjectFlow(spec) ? userFacingResultLabel(block.as, spec) : (block.as || String(matchIndex + 1)))) + '">' + t('clearMatchingBlock') + '</button></div></div>',
+      '<div class="section-title-row">' + renderFlowResultHeading(label, spec, true),
+      '<div><button data-action="add-matching-rule-row">' + t('addMatchingRule') + '</button><button data-action="clear-matching-block" type="button" aria-label="' + escapeHtml(t('clearMatchingBlock') + ': ' + label) + '">' + t('clearMatchingBlock') + '</button></div></div>',
       '<div class="row">',
       '<label>' + t('matchingLeftSelection') + '<select data-matching-block-field="from">' + renderPriorMaterializedAliasOptions(model, operationIndex, block.from, spec) + '</select></label>',
       '<label>' + t('matchingRightSelection') + '<select data-matching-block-field="with">' + renderPriorMaterializedAliasOptions(model, operationIndex, block.with, spec) + '</select></label>',
-      renderResultAliasField('data-matching-block-field="as"', block.as || ('matchedObjects' + String(matchIndex + 1)), spec),
+      '<input type="hidden" data-matching-block-field="as" value="' + escapeHtml(block.as) + '">',
       isSemiJoin ? '<label>' + t('semiJoinRuleJoin') + '<select data-matching-block-field="ruleJoin"><option value="any"' + (block.ruleJoin !== 'all' ? ' selected' : '') + '>' + t('semiJoinAny') + '</option><option value="all"' + (block.ruleJoin === 'all' ? ' selected' : '') + '>' + t('semiJoinAll') + '</option></select></label>' : '',
       '</div>',
       '<div class="matching-rule-list" data-matching-rule-list>',
@@ -20132,7 +20351,7 @@ function dynamicPagesClientScript() {
       var earlier = flowOperations(model).slice(0, index);
       var matchIndex = earlier.filter(function (item) { return item.type === 'match'; }).length;
       var setIndex = earlier.length - matchIndex;
-      rows.push({ alias: operation.as, label: operationLabel(operation, index, matchIndex, setIndex, spec) });
+      rows.push({ alias: operation.as, label: operationLabel(operation, index, matchIndex, setIndex, spec, model) });
     });
     return rows.filter(function (row, index) {
       return row.alias && rows.findIndex(function (candidate) { return candidate.alias === row.alias; }) === index;
@@ -20148,11 +20367,110 @@ function dynamicPagesClientScript() {
   }
 
   function setOperationColumnRows(spec, model, operationIndex, alias) {
-    var options = flowColumnOptionRows(model, spec, alias, operationIndex);
-    ['Class', '_id', 'Code', 'Description'].forEach(function (column) {
-      if (!options.some(function (item) { return item.value === column; })) options.push({ value: column, label: column });
-    });
-    return options;
+    var operations = flowOperations(model).slice(0, operationIndex);
+    var projection = collectMatchingMaterializedColumns({ selections: model.selections, operations: operations }, false);
+    var labels = new Map(priorMaterializedAliasRows(model, operationIndex, spec).map(function (row) { return [row.alias, row.label]; }));
+    var memo = new Map();
+    var missingClasses = new Set();
+    var base = ['Class', '_id', 'Code', 'Description'];
+    function field(name, title, owner) {
+      var label = title || name;
+      return { value: name, field: label, source: owner, label: [owner, label].filter(Boolean).join(' → ') };
+    }
+    function columns(name, path) {
+      if (!name || path.has(name)) return [];
+      if (memo.has(name)) return memo.get(name);
+      var nextPath = new Set(path).add(name);
+      var selection = (model.selections || []).find(function (item) { return item.alias === name; });
+      var operation = operations.find(function (item) { return item.as === name; });
+      var step = (spec?.steps || []).find(function (item) { return item?.as === name; });
+      var owner = labels.get(name) || '';
+      var items = new Map();
+      function add(row) { if (row.value && !items.has(row.value)) items.set(row.value, row); }
+      function cardColumns(className, keys, resultName) {
+        var classItem = catalogClassByName(className);
+        var classReadable = !classItem || catalogFieldReadable(classItem);
+        if (className && classReadable && !state.catalogAttributeLoaded[catalogAttributeLoadKey(className)]) missingClasses.add(className);
+        var catalog = new Map((classReadable ? classItem?.attributes || [] : []).map(function (item) { return [item.name, item]; }));
+        var readable = Array.from(catalog.values()).filter(catalogFieldReadable).map(function (item) { return item.name; });
+        uniqueList(base.concat(readable.filter(function (key) { return key[0] !== '_'; }), keys)).forEach(function (key) {
+          if (catalog.has(key) && !catalogFieldReadable(catalog.get(key))) return;
+          add(field(key, key === '_id' ? t('setKeyCardId') : catalog.get(key)?.description, resultName));
+        });
+      }
+      if (selection) {
+        var savedSelection = isDataSelectionStep(step) && step.className === selection.className && (step.from || '') === (selection.from || '');
+        var savedColumns = savedSelection ? step.columns || step.cardColumns || step.outputColumns || [] : [];
+        var savedAliases = savedProjectionColumns(savedColumns).map(projectionColumnName).filter(Boolean);
+        cardColumns(selection.className, (selection.columns || []).concat(savedAliases, projection.selectionColumns[name] || []), owner);
+        if (selection.from && step?.includeSource !== false) {
+          var selectionPrefix = step?.sourcePrefix ?? 'Source_';
+          columns(selection.from, nextPath).forEach(function (row) { add({ ...row, value: selectionPrefix + row.value }); });
+        }
+      } else if (operation?.type === 'relation') {
+        var relatedName = matchingPickerClassLabel(operation.targetClass) || owner;
+        var sourceName = labels.get(operation.from) || '';
+        var previousColumns = sameRelationProjectionSource(step, operation)
+          ? savedRelationProjectionColumns(step, operation).map(projectionColumnName).filter(Boolean) : [];
+        cardColumns(operation.targetClass, previousColumns.concat(projection.relationColumns[name] || []), relatedName);
+        ['SourceClass', 'SourceId', 'SourceCode', 'SourceDescription'].forEach(function (key) {
+          add(field(key, key === 'SourceId' ? t('setKeyCardId') : '', sourceName));
+        });
+        ['RelatedClass', 'RelatedId', 'RelatedReadStatus', 'Domain', 'RelationId', 'RelationDirection', 'RelationSourceSide'].forEach(function (key) {
+          add(field(key, key === 'RelatedId' ? t('setKeyRelatedId') : '', relatedName));
+        });
+        if (operation.includeSource !== false) {
+          var sourcePrefix = operation.sourcePrefix === undefined ? 'Source_' : operation.sourcePrefix;
+          columns(operation.from, nextPath).filter(function (row) { return !base.includes(row.value); }).forEach(function (row) {
+            add({ ...row, value: sourcePrefix + row.value });
+          });
+        }
+      } else if (operation) {
+        columns(operation.from, nextPath).forEach(add);
+        if (operation.type === 'match') {
+          var prefix = operation.rightPrefix || objectSelectionOutputPrefixFromList(model.selections, operation.with);
+          columns(operation.with, nextPath).forEach(function (row) {
+            var target = prefix + row.value;
+            var suffix = 2;
+            while (items.has(target)) target = prefix + row.value + '_' + suffix++;
+            add({ ...row, value: target });
+          });
+        } else if (operation.type === 'union') {
+          var right = columns(operation.with, nextPath);
+          var leftKeys = new Set(items.keys());
+          var rightKeys = new Set(right.map(function (row) { return row.value; }));
+          items.forEach(function (row, key) {
+            if (!rightKeys.has(key)) items.set(key, { ...row, partial: true });
+          });
+          right.forEach(function (row) {
+            var previous = items.get(row.value);
+            if (!previous) add({ ...row, partial: !leftKeys.has(row.value) || row.partial });
+            else items.set(row.value, { ...previous, partial: previous.partial || row.partial,
+              label: uniqueList([previous.label, row.label]).join(' / ') });
+          });
+          (operation.on || []).forEach(function (key) {
+            if (key.output) add(field(key.output, key.output, owner));
+          });
+        }
+      }
+      var rows = Array.from(items.values());
+      memo.set(name, rows);
+      return rows;
+    }
+    var rows = columns(alias, new Set());
+    rows.missingClasses = missingClasses;
+    return rows;
+  }
+
+  function assertSetKeyMetadataReady(spec, model, operationIndex, alias, selectedKeys) {
+    var rows = setOperationColumnRows(spec, model, operationIndex, alias);
+    if (!rows.missingClasses.size || (selectedKeys || []).every(function (key) {
+      return !key || rows.some(function (row) { return row.value === key; });
+    })) return;
+    var load = loadMatchingPickerFields(rows.missingClasses, new Set());
+    throw new Error(t(load ? 'setKeyMetadataLoading' : 'setKeyMetadataUnavailable', {
+      source: operationLabelForInput(model, operationIndex, alias, spec)
+    }));
   }
 
   function renderSetOperationTypeOptions(selected) {
@@ -20166,35 +20484,55 @@ function dynamicPagesClientScript() {
     }).join('');
   }
 
-  function renderSetOperationKeyRow(key, operation, model, operationIndex, spec) {
+  function renderSetOperationKeyRow(key, operation, model, operationIndex, spec, keyIndex) {
     key = key || { left: 'Class', right: 'Class' };
-    var leftOptions = setOperationColumnRows(spec, model, operationIndex, operation.from);
-    var rightOptions = setOperationColumnRows(spec, model, operationIndex, operation.with);
+    function keyPicker(side, alias) {
+      var options = setOperationColumnRows(spec, model, operationIndex, alias);
+      var selected = key[side] || '';
+      if (selected && !options.some(function (item) { return item.value === selected; })) {
+        var source = operationLabelForInput(model, operationIndex, alias, spec);
+        options.push({ value: selected, label: options.missingClasses.size ? t('fieldPickerLoading') : t('setKeyUnavailable', { source: source }) });
+      }
+      var labelId = 'cmdp-set-key-' + operationIndex + '-' + keyIndex + '-' + side;
+      var sideLabel = t(side === 'left' ? 'setOperationLeftKey' : 'setOperationRightKey');
+      return '<span hidden id="' + labelId + '">' + escapeHtml(sideLabel) + '</span>' +
+        renderCatalogFieldPicker('data-set-operation-key-field="' + side + '"', selected, options,
+          { kind: 'set-key', 'set-key': true, source: alias || '', labelledby: labelId });
+    }
     return [
       '<tr data-set-operation-key>',
-      '<td>' + renderCatalogFieldPicker('data-set-operation-key-field="left"', key.left, leftOptions, { kind: 'flow', source: operation.from || '' }) + '</td>',
-      '<td>' + renderCatalogFieldPicker('data-set-operation-key-field="right"', key.right, rightOptions, { kind: 'flow', source: operation.with || '' }) + '</td>',
-      '<td><button data-action="clear-set-operation-key" type="button" aria-label="' + escapeHtml(t('clear') + ': ' + key.left + ' / ' + key.right) + '">' + t('clear') + '</button></td>',
+      '<td>' + keyPicker('left', operation.from) + '</td>',
+      '<td>' + keyPicker('right', operation.with) + '</td>',
+      operation.type === 'union' ? '<td><input type="text" style="width:100%;min-width:0" data-set-operation-key-field="output" aria-label="' +
+        escapeHtml(t('unionKeyOutput')) + '" value="' + escapeHtml(key.output || '') + '"></td>' : '',
+      '<td><button data-action="clear-set-operation-key" type="button" aria-label="' + escapeHtml(t('clear')) + '">' + t('clear') + '</button></td>',
       '</tr>'
     ].join('');
+  }
+
+  function operationLabelForInput(model, index, alias, spec) {
+    return priorMaterializedAliasRows(model, index, spec).find(function (row) { return row.alias === alias; })?.label ||
+      userFacingResultLabel(alias, spec);
   }
 
   function renderSetOperation(operation, operationIndex, setIndex, model, spec) {
     operation = normalizeSetOperation(operation, operationIndex, model.selections, flowOperations(model).slice(0, operationIndex));
     var keys = operation.on && operation.on.length ? operation.on : [{ left: 'Class', right: 'Class' }, { left: '_id', right: '_id' }];
+    var label = operationLabel(operation, operationIndex, 0, setIndex, spec, model);
     return [
       '<div class="matching-block" data-flow-operation="' + escapeHtml(operation.type) + '" data-flow-operation-index="' + operationIndex + '" data-set-operation data-set-operation-id="' + escapeHtml(operation.id) + '">',
-      '<div class="section-title-row"><h3>' + escapeHtml(assistantManagedObjectFlow(spec) ? userFacingResultLabel(operation.as, spec) : t('setOperation', { number: setIndex + 1 })) + '</h3><button data-action="clear-set-operation" type="button" aria-label="' + escapeHtml(t('clear') + ': ' + (assistantManagedObjectFlow(spec) ? userFacingResultLabel(operation.as, spec) : (operation.as || String(setIndex + 1)))) + '">' + t('clear') + '</button></div>',
+      '<div class="section-title-row">' + renderFlowResultHeading(label, spec, true) + '<button data-action="clear-set-operation" type="button" aria-label="' + escapeHtml(t('clear') + ': ' + label) + '">' + t('clear') + '</button></div>',
       '<div class="settings-grid">',
       '<label>' + t('setOperationType') + '<select data-set-operation-field="type">' + renderSetOperationTypeOptions(operation.type) + '</select></label>',
       '<label>' + t('setOperationFrom') + '<select data-set-operation-field="from">' + renderPriorMaterializedAliasOptions(model, operationIndex, operation.from, spec) + '</select></label>',
       '<label>' + t('setOperationWith') + '<select data-set-operation-field="with">' + renderPriorMaterializedAliasOptions(model, operationIndex, operation.with, spec) + '</select></label>',
-      renderResultAliasField('data-set-operation-field="as"', operation.as, spec),
+      '<input type="hidden" data-set-operation-field="as" value="' + escapeHtml(operation.as) + '">',
       '<label class="checkbox checkbox-stacked"><input data-set-operation-field="distinct" type="checkbox"' + (operation.distinct !== false ? ' checked' : '') + '> <span><strong>' + t('setOperationDistinct') + '</strong></span></label>',
       '</div>',
       '<div class="section-title-row"><h4>' + t('setOperationKeys') + '</h4><button data-action="add-set-operation-key" type="button">' + t('addSetOperationKey') + '</button></div>',
-      '<table class="compact"><thead><tr><th>' + t('setOperationLeftKey') + '</th><th>' + t('setOperationRightKey') + '</th><th></th></tr></thead><tbody>',
-      keys.map(function (key) { return renderSetOperationKeyRow(key, operation, model, operationIndex, spec); }).join(''),
+      '<table class="compact"><thead><tr><th>' + t('setOperationLeftKey') + '</th><th>' + t('setOperationRightKey') + '</th>' +
+      (operation.type === 'union' ? '<th>' + t('unionKeyOutput') + '</th>' : '') + '<th></th></tr></thead><tbody>',
+      keys.map(function (key, keyIndex) { return renderSetOperationKeyRow(key, operation, model, operationIndex, spec, keyIndex); }).join(''),
       '</tbody></table>',
       '</div>'
     ].join('');
@@ -20202,16 +20540,16 @@ function dynamicPagesClientScript() {
 
   function renderRelationOperation(operation, operationIndex, model, spec) {
     operation = normalizeRelationOperation(operation, operationIndex, model.selections, flowOperations(model).slice(0, operationIndex));
-    var label = userFacingResultLabel(operation.as, spec) || t('relationOperation', { number: operationIndex + 1 });
+    var label = operationLabel(operation, operationIndex, 0, 0, spec, model);
     return [
       '<div class="matching-block" data-flow-operation="relation" data-flow-operation-index="' + operationIndex + '" data-relation-operation data-relation-operation-id="' + escapeHtml(operation.id) + '">',
-      '<div class="section-title-row"><h3>' + escapeHtml(label) + '</h3><button data-action="clear-relation-operation" type="button" aria-label="' + escapeHtml(t('clear') + ': ' + label) + '">' + t('clear') + '</button></div>',
+      '<div class="section-title-row">' + renderFlowResultHeading(label, spec, true) + '<button data-action="clear-relation-operation" type="button" aria-label="' + escapeHtml(t('clear') + ': ' + label) + '">' + t('clear') + '</button></div>',
       '<div class="settings-grid">',
       '<label>' + t('relationOperationFrom') + '<select data-relation-operation-field="from">' + renderPriorMaterializedAliasOptions(model, operationIndex, operation.from, spec) + '</select></label>',
       '<label>' + t('relationDomain') + '<select data-relation-operation-field="domain">' + renderDomainOptions(operation.domain) + '</select></label>',
       '<label>' + t('relationTargetClass') + '<select data-relation-operation-field="targetClass">' + renderClassOptions(operation.targetClass) + '</select></label>',
       '<label>' + t('relationDirection') + '<select data-relation-operation-field="direction">' + renderRelationDirectionOptions(operation.direction) + '</select></label>',
-      renderResultAliasField('data-relation-operation-field="as"', operation.as, spec),
+      '<input type="hidden" data-relation-operation-field="as" value="' + escapeHtml(operation.as) + '">',
       '</div>',
       '<p class="muted">' + t('relationOperationHelp') + '</p>',
       '</div>'
@@ -20236,9 +20574,10 @@ function dynamicPagesClientScript() {
     var rows = (operation.rules && operation.rules.length ? operation.rules : [defaultMatchingRule()]).map(function (rule) {
       return renderMatchingRuleRow(rule, leftOptions, [], leftContext, rightContext);
     }).join('');
+    var label = operationLabel(operation, operationIndex, 0, 0, spec, model);
     return [
       '<div class="matching-block" data-flow-operation="existsRelated" data-flow-operation-index="' + operationIndex + '" data-exists-related-operation data-exists-related-operation-id="' + escapeHtml(operation.id) + '">',
-      '<div class="section-title-row"><h3>' + escapeHtml(assistantManagedObjectFlow(spec) ? userFacingResultLabel(operation.as, spec) : t('existsRelatedOperation', { number: operationIndex + 1 })) + '</h3><div><button data-action="add-exists-related-rule-row" type="button">' + t('addMatchingRule') + '</button><button data-action="clear-exists-related-operation" type="button" aria-label="' + escapeHtml(t('clear') + ': ' + (assistantManagedObjectFlow(spec) ? userFacingResultLabel(operation.as, spec) : (operation.as || String(operationIndex + 1)))) + '">' + t('clear') + '</button></div></div>',
+      '<div class="section-title-row">' + renderFlowResultHeading(label, spec, true) + '<div><button data-action="add-exists-related-rule-row" type="button">' + t('addMatchingRule') + '</button><button data-action="clear-exists-related-operation" type="button" aria-label="' + escapeHtml(t('clear') + ': ' + label) + '">' + t('clear') + '</button></div></div>',
       '<p class="muted">' + escapeHtml(t('existsRelatedOperationHelp')) + '</p>',
       '<div class="settings-grid">',
       '<label>' + t('existsRelatedFrom') + '<select data-exists-related-field="from">' + renderPriorMaterializedAliasOptions(model, operationIndex, operation.from, spec) + '</select></label>',
@@ -20246,7 +20585,7 @@ function dynamicPagesClientScript() {
       '<label>' + t('relationDomain') + '<select data-exists-related-field="domain">' + renderDomainOptions(operation.domain) + '</select></label>',
       '<label>' + t('relationTargetClass') + '<select data-exists-related-field="targetClass">' + renderClassOptions(operation.targetClass) + '</select></label>',
       '<label>' + t('relationDirection') + '<select data-exists-related-field="direction">' + renderRelationDirectionOptions(operation.direction) + '</select></label>',
-      renderResultAliasField('data-exists-related-field="as"', operation.as, spec),
+      '<input type="hidden" data-exists-related-field="as" value="' + escapeHtml(operation.as) + '">',
       '</div>',
       '<div class="matching-rule-list" data-matching-rule-list>', rows, '</div>',
       '<p class="muted">' + escapeHtml(t('existsRelatedRuleHelp')) + '</p>',
@@ -20264,17 +20603,17 @@ function dynamicPagesClientScript() {
     return state.relationDraft;
   }
 
-  function renderRelationOperationSummary(operation, index, spec) {
+  function renderRelationOperationSummary(operation, index, spec, model) {
     var id = relationOperationId(operation, index);
     var type = String(operation && operation.type || 'operation');
-    var label = operationLabel(operation, index, 0, 0, spec) || type;
+    var label = operationLabel(operation, index, 0, 0, spec, model) || type;
     var inputs = [operation && operation.from, operation && operation.with].filter(Boolean).map(function (alias) {
-      return userFacingResultLabel(alias, spec);
+      return priorMaterializedAliasRows(model, index, spec).find(function (row) { return row.alias === alias; })?.label || userFacingResultLabel(alias, spec);
     }).join(' + ');
     var ruleCount = Array.isArray(operation && operation.rules) ? operation.rules.length : Array.isArray(operation && operation.on) ? operation.on.length : 0;
     return '<div class="matching-block matching-block-summary" data-flow-operation-summary="' + escapeHtml(id) + '">' +
       '<button type="button" class="matching-block-summary-button" data-action="relation-operation-expand" data-relation-operation-id="' + escapeHtml(id) + '">' +
-      '<span><strong>' + escapeHtml(label) + '</strong><span class="muted">' + escapeHtml([type, inputs, ruleCount ? t('rulesCount', { count: ruleCount }) : ''].filter(Boolean).join(' · ')) + '</span></span><span aria-hidden="true">›</span></button></div>';
+      '<span><strong>' + escapeHtml(label) + '</strong><span class="muted">' + escapeHtml([inputs, ruleCount ? t('rulesCount', { count: ruleCount }) : ''].filter(Boolean).join(' · ')) + '</span></span><span aria-hidden="true">›</span></button></div>';
   }
 
   function renderRelationExpansionEditor(selected) {
@@ -20300,7 +20639,7 @@ function dynamicPagesClientScript() {
         var matchIndex = earlier.filter(function (item) { return item.type === 'match'; }).length;
         var setIndex = earlier.length - matchIndex;
         var operationId = relationOperationId(operation, index);
-        if (operationId !== state.relationExpandedOperationId) return renderRelationOperationSummary(operation, index, spec);
+        if (operationId !== state.relationExpandedOperationId) return renderRelationOperationSummary(operation, index, spec, model);
         return operation.type === 'match' || operation.type === 'semiJoin'
           ? renderObjectMatchingBlock(operation, index, matchIndex, model, spec)
           : operation.type === 'relation'
@@ -22316,6 +22655,14 @@ function dynamicPagesClientScript() {
     var assistantManifest = assistantObjectFlowOutputManifest(spec || {});
     var assistantOutput = assistantManifest.outputs.find(function (output) { return output.alias === name; });
     if (assistantOutput && assistantOutput.label) return assistantOutput.label;
+    var namedSteps = (spec?.steps || []).filter(namedFlowStepKind);
+    var namedStep = namedSteps.find(function (step) { return step.as === name; });
+    if (namedStep) {
+      var kind = namedFlowStepKind(namedStep);
+      var index = namedSteps.filter(function (step) { return namedFlowStepKind(step) === kind; }).indexOf(namedStep);
+      var namedTable = findResultTableByName(spec, name);
+      return flowResultLabel(kind, namedStep, index, '', namedTable?.title || namedTable?.label);
+    }
     var visual = getStoredVisualModel(spec || {}, 'objectGroup');
     var selections = visual && Array.isArray(visual.selections) ? visual.selections : [];
     var selection = selections.find(function (item) {
@@ -22373,16 +22720,6 @@ function dynamicPagesClientScript() {
 
   function assistantManagedObjectFlow(spec) {
     return assistantObjectFlowOutputManifest(spec || {}).assistantManaged;
-  }
-
-  function renderResultAliasField(attribute, alias, spec) {
-    var name = String(alias || '').trim();
-    if (!assistantManagedObjectFlow(spec)) {
-      return '<label>' + t('setOperationAlias') + '<input ' + attribute + ' value="' + escapeHtml(name) + '"></label>';
-    }
-    return '<label>' + t('assistantFlowBlockName') +
-      '<input type="hidden" ' + attribute + ' value="' + escapeHtml(name) + '">' +
-      '<output class="result-display-name">' + escapeHtml(userFacingResultLabel(name, spec)) + '</output></label>';
   }
 
   function escapeRegExpText(text) {
@@ -22849,13 +23186,15 @@ function dynamicPagesClientScript() {
     return columns;
   }
 
-  function renderPlainDataTable(table) {
+  function renderPlainDataTable(table, spec) {
     table = table || {};
     var rows = Array.isArray(table.rows) ? table.rows : [];
     var columns = Array.isArray(table.columns) && table.columns.length ? table.columns : tableColumnsFromRows(rows);
     if (!columns.length) columns = tableColumnsFromRows(rows);
+    var model = inferRelationExpansionModel(spec, true);
+    var labels = new Map(setOperationColumnRows(spec, model, flowOperations(model).length, table.name).map(function (item) { return [item.value, item.label]; }));
     var head = columns.map(function (column) {
-      return '<th>' + escapeHtml(column) + '</th>';
+      return '<th>' + escapeHtml(labels.get(column) || designerColumnCaption(spec, column)) + '</th>';
     }).join('');
     var body = rows.map(function (row) {
       return '<tr>' + columns.map(function (column) {
@@ -22901,7 +23240,8 @@ function dynamicPagesClientScript() {
       if (!table || !table.name) return;
       var isFinalRelation = relation && relation.output && relation.output.alias === table.name || relationStep && relationStep.as === table.name;
       var isFinalMatching = objectMatching && objectMatching.output && objectMatching.output.alias === table.name || matchingFinalStep && matchingFinalStep.as === table.name;
-      add(table.name, isFinalRelation || isFinalMatching ? userFacingResultLabel(table.name, spec) : (table.title || table.label || userFacingResultLabel(table.name, spec)));
+      var namedStep = (spec?.steps || []).some(function (step) { return step?.as === table.name && namedFlowStepKind(step); });
+      add(table.name, isFinalRelation || isFinalMatching || namedStep ? userFacingResultLabel(table.name, spec) : (table.title || table.label || userFacingResultLabel(table.name, spec)));
     });
     if (objectMatching && objectMatching.output && objectMatching.output.alias) {
       add(objectMatching.output.alias, userFacingResultLabel(objectMatching.output.alias, spec));
@@ -23020,6 +23360,7 @@ function dynamicPagesClientScript() {
       var validAlias = steps.some(function (step) { return step?.as === alias; });
       return [{ mode: read.mode, reason: read.reason, blocked: blocked, name: validAlias ? userFacingResultLabel(alias, spec) : '',
         field: read.field, operator: read.operator, conditionIndex: read.conditionIndex, parameterName: read.parameterName,
+        skippedCondition: read.skippedCondition,
         upstream: read.upstreamCount ?? '', local: read.localCount ?? '' }];
     }
     var trace = result.json?.result?.trace;
@@ -23041,9 +23382,13 @@ function dynamicPagesClientScript() {
         return '<th scope="col">' + escapeHtml(t(key)) + '</th>';
       }).join('') + '</tr></thead><tbody>' + reads.map(function (read) {
         var mode = t(read.blocked ? 'sourceReadModeBlocked' : 'sourceReadMode_' + read.mode);
-        var condition = read.blocked || read.reason === 'optional_parameter_skipped' ? [read.conditionIndex ? t('sourceReadCondition', { index: read.conditionIndex }) : '',
-          read.field, objectGroupOperatorOptions().find(function (option) { return option.value === read.operator; })?.label,
-          read.parameterName].filter(Boolean).join(' · ') : '';
+        function conditionLabel(item) {
+          return [item.conditionIndex ? t('sourceReadCondition', { index: item.conditionIndex }) : '',
+            item.field, objectGroupOperatorOptions().find(function (option) { return option.value === item.operator; })?.label,
+            item.parameterName].filter(Boolean).join(' · ');
+        }
+        var condition = read.blocked || read.reason === 'optional_parameter_skipped' ? conditionLabel(read) : '';
+        var skipped = read.skippedCondition ? t('sourceReadReason_optional_parameter_skipped') + ': ' + conditionLabel(read.skippedCondition) : '';
         var fix = read.blocked ? ({
           case_insensitive_text: 'sourceReadFixCase', missing_parameter: 'sourceReadFixParam', optional_parameter_skipped: 'sourceReadFixParam',
           missing_source_value: 'sourceReadFixPrevious', invalid_filter_value: 'sourceReadFixInvalid',
@@ -23052,6 +23397,7 @@ function dynamicPagesClientScript() {
         return '<tr data-source-read-mode="' + (read.blocked ? 'blocked' : read.mode) + '"><td>' + escapeHtml(read.name) + '</td><td>' + escapeHtml(mode) + '</td><td>' +
           read.upstream + '</td><td>' + read.local + '</td><td>' + escapeHtml(read.reason ? t('sourceReadReason_' + read.reason) : '') +
           (condition ? '<div class="muted">' + escapeHtml(condition) + '</div>' : '') +
+          (skipped ? '<div class="muted">' + escapeHtml(skipped) + '</div>' : '') +
           (fix ? '<div>' + escapeHtml(t(fix)) + '</div>' : '') + '</td></tr>';
       }).join('') + '</tbody></table></div>';
   }
@@ -23101,7 +23447,7 @@ function dynamicPagesClientScript() {
       '<div class="notice' + (status.kind === 'error' ? ' error' : status.kind === 'missing-result' || status.kind === 'limited' ? ' warning' : '') + '" data-extraction-status data-extraction-state="' + status.kind + '" role="status" aria-live="polite">' + escapeHtml(status.text) + '</div>',
       renderExtractionSourceReads(status.sourceReads),
       technical,
-      status.table && status.table.rows.length ? renderPlainDataTable(status.table) : '',
+      status.table && status.table.rows.length ? renderPlainDataTable(status.table, spec) : '',
       '</section>'
     ].join('');
   }
@@ -27554,7 +27900,7 @@ function dynamicPagesClientScript() {
       var selectionAlias = selection && (selection.alias || selection.as || selection.output && selection.output.alias) || objectSelectionAlias(index);
       return selectionAlias === alias;
     });
-    if (found) return objectSelectionDisplayNameForAlias(spec || defaultSpec(), alias);
+    if (found) return userFacingResultLabel(alias, spec);
     if (alias && /^objects(\d+)?$/.test(String(alias))) return objectSelectionDisplayNameForAlias(spec || defaultSpec(), alias);
     return '';
   }
@@ -27567,17 +27913,20 @@ function dynamicPagesClientScript() {
       var selection = selections[index] || {};
       var alias = selection.alias || selection.as || selection.output && selection.output.alias || objectSelectionAlias(index);
       if (!alias) continue;
-      var prefix = objectSelectionDisplayName(index);
-      var displayPrefix = prefix + '.';
-      if (name.indexOf(displayPrefix) === 0) return { prefix: prefix, field: name.slice(displayPrefix.length) };
+      var prefix = objectSelectionLabel(selection, index, spec);
       var ruPrefix = 'Выборка' + String(index + 1) + '.';
-      if (name.indexOf(ruPrefix) === 0) return { prefix: 'Выборка' + String(index + 1), field: name.slice(ruPrefix.length) };
+      if (name.indexOf(ruPrefix) === 0) return { prefix: prefix, field: name.slice(ruPrefix.length) };
       var enPrefix = 'Selection' + String(index + 1) + '.';
-      if (name.indexOf(enPrefix) === 0) return { prefix: 'Selection' + String(index + 1), field: name.slice(enPrefix.length) };
+      if (name.indexOf(enPrefix) === 0) return { prefix: prefix, field: name.slice(enPrefix.length) };
       if (name.indexOf(alias + '.') === 0) return { prefix: prefix, field: name.slice(alias.length + 1) };
       if (name.indexOf(alias + '_') === 0) return { prefix: prefix, field: name.slice(alias.length + 1) };
     }
     return null;
+  }
+
+  function designerColumnCaption(spec, column) {
+    var prefixed = objectSelectionPrefixForColumn(spec, column);
+    return prefixed ? prefixed.prefix + ' → ' + (prefixed.field === '_id' ? t('setKeyCardId') : prefixed.field) : column;
   }
 
   function viewComposerOutputAliasFromModel(model) {
@@ -27671,7 +28020,7 @@ function dynamicPagesClientScript() {
       var labelBase = labels[column] || (prefixed ? prefixed.field : column);
       var prefix = prefixed ? prefixed.prefix : tablePrefix;
       var duplicate = baseCounts[labelBase] > 1;
-      var label = prefix && (duplicate || /^objects(\d+)?$/.test(String(table.name || '')) || prefixed)
+      var label = prefix && !labelBase.startsWith(prefix + '.') && (duplicate || /^objects(\d+)?$/.test(String(table.name || '')) || prefixed)
         ? prefix + '.' + labelBase
         : labelBase;
       if (duplicate && !prefix) label += ' (' + column + ')';
@@ -28044,6 +28393,7 @@ function dynamicPagesClientScript() {
         var rowClasses = classesByAlias.get(step.from) || [];
         if (step.type === 'unionRows') {
           var unionFields = fieldsFor(step.with);
+          var unionLeftFields = fieldsFor(step.from);
           var unionOrigins = cardFieldsByAlias.get(step.with);
           var unionRecords = new Map();
           cardFields.forEach(function (origin, name) { if (!unionOrigins?.has(name)) cardFields.delete(name); });
@@ -28063,6 +28413,15 @@ function dynamicPagesClientScript() {
             add(name, item.multiple || current && current.multiple, current && current.label || item.label,
               item.technical && (!current || current.technical), unionOrigin,
               uniqueList((current?.origins || []).concat(item.origins)), item.related || current?.related, current?.pathLabel || item.pathLabel);
+          });
+          var commonKeys = [];
+          try { commonKeys = normalizeRowOperationKeys(step); } catch (_) { /* Invalid user draft. */ }
+          commonKeys.forEach(function (key) {
+            if (!key.output || fields.has(key.output)) return;
+            var from = unionLeftFields.get(key.left);
+            var to = unionFields.get(key.right);
+            if (from && to) add(key.output, from.multiple || to.multiple, key.output, false, null,
+              uniqueList(from.origins.concat(to.origins)));
           });
           if (composedAliases.has(step.with)) composedAliases.add(alias);
           rowClasses = uniqueList(rowClasses.concat(classesByAlias.get(step.with) || []));
@@ -28443,7 +28802,7 @@ function dynamicPagesClientScript() {
     var groupTitleTemplate = savedGroupTitle || defaultGroupTitle;
     return [
       '<div class="visual-table-panel" data-visualization-row data-visualization-row-detail>',
-      '<div class="visual-table-heading"><h3>' + escapeHtml(name || t('visualizationSource')) + '</h3><span class="muted">' + escapeHtml(String(columns.length)) + ' ' + escapeHtml(t('columnsCount')) + '</span></div>',
+      '<div class="visual-table-heading"><h3>' + escapeHtml(userFacingResultLabel(name, spec) || t('visualizationSource')) + '</h3><span class="muted">' + escapeHtml(String(columns.length)) + ' ' + escapeHtml(t('columnsCount')) + '</span></div>',
       '<input type="hidden" data-visualization-field="name" value="' + escapeHtml(name) + '">',
       '<div class="visual-table-subblock">',
       '<h4>' + t('visualizationTableHeader') + '</h4>',
@@ -30421,6 +30780,10 @@ function dynamicPagesClientScript() {
       if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error(t('selectionInvalidLimit'));
       var source = objectGroupSourceSelection(selections, index, selection.from);
       selection.rules.forEach(function (rule, ruleIndex) {
+        if (!rule.path) throw new Error(t('objectGroupNeedsPath'));
+        if (!rule.sourceCard && objectGroupOperatorUsesValue(rule.op) && !rule.rightExpression) {
+          throw new Error(t('objectGroupNeedsRegex'));
+        }
         if (rule.skipIfParamMissing && (rule.sourceCard || !selectionSkipMissingParam({ op: rule.op, valueExpression: rule.rightExpression }, params))) {
           throw new Error(selection.name + ' · ' + t('sourceReadCondition', { index: ruleIndex + 1 }) + ': ' + t('objectGroupSkipMissingInvalid'));
         }
@@ -30476,7 +30839,7 @@ function dynamicPagesClientScript() {
           if (token) filter[token[1] === 'param' ? 'valueParam' : 'valueColumn'] = token[2];
           else if (op === 'in' && !expression.includes('$' + '{')) filter.values = expression.split(',').map(function (value) { return value.trim(); });
           else filter.valueExpression = expression;
-        } else if (op === 'matches') filter.regexExpression = expression || '.*';
+        } else if (op === 'matches') filter.regexExpression = expression;
         else if (objectGroupOperatorUsesValue(op)) filter.valueExpression = expression;
         return filter;
       });
@@ -30642,9 +31005,8 @@ function dynamicPagesClientScript() {
         var opElement = row.querySelector('[data-object-scope-field="op"]');
         var expressionElement = row.querySelector('[data-object-scope-field="rightExpression"]');
         var path = String(pathElement && pathElement.value || '').trim();
-        var op = normalizeObjectGroupOperator(opElement && opElement.value || 'matches');
+        var op = normalizeObjectGroupOperator(opElement && opElement.value || 'equals');
         var rightExpression = String(expressionElement && expressionElement.value || '').trim();
-        if (!path && !rightExpression) return;
         var rule = {
           action: String(actionElement && actionElement.value || 'include').trim() === 'exclude' ? 'exclude' : 'include',
           path: path,
@@ -30653,6 +31015,8 @@ function dynamicPagesClientScript() {
         };
         if (rightExpression) rule.rightExpression = rightExpression;
         readObjectGroupComparison(row, rule);
+        if (!path && !rightExpression && rule.action === 'include' && !rule.negate && op === 'equals' &&
+            !rule.sourceCard && !rule.skipIfParamMissing && !rule.compareAs && !rule.caseSensitive) return;
         rules.push(rule);
       });
       return rules;
@@ -30675,7 +31039,7 @@ function dynamicPagesClientScript() {
       var rules = captureRules(node);
       var existing = selections[index] || defaultObjectSelection(index, '');
       selections[index] = normalizeObjectSelection({
-        name: String(nameField && nameField.value || '').trim() || defaultObjectSelectionName(index),
+        name: nameField ? String(nameField.value || '').trim() || defaultObjectSelectionName(index) : existing.name,
         alias: String(aliasField && aliasField.value || '').trim() || objectSelectionAlias(index),
         className: String(classField && classField.value || '').trim(),
         from: String(fromField && fromField.value || '').trim(),
@@ -30684,16 +31048,15 @@ function dynamicPagesClientScript() {
         // Columns are an internal projection retained for existing templates
         // and extended automatically from downstream dependencies.
         columns: existing.columns,
-        rules: rules.length ? rules : [{ action: 'include', path: 'Code', rightExpression: '.*' }]
+        rules: rules
       }, index);
     });
     if (!selections.length) {
-      var legacyRules = captureRules(document);
       selections = [normalizeObjectSelection({
         name: defaultObjectSelectionName(0),
         alias: 'objects',
         className: String(readValue('cmdp-object-class') || '').trim(),
-        rules: legacyRules.length ? legacyRules : [{ action: 'include', path: 'Code', rightExpression: '.*' }]
+        rules: captureRules(document)
       }, 0)];
     }
     var first = selections[0] || defaultObjectSelection(0, '');
@@ -30717,6 +31080,9 @@ function dynamicPagesClientScript() {
       var index = Number(operationNode.getAttribute('data-flow-operation-index') || renderedIndex);
       if (!Number.isFinite(index) || index < 0) index = renderedIndex;
       var type = String(operationNode.getAttribute('data-flow-operation') || '').trim().toLowerCase();
+      var nameField = operationNode.querySelector('[data-flow-result-name]');
+      var name = nameField && nameField.value !== nameField.defaultValue
+        ? nameField.value.trim() : operations[index]?.name;
       if (type === 'match' || type === 'semijoin') {
         var fromField = operationNode.querySelector('[data-matching-block-field="from"]');
         var withField = operationNode.querySelector('[data-matching-block-field="with"]');
@@ -30736,9 +31102,9 @@ function dynamicPagesClientScript() {
           var leftRegex = String(leftRegexElement && leftRegexElement.value || '').trim();
           var rightRegex = String(rightRegexElement && rightRegexElement.value || '').trim();
           if (!leftColumn && !rightColumn && !leftRegex && !rightRegex) return;
-          if (!leftColumn || !rightColumn) throw new Error(t('matchingNeedsColumn'));
+          if (!options?.captureOnly && (!leftColumn || !rightColumn)) throw new Error(t('matchingNeedsColumn'));
           [leftRegex, rightRegex].forEach(function (regex) {
-            if (!regex) return;
+            if (!regex || options?.captureOnly) return;
             try {
               new RegExp(regex.replace(/\$\{(param|var|contractparam)\.([A-Za-z_][A-Za-z0-9_]*)\}/g, ''));
             } catch (error) {
@@ -30755,13 +31121,14 @@ function dynamicPagesClientScript() {
             rightRegex: rightRegex
           });
         });
-        if (!rules.length) throw new Error(t('matchingNeedsRule'));
+        if (!rules.length && !options?.captureOnly) throw new Error(t('matchingNeedsRule'));
         var matchingValue = {
           id: String(operationNode.getAttribute('data-matching-block-id') || '').trim(),
           type: type === 'semijoin' ? 'semiJoin' : 'match',
           from: String(fromField && fromField.value || '').trim(),
           with: String(withField && withField.value || '').trim(),
           as: String(asField && asField.value || '').trim(),
+          ...(name !== undefined ? { name: name } : {}),
           ruleJoin: String(ruleJoinField && ruleJoinField.value || 'any').trim(),
           rules: rules
         };
@@ -30782,6 +31149,7 @@ function dynamicPagesClientScript() {
           type: 'relation',
           from: String(relationFromField && relationFromField.value || '').trim(),
           as: String(relationAsField && relationAsField.value || '').trim(),
+          ...(name !== undefined ? { name: name } : {}),
           domain: String(domainField && domainField.value || '').trim(),
           targetClass: String(targetClassField && targetClassField.value || '').trim(),
           direction: String(directionField && directionField.value || '').trim(),
@@ -30830,6 +31198,7 @@ function dynamicPagesClientScript() {
           from: String(existsFromField && existsFromField.value || '').trim(),
           with: String(existsWithField && existsWithField.value || '').trim(),
           as: String(existsAsField && existsAsField.value || '').trim(),
+          ...(name !== undefined ? { name: name } : {}),
           domain: String(existsDomainField && existsDomainField.value || '').trim(),
           targetClass: String(existsTargetClassField && existsTargetClassField.value || '').trim(),
           direction: String(existsDirectionField && existsDirectionField.value || '').trim(),
@@ -30840,6 +31209,7 @@ function dynamicPagesClientScript() {
       var setFromField = operationNode.querySelector('[data-set-operation-field="from"]');
       var setWithField = operationNode.querySelector('[data-set-operation-field="with"]');
       var setAsField = operationNode.querySelector('[data-set-operation-field="as"]');
+      var setType = operationNode.querySelector('[data-set-operation-field="type"]')?.value || type;
       var distinctField = operationNode.querySelector('[data-set-operation-field="distinct"]');
       var on = [];
       Array.prototype.slice.call(operationNode.querySelectorAll('[data-set-operation-key]')).forEach(function (keyNode) {
@@ -30847,23 +31217,51 @@ function dynamicPagesClientScript() {
         var rightField = keyNode.querySelector('[data-set-operation-key-field="right"]');
         var left = String(leftField && leftField.value || '').trim();
         var right = String(rightField && rightField.value || '').trim();
-        if (left && right) on.push({ left: left, right: right });
+        if (!options?.captureOnly && Boolean(left) !== Boolean(right)) throw new Error(t('setOperationKeys'));
+        var output = setType === 'union' ? String(keyNode.querySelector('[data-set-operation-key-field="output"]')?.value || '').trim() : '';
+        if (left && right) on.push({ left: left, right: right, ...(output ? { output: output } : {}) });
       });
-      if (!on.length) throw new Error(t('setOperationKeys'));
+      if (!on.length && !options?.captureOnly) throw new Error(t('setOperationKeys'));
       operations[index] = normalizeSetOperation({
         id: String(operationNode.getAttribute('data-set-operation-id') || '').trim(),
-        type: type,
+        type: setType,
         from: String(setFromField && setFromField.value || '').trim(),
         with: String(setWithField && setWithField.value || '').trim(),
         as: String(setAsField && setAsField.value || '').trim(),
+        ...(name !== undefined ? { name: name } : {}),
         on: on,
+        caseSensitive: operations[index]?.caseSensitive,
         distinct: Boolean(distinctField && distinctField.checked)
       }, index, selections, operations);
     });
     var model = normalizeObjectMatchingModel({
       operations: operations
     }, previousSpec);
-    if (!options?.captureOnly) validateRelationOperationTopology(model);
+    if (!options?.captureOnly) {
+      validateRelationOperationTopology(model);
+      flowOperations(model).forEach(function (operation, index) {
+        if (objectFlowOperationKind(operation) !== 'set') return;
+        var used = new Set();
+        [['left', operation.from], ['right', operation.with]].forEach(function (side) {
+          assertSetKeyMetadataReady(previousSpec, model, index, side[1], operation.on.map(function (item) { return item[side[0]]; }));
+          var available = new Map(setOperationColumnRows(previousSpec, model, index, side[1]).map(function (item) { return [item.value, item]; }));
+          available.forEach(function (row) { used.add(row.value); });
+          var source = operationLabelForInput(model, index, side[1], previousSpec);
+          operation.on.forEach(function (item) {
+            var column = available.get(item[side[0]]);
+            if (!column) throw new Error(t('setKeyInvalid', { source: source }));
+            if (column.partial) throw new Error(t('unionKeyOutputSparse', { field: column.label, source: source }));
+          });
+        });
+        operation.on.forEach(function (item) {
+          if (!item.output) return;
+          if (!/^(?!__)[A-Za-z_][A-Za-z0-9_]*$/.test(item.output) || Object.prototype.hasOwnProperty.call(Object.prototype, item.output) || used.has(item.output)) {
+            throw new Error(t('unionKeyOutputInvalid'));
+          }
+          used.add(item.output);
+        });
+      });
+    }
     return model;
   }
 
@@ -30936,7 +31334,7 @@ function dynamicPagesClientScript() {
     return field.indexOf('.') >= 0 || field.indexOf('{') >= 0;
   }
 
-  function collectMatchingMaterializedColumns(model) {
+  function collectMatchingMaterializedColumns(model, includeSetKeys) {
     var selectionColumns = {};
     var relationColumns = {};
     var selectionAliases = (model.selections || []).map(function (selection, index) {
@@ -30983,13 +31381,19 @@ function dynamicPagesClientScript() {
         return;
       }
       if (['union', 'difference', 'intersect'].indexOf(operation.type) !== -1) {
+        var outputKey = operation.type === 'union' && operation.on.find(function (key) { return key.output === field; });
+        if (outputKey) {
+          add(operation.from, outputKey.left, seen);
+          add(operation.with, outputKey.right, seen);
+          return;
+        }
         add(operation.from, field, seen);
         add(operation.with, field, seen);
       }
     }
 
     flowOperations(model).forEach(function (operation) {
-      if (['union', 'difference', 'intersect'].includes(operation.type)) {
+      if (includeSetKeys !== false && ['union', 'difference', 'intersect'].includes(operation.type)) {
         (operation.on || []).forEach(function (key) {
           add(operation.from, key.left);
           add(operation.with, key.right);
@@ -31014,6 +31418,48 @@ function dynamicPagesClientScript() {
     });
   }
 
+  function savedProjectionColumns(value) {
+    return Array.isArray(value) ? value : normalizeObjectSelectionColumns(value);
+  }
+
+  function projectionColumnPath(column) {
+    return String(typeof column === 'string' ? column : column?.path || column?.field || column?.column || column?.name || '').trim();
+  }
+
+  function projectionColumnName(column) {
+    var path = projectionColumnPath(column);
+    return path && String(column?.as || column?.name || column?.label || path).trim();
+  }
+
+  function mergeFlowProjectionColumns(saved, draft, required) {
+    var previous = savedProjectionColumns(saved);
+    var previousPaths = new Set(previous.map(projectionColumnPath));
+    var candidates = previous.concat(
+      savedProjectionColumns(draft).filter(function (column) { return !previousPaths.has(projectionColumnPath(column)); }),
+      buildSelectionColumnSpecs(required));
+    var columns = new Map();
+    candidates.forEach(function (column) {
+      var name = projectionColumnName(column);
+      if (name && !columns.has(name)) columns.set(name, column);
+    });
+    return Array.from(columns.values());
+  }
+
+  function sameRelationProjectionSource(step, operation) {
+    return step?.type === 'expandRelations' && step.from === operation.from && step.targetClass === operation.targetClass &&
+      step.domain === operation.domain && (step.direction || 'source') === (operation.direction || 'source');
+  }
+
+  function savedRelationProjectionColumns(step, operation) {
+    var prefix = operation.sourcePrefix === undefined ? 'Source_' : operation.sourcePrefix;
+    return savedProjectionColumns(step?.columns || step?.relatedColumns).filter(function (column) {
+      var path = projectionColumnPath(column);
+      // Synthetic source paths must be materialized on the source card, not the related one.
+      return operation.includeSource === false || !prefix || path !== projectionColumnName(column) ||
+        !path.startsWith(prefix) || !isDerivedRelationPathColumn(path);
+    });
+  }
+
   function buildRelationExpansionSpec(model, previousSpec) {
     model = normalizeObjectMatchingModel(model, previousSpec || defaultSpec());
     var objectSpec = buildObjectGroupSpec({
@@ -31023,8 +31469,13 @@ function dynamicPagesClientScript() {
     var materializedColumns = collectMatchingMaterializedColumns(model);
     var selectionSteps = (objectSpec.steps || []).map(function (step) {
       var copy = Object.assign({}, step);
-      var requiredColumns = materializedColumns.selectionColumns[copy.as] || [];
-      if (requiredColumns.length) copy.columns = buildSelectionColumnSpecs(normalizeObjectSelectionColumns(copy.columns).concat(requiredColumns));
+      var saved = (previousSpec?.steps || []).find(function (item) {
+        return isDataSelectionStep(item) && item.as === copy.as && item.className === copy.className &&
+          (item.from || '') === (copy.from || '');
+      });
+      var columns = mergeFlowProjectionColumns(saved?.columns || saved?.cardColumns || saved?.outputColumns,
+        copy.columns, materializedColumns.selectionColumns[copy.as]);
+      if (columns.length) copy.columns = columns;
       return copy;
     });
     var operations = flowOperations(model);
@@ -31082,7 +31533,11 @@ function dynamicPagesClientScript() {
           ...(operation.includeSource === false ? { includeSource: false } : {}),
           as: operation.as
         };
-        var relationColumns = materializedColumns.relationColumns[operation.as] || [];
+        var saved = (previousSpec?.steps || []).find(function (item) {
+          return item.as === operation.as && sameRelationProjectionSource(item, operation);
+        });
+        var relationColumns = mergeFlowProjectionColumns(savedRelationProjectionColumns(saved, operation),
+          materializedColumns.relationColumns[operation.as]);
         if (relationColumns.length) relationStep.columns = relationColumns;
         return relationStep;
       }
@@ -31117,7 +31572,7 @@ function dynamicPagesClientScript() {
         purpose: 'objectMatching',
         from: operation.from,
         with: operation.with,
-        on: operation.on.map(function (key) { return { left: key.left, right: key.right }; }),
+        on: operation.on.map(function (key) { return { ...key }; }),
         distinct: operation.distinct !== false,
         caseSensitive: Boolean(operation.caseSensitive),
         as: operation.as
@@ -31136,12 +31591,12 @@ function dynamicPagesClientScript() {
     });
     operations.forEach(function (operation, index) {
       if (resultTables.some(function (table) { return table && table.name === operation.as; })) return;
-      resultTables.push({
+      var previousTable = hasEditableFlowName(operation.type) ? findResultTableByName(previousSpec, operation.as) : null;
+      resultTables.push(Object.assign({ columns: [] }, previousTable || {}, {
         name: operation.as,
         title: outputLabels[operation.as]
-          || (operation.as === finalAlias ? t('extractionFinalResult') : operation.type === 'match' ? t('matchingBlock', { number: index + 1 }) : operation.type === 'semiJoin' ? t('semiJoinOperation', { number: index + 1 }) : operation.type === 'relation' ? t('relationOperation', { number: index + 1 }) : operation.type === 'existsRelated' ? t('existsRelatedOperation', { number: index + 1 }) : t('setOperation', { number: index + 1 })),
-        columns: []
-      });
+          || (operation.as === finalAlias ? t('extractionFinalResult') : objectFlowNeutralLabel(objectFlowOperationKind(operation), operation, index))
+      }));
     });
     if (finalAlias && !resultTables.some(function (table) { return table && table.name === finalAlias; })) {
       resultTables.push({
@@ -31784,9 +32239,10 @@ function dynamicPagesClientScript() {
     var selectionIndex = Number(selection && selection.getAttribute('data-object-selection-index') || 0);
     if (!Number.isFinite(selectionIndex) || selectionIndex < 0) selectionIndex = 0;
     var sourceAlias = selections[selectionIndex] && selections[selectionIndex].from || '';
-    var ruleIndex = selection ? selection.querySelectorAll('[data-object-scope-row]').length : 0;
     if (body) {
-      body.insertAdjacentHTML('beforeend', renderObjectGroupScopeRuleRow({ action: 'include', path: 'Code', rightExpression: '.*' }, className, selections, selectionIndex, sourceAlias, readCurrentSpec(), ruleIndex));
+      var ruleIndex = 0;
+      while (document.getElementById(objectGroupExpressionSuggestionListId(selectionIndex, ruleIndex))) ruleIndex += 1;
+      body.insertAdjacentHTML('beforeend', renderObjectGroupScopeRuleRow({}, className, selections, selectionIndex, sourceAlias, readCurrentSpec(), ruleIndex));
       syncObjectGroupFilterHints(selection);
       markObjectGroupUnapplied();
     }
@@ -31795,7 +32251,11 @@ function dynamicPagesClientScript() {
   function addObjectSelection() {
     var draft = captureObjectGroupDraftFromDom();
     var selections = objectSelectionsFromModel(draft);
-    selections.push(defaultObjectSelection(selections.length, selections[0] && selections[0].className || state.selectedClass || ''));
+    var aliases = new Set(selections.map(function (selection) { return selection.alias; })
+      .concat(flowOperations(inferRelationExpansionModel(readCurrentSpec())).map(function (operation) { return operation.as; })));
+    var index = selections.length;
+    while (aliases.has(objectSelectionAlias(index))) index += 1;
+    selections.push(defaultObjectSelection(index, selections[0] && selections[0].className || state.selectedClass || ''));
     state.objectGroupDraft = {
       className: selections[0] && selections[0].className || '',
       rules: selections[0] && selections[0].rules || [],
@@ -31883,21 +32343,30 @@ function dynamicPagesClientScript() {
   function addSetOperation() {
     updateRelationDraft(function (draft) {
       draft.operations = Array.isArray(draft.operations) ? draft.operations : [];
-      draft.operations.push(defaultSetOperation(draft.operations.length, draft.selections, draft.operations));
+      var aliases = operationSourceAliases(draft.selections, draft.operations);
+      var index = 0;
+      while (aliases.includes('set' + (index + 1))) index += 1;
+      draft.operations.push(Object.assign(defaultSetOperation(index, draft.selections, draft.operations), { name: '' }));
     });
   }
 
   function addMatchingBlock() {
     updateRelationDraft(function (draft) {
       draft.operations = Array.isArray(draft.operations) ? draft.operations : [];
-      draft.operations.push(defaultMatchingBlock(draft.operations.length, draft.selections, draft.operations));
+      var aliases = operationSourceAliases(draft.selections, draft.operations);
+      var index = 0;
+      while (aliases.indexOf('matchedObjects' + (index + 1)) !== -1) index += 1;
+      draft.operations.push(Object.assign(defaultMatchingBlock(index, draft.selections, draft.operations), { name: '' }));
     });
   }
 
   function addRelationOperation() {
     updateRelationDraft(function (draft) {
       draft.operations = Array.isArray(draft.operations) ? draft.operations : [];
-      draft.operations.push(defaultRelationOperation(draft.operations.length, draft.selections, draft.operations));
+      var aliases = operationSourceAliases(draft.selections, draft.operations);
+      var index = 0;
+      while (aliases.indexOf('relatedObjects' + (index + 1)) !== -1) index += 1;
+      draft.operations.push(Object.assign(defaultRelationOperation(index, draft.selections, draft.operations), { name: '' }));
     });
   }
 
@@ -31948,6 +32417,7 @@ function dynamicPagesClientScript() {
         var alias = relationPathNextAlias(draft, hop.targetClass);
         draft.operations.push(normalizeRelationOperation({
           type: 'relation',
+          name: '',
           from: lastAlias,
           as: alias,
           domain: hop.name,
@@ -37863,6 +38333,10 @@ function dynamicPagesClientScript() {
       changeMatchingFieldPage(target);
       return;
     }
+    if (action === 'catalog-field-picker-scope') {
+      changeMatchingPickerScope(target);
+      return;
+    }
     if (action === 'catalog-field-picker-remove') {
       removeCatalogFieldPickerField(target);
       return;
@@ -38893,6 +39367,11 @@ function dynamicPagesClientScript() {
     }
     if (target.matches && target.matches('[data-matching-block-field="from"], [data-matching-block-field="with"]')) {
       refreshMatchingBlockAfterSourceChange(target.closest('[data-matching-block]'));
+    }
+    if (target.matches && target.matches('[data-set-operation-field="from"], [data-set-operation-field="with"], [data-set-operation-field="type"]')) {
+      state.relationDraft = captureRelationDraftFromDom();
+      clearDraftExecutionState({ clearExtractionSource: true });
+      renderDesigner();
     }
   });
 
@@ -58414,7 +58893,12 @@ function reportClosedOutputFields(spec, alias) {
       } else if (['unionRows', 'matchRows', 'joinRows'].includes(step.type)) {
         const right = fieldsFor(step.with);
         if (!right) return null;
-        if (step.type === 'unionRows') right.forEach((field) => fields.add(field));
+        if (step.type === 'unionRows') {
+          right.forEach((field) => fields.add(field));
+          try {
+            for (const key of normalizeRowOperationKeys(step)) if (key.output) fields.add(key.output);
+          } catch (_) { return null; }
+        }
         else {
           try {
             const mapping = step.type === 'matchRows' ? buildMatchRowsColumnMapping([...left], [...right], step)
@@ -65782,15 +66266,20 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
       sourceRead.localPredicates = Math.max(sourceRead.localPredicates, compiled.localPredicates);
       if (!sourceFilter) {
         if (sourcePolicy.strict && !sourcePolicy.explicitSelector) {
-          let reason = compiled.blocker?.reason || 'unrestricted_source';
-          if (!skippedCondition && compiled.blocker?.needsTextSchema) {
+          const skippedRestriction = skippedCondition &&
+            originalFilters[skippedCondition.conditionIndex - 1]?.scope !== 'exclude' &&
+            !filters.some((filter) => filter.scope !== 'exclude');
+          let reason = skippedRestriction ? 'optional_parameter_skipped' : compiled.blocker?.reason || 'unrestricted_source';
+          if (!skippedRestriction && compiled.blocker?.needsTextSchema) {
             const attributes = await getPathDiagnosticAttributes(cmdbuildExecRequest, pathCache, className);
             const attr = attributes.find((item) => item.name === compiled.blocker.predicate.field);
             if (String(attr?.type || '').toLowerCase() === 'string' && !attr.multiValued && !attr.multiple) reason = 'case_insensitive_text';
           }
           throw sourceReadError('report_source_restriction_required',
             'This source needs a server-side filter or a selection anchored on specific cards. No unfiltered list was read.',
-            step, skippedCondition ? 'optional_parameter_skipped' : reason, skippedCondition || compiled.blocker?.predicate);
+            step, reason, skippedRestriction ? skippedCondition : {
+              ...compiled.blocker?.predicate, ...(skippedCondition ? { skippedCondition } : {})
+            });
         }
         sourceRead.mode = sourcePolicy.explicitSelector ? 'bounded' : 'broad';
         sourceRead.reason = sourcePolicy.explicitSelector ? 'selector_source' : filters.length || restriction ? 'local_predicate' : 'unrestricted_source';
@@ -66392,6 +66881,7 @@ function inferColumns(source) {
 
 function normalizeRowOperationKeys(step) {
   const pairs = [];
+  const outputs = new Set();
   const source = step.on !== undefined
     ? step.on
     : step.column || step.columns || (step.leftColumn && step.rightColumn ? [{ left: step.leftColumn, right: step.rightColumn }] : undefined);
@@ -66403,8 +66893,17 @@ function normalizeRowOperationKeys(step) {
     } else if (item && typeof item === 'object' && !Array.isArray(item)) {
       const left = item.left || item.leftColumn || item.from || item.column;
       const right = item.right || item.rightColumn || item.with || item.column;
+      const { output } = item;
+      if (output !== undefined) {
+        if (step.type !== 'unionRows' || typeof output !== 'string' || !/^(?!__)[A-Za-z_][A-Za-z0-9_]*$/.test(output) ||
+            Object.hasOwn(Object.prototype, output) || outputs.has(output) ||
+            typeof left !== 'string' || !left.trim() || typeof right !== 'string' || !right.trim()) {
+          throw new Error('A common union key requires a unique column identifier and both input keys.');
+        }
+        outputs.add(output);
+      }
       if (typeof left === 'string' && left.trim() && typeof right === 'string' && right.trim()) {
-        pairs.push({ left: left.trim(), right: right.trim() });
+        pairs.push({ left: left.trim(), right: right.trim(), ...(output === undefined ? {} : { output }) });
       }
     }
   }
@@ -66413,6 +66912,24 @@ function normalizeRowOperationKeys(step) {
     throw new Error('Row operation requires "on" keys, for example "on": "Class" or "on": [{"left":"Class","right":"RelatedClass"}].');
   }
   return pairs;
+}
+
+const SPARSE_UNION_COLUMNS = Symbol('sparseUnionColumns');
+
+function withSparseUnionColumns(result, partial) {
+  if (partial?.size) Object.defineProperty(result, SPARSE_UNION_COLUMNS, { value: partial });
+  return result;
+}
+
+function assertCompleteUnionKeys(step, left, right, keys) {
+  for (const [source, alias, side] of [[left, step.from, 'left'], [right, step.with, 'right']]) {
+    for (const key of keys) {
+      if (source[SPARSE_UNION_COLUMNS]?.has(key[side])) {
+        throw snapshotStoreError('report_union_key_incomplete',
+          `Key ${key[side]} is not supplied by every branch of ${alias}. Select a common output column.`, 422);
+      }
+    }
+  }
 }
 
 function normalizeRowKeyValue(value, caseSensitive) {
@@ -66527,6 +67044,7 @@ function executeIntersectRows(step, context, limits) {
   if (!right) throw new Error(`intersectRows source not found: ${step.with}`);
 
   const keyPairs = normalizeRowOperationKeys(step);
+  assertCompleteUnionKeys(step, left, right, keyPairs);
   const leftKeyColumns = keyPairs.map((pair) => pair.left);
   const rightKeyColumns = keyPairs.map((pair) => pair.right);
   const caseSensitive = step.caseSensitive !== false;
@@ -66543,19 +67061,19 @@ function executeIntersectRows(step, context, limits) {
     seenKeys.add(key);
     rows.push(leftRow);
     if (rows.length >= limits.maxRows) {
-      return {
+      return withSparseUnionColumns({
         columns: inferColumns(left),
         rows,
         truncated: true
-      };
+      }, left[SPARSE_UNION_COLUMNS]);
     }
   }
 
-  return {
+  return withSparseUnionColumns({
     columns: inferColumns(left),
     rows,
     truncated: Boolean(left.truncated || right.truncated)
-  };
+  }, left[SPARSE_UNION_COLUMNS]);
 }
 
 function setOperationColumns(left, right) {
@@ -66574,30 +67092,52 @@ function executeUnionRows(step, context, limits) {
   if (!left) throw new Error(`unionRows source not found: ${step.from}`);
   if (!right) throw new Error(`unionRows source not found: ${step.with}`);
 
-  const keyPairs = normalizeRowOperationKeys(step);
+  const keyPairs = normalizeRowOperationKeys({ ...step, type: 'unionRows' });
+  assertCompleteUnionKeys(step, left, right, keyPairs);
+  const commonKeys = keyPairs.filter((key) => key.output);
   const columns = setOperationColumns(left, right);
+  const leftColumns = new Set(inferColumns(left));
+  const rightColumns = new Set(inferColumns(right));
+  const partial = new Set(columns.filter((column) =>
+    left[SPARSE_UNION_COLUMNS]?.has(column) || right[SPARSE_UNION_COLUMNS]?.has(column) ||
+    (left.rows?.length > 0 && !leftColumns.has(column)) || (right.rows?.length > 0 && !rightColumns.has(column))));
+  for (const key of commonKeys) {
+    if (left.rows?.length && !leftColumns.has(key.left) || right.rows?.length && !rightColumns.has(key.right)) {
+      const missingLeft = left.rows?.length && !leftColumns.has(key.left);
+      throw snapshotStoreError('report_union_key_incomplete',
+        `Key ${missingLeft ? key.left : key.right} is not supplied by ${missingLeft ? step.from : step.with}.`, 422);
+    }
+    if (columns.includes(key.output)) {
+      throw snapshotStoreError('report_union_key_output_conflict', `Common union key ${key.output} already exists in an input.`, 422);
+    }
+    columns.push(key.output);
+  }
   const distinct = step.distinct !== false;
   const rows = [];
   const seen = new Set();
-  const append = (sourceRows, keyColumns) => {
+  const append = (sourceRows, side) => {
+    const keyColumns = keyPairs.map((pair) => pair[side]);
     for (const row of Array.isArray(sourceRows) ? sourceRows : []) {
       const key = buildRowOperationKey(row, keyColumns, step.caseSensitive === true);
       if (distinct && seen.has(key)) continue;
       if (distinct) seen.add(key);
-      rows.push(projectSetOperationRow(row, columns));
+      const output = projectSetOperationRow(row, columns);
+      for (const pair of commonKeys) {
+        output[pair.output] = row[pair[side]] ?? null;
+        setRuntimeRowValue(output, pair.output, runtimeRowValue(row, pair[side]) ?? null);
+      }
+      rows.push(output);
       if (rows.length >= limits.maxRows) return true;
     }
     return false;
   };
 
-  const leftColumns = keyPairs.map((pair) => pair.left);
-  const rightColumns = keyPairs.map((pair) => pair.right);
-  const truncated = append(left.rows, leftColumns) || append(right.rows, rightColumns);
-  return {
+  const truncated = append(left.rows, 'left') || append(right.rows, 'right');
+  return withSparseUnionColumns({
     columns,
     rows,
     truncated: truncated || Boolean(left.truncated || right.truncated)
-  };
+  }, partial);
 }
 
 function executeDifferenceRows(step, context, limits) {
@@ -66607,6 +67147,7 @@ function executeDifferenceRows(step, context, limits) {
   if (!right) throw new Error(`differenceRows source not found: ${step.with}`);
 
   const keyPairs = normalizeRowOperationKeys(step);
+  assertCompleteUnionKeys(step, left, right, keyPairs);
   const leftColumns = keyPairs.map((pair) => pair.left);
   const rightColumns = keyPairs.map((pair) => pair.right);
   const rightIndex = buildRowIndex(Array.isArray(right.rows) ? right.rows : [], rightColumns, step.caseSensitive === true);
@@ -66620,18 +67161,18 @@ function executeDifferenceRows(step, context, limits) {
     if (distinct) seen.add(key);
     rows.push(projectSetOperationRow(row, columns));
     if (rows.length >= limits.maxRows) {
-      return {
+      return withSparseUnionColumns({
         columns,
         rows,
         truncated: true
-      };
+      }, left[SPARSE_UNION_COLUMNS]);
     }
   }
-  return {
+  return withSparseUnionColumns({
     columns,
     rows,
     truncated: Boolean(left.truncated || right.truncated)
-  };
+  }, left[SPARSE_UNION_COLUMNS]);
 }
 
 function normalizeMatchRowsRule(rule) {
@@ -66835,6 +67376,8 @@ async function executeMatchRows(step, params, context, limits, execution = {}) {
   const leftColumns = inferColumns(left);
   const rightColumns = inferColumns(right);
   const { columns, mapping } = buildMatchRowsColumnMapping(leftColumns, rightColumns, step);
+  const partial = new Set(left[SPARSE_UNION_COLUMNS]);
+  for (const field of mapping) if (right[SPARSE_UNION_COLUMNS]?.has(field.source)) partial.add(field.target);
   const rows = [];
   const budget = execution.matchBudget || { checked: 0 };
   function assertRunning() {
@@ -66869,20 +67412,20 @@ async function executeMatchRows(step, params, context, limits, execution = {}) {
       }
       rows.push(mergeMatchRows(leftRow, rightRow, leftColumns, mapping));
       if (rows.length >= limits.maxRows) {
-        return {
+        return withSparseUnionColumns({
           columns,
           rows,
           truncated: true
-        };
+        }, partial);
       }
     }
   }
 
-  return {
+  return withSparseUnionColumns({
     columns,
     rows,
     truncated: Boolean(left.truncated || right.truncated)
-  };
+  }, partial);
 }
 
 function executeSemiJoinRows(step, params, context, limits) {
@@ -67746,6 +68289,9 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         stage.rowLimit = limits.maxRows;
       }
       const output = context[step.as] || {};
+      if (['filterRows', 'semiJoinRows', 'existsRelatedRows'].includes(step.type)) {
+        withSparseUnionColumns(output, context[step.from]?.[SPARSE_UNION_COLUMNS]);
+      }
       const selectionScan = output.selectionScan && typeof output.selectionScan === 'object' ? output.selectionScan : null;
       const sourceResults = operationInputAliases(step)
         .map((alias) => context[String(alias || '').trim()])
@@ -68438,6 +68984,16 @@ async function validateTemplateTransferRawSteps(spec, parameters, { field, readC
       for (const [name, origin] of right?.columns || []) {
         if (stableJsonStringify(source.columns.get(name)) !== stableJsonStringify(origin)) source.columns.delete(name);
       }
+      for (const pair of normalizeRowOperationKeys(step)) {
+        if (!pair.output) continue;
+        const a = await column(left, pair.left, `${path}.on`);
+        const b = await column(right, pair.right, `${path}.on`);
+        if (!a || !b) continue;
+        if (stableJsonStringify(a) === stableJsonStringify(b)) source.columns.set(pair.output, a);
+        else if ([a, b].every((origin) => origin.literal || !['reference', 'lookup'].includes(String(origin.attribute?.type || '').toLowerCase()))) {
+          source.columns.set(pair.output, { literal: true });
+        }
+      }
     } else if (['extractVariables', 'extract'].includes(step.type)) {
       source = { className: '', columns: new Map() };
       unverified(path, 'Extracted row fields have no statically verified schema provenance.');
@@ -68828,12 +69384,25 @@ async function templateActivationSourceIssues(spec, catalog) {
     return Boolean(plan.filter);
   }
   const defaultParams = applyTemplateParamDefaults(spec, {});
+  function requiredIdNeedsOmittedOperand(rule, omitted) {
+    const field = selectionSourceAtomField(rule);
+    if (!field || field !== 'Id' && rule.compareAs !== 'id') return false;
+    if (Object.hasOwn(rule, 'valueExpression')) {
+      const expression = String(rule.valueExpression ?? '');
+      const whole = optionalSelectionParamName(expression);
+      if (omitted.has(whole)) return true;
+      return Array.from(expression.matchAll(SELECTION_RIGHT_EXPRESSION_TOKEN)).some(([, kind, name]) =>
+        kind === 'param' && omitted.has(name) && ownSelectionOperand(defaultParams, name) == null);
+    }
+    if (SELECTION_PREVIOUS_COLUMN_KEYS.some((key) => Object.hasOwn(rule, key))) return false;
+    return omitted.has(Object.hasOwn(rule, 'valueParam') ? rule.valueParam : rule.valuesParam);
+  }
   const checks = [];
   for (const { steps, anchor } of scopes) {
     for (const step of steps) {
       if (step.type !== 'selectCards') continue;
       const schema = attributes.get(step.className);
-      if (anchor?.alias === step.as && await mayRestrict({ path: anchor.field, op: 'equals', valueParam: 'selector', caseSensitive: true }, schema)) continue;
+      const anchored = anchor?.alias === step.as && await mayRestrict({ path: anchor.field, op: 'equals', valueParam: 'selector', caseSensitive: true }, schema);
       const join = step.filterJoin || (assistantAliases.has(step.as) ? inferredAssistantSelectionFilterJoin(step) : 'any');
       const rules = new Map();
       for (const rule of selectionRuleList(step)) {
@@ -68842,7 +69411,7 @@ async function templateActivationSourceIssues(spec, catalog) {
         const value = ownSelectionOperand(defaultParams, name);
         rules.set(rule, { supported: await mayRestrict(rule, schema), omitWith: name && (value == null || value === '') ? name : '' });
       }
-      checks.push({ step, join, rules });
+      checks.push({ step, join, rules, anchored });
     }
   }
   const omitted = new Set();
@@ -68853,12 +69422,17 @@ async function templateActivationSourceIssues(spec, catalog) {
   do {
     blocked = new Set();
     omissionsBefore = omitted.size;
-    for (const { step, join, rules } of checks) {
+    for (const { step, join, rules, anchored } of checks) {
       const active = [...rules.keys()].filter((rule) => !omitted.has(rules.get(rule).omitWith));
       const dependsOnOmitted = (rule) => [...omitted].some((name) => reportTableUsesParameter(rule, name, { includeSources: true }));
       const supported = (rule) => rules.get(rule).supported && !dependsOnOmitted(rule);
       const { required, alternatives } = selectionSourceOperands(active, join);
-      if (required.some(supported)) continue;
+      // A second REST predicate (or a selector) cannot rescue a required ID comparison without its operand.
+      if (omitted.size && required.some((rule) => requiredIdNeedsOmittedOperand(rule, omitted))) {
+        blocked.add(step);
+        continue;
+      }
+      if (anchored || required.some(supported)) continue;
       const local = alternatives.filter((rule) => !supported(rule));
       if (alternatives.length && local.every((rule) => rules.get(rule).omitWith)) {
         const next = new Set(local.map((rule) => rules.get(rule).omitWith));
