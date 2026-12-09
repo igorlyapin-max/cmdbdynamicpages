@@ -168,7 +168,7 @@ export function createUiRequestDiagnostics() {
     if (!['filtered', 'anchored', 'bounded', 'broad'].includes(source.mode)) return null;
     const result = { mode: source.mode };
     if (['local_predicate', 'unrestricted_source', 'selector_source', 'unsupported_filter', 'case_insensitive_text',
-      'missing_parameter', 'missing_source_value', 'invalid_filter_value', 'upstream_rejected_filter'].includes(source.reason)) {
+      'missing_parameter', 'optional_parameter_skipped', 'missing_source_value', 'invalid_filter_value', 'upstream_rejected_filter'].includes(source.reason)) {
       result.reason = source.reason;
     }
     for (const key of ['upstreamCount', 'localCount']) {
@@ -177,6 +177,8 @@ export function createUiRequestDiagnostics() {
     for (const key of ['stepAlias', 'stepType']) {
       if (typeof source[key] === 'string' && /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(source[key])) result[key] = source[key];
     }
+    if (result.reason === 'optional_parameter_skipped' && typeof source.parameterName === 'string' &&
+        /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(source.parameterName)) result.parameterName = source.parameterName;
     if (typeof source.field === 'string' && /^(?=.{1,128}$)[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(source.field)) result.field = source.field;
     if (Number.isSafeInteger(source.conditionIndex) && source.conditionIndex > 0) result.conditionIndex = source.conditionIndex;
     if (['equals', 'in', 'exists', 'contains', 'startsWith', 'endsWith', 'matches', 'isIpv4', 'isIpv4Network',

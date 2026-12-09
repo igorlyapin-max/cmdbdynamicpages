@@ -14,6 +14,7 @@ export function bindViewLargeExecutionHelpers(proxySource) {
     'operationInputAliases', 'executionScopeFromAliases', 'isRawObjectGroupTableNameServer', 'visibleRuntimeResultTables',
     'normalizeRuntimeOutputMode', 'runtimeResultOutputMode', 'publishedReportTables',
     'resultDiagramSourceName', 'normalizeDiagramMappingList', 'diagramMappingSourceName', 'diagramExecutionScope',
+    'optionalSelectionParamName', 'isOptionalSelectionParam', 'selectionSkipMissingParam',
     'renderViewLargeExecutionHelpers'
   ];
   return Function(helpers.map((name) => functionSource(proxySource, name)).join('\n') + '\nreturn renderViewLargeExecutionHelpers;')();

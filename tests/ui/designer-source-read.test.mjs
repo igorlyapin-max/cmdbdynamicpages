@@ -165,6 +165,215 @@ test('Object groups round-trip explicit reference ID matching through visual rul
   });
 });
 
+test('Object groups select Source rows and persist ID from source with reference pushdown', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const classes = [
+    { name: 'Anchor', attributes: [{ name: 'Code', type: 'string' }] },
+    { name: 'Asset', attributes: [
+      { name: 'Owner', type: 'reference', targetClass: 'Anchor' },
+      { name: 'BackupOwner', type: 'reference', targetClass: 'Anchor' },
+      { name: 'OtherOwner', type: 'reference', targetClass: 'Asset' },
+      { name: 'Code', type: 'string' }
+    ] }
+  ];
+  const driver = { type: 'selectCards', as: 'anchors', className: 'Anchor', limit: 10 };
+  const source = template({ id: 1, parameterized: false });
+  source.spec.steps = [driver, { ...source.spec.steps[0], limit: 10, filters: [{ path: 'BackupOwner', op: 'equals', value: '99' }] }];
+  source.spec.result.tables.unshift({ name: 'anchors', title: 'Anchor rows', columns: ['Code'] });
+  const expression = '${previous._id}';
+
+  await withDesigner(viewport, 'en', async ({ page, seed, calls }) => {
+    const group = page.locator('[data-object-selection][data-object-selection-id="selection:assets"]');
+    const expand = () => page.locator('[data-action="object-selection-expand"][data-object-selection-id="selection:assets"]').click();
+    const from = group.locator('select[data-object-selection-field="from"]');
+    const row = group.locator('[data-object-scope-row]').first();
+    const sourceCard = row.locator('input[type="checkbox"][data-object-scope-source-card]');
+    const right = row.locator('[data-object-scope-field="rightExpression"]');
+    const picker = row.locator('[data-catalog-field-picker]').filter({ has: page.locator('[data-object-scope-field="path"]') });
+    const toggle = action(picker, 'catalog-field-picker-toggle');
+    const option = (value) => picker.locator(`[role="option"][data-catalog-field-picker-value="${value}"]`);
+
+    await seed(source, 'object-group');
+    await expand();
+    await assertVisible(from, viewport.width);
+    assert.equal(await group.getByLabel('Source rows', { exact: true }).count(), 1);
+    assert.equal(await from.inputValue(), '');
+    assert.deepEqual(await from.locator('option').evaluateAll((options) => options.map(({ value }) => value)), ['', 'anchors']);
+    await from.selectOption('anchors');
+    await assertVisible(sourceCard, viewport.width);
+    assert.equal(await sourceCard.isChecked(), false);
+    await sourceCard.check();
+    assert.equal(await right.inputValue(), expression);
+    assert.equal(await right.isVisible(), false);
+    await sourceCard.uncheck();
+    assert.equal(await right.inputValue(), '99');
+    await right.waitFor({ state: 'visible' });
+    await toggle.click();
+    await picker.getByRole('searchbox').fill('Code');
+    await option('Code').click();
+    const caseSensitive = row.locator('[data-object-group-case-sensitive]');
+    await row.locator('[data-object-scope-field="op"]').selectOption('contains');
+    await row.locator('[data-object-scope-field="action"]').selectOption('exclude');
+    await row.locator('[data-object-scope-field="negate"]').selectOption('true');
+    await right.fill('Manual scope');
+    await caseSensitive.check();
+    await sourceCard.check();
+    assert.equal(await caseSensitive.isVisible(), false);
+    await toggle.click();
+    await picker.getByRole('searchbox').fill('Owner');
+    await option('Owner').waitFor({ state: 'visible' });
+    assert.deepEqual(await picker.getByRole('option').evaluateAll((options) =>
+      options.map((item) => item.getAttribute('data-catalog-field-picker-value')).sort()), ['BackupOwner', 'Owner']);
+    await option('Owner').click();
+    assert.equal(await right.inputValue(), expression);
+    await section(page, 'template').click();
+    await section(page, 'object-group').click();
+    await sourceCard.uncheck();
+    assert.equal(await right.inputValue(), 'Manual scope');
+    assert.equal(await row.locator('[data-object-scope-field="path"]').inputValue(), 'Code');
+    assert.equal(await row.locator('[data-object-scope-field="action"]').inputValue(), 'exclude');
+    assert.equal(await row.locator('[data-object-scope-field="negate"]').inputValue(), 'true');
+    assert.equal(await row.locator('[data-object-scope-field="op"]').inputValue(), 'contains');
+    assert.equal(await caseSensitive.isChecked(), true);
+    await sourceCard.check();
+    await toggle.click();
+    await picker.getByRole('searchbox').fill('Owner');
+    await option('Owner').click();
+
+    await action(page, 'apply-object-group').click();
+    const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
+      new URL(response.url()).pathname === api + '/templates/asset-report');
+    await action(page, 'save-template').click();
+    const { template: saved } = await (await saving).json();
+    const { spec } = calls.findLast(({ pathname, method }) => pathname === api + '/templates/asset-report' && method === 'PUT').body;
+    const step = spec.steps.find(({ as }) => as === alias);
+    const selection = spec.visualModels.find(({ mode }) => mode === 'objectGroup').selections.find(({ alias: name }) => name === alias);
+    assert.equal(selection.from, 'anchors');
+    assert.equal(step.from, 'anchors');
+    assert.deepEqual(selection.scopeRules[0], { action: 'include', path: 'Owner', negate: false, op: 'equals',
+      rightExpression: expression, compareAs: 'id', sourceCard: true });
+    assert.deepEqual(step.filters[0], { path: 'Owner', op: 'equals', scope: 'include', negate: false,
+      valueColumn: '_id', compareAs: 'id' });
+
+    await seed(saved, 'object-group');
+    await expand();
+    assert.equal(await from.inputValue(), 'anchors');
+    assert.equal(await sourceCard.isChecked(), true);
+    assert.equal(await right.inputValue(), expression);
+    assert.equal(await row.locator('[data-object-scope-field="path"]').inputValue(), 'Owner');
+
+    const reads = [];
+    const request = async (path) => {
+      const url = new URL(path, origin);
+      const key = url.pathname.replace('/cmdbuild/services/rest/v3', '');
+      let data;
+      if (key === '/classes') data = classes;
+      if (key === '/classes/Asset/attributes') data = classes.find(({ name }) => name === 'Asset').attributes;
+      if (key === '/classes/Asset/cards') {
+        reads.push(JSON.parse(url.searchParams.get('filter')));
+        data = [
+          { _id: 501, Code: 'selected', Owner: 41, _Owner_description: 'Shared label' },
+          { _id: 502, Code: 'decoy', Owner: 42, _Owner_description: 'Shared label' }
+        ];
+      }
+      assert.notEqual(data, undefined, key);
+      return { ok: true, statusCode: 200, json: { data, meta: { total: data.length } } };
+    };
+    const limits = { maxRows: 20, maxSelectionScanRows: 100, maxSelectionScanRowsMax: 100, maxClasses: 100, maxClassesMax: 100 };
+    const selected = await executeSelectCards(request, step, {}, { anchors: { rows: [{ _id: 41, Code: '42' }] } }, limits);
+    assert.deepEqual(reads, [{ attribute: { simple: { attribute: 'Owner', operator: 'equal', value: ['41'] } } }]);
+    assert.deepEqual(selected.rows.map(({ Code }) => Code), ['selected']);
+
+    reads.length = 0;
+    const empty = await executeSelectCards(request, step, {}, { anchors: { rows: [] } }, limits);
+    assert.deepEqual(empty.rows, []);
+    assert.deepEqual(reads, [], 'an empty source must not read target cards');
+  }, { catalog: { classes, limits: { includeAttributes: true } } });
+});
+
+test('Unapplied Object group blocks Save and Publish across sections and keeps downstream drafts', async () => {
+  const source = template({ id: 1, parameterized: false });
+  source.spec.steps.unshift({ type: 'selectCards', as: 'anchors', className: 'Asset', limit: 10 });
+  source.spec.result.tables.unshift({ name: 'anchors', title: 'Anchor rows', columns: ['Code'] });
+  source.spec.publish = { mode: 'staticSnapshot', warningAccepted: true };
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed, calls }) => {
+    await seed(source, 'relations');
+    await action(page, 'add-matching-block').click();
+    await page.locator('[data-matching-block-field="as"]').fill('unsavedMatch');
+    await page.locator('[data-matching-block-field="with"]').selectOption('assets');
+    await section(page, 'final-view').click();
+    await page.locator('#cmdp-view-source').selectOption('assets');
+    await page.locator('#cmdp-view-title').fill('Unsaved view title');
+    await section(page, 'object-group').click();
+    await page.locator('[data-action="object-selection-expand"][data-object-selection-id="selection:assets"]').click();
+    await page.locator('[data-object-selection-field="from"]').selectOption('anchors');
+    assert.equal(await action(page, 'save-template').isDisabled(), true);
+    await page.locator('[data-object-selection-field="alias"]').fill('renamedAssets');
+    const expand = (alias) => page.locator(`[data-action="object-selection-expand"][data-object-selection-id="selection:${alias}"]`).click();
+    await expand('anchors');
+    const currentAlias = page.locator('[data-object-selection-field="alias"]');
+    const notice = page.locator('#cmdp-designer-current-notice');
+    await currentAlias.fill('newAnchors');
+    await action(page, 'apply-object-group').click();
+    await notice.getByText(/earlier selection/).waitFor();
+    assert.equal(await action(page, 'save-template').isDisabled(), true);
+    await currentAlias.fill('anchors');
+    await section(page, 'publication').click();
+    for (const name of ['save-template', 'publish-snapshot']) {
+      const button = action(page, name);
+      assert.equal(await button.isDisabled(), true);
+      assert.match(await button.getAttribute('title'), /Apply changes in Object group/);
+      await button.dispatchEvent('click');
+    }
+    assert.deepEqual(calls, []);
+    await section(page, 'object-group').click();
+    await action(page, 'apply-object-group').click();
+    await notice.getByText(/only a selection or an earlier operation alias/).waitFor();
+    assert.match(await notice.innerText(), /Final data requires a result source/);
+    await section(page, 'final-view').click();
+    assert.equal(await page.locator('#cmdp-view-title').inputValue(), 'Unsaved view title');
+    assert.equal(await page.locator('#cmdp-view-source').inputValue(), 'assets');
+    await action(page, 'apply-view-composer').click();
+    await notice.getByText(/Final data requires a result source/).waitFor();
+    await section(page, 'relations').click();
+    assert.equal(await page.locator('[data-matching-block-field="as"]').inputValue(), 'unsavedMatch');
+    assert.equal(await page.locator('[data-matching-block-field="with"]').inputValue(), 'assets');
+    assert.match(await page.locator('[data-matching-block-field="with"] option:checked').innerText(), /Unavailable source/);
+    await action(page, 'apply-relation-expansion').click();
+    await notice.getByText(/only a selection or an earlier operation alias/).waitFor();
+    const save = page.waitForResponse((response) => response.request().method() === 'PUT');
+    await action(page, 'save-template').click();
+    await save;
+    const { spec } = calls.at(-1).body;
+    assert.deepEqual(spec.steps.map(({ as, from }) => [as, from]), [['anchors', undefined], ['renamedAssets', 'anchors']]);
+    assert.equal(spec.visualModels.some(({ mode }) => ['objectMatching', 'viewComposer'].includes(mode)), false);
+  }, { catalog: { classes: [{ name: 'Asset', attributes: [{ name: 'Code', type: 'string' }] }], limits: { includeAttributes: true } } });
+});
+
+test('Object group Apply saves the changed Source rows while preserving applied Object matching', async () => {
+  const source = template({ id: 1 });
+  source.spec.steps.unshift({ type: 'selectCards', as: 'anchors', className: 'Asset', limit: 10 });
+  source.spec.steps.push({ type: 'matchRows', purpose: 'objectMatching', as: 'matched',
+    from: 'anchors', with: 'assets', rules: [{ left: { column: 'Code' }, right: { column: 'Code' }, operator: 'equals' }] });
+  source.spec.result.tables.push({ name: 'matched', title: 'Matched', columns: ['Code'], published: true });
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed, calls }) => {
+    await seed(source, 'object-group');
+    await page.locator('[data-action="object-selection-expand"][data-object-selection-id="selection:assets"]').click();
+    await page.locator('[data-object-selection-field="from"]').selectOption('anchors');
+    await action(page, 'apply-object-group').click();
+    const save = page.waitForResponse((response) => response.request().method() === 'PUT');
+    await action(page, 'save-template').click();
+    await save;
+    const { spec } = calls.at(-1).body;
+    assert.equal(spec.steps.find(({ as }) => as === 'assets').from, 'anchors');
+    const { from, with: right, rules } = spec.steps.find(({ as }) => as === 'matched');
+    assert.deepEqual([from, right, rules[0].left.column, rules[0].right.column], ['anchors', 'assets', 'Code', 'Code']);
+    for (const mode of ['objectGroup', 'objectMatching']) {
+      assert.equal(spec.visualModels.find((model) => model.mode === mode).selections.find(({ alias }) => alias === 'assets').from, 'anchors');
+    }
+  }, { catalog: { classes: [{ name: 'Asset', attributes: [{ name: 'Code', type: 'string' }] }], limits: { includeAttributes: true } } });
+});
+
 for (const filterJoin of ['any', 'all']) {
   test(`Object groups explain pushdown for ${filterJoin === 'any' ? 'OR' : 'AND'} conditions`, async () => {
     await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
@@ -291,6 +500,52 @@ test('Object groups explain case-sensitive filters and round-trip them through e
     await expression.fill('17');
     assert.match(await hint.innerText(), /Can be sent to CMDBuild/);
   }, { catalog });
+});
+
+test('Designer offers optional-parameter skipping per rule and preserves it on save and reopen', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const source = template({ id: 1, policy: true });
+  source.spec.params = { code: { type: 'string', required: false, default: 'ASSET-1' }, requiredCode: { type: 'string', required: true } };
+  source.spec.steps[0].filters = [{ path: 'Code', op: 'equals', valueExpression: '${param.code}', caseSensitive: true }];
+  await withDesigner(viewport, 'en', async ({ page, seed, calls, reply }) => {
+    await seed(source, 'params');
+    const param = page.locator('[data-param-row]').filter({ has: page.locator('[data-param-field="name"][value="code"]') });
+    await param.locator('[data-param-field="default"]').fill('');
+    await action(page, 'apply-params').click();
+    await section(page, 'object-group').click();
+    const skip = page.locator('[data-object-group-skip-missing]');
+    const expression = page.locator('[data-object-scope-field="rightExpression"]');
+    await assertVisible(skip, viewport.width);
+    assert.equal(await skip.isChecked(), false);
+    await expression.fill('${param.requiredCode}');
+    assert.equal(await skip.isVisible(), false);
+    await expression.fill('prefix-${param.code}');
+    assert.equal(await skip.isVisible(), false);
+    await expression.fill('${param.code}');
+    await skip.check();
+    await expression.fill('${param.requiredCode}');
+    await page.locator('[data-object-group-skip-missing-invalid]').waitFor({ state: 'visible' });
+    assert.equal(await skip.isChecked(), true);
+    await expression.fill('${param.code}');
+    await action(page, 'apply-object-group').click();
+    const saving = page.waitForResponse((response) => response.request().method() === 'PUT');
+    await action(page, 'save-template').click();
+    const { template: saved } = await (await saving).json();
+    assert.equal(saved.spec.params.code.default, undefined);
+    assert.equal(saved.spec.steps[0].filters[0].skipIfParamMissing, true);
+    assert.equal(saved.spec.visualModels[0].selections[0].scopeRules[0].skipIfParamMissing, true);
+    await seed(saved, 'object-group');
+    assert.equal(await skip.isChecked(), true);
+    await section(page, 'extraction').click();
+    reply({ success: false, code: 'report_source_restriction_required', message: 'READ BLOCKED',
+      diagnostics: { sourceRead: { ...read('broad', 0, 0, 'optional_parameter_skipped'), stepAlias: alias,
+        stepType: 'selectCards', field: 'Code', operator: 'equals', conditionIndex: 1, parameterName: 'code' } } }, 422);
+    await action(page, 'extract-template').click();
+    const diagnostic = page.locator('[data-extraction-source-reads]');
+    await assertVisible(diagnostic.getByText(/optional parameter is not set/), viewport.width);
+    assert.match(await diagnostic.innerText(), /Condition 1.*Code.*code/);
+    assert.equal(calls.at(-1).body.template.spec.steps[0].filters[0].skipIfParamMissing, true);
+  });
 });
 
 test('Designer materializes a preserved relation source path on the original card and matches its actual value', async () => {

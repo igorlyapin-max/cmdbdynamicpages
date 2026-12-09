@@ -180,6 +180,7 @@ function redisArguments(input) {
 async function redisFixture(t) {
   const values = new Map();
   const events = [];
+  const snapshotRevocations = [];
   const faults = { runtimeRead: false, snapshotRead: '', timeReplyDelay: 0, beforeCommit: null, commitAck: 'normal',
     sourceUnavailable: false, sourceCommitFailure: 0, sourceTimeOffset: 0, onSourceMetadata: null, onSourceCheck: null, missPinnedSource: false };
   let snapshotReads = 0;
@@ -198,6 +199,14 @@ async function redisFixture(t) {
       case 'PING': return 'PONG';
       case 'GET': return values.get(key);
       case 'MGET': return [key, ...args].map((item) => values.get(item));
+      case 'MSET': {
+        const pairs = [key, ...args];
+        for (let i = 0; i < pairs.length; i += 2) {
+          values.set(pairs[i], pairs[i + 1]);
+          if (pairs[i].includes(':snapshot-state:')) snapshotRevocations.push(pairs[i + 1]);
+        }
+        return 'OK';
+      }
       case 'SET':
         if (args.includes('NX') && values.has(key)) return null;
         values.set(key, args[0]);
@@ -318,6 +327,15 @@ async function redisFixture(t) {
           events.push('write');
           return 1;
         }
+        if (state.includes(':snapshot-state:') && key.includes('~= ARGV[1]')) {
+          const keys = args.slice(1, count + 1);
+          if (keys.some((item) => values.get(item) !== argv[0])) return 0;
+          keys.forEach((item, i) => {
+            if (argv[i + 1] === '-') values.delete(item);
+            else values.set(item, argv[i + 1]);
+          });
+          return 1;
+        }
         if ((count === 3 || count === 4) && state.includes(':snapshot-state:') && key.includes('SADD')) {
           if (redisNow() >= Number(argv[3])) return -1;
           const current = values.get(value);
@@ -401,7 +419,7 @@ async function redisFixture(t) {
   });
   await listen(server);
   t.after(() => close(server));
-  return { origin: 'redis://127.0.0.1:' + server.address().port, values, events, sets, faults, commits, redisNow, sourceEntries, sourceEvents,
+  return { origin: 'redis://127.0.0.1:' + server.address().port, values, events, sets, faults, commits, redisNow, sourceEntries, sourceEvents, snapshotRevocations,
     get snapshotReads() { return snapshotReads; } };
 }
 
@@ -1251,6 +1269,103 @@ test('static refresh requires both shared opt-in and the current session publish
   assert.equal(after.json.cache.snapshotRevision, editorShared.json.tableView.snapshotRevision);
   assert.equal(after.json.tables[0].rows[0].Code, 'independent-editor');
   assert.equal(redis.commits.length, 3);
+});
+
+test('transfer replacement checks active static readiness before revoking a published snapshot', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'ActiveStaticReplacement';
+  const inactiveCode = 'InactiveStaticReplacement';
+  const makeSpec = (filters) => ({
+    version: 1, execution: { requireSourceRestriction: true }, publish: STATIC,
+    steps: [{ ...SELECT, filters }], result: { tables: [TABLE] }
+  });
+  const original = makeSpec([{ path: 'Code', op: 'equals', value: 'original', caseSensitive: true }]);
+  const valid = makeSpec([{ path: 'Code', op: 'equals', value: 'replacement', caseSensitive: true }]);
+  const invalid = makeSpec([]);
+  const templates = {
+    [code]: templateCard(code, original, true),
+    [inactiveCode]: { ...templateCard(inactiveCode, original, true), Active: false }
+  };
+  const writes = [];
+  const mock = await upstream(t, {}, async (url, token, req) => {
+    const { pathname, searchParams } = url;
+    if (pathname.endsWith('/Cst_QueryTemplate/cards')) return { data: Object.values(templates) };
+    if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true } };
+    const target = Object.values(templates).find(({ _id }) => pathname.endsWith('/Cst_QueryTemplate/cards/' + _id));
+    if (target && req.method === 'PUT') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const patch = JSON.parse(Buffer.concat(chunks).toString());
+      writes.push(['PUT', target.Code]);
+      Object.assign(target, patch);
+      return { data: target };
+    }
+    if (pathname.endsWith('/Cst_QueryTemplateVersion/cards') && req.method === 'POST') {
+      writes.push(['POST', 'version']);
+      return { data: { _id: 1 }, status: 201 };
+    }
+    if (pathname.endsWith('/Asset/cards')) {
+      const terms = [];
+      const filter = searchParams.get('filter');
+      if (!filter) return { status: 400 };
+      const matches = sourceFilterMatcher(JSON.parse(filter).attribute, terms);
+      return { data: rows('original', 'replacement').filter(matches) };
+    }
+  });
+  const request = await backend(t, mock, redis.origin);
+  const editor = { token: 'editor' };
+  const templatePath = (targetCode) => '/templates/' + targetCode;
+  const publicPath = '/public-snapshots/' + code + '/run?json=true';
+  const prepare = async (targetCode, spec) => {
+    const exported = await request('/template-transfer/export', { ...editor, method: 'POST', body: { template: { code: 'ReplacementSource', spec } } });
+    assert.equal(exported.status, 200, JSON.stringify(exported.json));
+    const prepared = await request('/template-transfer/prepare', { ...editor, method: 'POST', body: {
+      package: exported.json.package, mode: 'replace', targetCode, baseSpecHash: specHash(original)
+    } });
+    assert.equal(prepared.status, 200, JSON.stringify(prepared.json));
+    const { template, changes } = prepared.json;
+    return { code: template.code, spec: template.spec, description: template.description,
+      transferReplace: { targetId: changes.targetId, revision: changes.targetRevision } };
+  };
+  const replace = (body) => request(templatePath(body.code), { ...editor, method: 'PUT', body });
+  const published = await publish(request, code, original);
+  assert.equal(published.status, 200, JSON.stringify(published.json));
+  const before = await request(publicPath);
+  assert.equal(before.status, 200, JSON.stringify(before.json));
+  assert.deepEqual(before.json.tables[0].rows, [{ Code: 'original' }]);
+
+  const replacement = await prepare(code, valid);
+  const rejected = await replace({ ...replacement, spec: invalid });
+  assert.equal(rejected.status, 422, JSON.stringify(rejected.json));
+  assert.equal(rejected.json.code, 'template_transfer_incomplete');
+  assert.ok(rejected.json.issues.some(({ code, path }) => code === 'report_source_restriction_required' && path === '$.spec.steps[0]'),
+    JSON.stringify(rejected.json));
+  assert.deepEqual(writes, []);
+  assert.deepEqual(redis.snapshotRevocations, [], 'rejection must not even start snapshot revocation');
+  const unchanged = await request(templatePath(code), editor);
+  assert.equal(unchanged.status, 200, JSON.stringify(unchanged.json));
+  assert.equal(unchanged.json.template.specHash, specHash(original));
+  assert.deepEqual(await request(publicPath), before);
+
+  const accepted = await replace(replacement);
+  assert.equal(accepted.status, 200, JSON.stringify(accepted.json));
+  assert.equal(accepted.json.template.active, true);
+  assert.equal(accepted.json.template.specHash, specHash(valid));
+  assert.deepEqual(writes, [['PUT', code], ['POST', 'version']]);
+  assert.equal(redis.snapshotRevocations.length, 1);
+  const revoked = await request(publicPath);
+  assert.equal(revoked.status, 200, JSON.stringify(revoked.json));
+  assert.equal(revoked.json.snapshotFound, false);
+  assert.equal(revoked.json.cache.status, 'snapshot-miss');
+  assert.deepEqual(revoked.json.tables, []);
+  const republished = await publish(request, code, valid);
+  assert.equal(republished.status, 200, JSON.stringify(republished.json));
+  assert.deepEqual((await request(publicPath)).json.tables[0].rows, [{ Code: 'replacement' }]);
+
+  const savedInactive = await replace(await prepare(inactiveCode, invalid));
+  assert.equal(savedInactive.status, 200, JSON.stringify(savedInactive.json));
+  assert.equal(savedInactive.json.template.active, false);
+  assert.equal(savedInactive.json.template.specHash, specHash(invalid));
 });
 
 test('shared refresh rechecks publish permission after computation and keeps the original snapshot on revocation', async (t) => {
@@ -3256,6 +3371,279 @@ test('source read pushes typed AND before pagination and keeps both OR branches 
   assert.equal(reads.length, 1);
   assert.equal(reads[0].limit, 3);
   assert.deepEqual(reads[0].terms.slice().sort(), [['Enabled', 'false'], ['Rank', '7'], ['Site', '41']]);
+});
+
+const optionalCardId = { cardId: { type: 'integer', required: false } };
+
+test('selectCards optional parameter: omits missing include rules before AND and OR REST pushdown', async (t) => {
+  const { reads, draft } = await sourceReadFixture(t, { cards: () => [
+    { _id: 501, Code: 'both', Rank: 7, Site: 41, Enabled: true },
+    { _id: 502, Code: 'rank-only', Rank: 7, Site: 42, Enabled: true },
+    { _id: 503, Code: 'site-only', Rank: 8, Site: 41, Enabled: true },
+    { _id: 504, Code: 'neither', Rank: 8, Site: 42, Enabled: true },
+    { _id: 505, Code: 'disabled', Rank: 7, Site: 41, Enabled: false }
+  ] });
+  for (const [filterJoin, operand, codes] of [
+    ['all', { valueParam: 'cardId' }, ['both']],
+    ['any', { valueExpression: '${param.cardId}' }, ['both', 'rank-only', 'site-only']]
+  ]) {
+    const spec = { ...sourceSpec([{ ...SELECT, scanLimit: 3, filterJoin, filters: [
+      eq('Enabled', true),
+      { path: '_id', op: 'equals', scope: 'include', skipIfParamMissing: true, ...operand },
+      eq('Rank', 7, { scope: 'include' }), eq('Site', 41, { scope: 'include', compareAs: 'id' })
+    ] }]), params: optionalCardId };
+    const before = reads.length;
+    const response = await draft('preview', spec);
+    assert.equal(response.status, 200, `${filterJoin}: ${JSON.stringify(response.json)}`);
+    assert.deepEqual(response.json.result.tables[0].rows, codes.map((Code) => ({ Code })));
+    assertSourceRead(response.json.result, 'items', 'filtered', codes.length, codes.length);
+    assert.deepEqual(reads.slice(before).map(({ terms }) => terms), [
+      [['Enabled', 'true'], ['Rank', '7'], ['Site', '41']]
+    ]);
+    const { attribute } = JSON.parse(reads[before].rawFilter);
+    assert.equal(attribute.and.length, filterJoin === 'all' ? 3 : 2);
+    if (filterJoin === 'any') assert.equal(attribute.and[1].or.length, 2);
+  }
+});
+
+test('selectCards optional parameter: omits only the missing exclude rule', async (t) => {
+  const { reads, draft } = await sourceReadFixture(t, { cards: () => [
+    { _id: 501, Code: 'first', Rank: 7, Enabled: true },
+    { _id: 502, Code: 'second', Rank: 7, Enabled: true },
+    { _id: 503, Code: 'disabled', Rank: 7, Enabled: false },
+    { _id: 504, Code: 'outside', Rank: 8, Enabled: true }
+  ] });
+  const spec = { ...sourceSpec([{ ...SELECT, filters: [
+    eq('Rank', 7), eq('Enabled', false, { scope: 'exclude' }),
+    { path: '_id', op: 'equals', scope: 'exclude', valueParam: 'cardId', skipIfParamMissing: true }
+  ] }]), params: optionalCardId };
+  for (const [params, codes] of [[{}, ['first', 'second']], [{ cardId: 501 }, ['second']]]) {
+    const response = await draft('preview', spec, { params });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.deepEqual(response.json.result.tables[0].rows, codes.map((Code) => ({ Code })));
+    assertSourceRead(response.json.result, 'items', 'filtered', 3, codes.length);
+  }
+  assert.deepEqual(reads.map(({ terms }) => terms), [[['Rank', '7']], [['Rank', '7']]]);
+});
+
+test('selectCards optional parameter: preserves source policy, defaults and filtered misses', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'OptionalSourcePublication';
+  const condition = { path: '_id', op: 'equals', valueParam: 'cardId' };
+  const makeSpec = (filters, execution = strictSource) => ({
+    ...sourceSpec([{ ...SELECT, filters }], execution), params: optionalCardId, publish: STATIC
+  });
+  const paramsWithDefault = { cardId: { ...optionalCardId.cardId, default: 501 } };
+  const optional = { ...condition, skipIfParamMissing: true };
+  const spec = makeSpec([optional]);
+  const { reads, request, draft } = await sourceReadFixture(t, { redis, templates: { [code]: spec }, cards: () => [
+    { _id: 501, Code: 'first' }, { _id: 502, Code: 'second' }
+  ] });
+
+  for (const filter of [condition, { ...condition, skipIfParamMissing: false }]) {
+    const unguarded = makeSpec([filter]);
+    const invalid = await draft('preview', unguarded);
+    assert.equal(invalid.status, 400, JSON.stringify(invalid.json));
+    assert.ok(invalid.json.errors.some(({ path }) => path === '$.params.cardId.default'));
+
+    const response = await draft('preview', { ...unguarded, params: paramsWithDefault, defaults: { cardId: '' } });
+    assert.equal(response.status, 422, JSON.stringify(response.json));
+    assert.equal(response.json.code, 'report_source_filter_invalid');
+  }
+  const mixed = await draft('preview', makeSpec([optional, condition]));
+  assert.equal(mixed.status, 422, JSON.stringify(mixed.json));
+  assert.equal(mixed.json.code, 'report_source_filter_invalid');
+
+  const exclude = eq('_id', 888, { scope: 'exclude' });
+  for (const [response, conditionIndex] of [
+    [await draft('preview', makeSpec([exclude, optional])), 2],
+    [await publish(request, code, spec), 1]
+  ]) {
+    assert.equal(response.status, 422, JSON.stringify(response.json));
+    assert.equal(response.json.code, 'report_source_restriction_required');
+    const diagnostic = response.json.diagnostics?.sourceRead ?? response.json.sourceRead;
+    const { reason, parameterName, field, operator, conditionIndex: index } = diagnostic;
+    assert.deepEqual({ reason, parameterName, field, operator, conditionIndex: index }, {
+      reason: 'optional_parameter_skipped', parameterName: 'cardId', field: '_id', operator: 'equals', conditionIndex
+    });
+  }
+  assert.deepEqual(reads, []);
+  assert.equal(redis.commits.length, 0);
+
+  const { execution, ...implicitPolicy } = spec;
+  for (const relaxed of [implicitPolicy, makeSpec([optional], { requireSourceRestriction: false })]) {
+    const response = await draft('preview', relaxed);
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.deepEqual(response.json.result.tables[0].rows, [{ Code: 'first' }, { Code: 'second' }]);
+    assertSourceRead(response.json.result, 'items', 'broad', 2, 2);
+  }
+  assert.deepEqual(reads.splice(0).map(({ rawFilter }) => rawFilter), [null, null]);
+
+  const defaulted = await draft('preview', { ...spec, params: paramsWithDefault });
+  assert.equal(defaulted.status, 200, JSON.stringify(defaulted.json));
+  assert.deepEqual(defaulted.json.result.tables[0].rows, [{ Code: 'first' }]);
+  assertSourceRead(defaulted.json.result, 'items', 'filtered', 1, 1);
+
+  const miss = await draft('preview', makeSpec([optional], { requireSourceRestriction: false }), { params: { cardId: 999 } });
+  assert.equal(miss.status, 200, JSON.stringify(miss.json));
+  assert.deepEqual(miss.json.result.tables[0].rows, []);
+  assertSourceRead(miss.json.result, 'items', 'filtered', 0, 0);
+  assert.deepEqual(reads.map(({ terms }) => terms), [[['Id', '501']], [['Id', '999']]]);
+});
+
+test('selectCards optional parameter: caches absent and explicit inputs separately in Run', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = { ...sourceSpec([{ ...SELECT, filters: [
+    { path: '_id', op: 'equals', valueParam: 'cardId', skipIfParamMissing: true }
+  ] }], { requireSourceRestriction: false }), params: optionalCardId,
+    cache: { scopeMode: 'privateUser', ttlSeconds: 90 } };
+  const { reads, request } = await sourceReadFixture(t, { redis, templates: { OptionalSourceCache: spec }, cards: () => [
+    { _id: 501, Code: 'first' }, { _id: 502, Code: 'second' }
+  ] });
+  for (const [query, status, codes] of [
+    ['', 'miss', ['first', 'second']], ['&cardId=501', 'miss', ['first']],
+    ['', 'hit', ['first', 'second']], ['&cardId=501', 'hit', ['first']]
+  ]) {
+    const response = await request('/templates/OptionalSourceCache/run?json=1' + query, { token: 'editor' });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.equal(response.json.cache.status, status);
+    assert.deepEqual(response.json.tables[0].rows, codes.map((Code) => ({ Code })));
+  }
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0].rawFilter, null);
+  assert.deepEqual(reads[1].terms, [['Id', '501']]);
+});
+
+test('selectCards optional parameter: cache probes omit only dependencies of the skipped rule', async (t) => {
+  const redis = await redisFixture(t);
+  const code = 'OptionalProbeDependencies';
+  const spec = {
+    ...sourceSpec([{ ...SELECT, filters: [
+      { path: 'Rank', op: 'equals', valueParam: 'rank', skipIfParamMissing: true }
+    ] }], { requireSourceRestriction: false }),
+    result: { tables: [{ ...TABLE, columns: ['Code', 'Enabled'] }] },
+    params: { rank: { type: 'integer', required: false } },
+    cache: { scopeMode: 'permissionOnly', ttlSeconds: 90 }
+  };
+  let rankReadable = false;
+  const projections = [];
+  const { request } = await sourceReadFixture(t, {
+    redis, templates: { [code]: spec, OptionalVisibility: { ...spec, cache: { ...spec.cache, scopeMode: 'visibilityHash' } } }, cards: () => [
+      { _id: 501, Code: 'first', Enabled: true, ...(rankReadable ? { Rank: 7 } : {}) },
+      { _id: 502, Code: 'second', Enabled: true, ...(rankReadable ? { Rank: 8 } : {}) }
+    ],
+    readExtra({ pathname, searchParams }) {
+      if (pathname.endsWith('/Asset/attributes')) return { data: [
+        { name: 'Code', type: 'string', _can_read: true },
+        { name: 'Enabled', type: 'boolean', _can_read: true },
+        { name: 'Rank', type: 'integer', _can_read: rankReadable }
+      ] };
+      const fields = searchParams.get('attributes')?.split(',');
+      if (pathname.endsWith('/Asset/cards') && fields) projections.push(fields);
+    }
+  });
+  const run = (query = '') => request(`/templates/${code}/run?json=1${query}`, { token: 'editor' });
+  const expectRows = (response, cacheStatus, codes) => {
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.equal(response.json.cache.status, cacheStatus);
+    assert.deepEqual(response.json.tables[0].rows, codes.map((Code) => ({ Code, Enabled: 'true' })));
+  };
+  expectRows(await run(), 'miss', ['first', 'second']);
+  expectRows(await run(), 'hit', ['first', 'second']);
+  assert.ok(projections.some((fields) => fields.includes('Enabled')), 'the output field is still probed');
+  assert.ok(projections.every((fields) => !fields.includes('Rank')), 'the skipped filter field must not be probed');
+
+  rankReadable = true;
+  const before = projections.length;
+  expectRows(await run('&rank=7'), 'miss', ['first']);
+  expectRows(await run('&rank=7'), 'hit', ['first']);
+  assert.ok(projections.slice(before).some((fields) => fields.includes('Rank')), 'an effective filter field must be probed');
+  rankReadable = false;
+  const bypassed = await run('&rank=7');
+  expectRows(bypassed, 'bypass', []);
+  assert.equal(bypassed.json.cache.reason, 'access_probe_unconfirmed');
+  expectRows(await run(), 'hit', ['first', 'second']);
+
+  const visible = (query = '') => request('/templates/OptionalVisibility/run?json=1' + query, { token: 'editor' });
+  expectRows(await visible(), 'miss', ['first', 'second']);
+  expectRows(await visible(), 'hit', ['first', 'second']);
+  const denied = await visible('&rank=7');
+  assert.equal(denied.status, 403, JSON.stringify(denied.json));
+  assert.equal(denied.json.tables, undefined);
+  expectRows(await visible(), 'hit', ['first', 'second']);
+});
+
+test('selectCards optional parameter: only reads a skipped reference path when a result uses it', async (t) => {
+  let detailsRead = 0;
+  const { draft } = await sourceReadFixture(t, {
+    cards: () => [{ _id: 501, Code: 'first', Rank: 7, Site: 41 }],
+    readExtra({ pathname }) {
+      if (!pathname.endsWith('/Target/cards/41')) return;
+      detailsRead += 1;
+      return { data: { _id: 41, Code: 'site' } };
+    }
+  });
+  const spec = {
+    ...sourceSpec([{ ...SELECT, filters: [
+      eq('Rank', 7),
+      { path: 'Site.Code', op: 'equals', valueParam: 'site', skipIfParamMissing: true }
+    ] }]),
+    params: { site: { type: 'string', required: false } }
+  };
+  const omitted = await draft('preview', spec);
+  assert.equal(omitted.status, 200, JSON.stringify(omitted.json));
+  assert.deepEqual(omitted.json.result.tables[0].rows, [{ Code: 'first' }]);
+  assert.equal(detailsRead, 0);
+
+  const projected = await draft('preview', { ...spec, result: { tables: [
+    { ...spec.result.tables[0], columns: ['Code', 'Site.Code'] }
+  ] } });
+  assert.equal(projected.status, 200, JSON.stringify(projected.json));
+  assert.deepEqual(projected.json.result.tables[0].rows, [{ Code: 'first', 'Site.Code': 'site' }]);
+  assert.equal(detailsRead, 1);
+});
+
+test('selectCards optional parameter: publishes relaxed input and preserves false and zero as operands', async (t) => {
+  const redis = await redisFixture(t);
+  const makeSpec = (field, definition, execution) => ({
+    ...sourceSpec([{ ...SELECT, filters: [{ path: field, op: 'equals', valueParam: 'input', skipIfParamMissing: true }] }], execution),
+    params: { input: { ...definition, required: false } },
+    publish: { ...STATIC, paramsMode: 'exact' }
+  });
+  const templates = {
+    OptionalPublishAll: makeSpec('Rank', { type: 'integer' }, { requireSourceRestriction: false }),
+    OptionalPublishFalse: makeSpec('Enabled', { type: 'boolean', default: false }, strictSource),
+    OptionalPublishZero: makeSpec('Rank', { type: 'integer' }, strictSource)
+  };
+  const { reads, request } = await sourceReadFixture(t, { redis, templates, cards: () => [
+    { _id: 501, Code: 'first', Rank: 0, Enabled: false },
+    { _id: 502, Code: 'second', Rank: 1, Enabled: true }
+  ] });
+  for (const [code, params, expected] of [
+    ['OptionalPublishAll', {}, ['first', 'second']],
+    ['OptionalPublishFalse', {}, ['first']],
+    ['OptionalPublishZero', { input: 0 }, ['first']]
+  ]) {
+    const response = await publish(request, code, templates[code], 'editor', params);
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    assert.deepEqual(response.json.result.tables[0].rows, expected.map((Code) => ({ Code })));
+  }
+  assert.deepEqual(reads.map(({ terms }) => terms), [[], [['Enabled', 'false']], [['Rank', '0']]]);
+});
+
+test('selectCards optional parameter: does not read the child class of an empty driver', async (t) => {
+  const { reads, draft } = await sourceReadFixture(t, { cards: (className) => className === 'Target'
+    ? [{ _id: 41, Code: 'driver-decoy' }] : [{ _id: 501, Code: 'child-decoy' }] });
+  const spec = { ...sourceSpec([
+    { ...SELECT, as: 'drivers', className: 'Target', filters: [eq('_id', 999)] },
+    { ...SELECT, from: 'drivers', filters: [
+      { path: '_id', op: 'equals', valueExpression: '${param.cardId}', skipIfParamMissing: true }
+    ] }
+  ]), params: optionalCardId };
+  const response = await draft('preview', spec);
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  assert.deepEqual(response.json.result.tables.find(({ name }) => name === 'items').rows, []);
+  assert.deepEqual(reads.map(({ className, terms }) => [className, terms]), [['Target', [['Id', '999']]]]);
 });
 
 test('source read batches typed reference keys and preserves driver order, duplicates and rechecks', async (t) => {

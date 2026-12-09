@@ -9909,7 +9909,8 @@ function renderViewLargeExecutionHelpers() {
     buildMatchRowsColumnMapping, buildRightColumnMapping, normalizeRowOperationKeys, reportClosedOutputFields,
     operationInputAliases, executionScopeFromAliases, isRawObjectGroupTableNameServer, visibleRuntimeResultTables,
     normalizeRuntimeOutputMode, runtimeResultOutputMode, publishedReportTables,
-    resultDiagramSourceName, normalizeDiagramMappingList, diagramMappingSourceName, diagramExecutionScope
+    resultDiagramSourceName, normalizeDiagramMappingList, diagramMappingSourceName, diagramExecutionScope,
+    optionalSelectionParamName, isOptionalSelectionParam, selectionSkipMissingParam
   ].map((helper) => helper.toString()).join('\n');
 }
 
@@ -10806,7 +10807,6 @@ function dynamicPagesClientScript() {
       examplesFilled: 'Run params were filled from examples.',
       invalidParamName: 'Parameter name must start with a Latin letter or underscore and contain only Latin letters, digits, and underscores.',
       reservedParamName: 'Parameter {name} is reserved for runtime output mode.',
-      optionalParamNeedsDefault: 'Optional parameter {name} must have a default value.',
       invalidParamValue: 'Invalid value for {name}.',
       extractionEditor: 'Extraction',
       extractionEditorHelp: 'Use a regular expression to extract internal variables from an input parameter. Named groups become columns in the result.',
@@ -11376,6 +11376,7 @@ function dynamicPagesClientScript() {
       sourceReadFixInvalid: 'Check the input value and its type. For card IDs, use positive integers.',
       sourceReadFixRestriction: 'In Object Group, add a server-side AND condition or restrict the selection to known card IDs.',
       sourceReadReason_missing_parameter: 'A filter parameter is missing',
+      sourceReadReason_optional_parameter_skipped: 'A condition was skipped because its optional parameter is not set',
       sourceReadReason_invalid_filter_value: 'Invalid value for an ID filter',
       sourceReadReason_upstream_rejected_filter: 'CMDBuild rejected the source filter',
       sourceReadWarning: 'One or more report sources were read without a source restriction.',
@@ -11448,7 +11449,20 @@ function dynamicPagesClientScript() {
       objectSelectionSummaryKind: 'Selection {number}',
       objectSelectionRulesCount: 'Rules: {count}',
       objectSelectionAlias: 'Result alias',
-      objectSelectionFrom: 'Source alias',
+      objectSelectionFrom: 'Source rows',
+      objectSelectionFromHelp: 'Select a result whose rows supply values to the filters. To filter a reference by the source card, select “Card from source” in the rule.',
+      objectSelectionMissingSource: 'Unavailable source: {name}',
+      objectGroupSourceCard: 'Card from source',
+      objectGroupSkipMissing: 'Skip condition if parameter is not set',
+      objectGroupSkipMissingHelp: 'Only this condition is removed when its optional parameter has no effective value. Other conditions, permissions and limits still apply.',
+      objectGroupSkipMissingInvalid: 'Use one declared optional parameter as the entire right value, or turn off skipping.',
+      objectGroupSourceCardValue: 'Card ID from: {name}',
+      objectGroupSourceCardNeedsSource: 'Select an available source of card rows.',
+      objectGroupSourceCardNeedsReference: 'Select a direct reference that points to the source class.',
+      objectGroupSourceCardNoReference: 'No compatible direct reference was found.',
+      objectGroupSourceCardDomain: 'These classes are connected by a domain. Use Relationship matching.',
+      objectGroupDirectAttributes: 'Starting class attributes',
+      objectGroupRelatedFields: 'Related card fields',
       objectSelectionLimit: 'Limit',
       objectSelectionColumns: 'Result fields',
       removeObjectSelection: 'Remove selection',
@@ -11484,6 +11498,7 @@ function dynamicPagesClientScript() {
       addObjectGroupRule: 'Add rule',
       applyObjectGroup: 'Apply object group',
       objectGroupApplied: 'Object group spec applied.',
+      objectGroupUnapplied: 'Apply changes in Object group before saving or publishing.',
       objectGroupNeedsClass: 'Object group requires a source class.',
       objectGroupNeedsPath: 'Object scope rule requires an attribute/path.',
       objectGroupNeedsRegex: 'Object scope rule requires a value or regular expression.',
@@ -12491,7 +12506,6 @@ function dynamicPagesClientScript() {
       examplesFilled: 'Параметры запуска заполнены из примеров.',
       invalidParamName: 'Имя параметра должно начинаться с латинской буквы или подчеркивания и содержать только латинские буквы, цифры и подчеркивания.',
       reservedParamName: 'Параметр {name} зарезервирован для режима вывода runtime.',
-      optionalParamNeedsDefault: 'Необязательный параметр {name} должен иметь значение по умолчанию.',
       invalidParamValue: 'Некорректное значение для {name}.',
       extractionEditor: 'Извлечение',
       extractionEditorHelp: 'Используйте регулярное выражение, чтобы извлечь внутренние переменные из входного параметра. Named groups становятся колонками результата.',
@@ -13061,6 +13075,7 @@ function dynamicPagesClientScript() {
       sourceReadFixInvalid: 'Проверьте значение условия и его тип. Если сравниваете по ID, укажите целые положительные ID карточек.',
       sourceReadFixRestriction: 'В «Группе объектов» добавьте серверное условие через И или ограничьте выборку известными ID карточек.',
       sourceReadReason_missing_parameter: 'Не задан параметр фильтра',
+      sourceReadReason_optional_parameter_skipped: 'Условие пропущено: необязательный параметр не задан',
       sourceReadReason_invalid_filter_value: 'Некорректное значение фильтра по ID',
       sourceReadReason_upstream_rejected_filter: 'CMDBuild отклонил фильтр источника',
       sourceReadWarning: 'Один или несколько источников отчёта прочитаны без ограничения на стороне CMDBuild.',
@@ -13133,7 +13148,20 @@ function dynamicPagesClientScript() {
       objectSelectionSummaryKind: 'Выборка {number}',
       objectSelectionRulesCount: 'Правил: {count}',
       objectSelectionAlias: 'Alias результата',
-      objectSelectionFrom: 'Источник',
+      objectSelectionFrom: 'Источник строк',
+      objectSelectionFromHelp: 'Выберите результат, строки которого передают значения в фильтры этой выборки. Чтобы отбирать по ссылке на карточку источника, включите «Карточка из источника» в правиле.',
+      objectSelectionMissingSource: 'Источник недоступен: {name}',
+      objectGroupSourceCard: 'Карточка из источника',
+      objectGroupSkipMissing: 'Если параметр не задан — пропустить условие',
+      objectGroupSkipMissingHelp: 'Пропускается только это условие, если у необязательного параметра нет значения. Остальные фильтры, права доступа и лимиты остаются в силе.',
+      objectGroupSkipMissingInvalid: 'Укажите один объявленный необязательный параметр как правое значение целиком или выключите пропуск.',
+      objectGroupSourceCardValue: 'ID карточки из: {name}',
+      objectGroupSourceCardNeedsSource: 'Выберите доступный источник карточек.',
+      objectGroupSourceCardNeedsReference: 'Выберите прямой атрибут-ссылку на класс источника.',
+      objectGroupSourceCardNoReference: 'Подходящий прямой атрибут-ссылка не найден.',
+      objectGroupSourceCardDomain: 'Классы связаны через домен. Используйте «Сопоставление по связям».',
+      objectGroupDirectAttributes: 'Атрибуты стартового класса',
+      objectGroupRelatedFields: 'Поля связанных карточек',
       objectSelectionLimit: 'Лимит',
       objectSelectionColumns: 'Поля результата',
       removeObjectSelection: 'Удалить выборку',
@@ -13169,6 +13197,7 @@ function dynamicPagesClientScript() {
       addObjectGroupRule: 'Добавить правило',
       applyObjectGroup: 'Применить группу объектов',
       objectGroupApplied: 'Спецификация группы объектов применена.',
+      objectGroupUnapplied: 'Перед сохранением или публикацией примените изменения в разделе «Группа объектов».',
       objectGroupNeedsClass: 'Для группы объектов нужен стартовый класс.',
       objectGroupNeedsPath: 'В правиле scope объектов нужен атрибут/путь.',
       objectGroupNeedsRegex: 'В правиле scope объектов нужно значение или регулярное выражение.',
@@ -15815,6 +15844,9 @@ function dynamicPagesClientScript() {
     if (event.target.closest && event.target.closest('[data-ui-error-diagnostics]')) return;
     if (event.target.matches && event.target.matches('[data-catalog-field-picker-search], [data-diagram-import-condition-picker-search], [data-compact-multi-select-search]')) return;
     state.uiDiagnosticRevision = Number(state.uiDiagnosticRevision || 0) + 1;
+    if (event.target.closest?.('#cmdp-object-group-editor') && event.target.matches(
+      '[data-object-selection-field], [data-object-scope-field], [data-object-scope-source-card], [data-reference-id-comparison], [data-object-group-case-sensitive], [data-object-group-skip-missing]'
+    )) markObjectGroupUnapplied();
   }
   document.addEventListener('input', invalidateUiDiagnosticRevision);
   document.addEventListener('change', invalidateUiDiagnosticRevision);
@@ -17630,8 +17662,8 @@ function dynamicPagesClientScript() {
     return normalized;
   }
 
-  function inferRelationExpansionModel(spec) {
-    if (state.relationDraft) return state.relationDraft;
+  function inferRelationExpansionModel(spec, appliedOnly) {
+    if (state.relationDraft && !appliedOnly) return state.relationDraft;
     spec = spec || defaultSpec();
     var objectMatching = getStoredVisualModel(spec, 'objectMatching');
     if (objectMatching) return normalizeObjectMatchingModel(objectMatching, spec);
@@ -17770,7 +17802,7 @@ function dynamicPagesClientScript() {
   }
 
   function matchingSelectionsForSpec(spec) {
-    return objectSelectionsFromModel(inferObjectGroupModel(spec || defaultSpec())).map(function (selection, index) {
+    return objectSelectionsFromModel(inferObjectGroupModel(spec || defaultSpec(), true)).map(function (selection, index) {
       return normalizeObjectSelection(selection, index);
     });
   }
@@ -17854,7 +17886,17 @@ function dynamicPagesClientScript() {
       rightExpression: objectGroupRightExpression(rule, operator)
     };
     if (rule.compareAs === 'id' && validReferenceIdComparison(normalized.path, normalized.op, normalized.negate)) normalized.compareAs = 'id';
+    if (rule.sourceCard === true) {
+      normalized.sourceCard = true;
+      normalized.action = 'include';
+      normalized.op = 'equals';
+      normalized.negate = false;
+      normalized.compareAs = 'id';
+      normalized.rightExpression = objectGroupSourceCardExpression();
+      if (rule.manualFilter) normalized.manualFilter = rule.manualFilter;
+    }
     if (rule.caseSensitive === true && !normalized.compareAs && !['Id', '_id'].includes(normalized.path) && objectGroupOperatorUsesCase(operator)) normalized.caseSensitive = true;
+    if (rule.skipIfParamMissing === true) normalized.skipIfParamMissing = true;
     return normalized;
   }
 
@@ -17939,8 +17981,8 @@ function dynamicPagesClientScript() {
     });
   }
 
-  function inferObjectGroupModel(spec) {
-    if (state.objectGroupDraft) return state.objectGroupDraft;
+  function inferObjectGroupModel(spec, appliedOnly) {
+    if (state.objectGroupDraft && !appliedOnly) return state.objectGroupDraft;
     spec = spec || defaultSpec();
     var visual = getStoredVisualModel(spec, 'objectGroup');
     var steps = Array.isArray(spec.steps) ? spec.steps : [];
@@ -17961,6 +18003,7 @@ function dynamicPagesClientScript() {
         } else if (matchingRule?.caseSensitive && !normalized.compareAs && rule.caseSensitive === undefined) {
           normalized.caseSensitive = true;
         }
+        if (matchingRule?.skipIfParamMissing === true) normalized.skipIfParamMissing = true;
         return normalized;
       });
     }
@@ -18201,6 +18244,12 @@ function dynamicPagesClientScript() {
         { name: 'viewColumnRelatedFields', fields: matches.filter(function (item) { return item.group === 'viewColumnRelatedFields'; }) }
       ];
     }
+    if (options.objectGroupPaths) {
+      groups = [
+        { name: 'objectGroupDirectAttributes', fields: visible.filter(function (item) { return !item.value.includes('.'); }) },
+        { name: 'objectGroupRelatedFields', fields: visible.filter(function (item) { return item.value.includes('.'); }) }
+      ];
+    }
     var summaryParts = [];
     if (options.metadataIncomplete) summaryParts.push(t('viewColumnMetadataIncomplete'));
     if (matches.length > visible.length) summaryParts.push(t('fieldPickerFoundSummary', { found: matches.length, visible: visible.length }));
@@ -18217,7 +18266,7 @@ function dynamicPagesClientScript() {
         escapeHtml(matchingColumns ? (item.source || '') : value) + '</span></button>';
     }
     if (!visible.length) return summary + '<div class="catalog-field-picker-empty">' + escapeHtml(t('fieldPickerNoMatches')) + '</div>';
-    if (!matchingColumns) return summary + visible.map(row).join('');
+    if (!matchingColumns && !options.objectGroupPaths) return summary + visible.map(row).join('');
     var index = 0;
     return summary + groups.filter(function (group) { return group.fields.length; }).map(function (group) {
       var groupLabel = escapeHtml(t(group.name));
@@ -18465,7 +18514,14 @@ function dynamicPagesClientScript() {
     if (kind === 'viewLargeClass') return catalogClassOptionRows('').map(function (item) {
       return { value: item.name, label: item.label || item.name };
     });
-    if (kind === 'scope') return catalogScopePathOptions(picker.getAttribute('data-catalog-field-picker-class') || '', query);
+    if (kind === 'scope') {
+      var rootClass = picker.getAttribute('data-catalog-field-picker-class') || '';
+      var targetClass = picker.getAttribute('data-catalog-field-picker-card-class') || '';
+      if (picker.getAttribute('data-catalog-field-picker-guided') === 'true') return objectGroupCompatibleReferences(rootClass, targetClass);
+      var paths = catalogScopePathOptions(rootClass, query);
+      return picker.hasAttribute('data-catalog-field-picker-object-group')
+        ? Object.assign(paths.slice(), paths, { objectGroupPaths: true }) : paths;
+    }
     if (kind === 'related') return relatedTargetColumnOptions(picker.getAttribute('data-catalog-field-picker-class') || '', '', query);
     if (kind === 'objectGroupSource') {
       var groupSelection = picker.closest('[data-object-selection]');
@@ -18835,6 +18891,9 @@ function dynamicPagesClientScript() {
     var options = catalogFieldPickerOptions(picker, query);
     picker._catalogFieldPickerOptions = options;
     results.innerHTML = renderCatalogFieldPickerRows(options, hidden.value || '', query);
+    if (picker.getAttribute('data-catalog-field-picker-guided') === 'true') {
+      syncObjectGroupSourceCard(picker.closest('[data-object-scope-row]'), true, false);
+    }
     scheduleFieldPickerMenuPosition(picker);
     var elapsedMs = Math.round(performance.now() - startedAt);
     if (elapsedMs >= 50) clientLog('ui-performance', 'catalog-field-picker ' + elapsedMs + 'ms candidates=' + options.length);
@@ -19245,13 +19304,15 @@ function dynamicPagesClientScript() {
   function syncObjectGroupFilterHints(selection) {
     if (!selection) return;
     var className = selection.querySelector('[data-object-selection-field="className"]').value;
+    var params = readCurrentSpec().params;
     var rows = Array.from(selection.querySelectorAll('[data-object-scope-row]'));
     var rules = rows.map(function (row) {
       var option = function (name) { return row.querySelector('[data-object-scope-field="' + name + '"]').value; };
       return {
         path: option('path'), op: option('op'), action: option('action'), negate: option('negate') === 'true',
         rightExpression: option('rightExpression').trim(), caseSensitive: row.querySelector('[data-object-group-case-sensitive]').checked,
-        compareAs: row.querySelector('[data-reference-id-comparison]').checked ? 'id' : ''
+        compareAs: (row.querySelector('[data-object-scope-source-card]')?.checked ||
+          row.querySelector('[data-reference-id-comparison]').checked) ? 'id' : ''
       };
     });
     objectGroupFilterHints(rules, className, selection.getAttribute('data-object-filter-join')).forEach(function (hint, index) {
@@ -19262,16 +19323,118 @@ function dynamicPagesClientScript() {
       var status = row.querySelector('[data-object-group-filter-status]');
       var label = t(hint.status) + (hint.advice ? '. ' + t(hint.advice) : '');
       if (status.textContent !== label) status.textContent = label;
+      var skip = row.querySelector('[data-object-group-skip-missing]');
+      if (!skip) return;
+      var canSkip = !row.querySelector('[data-object-scope-source-card]')?.checked &&
+        selectionSkipMissingParam({ op: rules[index].op, valueExpression: rules[index].rightExpression }, params);
+      skip.closest('[data-object-group-skip-missing-control]').hidden = !canSkip && !skip.checked;
+      row.querySelector('[data-object-group-skip-missing-invalid]').hidden = Boolean(canSkip) || !skip.checked;
     });
   }
 
   function readObjectGroupComparison(row, rule) {
+    if (row.querySelector('[data-object-group-skip-missing]')?.checked) rule.skipIfParamMissing = true;
+    if (row.querySelector('[data-object-scope-source-card]')?.checked) {
+      rule.sourceCard = true;
+      var manualFilter = row.getAttribute('data-object-scope-manual-filter');
+      if (manualFilter) rule.manualFilter = JSON.parse(manualFilter);
+      return;
+    }
     readReferenceIdComparison(row, rule);
     if (!rule.compareAs && row.querySelector('[data-object-group-case-sensitive]')?.checked) rule.caseSensitive = true;
   }
 
+  function objectGroupSourceCardExpression() {
+    return '$' + '{previous._id}';
+  }
+
+  function objectGroupSourceSelection(selections, index, alias) {
+    return (selections || []).slice(0, index).find(function (selection) { return selection.alias === alias; });
+  }
+
+  function unavailableSourceOption(alias, available) {
+    return alias && !available ? '<option selected value="' + escapeHtml(alias) + '">' +
+      escapeHtml(t('objectSelectionMissingSource', { name: alias })) + '</option>' : '';
+  }
+
+  function objectGroupCompatibleReferences(className, sourceClass) {
+    if (!sourceClass) return [];
+    return catalogAttributeOptions(className).filter(function (attribute) {
+      return catalogFieldReadable(attribute) && !attribute.multiValued && !attribute.multiple &&
+        String(attribute.type || '').toLowerCase() === 'reference' &&
+        catalogClassInheritsFrom(sourceClass, attribute.targetClass || attribute.targetType);
+    }).map(function (attribute) {
+      return { value: attribute.name, label: catalogAttributeLabel(attribute), type: 'reference' };
+    });
+  }
+
+  function objectGroupSourceCardHint(className, sourceClass, references) {
+    if (!sourceClass) return 'objectGroupSourceCardNeedsSource';
+    if (references.length || !state.catalogAttributeLoaded[catalogAttributeLoadKey(className)]) return 'objectGroupSourceCardNeedsReference';
+    var hasDomain = catalogDomains().some(function (domain) {
+      return catalogFieldReadable(domain) && (domainEndpointAllows(domain, 'source', className) && domainEndpointAllows(domain, 'destination', sourceClass) ||
+        domainEndpointAllows(domain, 'destination', className) && domainEndpointAllows(domain, 'source', sourceClass));
+    });
+    return hasDomain ? 'objectGroupSourceCardDomain' : 'objectGroupSourceCardNoReference';
+  }
+
+  function syncObjectGroupSourceCard(row, enabled, changed) {
+    var field = function (name) { return row.querySelector('[data-object-scope-field="' + name + '"]'); };
+    var picker = field('path').closest('[data-catalog-field-picker]');
+    var className = picker.getAttribute('data-catalog-field-picker-class');
+    var sourceClass = picker.getAttribute('data-catalog-field-picker-card-class');
+    var caseSensitive = row.querySelector('[data-object-group-case-sensitive]');
+    var compareById = row.querySelector('[data-reference-id-comparison]');
+    var skipMissing = row.querySelector('[data-object-group-skip-missing]');
+    picker.setAttribute('data-catalog-field-picker-guided', String(enabled));
+    ['action', 'negate', 'op'].forEach(function (name) { field(name).disabled = enabled; });
+    if (changed && enabled) {
+      row.setAttribute('data-object-scope-manual-filter', JSON.stringify({
+        action: field('action').value, negate: field('negate').value, op: field('op').value,
+        rightExpression: field('rightExpression').value, path: field('path').value,
+        pathLabel: field('path').getAttribute('data-catalog-field-picker-selected-label'),
+        caseSensitive: caseSensitive.checked, compareById: compareById.checked, skipMissing: skipMissing.checked
+      }));
+      field('action').value = 'include';
+      field('negate').value = 'false';
+      field('op').value = 'equals';
+      field('rightExpression').value = objectGroupSourceCardExpression();
+      caseSensitive.checked = compareById.checked = skipMissing.checked = false;
+    } else if (changed) {
+      var rawManual = row.getAttribute('data-object-scope-manual-filter');
+      var manual = rawManual && JSON.parse(rawManual);
+      if (manual) {
+        ['action', 'op', 'rightExpression', 'path'].forEach(function (name) { field(name).value = manual[name]; });
+        field('negate').innerHTML = renderObjectGroupNegationOptions(manual.negate === 'true', manual.op);
+        var label = manual.pathLabel || manual.path || t('fieldPickerChoose');
+        field('path').setAttribute('data-catalog-field-picker-selected-label', label);
+        field('path').removeAttribute('data-catalog-field-picker-selected-path');
+        picker.querySelector('[data-action="catalog-field-picker-toggle"]').textContent = label;
+      } else field('rightExpression').value = '';
+      caseSensitive.checked = Boolean(manual?.caseSensitive);
+      compareById.checked = Boolean(manual?.compareById);
+      skipMissing.checked = Boolean(manual?.skipMissing);
+      row.removeAttribute('data-object-scope-manual-filter');
+    }
+    field('rightExpression').disabled = enabled || !objectGroupOperatorUsesValue(field('op').value);
+    row.querySelector('[data-object-scope-manual-id]').hidden = enabled;
+    row.querySelector('[data-object-scope-manual-value]').hidden = enabled;
+    row.querySelector('[data-object-scope-source-card-value]').hidden = !enabled;
+    var hint = row.querySelector('[data-object-scope-source-card-hint]');
+    var references = enabled ? objectGroupCompatibleReferences(className, sourceClass) : [];
+    hint.hidden = !enabled || references.some(function (item) { return item.value === field('path').value; });
+    if (!hint.hidden) hint.textContent = t(objectGroupSourceCardHint(className, sourceClass, references));
+    syncReferenceIdComparison(row, className, false);
+  }
+
   function renderObjectGroupScopeRuleRow(rule, className, selections, selectionIndex, sourceAlias, spec, ruleIndex, hint) {
     rule = rule || {};
+    var source = objectGroupSourceSelection(selections, selectionIndex, sourceAlias);
+    var sourceClass = source && source.className || '';
+    var references = objectGroupCompatibleReferences(className, sourceClass);
+    var sourceCard = rule.sourceCard === true;
+    var sourceCardInvalid = !references.some(function (item) { return item.value === rule.path; });
+    var sourceCardHint = objectGroupSourceCardHint(className, sourceClass, references);
     var action = rule.action === 'exclude' ? 'exclude' : 'include';
     var operator = normalizeObjectGroupOperator(rule.op || rule.operator || (rule.regex !== undefined ? 'matches' : 'equals'));
     var negate = normalizeObjectGroupNegate(rule.negate !== undefined ? rule.negate : rule.not, rule.op || rule.operator);
@@ -19279,21 +19442,35 @@ function dynamicPagesClientScript() {
     var expression = objectGroupRightExpression(rule, operator);
     hint = hint || objectGroupRuleFilterHint({ ...rule, op: operator, path: rule.path || '', action: action, negate: negate, rightExpression: expression }, className);
     var expressionListId = objectGroupExpressionSuggestionListId(selectionIndex, ruleIndex);
+    var skipId = expressionListId + '-skip';
+    var canSkip = !sourceCard && selectionSkipMissingParam({ op: operator, valueExpression: expression }, spec?.params);
     return [
-      '<tr data-object-scope-row>',
-      '<td><select data-object-scope-field="action">',
+      '<tr data-object-scope-row' + (sourceCard && rule.manualFilter
+        ? ' data-object-scope-manual-filter="' + escapeHtml(JSON.stringify(rule.manualFilter)) + '"' : '') + '>',
+      '<td><select data-object-scope-field="action"' + (sourceCard ? ' disabled' : '') + '>',
       '<option value="include"' + (action === 'include' ? ' selected' : '') + '>' + t('objectGroupInclude') + '</option>',
       '<option value="exclude"' + (action === 'exclude' ? ' selected' : '') + '>' + t('objectGroupExclude') + '</option>',
       '</select></td>',
-      '<td>' + renderCatalogFieldPicker('data-object-scope-field="path"', rule.path || '', [], { kind: 'scope', class: className }) + '</td>',
-      '<td><select data-object-scope-field="negate">' + renderObjectGroupNegationOptions(negate, operator) + '</select></td>',
-      '<td><select data-object-scope-field="op">' + renderObjectGroupOperatorOptions(operator) + '</select>' +
+      '<td>' + renderCatalogFieldPicker('data-object-scope-field="path"', rule.path || '', references, { kind: 'scope', class: className, 'object-group': true, 'card-class': sourceClass, guided: sourceCard }) +
+        '<small class="muted" data-object-scope-source-card-hint role="status"' + (sourceCard && sourceCardInvalid ? '' : ' hidden') + '>' + escapeHtml(t(sourceCardHint)) + '</small></td>',
+      '<td><select data-object-scope-field="negate"' + (sourceCard ? ' disabled' : '') + '>' + renderObjectGroupNegationOptions(negate, operator) + '</select></td>',
+      '<td><select data-object-scope-field="op"' + (sourceCard ? ' disabled' : '') + '>' + renderObjectGroupOperatorOptions(operator) + '</select>' +
+        '<div data-object-scope-manual-id' + (sourceCard ? ' hidden' : '') + '>' +
         renderReferenceIdComparison(rule.path || '', operator, negate, rule.compareAs, className) +
+        '</div><label class="checkbox"' + (source || sourceCard ? '' : ' hidden') + '><input type="checkbox" data-object-scope-source-card' +
+        (sourceCard ? ' checked' : '') + '> ' + escapeHtml(t('objectGroupSourceCard')) + '</label>' +
         '<div data-object-group-case-control' + (hint.canToggleCase ? '' : ' hidden') + '><label class="checkbox"><input type="checkbox" data-object-group-case-sensitive' +
         (rule.caseSensitive ? ' checked' : '') + '> ' + escapeHtml(t('objectGroupCaseSensitive')) + '</label></div>' +
         '<small class="muted" role="status" data-object-group-filter-status>' + escapeHtml(t(hint.status) + (hint.advice ? '. ' + t(hint.advice) : '')) + '</small></td>',
-      '<td><input data-object-scope-field="rightExpression" value="' + escapeHtml(expression) + '" list="' + escapeHtml(expressionListId) + '" placeholder="' + escapeHtml('$' + '{param.name} / $' + '{previous.field}') + '"' + valueDisabled + '>' + renderObjectGroupExpressionSuggestions(spec, selections, selectionIndex, sourceAlias, ruleIndex) +
-        (sourceAlias ? '<div class="object-group-previous-field"><span class="muted">' + escapeHtml(t('objectGroupValueColumn')) + '</span>' + renderCatalogFieldPicker('data-object-scope-field="previousField"', '', [], { kind: 'objectGroupSource' }) + '</div>' : '') + '</td>',
+      '<td><span data-object-scope-source-card-value' + (sourceCard ? '' : ' hidden') + '>' + escapeHtml(source ? t('objectGroupSourceCardValue', { name: source.name }) : t('objectGroupSourceCardNeedsSource')) + '</span>' +
+        '<div data-object-scope-manual-value' + (sourceCard ? ' hidden' : '') + '><input data-object-scope-field="rightExpression" value="' + escapeHtml(expression) + '" list="' + escapeHtml(expressionListId) + '" placeholder="' + escapeHtml('$' + '{param.name} / $' + '{previous.field}') + '"' + (sourceCard ? ' disabled' : valueDisabled) + '>' + renderObjectGroupExpressionSuggestions(spec, selections, selectionIndex, sourceAlias, ruleIndex) +
+        (sourceAlias ? '<div class="object-group-previous-field"><span class="muted">' + escapeHtml(t('objectGroupValueColumn')) + '</span>' + renderCatalogFieldPicker('data-object-scope-field="previousField"', '', [], { kind: 'objectGroupSource' }) + '</div>' : '') + '</div>' +
+        '<div data-object-group-skip-missing-control' + (canSkip || rule.skipIfParamMissing ? '' : ' hidden') + '>' +
+        '<div class="field-label-row"><label class="checkbox" for="' + skipId + '"><input type="checkbox" id="' + skipId + '" data-object-group-skip-missing' +
+        (rule.skipIfParamMissing ? ' checked' : '') + '> ' + escapeHtml(t('objectGroupSkipMissing')) + '</label>' +
+        renderFieldHelp(skipId, t('objectGroupSkipMissing'), t('objectGroupSkipMissingHelp'), true) + '</div>' +
+        '<small class="muted" role="status" data-object-group-skip-missing-invalid' + (rule.skipIfParamMissing && !canSkip ? '' : ' hidden') + '>' +
+        escapeHtml(t('objectGroupSkipMissingInvalid')) + '</small></div></td>',
       '<td><button data-action="clear-object-scope-row">' + t('clear') + '</button></td>',
       '</tr>'
     ].join('');
@@ -19523,6 +19700,9 @@ function dynamicPagesClientScript() {
     var classId = index === 0 ? ' id="cmdp-object-class"' : '';
     var rowsId = index === 0 ? ' id="cmdp-object-scope-rows"' : '';
     var limitFieldId = 'cmdp-object-row-limit-' + index;
+    var sourceFieldId = 'cmdp-object-source-' + index;
+    var sourceOptions = selections.slice(0, index);
+    var missingSource = selection.from && !sourceOptions.some(function (item) { return item.alias === selection.from; });
     var limits = currentReportRowLimits();
     var output = publishedReportTables(spec && spec.result)[0];
     var selector = output && output.presentation && output.presentation.largeTable && output.presentation.largeTable.selector;
@@ -19544,9 +19724,15 @@ function dynamicPagesClientScript() {
       '<label>' + t('objectSelectionTitle') + '<input data-object-selection-field="name" value="' + escapeHtml(selection.name || defaultObjectSelectionName(index)) + '"></label>',
       renderResultAliasField('data-object-selection-field="alias"', selection.alias || objectSelectionAlias(index), spec),
       '<label>' + t('objectGroupSourceClass') + '<select' + classId + ' data-object-selection-field="className">' + renderObjectGroupSourceClassOptions(selection.className) + '</select></label>',
-      assistantManagedObjectFlow(spec)
-        ? '<label>' + t('objectSelectionFrom') + '<input type="hidden" data-object-selection-field="from" value="' + escapeHtml(selection.from || '') + '"><output class="result-display-name">' + escapeHtml(selection.from ? userFacingResultLabel(selection.from, spec) : '') + '</output></label>'
-        : '<label>' + t('objectSelectionFrom') + '<input data-object-selection-field="from" value="' + escapeHtml(selection.from || '') + '"></label>',
+      '<div class="setting-field"><div class="field-label-row"><label for="' + sourceFieldId + '">' + t('objectSelectionFrom') + '</label>' +
+        renderFieldHelp(sourceFieldId, t('objectSelectionFrom'), t('objectSelectionFromHelp'), true) + '</div>' +
+        (assistantManagedObjectFlow(spec)
+          ? '<input type="hidden" data-object-selection-field="from" value="' + escapeHtml(selection.from) + '"><output id="' + sourceFieldId + '" class="result-display-name">' + escapeHtml(selection.from ? userFacingResultLabel(selection.from, spec) : t('dataSelectionNoSource')) + '</output>'
+          : '<select id="' + sourceFieldId + '" data-object-selection-field="from" aria-describedby="' + sourceFieldId + '-help"><option value="">' + t('dataSelectionNoSource') + '</option>' +
+            (missingSource ? '<option selected value="' + escapeHtml(selection.from) + '">' + escapeHtml(t('objectSelectionMissingSource', { name: userFacingResultLabel(selection.from, spec) })) + '</option>' : '') +
+            sourceOptions.map(function (item) {
+              return '<option value="' + escapeHtml(item.alias) + '"' + (item.alias === selection.from ? ' selected' : '') + '>' + escapeHtml(item.name) + '</option>';
+            }).join('') + '</select>') + '</div>',
       '<div class="setting-field"><div class="field-label-row"><label for="' + limitFieldId + '">' + escapeHtml(t('objectSelectionLimit')) + '</label>' +
       renderFieldHelp(limitFieldId, t('objectSelectionLimit'), help, true) + '</div>' +
       '<input id="' + limitFieldId + '" type="number" min="1" step="1" aria-describedby="' + limitFieldId + '-help ' + limitFieldId + '-conflict" data-object-selection-field="limit" data-row-mode-limit="' + modeLimit +
@@ -19679,7 +19865,7 @@ function dynamicPagesClientScript() {
 
   function renderPriorMaterializedAliasOptions(model, operationIndex, selectedName, spec) {
     var rows = priorMaterializedAliasRows(model, operationIndex, spec);
-    return '<option value=""></option>' + rows.map(function (row) {
+    return '<option value=""></option>' + unavailableSourceOption(selectedName, rows.some(function (row) { return row.alias === selectedName; })) + rows.map(function (row) {
       return '<option value="' + escapeHtml(row.alias) + '"' + (row.alias === selectedName ? ' selected' : '') + '>' + escapeHtml(row.label) + '</option>';
     }).join('');
   }
@@ -22833,7 +23019,7 @@ function dynamicPagesClientScript() {
       if (!read) return [];
       var validAlias = steps.some(function (step) { return step?.as === alias; });
       return [{ mode: read.mode, reason: read.reason, blocked: blocked, name: validAlias ? userFacingResultLabel(alias, spec) : '',
-        field: read.field, operator: read.operator, conditionIndex: read.conditionIndex,
+        field: read.field, operator: read.operator, conditionIndex: read.conditionIndex, parameterName: read.parameterName,
         upstream: read.upstreamCount ?? '', local: read.localCount ?? '' }];
     }
     var trace = result.json?.result?.trace;
@@ -22855,10 +23041,11 @@ function dynamicPagesClientScript() {
         return '<th scope="col">' + escapeHtml(t(key)) + '</th>';
       }).join('') + '</tr></thead><tbody>' + reads.map(function (read) {
         var mode = t(read.blocked ? 'sourceReadModeBlocked' : 'sourceReadMode_' + read.mode);
-        var condition = read.blocked ? [read.conditionIndex ? t('sourceReadCondition', { index: read.conditionIndex }) : '',
-          read.field, objectGroupOperatorOptions().find(function (option) { return option.value === read.operator; })?.label].filter(Boolean).join(' · ') : '';
+        var condition = read.blocked || read.reason === 'optional_parameter_skipped' ? [read.conditionIndex ? t('sourceReadCondition', { index: read.conditionIndex }) : '',
+          read.field, objectGroupOperatorOptions().find(function (option) { return option.value === read.operator; })?.label,
+          read.parameterName].filter(Boolean).join(' · ') : '';
         var fix = read.blocked ? ({
-          case_insensitive_text: 'sourceReadFixCase', missing_parameter: 'sourceReadFixParam',
+          case_insensitive_text: 'sourceReadFixCase', missing_parameter: 'sourceReadFixParam', optional_parameter_skipped: 'sourceReadFixParam',
           missing_source_value: 'sourceReadFixPrevious', invalid_filter_value: 'sourceReadFixInvalid',
           unsupported_filter: 'sourceReadFixRestriction', unrestricted_source: 'sourceReadFixRestriction'
         })[read.reason] : '';
@@ -27545,8 +27732,8 @@ function dynamicPagesClientScript() {
     return table.presentation && table.presentation.largeTable || null;
   }
 
-  function inferViewComposerModel(spec) {
-    if (state.viewComposerDraft) return state.viewComposerDraft;
+  function inferViewComposerModel(spec, appliedOnly) {
+    if (state.viewComposerDraft && !appliedOnly) return state.viewComposerDraft;
     spec = spec || defaultSpec();
     var finalSourceAlias = finalBaseResultAlias(spec);
     var visual = getStoredVisualModel(spec, 'viewComposer');
@@ -28217,11 +28404,14 @@ function dynamicPagesClientScript() {
     var rows = columns.map(function (column) {
       return renderViewComposerColumnRow(column, spec, model.sourceAlias);
     }).join('');
+    var sourceOptions = extractionResultOptions(spec, resultTablesForSpec(spec), { executableOnly: true });
     return [
       '<section class="section" id="cmdp-view-composer-editor"><h2>' + t('viewComposerEditor') + '</h2>',
       '<p class="muted">' + t('viewComposerHelp') + '</p>',
       '<div class="row">',
-      '<label>' + t('viewComposerSource') + '<select id="cmdp-view-source">' + renderExtractionResultOptions(model.sourceAlias, spec, resultTablesForSpec(spec)) + '</select><span class="muted">' + escapeHtml(t('viewComposerSourceHelp')) + '</span></label>',
+      '<label>' + t('viewComposerSource') + '<select id="cmdp-view-source">' +
+      unavailableSourceOption(model.sourceAlias, sourceOptions.some(function (option) { return option.name === model.sourceAlias; })) +
+      renderExtractionResultOptions(model.sourceAlias, spec, null, sourceOptions) + '</select><span class="muted">' + escapeHtml(t('viewComposerSourceHelp')) + '</span></label>',
       '<label>' + t('viewComposerTitle') + '<input id="cmdp-view-title" value="' + escapeHtml(model.title || '') + '"></label>',
       '<label>' + t('viewComposerMode') + '<select id="cmdp-view-mode">' + renderVisualizationModeOptions(model.mode || 'table') + '</select></label>',
       '</div>',
@@ -29453,7 +29643,6 @@ function dynamicPagesClientScript() {
       var defaultValue = row.defaultValue === undefined || row.defaultValue === null ? '' : String(row.defaultValue);
       var example = row.example === undefined || row.example === null ? '' : String(row.example);
       var isRequired = Boolean(row.required);
-      if (!isRequired && defaultValue.trim() === '') throw new Error(t('optionalParamNeedsDefault', { name: name }));
       var definition = {
         type: type,
         required: isRequired
@@ -29702,7 +29891,9 @@ function dynamicPagesClientScript() {
   }
 
   function validateViewComposerDraft(draft, spec) {
-    if (!draft.sourceAlias) throw new Error(t('viewComposerNeedsSource'));
+    if (!draft.sourceAlias || !extractionResultOptions(spec, resultTablesForSpec(spec), { executableOnly: true }).some(function (option) {
+      return option.name === draft.sourceAlias;
+    })) throw new Error(t('viewComposerNeedsSource'));
     if (!draft.columns.length) throw new Error(t('viewComposerNeedsColumn'));
     if (draft.columns.some(function (column) { return !column.field; })) throw new Error(t('fieldRequired', { label: t('viewComposerColumnField') }));
     var table = draft.largeTable;
@@ -30210,12 +30401,17 @@ function dynamicPagesClientScript() {
     return rules;
   }
 
+  function invalidObjectSelectionLimit(field) {
+    return field.validity.badInput || field.value !== '' && (!Number.isSafeInteger(Number(field.value)) || Number(field.value) < 1);
+  }
+
   function readObjectGroupFields() {
-    if (Array.from(document.querySelectorAll('[data-object-selection-field="limit"]')).some(function (field) {
-      return field.validity.badInput;
-    })) throw new Error(t('selectionInvalidLimit'));
+    if (Array.from(document.querySelectorAll('[data-object-selection-field="limit"]')).some(invalidObjectSelectionLimit)) {
+      throw new Error(t('selectionInvalidLimit'));
+    }
     var draft = captureObjectGroupDraftFromDom();
     var selections = objectSelectionsFromModel(draft);
+    var params = readCurrentSpec().params;
     selections.forEach(function (selection, index) {
       var className = String(selection && selection.className || '').trim();
       var alias = String(selection && selection.alias || '').trim() || objectSelectionAlias(index);
@@ -30223,6 +30419,18 @@ function dynamicPagesClientScript() {
       if (!className) throw new Error(t('objectGroupNeedsClass'));
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) throw new Error(t('invalidParamName'));
       if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error(t('selectionInvalidLimit'));
+      var source = objectGroupSourceSelection(selections, index, selection.from);
+      selection.rules.forEach(function (rule, ruleIndex) {
+        if (rule.skipIfParamMissing && (rule.sourceCard || !selectionSkipMissingParam({ op: rule.op, valueExpression: rule.rightExpression }, params))) {
+          throw new Error(selection.name + ' · ' + t('sourceReadCondition', { index: ruleIndex + 1 }) + ': ' + t('objectGroupSkipMissingInvalid'));
+        }
+        if (!rule.sourceCard) return;
+        if (!source || !source.className) throw new Error(t('objectGroupSourceCardNeedsSource'));
+        var references = objectGroupCompatibleReferences(className, source.className);
+        if (!references.some(function (item) { return item.value === rule.path; })) {
+          throw new Error(t(objectGroupSourceCardHint(className, source.className, references)));
+        }
+      });
     });
     if (!selections.length) selections = [defaultObjectSelection(0, state.selectedClass || '')];
     return {
@@ -30234,6 +30442,9 @@ function dynamicPagesClientScript() {
 
   function buildObjectGroupSpec(model, previousSpec) {
     var selections = objectSelectionsFromModel(model);
+    selections.forEach(function (selection) {
+      selection.rules.forEach(function (rule) { delete rule.manualFilter; });
+    });
     ensureObjectGroupValueColumnSources(selections);
     var finalAlias = objectGroupFinalAliasFromSelections(selections);
     var params = previousSpec && previousSpec.params && typeof previousSpec.params === 'object' && !Array.isArray(previousSpec.params)
@@ -30258,6 +30469,7 @@ function dynamicPagesClientScript() {
         };
         var expression = String(rule.rightExpression || '');
         if (rule.caseSensitive === true) filter.caseSensitive = true;
+        if (rule.skipIfParamMissing === true) filter.skipIfParamMissing = true;
         if (rule.compareAs === 'id') {
           filter.compareAs = 'id';
           var token = /^[$][{](param|previous)[.]([A-Za-z_][A-Za-z0-9_]*(?:[.][A-Za-z_][A-Za-z0-9_]*)*)[}]$/.exec(expression);
@@ -30385,7 +30597,8 @@ function dynamicPagesClientScript() {
       publish: previousSpec && previousSpec.publish ? previousSpec.publish : undefined,
       cache: previousSpec && previousSpec.cache ? previousSpec.cache : undefined,
       execution: previousSpec?.execution,
-      defaults: previousSpec && previousSpec.defaults ? previousSpec.defaults : undefined
+      defaults: previousSpec?.defaults,
+      paramDefaults: previousSpec?.paramDefaults
     };
     return spec;
   }
@@ -30401,49 +30614,22 @@ function dynamicPagesClientScript() {
     });
   }
 
-  function objectGroupDraftFromSelections(selections) {
-    var normalized = objectSelectionsFromModel({ selections: selections });
-    var first = normalized[0] || defaultObjectSelection(0, '');
-    return {
-      className: first.className,
-      rules: first.rules,
-      selections: normalized
-    };
-  }
-
   function buildObjectGroupSpecPreservingDownstream(model, previousSpec) {
     var previous = previousSpec || defaultSpec();
-    var nextDraft = objectGroupDraftFromSelections(objectSelectionsFromModel(model));
-    var previousObjectDraft = state.objectGroupDraft;
-    var previousMatchingModel = null;
-    var previousViewModel = null;
-
-    state.objectGroupDraft = null;
-    try {
-      if (hasObjectMatchingConfig(previous)) previousMatchingModel = inferRelationExpansionModel(previous);
-      if (hasViewComposerConfig(previous)) previousViewModel = inferViewComposerModel(previous);
-    } finally {
-      state.objectGroupDraft = previousObjectDraft;
+    // Recompile only applied downstream configuration. Editor drafts remain local.
+    var hasMatching = hasObjectMatchingConfig(previous);
+    var matching = Object.assign({}, hasMatching ? inferRelationExpansionModel(previous, true) : null, {
+      selections: model.selections
+    });
+    validateRelationOperationTopology(matching);
+    var spec = buildObjectGroupSpec(model, previous);
+    if (hasMatching) spec = buildRelationExpansionSpec(matching, spec);
+    if (hasViewComposerConfig(previous)) {
+      var view = inferViewComposerModel(previous, true);
+      validateViewComposerDraft(view, spec);
+      spec = buildViewComposerSpec(view, spec);
     }
-
-    state.objectGroupDraft = nextDraft;
-    try {
-      var spec = buildObjectGroupSpec(nextDraft, previous);
-      var matchingPreserved = false;
-      if (previousMatchingModel && nextDraft.selections.length >= 2) {
-        previousMatchingModel = Object.assign({}, previousMatchingModel, {
-          selections: nextDraft.selections
-        });
-        spec = buildRelationExpansionSpec(previousMatchingModel, spec);
-        matchingPreserved = true;
-      }
-      if (previousViewModel && Array.isArray(previousViewModel.columns) && previousViewModel.columns.length && (!hasObjectMatchingConfig(previous) || matchingPreserved)) {
-        spec = buildViewComposerSpec(previousViewModel, spec);
-      }
-      return spec;
-    } finally {
-      state.objectGroupDraft = previousObjectDraft;
-    }
+    return spec;
   }
 
   function captureObjectGroupDraftFromDom() {
@@ -30493,7 +30679,7 @@ function dynamicPagesClientScript() {
         alias: String(aliasField && aliasField.value || '').trim() || objectSelectionAlias(index),
         className: String(classField && classField.value || '').trim(),
         from: String(fromField && fromField.value || '').trim(),
-        limit: limitField && !limitField.validity.badInput ? limitField.value.trim() : existing.limit,
+        limit: limitField && !invalidObjectSelectionLimit(limitField) ? limitField.value.trim() : existing.limit,
         filterJoin: String(node.getAttribute('data-object-filter-join') || '').trim(),
         // Columns are an internal projection retained for existing templates
         // and extended automatically from downstream dependencies.
@@ -30514,11 +30700,12 @@ function dynamicPagesClientScript() {
     return {
       className: first.className,
       rules: first.rules,
-      selections: selections
+      selections: selections,
+      unapplied: Boolean(state.objectGroupDraft?.unapplied)
     };
   }
 
-  function readRelationExpansionFields() {
+  function readRelationExpansionFields(options) {
     var previousSpec = readCurrentSpec();
     var selections = matchingSelectionsForSpec(previousSpec);
     if (selections.length < 1) throw new Error(t('matchingNeedsSelections'));
@@ -30676,7 +30863,7 @@ function dynamicPagesClientScript() {
     var model = normalizeObjectMatchingModel({
       operations: operations
     }, previousSpec);
-    validateRelationOperationTopology(model);
+    if (!options?.captureOnly) validateRelationOperationTopology(model);
     return model;
   }
 
@@ -30991,7 +31178,8 @@ function dynamicPagesClientScript() {
       publish: previousSpec && previousSpec.publish ? previousSpec.publish : undefined,
       cache: previousSpec && previousSpec.cache ? previousSpec.cache : undefined,
       execution: previousSpec?.execution,
-      defaults: previousSpec && previousSpec.defaults ? previousSpec.defaults : undefined
+      defaults: previousSpec && previousSpec.defaults ? previousSpec.defaults : undefined,
+      paramDefaults: previousSpec?.paramDefaults
     };
     if (previousSpec && previousSpec.result && previousSpec.result.presentation) {
       spec.result.presentation = cloneJsonValue(previousSpec.result.presentation, {});
@@ -31020,7 +31208,7 @@ function dynamicPagesClientScript() {
 
   function captureRelationDraftFromDom() {
     try {
-      return readRelationExpansionFields();
+      return readRelationExpansionFields({ captureOnly: true });
     } catch (error) {
       return state.relationDraft || normalizeObjectMatchingModel(null, readCurrentSpec());
     }
@@ -31528,18 +31716,28 @@ function dynamicPagesClientScript() {
   function applyObjectGroupEditor() {
     try {
       var previousSpec = readCurrentSpec();
+      state.objectGroupDraft = captureObjectGroupDraftFromDom();
       var model = readObjectGroupFields();
       var spec = buildObjectGroupSpecPreservingDownstream(model, previousSpec);
       updateSelectedFromEditor(spec);
       state.objectGroupDraft = model;
-      state.relationDraft = null;
-      state.viewComposerDraft = null;
+      if (state.relationDraft) {
+        state.relationDraft = Object.assign({}, state.relationDraft, { selections: matchingSelectionsForSpec(spec) });
+      }
       state.selectedClass = model.className;
       state.classAttributes = catalogAttributeOptions(model.className).filter(function (item) {
         return !['Code', 'Description', '_id'].includes(item.name);
       });
       clearDraftExecutionState({ clearExtractionSource: true });
-      state.message = { type: 'ok', text: t('objectGroupApplied') };
+      var issues = [];
+      [
+        [t('relationEditor'), state.relationDraft && function () { validateRelationOperationTopology(state.relationDraft); }],
+        [t('viewComposerEditor'), state.viewComposerDraft && function () { validateViewComposerDraft(state.viewComposerDraft, spec); }]
+      ].forEach(function (item) {
+        if (!item[1]) return;
+        try { item[1](); } catch (error) { issues.push(item[0] + ': ' + error.message); }
+      });
+      state.message = { type: issues.length ? 'warning' : 'ok', text: [t('objectGroupApplied')].concat(issues).join(' ') };
       renderDesigner();
     } catch (error) {
       setUiError(error);
@@ -31590,6 +31788,7 @@ function dynamicPagesClientScript() {
     if (body) {
       body.insertAdjacentHTML('beforeend', renderObjectGroupScopeRuleRow({ action: 'include', path: 'Code', rightExpression: '.*' }, className, selections, selectionIndex, sourceAlias, readCurrentSpec(), ruleIndex));
       syncObjectGroupFilterHints(selection);
+      markObjectGroupUnapplied();
     }
   }
 
@@ -31603,8 +31802,7 @@ function dynamicPagesClientScript() {
       selections: selections
     };
     state.objectGroupExpandedSelectionId = objectGroupSelectionId(selections[selections.length - 1], selections.length - 1);
-    state.relationDraft = null;
-    state.viewComposerDraft = null;
+    markObjectGroupUnapplied();
     clearDraftExecutionState({ clearExtractionSource: true });
     renderDesigner();
   }
@@ -31627,8 +31825,7 @@ function dynamicPagesClientScript() {
       selections: selections
     };
     state.objectGroupExpandedSelectionId = objectGroupSelectionId(selections[Math.min(targetIndex, selections.length - 1)], Math.min(targetIndex, selections.length - 1));
-    state.relationDraft = null;
-    state.viewComposerDraft = null;
+    markObjectGroupUnapplied();
     clearDraftExecutionState({ clearExtractionSource: true });
     renderDesigner();
   }
@@ -31898,6 +32095,7 @@ function dynamicPagesClientScript() {
     var selection = row.closest('[data-object-selection]');
     row.remove();
     syncObjectGroupFilterHints(selection);
+    markObjectGroupUnapplied();
     clearDraftExecutionState({ clearExtractionSource: true });
   }
 
@@ -33496,9 +33694,16 @@ function dynamicPagesClientScript() {
   function templateSaveBlockTitle(code, spec) {
     if (!state.selectedTemplate) return t('templateSelectionRequired');
     if (templateWritePending(code)) return t('savingTemplate');
+    if (state.objectGroupDraft?.unapplied) return t('objectGroupUnapplied');
     if (publicationRefreshConsentMissing(spec)) return t('publicationSharedRefreshRequired');
     return state.diagramImportBusy || state.diagramImportAssistantBusy || state.assistantDiagramInterpretBusy || state.assistantDiagramMappingBusy
       ? t('diagramImportSaveBusy') : '';
+  }
+
+  function markObjectGroupUnapplied() {
+    objectGroupEditorModel(state.selectedTemplate).unapplied = true;
+    clearDraftExecutionState({ clearExtractionSource: true });
+    syncImportedDiagramSaveGate();
   }
 
   function templateSavedInactive(selected) {
@@ -34252,6 +34457,7 @@ function dynamicPagesClientScript() {
     var snapshot;
     var publication;
     try {
+      if (state.objectGroupDraft?.unapplied) throw new Error(t('objectGroupUnapplied'));
       if (options.publish) {
         var publishSpec = state.selectedTemplate?.spec;
         var publishMode = hasField('cmdp-publish-mode') ? readValue('cmdp-publish-mode') : publishModelForSpec(publishSpec).mode;
@@ -34313,6 +34519,7 @@ function dynamicPagesClientScript() {
     var owner = uiRequestOwner();
     var exists = Boolean(state.selectedTemplate && state.selectedTemplate.id);
     var staged = state.stagedTemplateTransfer && stagedTemplateTransfer();
+    var activationDiagnostic = staged?.activationDiagnostic;
     var replacement = staged && staged.replacement;
     if (publication && staged) {
       state.message = { type: 'warning', text: t('transferNotSaved') };
@@ -34384,6 +34591,9 @@ function dynamicPagesClientScript() {
         draft.saveIssues = Array.isArray(issuesList) ? issuesList : [];
         draft.message = t(transferError === 'template_activation_incomplete' ? 'templateActivationIncomplete' :
           transferError === 'template_transfer_revision_conflict' ? 'transferSaveConflict' : 'transferSaveIncomplete');
+        if (transferError === 'template_activation_incomplete') {
+          staged.activationDiagnostic = { draft: draft, issues: draft.saveIssues, message: draft.message };
+        }
         var issues = document.getElementById('cmdp-transfer-save-issues');
         if (issues) issues.innerHTML = renderTemplateTransferSaveIssues(draft);
         var message = document.getElementById('cmdp-transfer-message');
@@ -34431,7 +34641,18 @@ function dynamicPagesClientScript() {
       }
       if (!sameTemplate() || (!sameEditor() && String(state.selectedTemplate.id || '') !== String(savedTemplate.id || ''))) return;
       var originalEditor = sameEditor();
-      if (originalEditor && staged && state.stagedTemplateTransfer === staged) state.stagedTemplateTransfer = null;
+      if (originalEditor && staged && state.stagedTemplateTransfer === staged) {
+        if (transferCurrent && activationDiagnostic && staged.activationDiagnostic === activationDiagnostic &&
+            activationDiagnostic.draft === transferDraft && activationDiagnostic.issues === transferDraft.saveIssues) {
+          transferDraft.saveIssues = [];
+          if (transferDraft.message === activationDiagnostic.message) transferDraft.message = '';
+          var saveIssues = document.getElementById('cmdp-transfer-save-issues');
+          if (saveIssues) saveIssues.innerHTML = renderTemplateTransferSaveIssues(transferDraft);
+          var transferMessage = document.getElementById('cmdp-transfer-message');
+          if (transferMessage) transferMessage.textContent = transferDraft.message;
+        }
+        state.stagedTemplateTransfer = null;
+      }
       var unchanged = sameDraft();
       if (!originalEditor || !unchanged || !uiDiagnosticIsCurrent({ owner: owner })) {
         // Keep the current form intact, including inputs that are not yet parseable.
@@ -38623,6 +38844,21 @@ function dynamicPagesClientScript() {
       clearDraftExecutionState({ clearExtractionSource: true });
       renderDesigner();
     }
+    if (target.matches && target.matches('select[data-object-selection-field="from"]')) {
+      var sourceFieldId = target.id;
+      state.objectGroupDraft = captureObjectGroupDraftFromDom();
+      clearDraftExecutionState({ clearExtractionSource: true });
+      renderDesigner();
+      document.getElementById(sourceFieldId)?.focus();
+      return;
+    }
+    if (target.matches && target.matches('[data-object-scope-source-card]')) {
+      var sourceCardRow = target.closest('[data-object-scope-row]');
+      syncObjectGroupSourceCard(sourceCardRow, target.checked, true);
+      syncObjectGroupFilterHints(sourceCardRow.closest('[data-object-selection]'));
+      clearDraftExecutionState({ clearExtractionSource: true });
+      return;
+    }
     if (target.matches && target.matches('[data-object-selection-field="className"]')) {
       var selectionNode = target.closest('[data-object-selection]');
       if (selectionNode) selectionNode.querySelectorAll('[data-object-scope-row]').forEach(function (row) {
@@ -38634,8 +38870,6 @@ function dynamicPagesClientScript() {
       if (draft.selections && draft.selections[selectionIndex]) draft.selections[selectionIndex].className = target.value;
       draft.className = draft.selections && draft.selections[0] ? draft.selections[0].className : target.value;
       state.objectGroupDraft = draft;
-      state.relationDraft = null;
-      state.viewComposerDraft = null;
       clearDraftExecutionState({ clearExtractionSource: true });
       state.selectedClass = target.value;
       var catalogClass = catalogClassByName(target.value);
@@ -38645,6 +38879,7 @@ function dynamicPagesClientScript() {
     if (target.matches && target.matches('[data-object-scope-field="op"], [data-object-scope-field="negate"], [data-object-scope-field="path"]')) {
       var row = target.closest('[data-object-scope-row]');
       var classField = row?.closest('[data-object-selection]')?.querySelector('[data-object-selection-field="className"]');
+      if (row?.querySelector('[data-object-scope-source-card]')?.checked) syncObjectGroupSourceCard(row, true, false);
       syncReferenceIdComparison(row, classField?.value, target.matches('[data-object-scope-field="path"]'));
       var expression = row?.querySelector('[data-object-scope-field="rightExpression"]');
       if (expression && target.matches('[data-object-scope-field="op"]')) {
@@ -38652,7 +38887,8 @@ function dynamicPagesClientScript() {
         if (expression.disabled) expression.value = '';
       }
     }
-    if (target.matches('[data-object-scope-field="action"], [data-object-scope-field="op"], [data-object-scope-field="negate"], [data-object-scope-field="path"], [data-reference-id-comparison], [data-object-group-case-sensitive]')) {
+    if (target.matches('[data-object-group-skip-missing]')) clearDraftExecutionState({ clearExtractionSource: true });
+    if (target.matches('[data-object-scope-field="action"], [data-object-scope-field="op"], [data-object-scope-field="negate"], [data-object-scope-field="path"], [data-reference-id-comparison], [data-object-group-case-sensitive], [data-object-group-skip-missing]')) {
       if (target.closest('[data-object-scope-row]')) syncObjectGroupFilterHints(target.closest('[data-object-selection]'));
     }
     if (target.matches && target.matches('[data-matching-block-field="from"], [data-matching-block-field="with"]')) {
@@ -42263,7 +42499,7 @@ function diagramRelatedBindingAliases(spec) {
   return aliases;
 }
 
-function buildAliasColumnDependencies(spec) {
+function buildAliasColumnDependencies(spec, selectionPlan) {
   const aliases = new Map();
   const invalidDiagramDependencies = [];
   const add = (alias, column) => {
@@ -42297,7 +42533,7 @@ function buildAliasColumnDependencies(spec) {
     if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
     if (step.type === 'selectCards') {
       addPathColumnDependencies(aliases.get(step.as) || aliases.set(step.as, []).get(step.as), step.columns || step.cardColumns || step.outputColumns);
-      addFilterDependencyFields(aliases.get(step.as), step.filters || step.where);
+      addFilterDependencyFields(aliases.get(step.as), selectionPlan?.(step).filters ?? (step.filters || step.where));
       continue;
     }
     if (step.type === 'filterRows') {
@@ -42370,22 +42606,22 @@ function buildAliasColumnDependencies(spec) {
   return { aliases, invalidDiagramDependencies };
 }
 
-function selectionDependencyFieldsForStep(step, aliasDependencies) {
+function selectionDependencyFieldsForStep(step, aliasDependencies, filters) {
   const fields = [];
   ['Class', '_id', 'Code', 'Description'].forEach((field) => addUniqueDependencyField(fields, field));
-  addFilterDependencyFields(fields, step.filters || step.where);
+  addFilterDependencyFields(fields, filters);
   addPathColumnDependencies(fields, step.columns || step.cardColumns || step.outputColumns);
   for (const column of aliasDependencies.get(step.as) || []) addColumnDependency(fields, column);
   return fields;
 }
 
-function templateReadsRelations(spec, steps, selections) {
+function templateReadsRelations(spec, steps, selections, selectionPlan) {
   if (isCmdbBuildViewSpec(spec)) return normalizeCmdbBuildViewConfig(spec).sections.includes('domains');
   const relationPath = (field) => field.includes('.') || field.startsWith('{');
   return steps.some((step) => {
     if (['expandRelations', 'existsRelatedRows', 'traverseDomains', 'listDomains'].includes(step?.type)) return true;
     if (step?.type === 'selectCards') {
-      return (Array.isArray(step.filters || step.where) ? (step.filters || step.where) : [])
+      return (selectionPlan?.(step).filters ?? selectionRuleList(step))
         .some((filter) => typeof filter?.path === 'string' && relationPath(filter.path.trim()));
     }
     return step?.type === 'enrichRows' && normalizePathColumnSpecs(step.columns || step.fields)
@@ -42394,8 +42630,8 @@ function templateReadsRelations(spec, steps, selections) {
   }) || selections.some((selection) => selection.fields.some(relationPath));
 }
 
-function buildTemplateDependencyMap(spec) {
-  const dependencyInfo = buildAliasColumnDependencies(spec || {});
+function buildTemplateDependencyMap(spec, selectionPlan) {
+  const dependencyInfo = buildAliasColumnDependencies(spec || {}, selectionPlan);
   const aliasDependencies = dependencyInfo.aliases;
   const relatedBindingAliases = diagramRelatedBindingAliases(spec || {});
   const selections = [];
@@ -42404,7 +42640,8 @@ function buildTemplateDependencyMap(spec) {
   for (const [index, step] of steps.entries()) {
     if (!step || typeof step !== 'object' || Array.isArray(step) || !['selectCards', 'expandRelations'].includes(step.type)) continue;
     if (step.type === 'expandRelations' && (!step.targetClass || !relatedBindingAliases.has(String(step.as || '')))) continue;
-    const fields = selectionDependencyFieldsForStep(step, aliasDependencies);
+    const filters = step.type === 'selectCards' ? selectionPlan?.(step).filters ?? selectionRuleList(step) : selectionRuleList(step);
+    const fields = selectionDependencyFieldsForStep(step, aliasDependencies, filters);
     const directFields = uniqueStrings(fields.map(directCardFieldFromPath).filter(Boolean));
     const className = step.type === 'expandRelations' ? step.targetClass : step.className || '';
     if (className) addUniqueDependencyField(classes, className);
@@ -42418,7 +42655,7 @@ function buildTemplateDependencyMap(spec) {
       dynamicClass: Boolean(!step.className && (step.classNameParam || step.classColumn)),
       fields,
       directFields,
-      filterFields: uniqueStrings((Array.isArray(step.filters || step.where) ? (step.filters || step.where) : [])
+      filterFields: uniqueStrings(filters
         .map((filter) => directCardFieldFromPath(filter && (filter.path || filter.attribute || filter.column || filter.field)))
         .filter(Boolean))
     });
@@ -42427,7 +42664,7 @@ function buildTemplateDependencyMap(spec) {
     version: 1,
     strategy: 'usedFieldsOnly',
     hash: '',
-    ...(templateReadsRelations(spec, steps, selections) ? { relationSensitive: true } : {}),
+    ...(templateReadsRelations(spec, steps, selections, selectionPlan) ? { relationSensitive: true } : {}),
     classes: uniqueStrings(classes),
     selections,
     aliases: Object.fromEntries(Array.from(aliasDependencies.entries()).map(([alias, fields]) => [alias, uniqueStrings(fields)])),
@@ -42436,8 +42673,8 @@ function buildTemplateDependencyMap(spec) {
   };
 }
 
-function dependencyMapWithHash(spec) {
-  const map = buildTemplateDependencyMap(spec);
+function dependencyMapWithHash(spec, selectionPlan) {
+  const map = buildTemplateDependencyMap(spec, selectionPlan);
   const hash = hashJson(map);
   return Object.assign({}, map, { hash });
 }
@@ -42937,7 +43174,9 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       ...template.spec, steps: reportExecutableSteps(template.spec, executionOptions).map(({ step }) => step)
     }
     : template.spec;
-  assertReportSourceParameters(executionSpec, reportExecutableSteps(executionSpec, executionOptions), applyTemplateParamDefaults(executionSpec, params));
+  const effectiveParams = applyTemplateParamDefaults(executionSpec, params);
+  const selectionPlan = planSelectionFilters(effectiveParams, executionSpec.params);
+  assertReportSourceParameters(executionSpec, reportExecutableSteps(executionSpec, executionOptions), effectiveParams);
   const refreshRequested = Boolean(options.refreshRequested);
   const forceRefreshRequested = Boolean(options.forceRefreshRequested);
   const refresh = forceRefreshRequested || refreshRequested && configuredCache.allowManualRefresh;
@@ -42949,7 +43188,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   const refreshStatus = forceRefreshRequested ? 'force-refresh' : 'refresh';
   const restricted = template.spec.execution?.requireSourceRestriction === true;
   // The result cache currently verifies access by reading an unfiltered sample.
-  const dependencyMap = dependencyMapWithHash(executionSpec);
+  const dependencyMap = dependencyMapWithHash(executionSpec, selectionPlan);
   const { relationSensitive } = dependencyMap;
   const sharedRelationRebuild = Boolean(relationSensitive && reportSourceCache?.shared);
   if (!configuredCache.enabled || restricted || sharedRelationRebuild) {
@@ -42957,7 +43196,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     if (ack?.status === 'refresh-wait') return waitResult(ack);
     return {
       result: await executeTemplateSpec(authToken, template.spec, params, {
-        ...executionOptions, reportSourceCache
+        ...executionOptions, reportSourceCache, selectionPlan
       }),
       cache: {
         enabled: configuredCache.enabled,
@@ -43016,7 +43255,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh);
     if (ack?.status === 'refresh-wait') return waitResult(ack);
     return {
-      result: await executeTemplateSpec(authToken, template.spec, params, executionOptions),
+      result: await executeTemplateSpec(authToken, template.spec, params, { ...executionOptions, selectionPlan }),
       cache: { enabled: false, status: refresh ? refreshStatus : 'bypass', reason: 'access_probe_unconfirmed',
         ...(ack?.nextRefreshAllowedAt ? { nextRefreshAllowedAt: ack.nextRefreshAllowedAt } : {}) }
     };
@@ -43119,7 +43358,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const buildStartedAt = Date.now();
     let result;
     try {
-      result = await executeTemplateSpec(authToken, template.spec, params, { ...executionOptions, dependencyMap, reportSourceCache });
+      result = await executeTemplateSpec(authToken, template.spec, params, { ...executionOptions, dependencyMap, reportSourceCache, selectionPlan });
     } catch (error) {
       if (relationSensitive && errorLooksPermissionDenied(error)) await revokeRuntimeRelationCache(keyParts.key);
       throw error;
@@ -59601,7 +59840,26 @@ function templateCacheTtlValidationErrors(cache) {
   ];
 }
 
-function validateTemplateSpec(spec) {
+function validateSelectionSkipPolicies(spec) {
+  const errors = [];
+  const optionalWithSkip = new Set();
+  (Array.isArray(spec.steps) ? spec.steps : []).forEach((step, index) => {
+    if (step?.type !== 'selectCards') return;
+    const key = step.filters ? 'filters' : 'where';
+    if (!Array.isArray(step[key])) return;
+    step[key].forEach((rule, ruleIndex) => {
+      const flag = rule?.skipIfParamMissing;
+      if (flag === undefined || flag === false) return;
+      const name = flag === true ? selectionSkipMissingParam(rule, spec.params) : '';
+      if (name) optionalWithSkip.add(name);
+      else errors.push({ path: `$.steps[${index}].${key}[${ruleIndex}].skipIfParamMissing`,
+        message: 'Skipping a condition requires a single declared optional parameter as its entire right value.' });
+    });
+  });
+  return { errors, optionalWithSkip };
+}
+
+function validateTemplateSpec(spec, parameterSpec = spec) {
   try { assertInputCollections(spec, INPUT_COLLECTION_LIMITS, { rootKind: 'spec' }); } catch (error) {
     if (error.code !== 'input_collection_limit') throw error;
     return [{ ...error.details, code: error.code, message: error.message }];
@@ -59613,6 +59871,9 @@ function validateTemplateSpec(spec) {
   if (spec.version !== 1) {
     errors.push({ path: '$.version', message: 'Only DSL version 1 is supported.' });
   }
+  const skipPolicies = validateSelectionSkipPolicies(spec);
+  errors.push(...skipPolicies.errors);
+  const optionalWithSkip = parameterSpec === spec ? skipPolicies.optionalWithSkip : validateSelectionSkipPolicies(parameterSpec).optionalWithSkip;
   if (spec.execution !== undefined && (!spec.execution || typeof spec.execution !== 'object' || Array.isArray(spec.execution) ||
     spec.execution.requireSourceRestriction !== undefined && typeof spec.execution.requireSourceRestriction !== 'boolean')) {
     errors.push({ path: '$.execution.requireSourceRestriction', message: 'Source restriction policy must be a boolean.' });
@@ -59684,7 +59945,7 @@ function validateTemplateSpec(spec) {
           errors.push({ path, message: 'Parameter definition must be an object with type, required, and optional default fields.' });
           return;
         }
-        if (definition.required !== true && !templateParamHasDefault(definition)) {
+        if (definition.required !== true && !templateParamHasDefault(definition) && !optionalWithSkip.has(name)) {
           errors.push({ path: `${path}.default`, message: `Optional parameter ${name} must have a default value.` });
         }
       });
@@ -60282,7 +60543,8 @@ function validateTemplateSpecForStorage(spec, options) {
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
     return [{ path: '$', message: 'Template spec must be an object.' }];
   }
-  errors.push(...templateCacheTtlValidationErrors(spec.cache), ...reportSelectorOwnerConflicts(spec), ...validateReportTables(spec, options));
+  errors.push(...templateCacheTtlValidationErrors(spec.cache), ...reportSelectorOwnerConflicts(spec), ...validateReportTables(spec, options),
+    ...validateSelectionSkipPolicies(spec).errors);
   if (Buffer.byteLength(stableJsonStringify(spec), 'utf8') > TEMPLATE_REQUEST_MAX_BYTES) {
     errors.push({ path: '$', message: `Template spec exceeds configured maxBytes=${TEMPLATE_REQUEST_MAX_BYTES}.` });
   }
@@ -60454,7 +60716,7 @@ function validateTemplateSpecForExecution(spec, options = {}) {
     : d2Mode === 'draft-preview'
       ? templateSpecForDraftDiagramPreview(spec)
       : spec;
-  const errors = validateTemplateSpec(executionSpec);
+  const errors = validateTemplateSpec(executionSpec, spec);
   // A saved D2 source is an executable contract only for runtime/publication.
   // Table extraction and authoring preview deliberately operate on their own
   // bounded surfaces and must not inherit an incomplete diagram mapping.
@@ -64245,6 +64507,56 @@ function resolveSelectionExpected(filter, params, driverRow, compareIds = false)
   return undefined;
 }
 
+function optionalSelectionParamName(expression) {
+  return /^[$][{]param[.]([A-Za-z_][A-Za-z0-9_]{0,127})[}]$/.exec(String(expression ?? ''))?.[1] || '';
+}
+
+function isOptionalSelectionParam(definitions, name) {
+  const definition = name && definitions && Object.hasOwn(definitions, name) ? definitions[name] : null;
+  return Boolean(definition && typeof definition === 'object' && !Array.isArray(definition) && !definition.required);
+}
+
+function selectionSkipMissingParam(filter, definitions) {
+  if (['exists', 'notExists', 'matches', 'notMatches', 'isIpv4', 'isIpv4Network'].includes(filter.op || filter.operator) ||
+      filter.regex !== undefined || filter.regexExpression !== undefined ||
+      ['valueColumn', 'sourceColumn', 'fromColumn', 'previousColumn'].some((key) => Object.hasOwn(filter, key))) return '';
+  const operands = ['valueExpression', 'valueParam', 'valuesParam', 'value', 'values'].filter((key) => Object.hasOwn(filter, key));
+  if (operands.length !== 1) return '';
+  const [key] = operands;
+  const name = key === 'valueExpression' ? optionalSelectionParamName(filter[key])
+    : ['valueParam', 'valuesParam'].includes(key) && typeof filter[key] === 'string' &&
+      /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(filter[key]) ? filter[key] : '';
+  return isOptionalSelectionParam(definitions, name) ? name : '';
+}
+
+function selectionRuleList(step) {
+  const rules = step.filters || step.where;
+  return Array.isArray(rules) ? rules : [];
+}
+
+function selectionFilterPlan(step, params, definitions) {
+  const originalFilters = selectionRuleList(step);
+  let skippedCondition;
+  const filters = originalFilters.filter((filter) => {
+    if (filter?.skipIfParamMissing !== true) return true;
+    const parameterName = selectionSkipMissingParam(filter, definitions);
+    if (!parameterName) return true;
+    const value = ownSelectionOperand(params, parameterName);
+    if (value != null && value !== '') return true;
+    skippedCondition ||= { ...reportSourceCondition(originalFilters, filter), parameterName };
+    return false;
+  });
+  return { originalFilters, filters, skippedCondition };
+}
+
+function planSelectionFilters(params, definitions) {
+  const plans = new WeakMap();
+  return (step) => {
+    if (!plans.has(step)) plans.set(step, selectionFilterPlan(step, params, definitions));
+    return plans.get(step);
+  };
+}
+
 function displayCardValue(value) {
   if (value === undefined || value === null) return '';
   if (Array.isArray(value)) {
@@ -64911,11 +65223,11 @@ function selectionSourceAtomField(filter) {
   return field === '_id' ? 'Id' : field;
 }
 
-async function compileSelectionSourceFilter(filters, join, params, driverRow, getAttributes, directRestriction, selectorRestriction) {
+async function compileSelectionSourceFilter(filters, join, params, driverRow, getAttributes, directRestriction, selectorRestriction, originalFilters = filters) {
   const rejected = new Map();
   const untypedText = new Set();
   const evidence = (filter, reason) => ({
-    reason, predicate: reportSourceCondition(filters, filter)
+    reason, predicate: reportSourceCondition(originalFilters, filter)
   });
   async function atom(filter, required = false) {
     const operator = normalizeObjectGroupFilterOperator(filter);
@@ -64940,11 +65252,11 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
       if (error.code === 'selection_operand_missing') {
         if (!required || !comparesId) return reject(error.operandKind === 'param' ? 'missing_parameter' : 'missing_source_value');
         throw Object.assign(snapshotStoreError('report_source_filter_invalid',
-          'The report source filter requires canonical positive card IDs.', 422), { sourcePredicate: reportSourceCondition(filters, filter) });
+          'The report source filter requires canonical positive card IDs.', 422), { sourcePredicate: reportSourceCondition(originalFilters, filter) });
       }
       if (error.code === 'report_source_filter_invalid') {
         if (!required) return reject('invalid_filter_value');
-        error.sourcePredicate = reportSourceCondition(filters, filter);
+        error.sourcePredicate = reportSourceCondition(originalFilters, filter);
       }
       throw error;
     }
@@ -65332,7 +65644,8 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   restriction = null, extraPaths = [], sourcePolicy = {}) {
   const driverRows = resolveSelectionDriverRows(step, context, limits);
   const maxRows = toPositiveInt(step.limit, limits.maxRows, limits.maxRows);
-  const filters = Array.isArray(step.filters || step.where) ? (step.filters || step.where) : [];
+  const { originalFilters, filters, skippedCondition } = sourcePolicy.filterPlan
+    || selectionFilterPlan(step, params, sourcePolicy.parameters);
   const filterJoin = step.filterJoin === 'all' || step.filterJoin === 'any'
     ? step.filterJoin
     : assistantSelectionAliases.has(step.as) ? inferredAssistantSelectionFilterJoin(step) : 'any';
@@ -65389,7 +65702,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
     }
   }
   const compileForDriver = (className, driverRow) => compileSelectionSourceFilter(filters, filterJoin, params, driverRow,
-    () => getPathClassAttributes(cmdbuildExecRequest, pathCache, className), directRestriction, restriction);
+    () => getPathClassAttributes(cmdbuildExecRequest, pathCache, className), directRestriction, restriction, originalFilters);
   const invalidIdAtStep = (error) => {
     if (error.code !== 'report_source_filter_invalid') return error;
     return sourceReadError(error.code, error.message, step, 'invalid_filter_value',
@@ -65470,17 +65783,20 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
       if (!sourceFilter) {
         if (sourcePolicy.strict && !sourcePolicy.explicitSelector) {
           let reason = compiled.blocker?.reason || 'unrestricted_source';
-          if (compiled.blocker?.needsTextSchema) {
+          if (!skippedCondition && compiled.blocker?.needsTextSchema) {
             const attributes = await getPathDiagnosticAttributes(cmdbuildExecRequest, pathCache, className);
             const attr = attributes.find((item) => item.name === compiled.blocker.predicate.field);
             if (String(attr?.type || '').toLowerCase() === 'string' && !attr.multiValued && !attr.multiple) reason = 'case_insensitive_text';
           }
           throw sourceReadError('report_source_restriction_required',
             'This source needs a server-side filter or a selection anchored on specific cards. No unfiltered list was read.',
-            step, reason, compiled.blocker?.predicate);
+            step, skippedCondition ? 'optional_parameter_skipped' : reason, skippedCondition || compiled.blocker?.predicate);
         }
         sourceRead.mode = sourcePolicy.explicitSelector ? 'bounded' : 'broad';
         sourceRead.reason = sourcePolicy.explicitSelector ? 'selector_source' : filters.length || restriction ? 'local_predicate' : 'unrestricted_source';
+        if (skippedCondition && !sourcePolicy.explicitSelector) {
+          Object.assign(sourceRead, skippedCondition, { reason: 'optional_parameter_skipped' });
+        }
       }
       const classReadKey = sourceFilter ? stableJsonStringify([className, sourceFilter]) : className;
       if (!cardsByClass.has(classReadKey)) {
@@ -67263,6 +67579,7 @@ function assertReportSourceParameters(spec, steps, params) {
 
 async function executeTemplateSpec(authToken, spec, params, options = {}) {
   const effectiveParams = applyTemplateParamDefaults(spec, params);
+  const selectionPlan = options.selectionPlan || planSelectionFilters(effectiveParams, spec.params);
   const executionDeadlineAt = Number(options.executionDeadlineAt || 0);
   const executionDeadlineTimeoutMs = Number(options.executionDeadlineTimeoutMs || DRAFT_PREVIEW_TIMEOUT_MS);
   const matchBudget = options.matchBudget || { checked: 0 };
@@ -67301,7 +67618,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
   const dependencySpec = options.includeDiagrams === false ? templateSpecWithoutDiagrams(spec) : spec;
   const dependencyMap = options.dependencyMap || dependencyMapWithHash(executionScope || options.executionScope === 'report'
     ? { ...dependencySpec, steps: executableSteps.map(({ step }) => step) }
-    : dependencySpec);
+    : dependencySpec, selectionPlan);
   let activeStep;
   const cmdbuildExecRequest = createExecutionRequest(authToken, limits, {
     deadlineAt: executionDeadlineAt,
@@ -67381,7 +67698,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         context[step.as] = await executeSelectCards(cmdbuildExecRequest, step, effectiveParams, context, limits, dependencyMap, assistantSelectionAliases,
           options.strictDataReads === true, tableRestriction, extraPaths, {
             strict: spec.execution?.requireSourceRestriction === true, explicitSelector: options.explicitSelectorSource === true,
-            cache: options.reportSourceCache
+            cache: options.reportSourceCache, filterPlan: selectionPlan(step)
           });
       } else if (step.type === 'listDomains') {
         context[step.as] = await executeListDomains(cmdbuildExecRequest, stageLimits);
@@ -68510,28 +68827,50 @@ async function templateActivationSourceIssues(spec, catalog) {
     const plan = await compileSelectionSourceFilter([rule], 'all', {}, {}, async () => schema || []);
     return Boolean(plan.filter);
   }
-  const blocked = new Set();
+  const defaultParams = applyTemplateParamDefaults(spec, {});
+  const checks = [];
   for (const { steps, anchor } of scopes) {
     for (const step of steps) {
-      if (step.type !== 'selectCards' || blocked.has(step)) continue;
+      if (step.type !== 'selectCards') continue;
       const schema = attributes.get(step.className);
       if (anchor?.alias === step.as && await mayRestrict({ path: anchor.field, op: 'equals', valueParam: 'selector', caseSensitive: true }, schema)) continue;
-      const filters = step.filters || step.where || [];
       const join = step.filterJoin || (assistantAliases.has(step.as) ? inferredAssistantSelectionFilterJoin(step) : 'any');
-      const { required, alternatives } = selectionSourceOperands(filters, join);
-      let possible = false;
-      for (const rule of required) {
-        if (await mayRestrict(rule, schema)) { possible = true; break; }
+      const rules = new Map();
+      for (const rule of selectionRuleList(step)) {
+        if (rule.scope === 'exclude') continue;
+        const name = rule.skipIfParamMissing === true ? selectionSkipMissingParam(rule, spec.params) : '';
+        const value = ownSelectionOperand(defaultParams, name);
+        rules.set(rule, { supported: await mayRestrict(rule, schema), omitWith: name && (value == null || value === '') ? name : '' });
       }
-      if (!possible && alternatives.length) {
-        possible = true;
-        for (const rule of alternatives) {
-          if (!await mayRestrict(rule, schema)) { possible = false; break; }
-        }
-      }
-      if (!possible) blocked.add(step);
+      checks.push({ step, join, rules });
     }
   }
+  const omitted = new Set();
+  let blocked;
+  let omissionsBefore;
+  // Every local branch of an otherwise unanchored OR must be absent in the
+  // same invocation, including when its parameter is reused by other steps.
+  do {
+    blocked = new Set();
+    omissionsBefore = omitted.size;
+    for (const { step, join, rules } of checks) {
+      const active = [...rules.keys()].filter((rule) => !omitted.has(rules.get(rule).omitWith));
+      const dependsOnOmitted = (rule) => [...omitted].some((name) => reportTableUsesParameter(rule, name, { includeSources: true }));
+      const supported = (rule) => rules.get(rule).supported && !dependsOnOmitted(rule);
+      const { required, alternatives } = selectionSourceOperands(active, join);
+      if (required.some(supported)) continue;
+      const local = alternatives.filter((rule) => !supported(rule));
+      if (alternatives.length && local.every((rule) => rules.get(rule).omitWith)) {
+        const next = new Set(local.map((rule) => rules.get(rule).omitWith));
+        if (alternatives.some((rule) => supported(rule) && !next.has(rules.get(rule).omitWith) &&
+            ![...next].some((name) => reportTableUsesParameter(rule, name, { includeSources: true })))) {
+          for (const name of next) omitted.add(name);
+          continue;
+        }
+      }
+      blocked.add(step);
+    }
+  } while (omitted.size !== omissionsBefore);
   return [...blocked].map((step) => templateTransferIssue(`$.spec.steps[${originalSteps.indexOf(step)}]`,
     'report_source_restriction_required', `Selection ${step.as} needs a server-side filter or an anchor on specific cards.`));
 }
@@ -68615,7 +68954,8 @@ async function handleTemplateTransfer(req, res, requestUrl, authToken) {
   }
   // Resolve schema-typed literals before accepting overrides; arbitrary JSON paths are never writable.
   const budget = { calls: 0 };
-  const validateTarget = existing ? validateTemplateTransferTarget : validateActivationCatalog;
+  const checkActivation = !existing || existing.active;
+  const validateTarget = checkActivation ? validateActivationCatalog : validateTemplateTransferTarget;
   const validation = await validateTarget(authToken, root, portable.spec, budget);
   if (body.overrides !== undefined && (!Array.isArray(body.overrides) || body.overrides.some((item) => !item || typeof item.path !== 'string' || !Object.hasOwn(item, 'value')))) throw Object.assign(new Error('Invalid transfer reference overrides.'), { statusCode: 400 });
   const overrides = body.overrides || [];
@@ -68653,9 +68993,9 @@ async function handleTemplateTransfer(req, res, requestUrl, authToken) {
     if (storageErrors.length) { sendJson(res, 400, { success: false, code: 'template_transfer_invalid',
       message: 'Imported template is invalid.', ...reportSelectorOwnerConflictDetails(storageErrors), errors: storageErrors }); return; }
     const execution = executionValidationForSpec(spec);
-    const activationIssues = existing ? [] : await templateActivationIssues(spec, execution, validation);
-    const executionReady = existing ? execution.executable && !validation.issues.some((item) => item.severity === 'error') : activationIssues.length === 0;
-    if (existing) validation.issues.push(...execution.errors.map((item) => templateTransferIssue(item.path, 'template_transfer_execution_incomplete', item.message, 'warning')));
+    const activationIssues = checkActivation ? await templateActivationIssues(spec, execution, validation) : [];
+    const executionReady = checkActivation ? activationIssues.length === 0 : execution.executable && !validation.issues.some((item) => item.severity === 'error');
+    if (!checkActivation) validation.issues.push(...execution.errors.map((item) => templateTransferIssue(item.path, 'template_transfer_execution_incomplete', item.message, 'warning')));
     else for (const issue of activationIssues) if (!validation.issues.includes(issue)) validation.issues.push(issue);
     const template = { ...portable, code, description: body.description === undefined ? portable.description : String(body.description), active: existing ? existing.active : executionReady, owner: existing ? existing.owner : session.data.username, updatedAt: existing ? existing.updatedAt : null, ...(existing ? { id: existing.id, specHash: existing.specHash } : {}), spec };
     const checks = { status: validation.issues.length || validation.environmentReferences.length ? 'needsAttention' : 'ready', executionReady, issues: validation.issues, environmentReferences: validation.environmentReferences, summary: { restCalls: validation.calls, limits: validation.limits } };
@@ -72153,10 +72493,13 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           const slot = acquireExecutionSlot(req, res, { action: 'template-transfer-replace', templateCode });
           if (!slot) return;
           try {
-            const validation = await validateTemplateTransferTarget(authToken, found.schema.root, storedSpec);
-            if (!executionValidation.executable || validation.issues.some((issue) => issue.severity === 'error')) {
-              sendTransferReplacementIncomplete(res, validation.issues.concat(executionValidation.errors.map((issue) =>
-                templateTransferIssue(issue.path, 'template_transfer_execution_incomplete', issue.message))));
+            const validateTarget = currentTemplate.active ? validateActivationCatalog : validateTemplateTransferTarget;
+            const validation = await validateTarget(authToken, found.schema.root, storedSpec);
+            const issues = currentTemplate.active ? await templateActivationIssues(storedSpec, executionValidation, validation)
+              : validation.issues.filter((issue) => issue.severity === 'error').concat(executionValidation.errors.map((issue) =>
+                templateTransferIssue(issue.path, 'template_transfer_execution_incomplete', issue.message)));
+            if (issues.length) {
+              sendTransferReplacementIncomplete(res, issues);
               return;
             }
             // Catalog checks can take time. Re-read the revision and rights just before PUT.

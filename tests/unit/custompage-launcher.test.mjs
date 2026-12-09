@@ -2289,13 +2289,13 @@ test('shared authoring controls keep localized, stable, and compact UI contracts
 test('object group editor uses one right expression for literals, parameters, and previous-result fields', () => {
   const normalizeRuleStart = proxySource.indexOf('function normalizeObjectSelectionRule(rule)');
   const normalizeStart = proxySource.indexOf('function normalizeObjectSelection(selection, index)');
-  const inferStart = proxySource.indexOf('function inferObjectGroupModel(spec)');
+  const inferStart = proxySource.indexOf('function inferObjectGroupModel(');
   const renderStart = proxySource.indexOf('function renderObjectGroupSelection(selection, index, spec, expanded, selections)');
   const renderRuleStart = proxySource.indexOf('function renderObjectGroupScopeRuleRow(');
   const renderRuleEnd = proxySource.indexOf('function objectGroupPathHintOptions(className)');
   const buildStart = proxySource.indexOf('function buildObjectGroupSpec(model, previousSpec)');
   const captureStart = proxySource.indexOf('function captureObjectGroupDraftFromDom()');
-  const matchingStart = proxySource.indexOf('function readRelationExpansionFields()');
+  const matchingStart = proxySource.indexOf('function readRelationExpansionFields(');
   assert.ok(normalizeRuleStart > -1);
   assert.ok(normalizeStart > -1);
   assert.ok(normalizeStart > normalizeRuleStart);

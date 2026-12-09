@@ -1270,6 +1270,28 @@ test('runtime json output flag is an output mode and not a business parameter', 
   assert.equal(runtimeD2OutputRequested(new URL('http://local/run?d2=false')), false);
 });
 
+test('optional filter policy validates the bound parameter for storage and execution', () => {
+  const filter = { path: 'Code', op: 'equals', valueExpression: '${param.code}', skipIfParamMissing: true };
+  const spec = {
+    version: 1, params: { code: { type: 'string', required: false } },
+    steps: [{ type: 'selectCards', as: 'assets', className: 'Server', filters: [filter] }],
+    result: { tables: [{ name: 'assets', columns: ['Code'] }] }
+  };
+  assert.deepEqual(validateTemplateSpecForStorage(spec), []);
+  assert.deepEqual(validateTemplateSpec(spec), []);
+  const rejectsBinding = (params, rule) => {
+    const invalid = { ...spec, params, steps: [{ ...spec.steps[0], filters: [rule] }] };
+    for (const validate of [validateTemplateSpecForStorage, validateTemplateSpec]) {
+      assert.ok(validate(invalid).some(({ path }) => path === '$.steps[0].filters[0].skipIfParamMissing'));
+    }
+  };
+  rejectsBinding({}, filter);
+  rejectsBinding({ code: { type: 'string', required: true } }, filter);
+  rejectsBinding(spec.params, { ...filter, valueExpression: 'prefix-${param.code}' });
+  rejectsBinding(spec.params, { ...filter, op: 'matches', regexExpression: '${param.code}' });
+  rejectsBinding(spec.params, { ...filter, skipIfParamMissing: 'true' });
+});
+
 test('publish D2 source flag is explicit and type-checked', () => {
   assert.deepEqual(validateTemplateSpec({
     version: 1,

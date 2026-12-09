@@ -34,7 +34,7 @@ const names = [
   'viewLargeSimpleSelector', 'viewLargeSelectorMode', 'renderViewLargeChoiceOptions', 'renderFieldHelp',
   'renderViewLargeField', 'renderViewLargeSelect', 'renderViewLargePicker', 'renderViewLargeSelectorFields',
   'renderViewLargeFilter', 'renderViewLargeReductionFields', 'renderViewLargeReductions',
-  'renderViewLargeTableDetails', 'renderViewLargeGroupPicker', 'renderViewLargeTable', 'renderViewComposerColumnRow', 'renderViewComposerEditor',
+  'renderViewLargeTableDetails', 'renderViewLargeGroupPicker', 'renderViewLargeTable', 'renderViewComposerColumnRow', 'renderViewComposerEditor', 'unavailableSourceOption',
   'renderSourceReadPolicy', 'defaultsToRestrictedSourceRead', 'applySourceReadPolicy',
   'renderColumnSelectOptions', 'normalizeColumnOption', 'columnOptionLabel', 'uniqueList', 'renderCatalogFieldPicker',
   'catalogFieldPickerSelectedLabel', 'renderCatalogFieldPickerPrompt', 'renderCompactMultiSelect', 'compactMultiSelectSummary',
@@ -85,7 +85,11 @@ window.lang = 'en';
 var translations = ${JSON.stringify({ en, ru })};
 function t(key, params) { return (translations[window.lang][key] || key).replace(/\\{(\\w+)\\}/g, function(match, name) { return params && params[name] !== undefined ? params[name] : match; }); }
 function designerSectionUrl(section) { return '/' + section; }
-function extractionResultOptions(_spec, tables) { return tables.map(table => ({name:table.name})); }
+function extractionResultOptions(spec, tables, options = {}) {
+  const names = [...new Set([finalBaseResultAlias(spec), ...tables.map(table => table.name)])].filter(Boolean);
+  return names.filter(name => !options.executableOnly || spec.steps?.some(step => step.as === name))
+    .map(name => ({ name, label: name }));
+}
 function escapeHtml(value) { return String(value == null ? '' : value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;'); }
 function pretty(value) { return JSON.stringify(value, null, 2); }
 function cloneJsonValue(value) { return JSON.parse(JSON.stringify(value)); }
@@ -111,8 +115,8 @@ function firstResultTable(spec) { return spec.result?.tables?.[0] || {}; }
 function finalResultTableForSpec(spec) { return firstResultTable(spec); }
 function finalBaseResultAlias(spec) { return getStoredVisualModel(spec, 'viewComposer')?.source?.alias || firstResultTable(spec).name || ''; }
 function resultTablesForSpec(spec) { return spec.result?.tables || []; }
-function renderExtractionResultOptions(value, spec, tables) {
-  return renderColumnSelectOptions([...new Set([value, ...(tables || []).map(table => table.name)])], value);
+function renderExtractionResultOptions(value, spec, tables, options) {
+  return renderColumnSelectOptions(options ? options.map(option => option.name) : [...new Set([value, ...(tables || []).map(table => table.name)])], value);
 }
 function renderVisualizationModeOptions() { return '<option value="table">Table</option>'; }
 function tableColumnsForAlias(spec, alias) { return resultTablesForSpec(spec).find(table => table.name === alias)?.columns || []; }
@@ -1973,10 +1977,15 @@ test('ready replacement does not activate an inactive target', async () => {
 
 test('activation rejection keeps staged new import available for inactive Save', async () => {
   await withPage(async (page) => {
-    await page.route('**/templates?**', route => route.request().postDataJSON().active
-      ? route.fulfill({ status: 422, json: { success: false, code: 'template_activation_incomplete',
-        errors: [{ path: '$.spec.steps[0]', message: 'Class missing at save' }] } })
-      : route.fallback());
+    let rejectInactive = true;
+    await page.route('**/templates?**', route => {
+      if (route.request().postDataJSON().active) {
+        return route.fulfill({ status: 422, json: { success: false, code: 'template_activation_incomplete',
+          errors: [{ path: '$.spec.steps[0]', message: 'Class missing at save' }] } });
+      }
+      if (rejectInactive) return route.fulfill({ status: 503, json: { success: false, code: 'temporarily_unavailable' } });
+      return route.fallback();
+    });
     await importFile(page);
     await prepare(page);
     page.once('dialog', dialog => dialog.accept());
@@ -1990,8 +1999,17 @@ test('activation rejection keeps staged new import available for inactive Save',
     assert.equal(await page.locator('#cmdp-active').isChecked(), true);
     assert.equal(await page.evaluate(() => state.selectedTemplate.id), undefined);
     await page.locator('#cmdp-active').uncheck();
+    await page.locator('#cmdp-transfer-save-issues').getByText(/Class missing at save/).waitFor();
+    const failedRetry = page.waitForResponse(response => response.status() === 503);
+    await save.click();
+    await failedRetry;
+    await page.locator('#cmdp-transfer-save-issues').getByText(/Class missing at save/).waitFor();
+    assert.match(await page.locator('#cmdp-transfer-message').innerText(), /not ready for activation/);
+    rejectInactive = false;
     await save.click();
     await page.waitForFunction(() => state.selectedTemplate.id === 7);
+    assert.deepEqual(await page.evaluate(() => state.templateTransfer.saveIssues), []);
+    assert.equal(await page.evaluate(() => state.templateTransfer.message), '');
     const retry = await page.evaluate(() => evidence.requests.at(-1).body);
     assert.equal(retry.transferCreate, true);
     assert.equal(retry.active, false);

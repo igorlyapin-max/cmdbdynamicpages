@@ -3270,12 +3270,13 @@ components:
               required: [mode, reason, upstreamCount, localCount]
               properties:
                 mode: { type: string, enum: [filtered, anchored, bounded, broad] }
-                reason: { type: string, enum: [unsupported_filter, unrestricted_source, case_insensitive_text, missing_parameter, missing_source_value, upstream_rejected_filter, invalid_filter_value] }
+                reason: { type: string, enum: [unsupported_filter, unrestricted_source, case_insensitive_text, missing_parameter, optional_parameter_skipped, missing_source_value, upstream_rejected_filter, invalid_filter_value] }
                 stepAlias: { type: string }
                 stepType: { type: string }
                 field: { type: string }
                 operator: { type: string }
                 conditionIndex: { type: integer, minimum: 1, description: "One-based position of the condition in the selection." }
+                parameterName: { type: string, description: "Name of the unset optional parameter. Its value is not included." }
                 upstreamCount: { type: integer, minimum: 0 }
                 localCount: { type: integer, minimum: 0 }
     DraftPreviewExecutionLimitError:

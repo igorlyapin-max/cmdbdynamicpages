@@ -10801,6 +10801,28 @@ test('template transfer validates active creation and inactive-to-active changes
   assert.equal(activated.json.template.active, true);
 });
 
+test('template transfer preserves optional source filter policies without a default', async (t) => {
+  const fixture = await transferApiFixture(t);
+  const filter = { path: 'Code', op: 'equals', valueParam: 'code', caseSensitive: true, skipIfParamMissing: true };
+  const spec = {
+    version: 1,
+    params: { code: { type: 'string', required: false } },
+    steps: [{ type: 'selectCards', as: 'assets', className: 'ARM', filters: [filter] }],
+    result: { tables: [{ name: 'assets', columns: ['Code'] }] }
+  };
+  const payload = { template: { code: 'OptionalSourceTransfer', spec } };
+  const exported = await fixture.post('export', payload);
+  assert.equal(exported.statusCode, 200, exported.body);
+  const prepared = await fixture.post('prepare', {
+    package: exported.json.package, mode: 'new', targetCode: 'OptionalSourceImported'
+  });
+  assert.equal(prepared.statusCode, 200, prepared.body);
+  assert.equal(prepared.json.checks.executionReady, true, prepared.body);
+  assert.deepEqual(prepared.json.template.spec.steps[0].filters[0], filter);
+  assert.deepEqual(prepared.json.template.spec.params.code, spec.params.code);
+  assertTransferReadOnly(fixture.mock);
+});
+
 test('template transfer activation checks effective source restrictions and strict runtime settings', async (t) => {
   let denyConfig = false;
   const fixture = await transferApiFixture(t, {
@@ -10863,6 +10885,53 @@ test('template transfer activation checks effective source restrictions and stri
   const activated = await fixture.put('ConfigDenied', { code: 'ConfigDenied', spec: eligible, active: true });
   assert.equal(activated.statusCode, 200, activated.body);
   assert.equal(activated.json.template.active, true);
+});
+
+test('template transfer activation requires a viable strict OR with optional operands', async (t) => {
+  const fixture = await transferApiFixture(t, { persistNewTemplates: true, templateCodeFilter: true, templates: [] });
+  const optional = (valueParam) => ({
+    path: 'Code', op: 'equals', valueParam, caseSensitive: true, scope: 'include', skipIfParamMissing: true
+  });
+  const local = { ...optional('code'), op: 'contains' };
+  const makeSpec = (filters, codeDefault) => ({
+    version: 1, execution: { requireSourceRestriction: true },
+    params: {
+      code: { type: 'string', required: false, ...(codeDefault === undefined ? {} : { default: codeDefault }) },
+      ...(filters.some(({ valueParam }) => valueParam === 'alternate') ? { alternate: { type: 'string', required: false } } : {})
+    },
+    steps: [{ type: 'selectCards', as: 'assets', className: 'ARM', filterJoin: 'any', filters }],
+    result: { tables: [{ name: 'assets', columns: ['Code'] }] }
+  });
+  const mixed = [local, optional('alternate')];
+  for (const [code, spec, ready] of [
+    ['OptionalOrIndependent', makeSpec(mixed), true],
+    ['OptionalOrCoupled', makeSpec([local, optional('code')]), false],
+    ['OptionalOrDefaultedLocal', makeSpec(mixed, 'default-local'), false],
+    ['OptionalOrAllNative', makeSpec([optional('code'), optional('alternate')]), true]
+  ]) {
+    const exported = await fixture.post('export', { template: { code, spec } });
+    assert.equal(exported.statusCode, 200, exported.body);
+    const prepared = await fixture.post('prepare', { package: exported.json.package, mode: 'new', targetCode: code });
+    assert.equal(prepared.statusCode, 200, prepared.body);
+    assert.equal(prepared.json.checks.executionReady, ready, prepared.body);
+    assert.equal(prepared.json.template.active, ready, prepared.body);
+
+    const before = fixture.mock.requests.length;
+    const created = await fixture.create({ code, spec, active: true, transferCreate: true });
+    if (ready) {
+      assert.equal(created.statusCode, 201, created.body);
+      assert.equal(created.json.template.active, true);
+    } else {
+      const isRestrictionIssue = ({ code, path }) => code === 'report_source_restriction_required' && path === '$.spec.steps[0]';
+      assert.ok(prepared.json.checks.issues.some(isRestrictionIssue), prepared.body);
+      assert.equal(created.statusCode, 422, created.body);
+      assert.equal(created.json.code, 'template_activation_incomplete');
+      assert.ok(created.json.errors.some(isRestrictionIssue), created.body);
+      assert.ok(fixture.mock.requests.slice(before).every(({ method }) => method === 'GET'));
+    }
+  }
+  assert.ok(fixture.mock.requests.every(({ pathname }) => !pathname.includes('/classes/ARM/cards')),
+    'activation planning must not query business rows');
 });
 
 test('template transfer replace keeps target identity/activity/hash and rejects stale hash or new collision', async (t) => {
