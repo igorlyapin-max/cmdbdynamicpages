@@ -12,6 +12,7 @@ import { URL, pathToFileURL } from 'node:url';
 import { assistantCardSources, assistantSelectedCardSource, assistantMergeBindingIntent } from './assistant-card-source.mjs';
 import {
   CMDB_BUILD_VIEW_KIND,
+  CMDB_BUILD_VIEW_TRANSLATIONS_PATH,
   DEFAULT_CMDB_BUILD_VIEW_CODE,
   defaultCmdbBuildViewSpec,
   executeCmdbBuildViewSpec,
@@ -2116,10 +2117,11 @@ function runD2Process(args, input, options = {}) {
   const maxOutputBytes = Math.max(1024, Number(options.maxOutputBytes || config.maxOutputBytes) || config.maxOutputBytes);
   return new Promise((resolve) => {
     const startedAt = Date.now();
+    const stderrLimit = 4096;
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let stdout = '';
-    let stderr = '';
+    const stderrChunks = [];
     let settled = false;
     let killedForOutput = false;
     let child;
@@ -2130,7 +2132,8 @@ function runD2Process(args, input, options = {}) {
       resolve({
         elapsedMs: Date.now() - startedAt,
         stdout: truncateText(stdout, maxOutputBytes),
-        stderr: truncateText(stderr, 4096),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        stderrTruncated: stderrBytes > stderrLimit,
         ...result
       });
     };
@@ -2170,8 +2173,9 @@ function runD2Process(args, input, options = {}) {
       stdout += chunk.toString('utf8');
     });
     child.stderr.on('data', (chunk) => {
+      const remaining = stderrLimit - stderrBytes;
+      if (remaining > 0) stderrChunks.push(chunk.subarray(0, remaining));
       stderrBytes += chunk.length;
-      if (stderrBytes <= 4096) stderr += chunk.toString('utf8');
     });
     child.on('error', (error) => {
       finish({
@@ -8534,7 +8538,36 @@ function d2LayoutForDiagram(diagram) {
   return normalizeD2Layout(layout.engine || layout.d2Layout || layout.layout || D2_LAYOUT);
 }
 
-async function renderD2SourceToSvg(source, diagram = {}, deadlineAt = 0, executionTimeoutMs = DRAFT_PREVIEW_TIMEOUT_MS) {
+function d2StdinSourceErrors(result, source) {
+  if (result.reason !== 'exit_code' || !(result.exitCode > 0) || result.signal || result.stderrTruncated) return [];
+  if (!result.stderr.endsWith('\n')) return [];
+  const prefix = 'err: failed to compile -: ';
+  const stderrLines = result.stderr.split(/\r?\n/);
+  if (!stderrLines[0].startsWith(prefix)) return [];
+
+  // D2 v0.7.1 reports one-based UTF-8 byte columns, as does the importer's range.
+  const sourceLines = source.split(/\r?\n/);
+  const sourceErrors = [];
+  for (let i = 0; i < stderrLines.length && sourceErrors.length < 20; i += 1) {
+    const linePrefix = i === 0 ? prefix : 'err: ';
+    if (!stderrLines[i].startsWith(linePrefix)) break;
+    const location = /^-:([1-9]\d*):([1-9]\d*): (\S.*)$/.exec(stderrLines[i].slice(linePrefix.length));
+    if (!location) break;
+    const line = Number(location[1]);
+    const column = Number(location[2]);
+    const text = sourceLines[line - 1];
+    if (text === undefined) continue;
+    const bytes = Buffer.from(text);
+    if (column > bytes.length + 1 || (bytes[column - 1] & 0xc0) === 0x80) continue;
+    sourceErrors.push({
+      message: truncateText(location[3], 500),
+      range: { start: { line, column } }
+    });
+  }
+  return sourceErrors;
+}
+
+async function renderD2SourceToSvg(source, diagram = {}, deadlineAt = 0, executionTimeoutMs = DRAFT_PREVIEW_TIMEOUT_MS, { includeSourceErrors = false } = {}) {
   const config = d2RendererConfig();
   if (!config.enabled) {
     return d2RenderError('disabled', 'D2 renderer is disabled by CMDP_D2_RENDER_ENABLED=false.');
@@ -8568,7 +8601,8 @@ async function renderD2SourceToSvg(source, diagram = {}, deadlineAt = 0, executi
     });
     return d2RenderError(result.reason || 'render_failed', result.error || D2_RENDERER_UNAVAILABLE_TEXT, {
       layout,
-      inputBytes
+      inputBytes,
+      ...(includeSourceErrors ? { sourceErrors: d2StdinSourceErrors(result, d2Source) } : {})
     });
   }
 
@@ -8611,14 +8645,15 @@ async function renderD2SourceToSvg(source, diagram = {}, deadlineAt = 0, executi
 }
 
 async function renderD2ImportPreview(source) {
-  const rendered = await renderD2SourceToSvg(source, {});
+  const rendered = await renderD2SourceToSvg(source, {}, 0, DRAFT_PREVIEW_TIMEOUT_MS, { includeSourceErrors: true });
   const imported = rendered.rendered ? await d2ImportIrForRender(source) : null;
   return {
     rendered: Boolean(rendered.rendered),
     content: rendered.rendered ? decorateD2InteractiveElements(String(rendered.content || ''), imported && imported.ok ? imported.ir : null) : '',
     reason: rendered.reason || (rendered.rendered ? 'ok' : 'render_failed'),
     renderError: rendered.rendered ? '' : String(rendered.renderError || D2_RENDERER_UNAVAILABLE_TEXT),
-    layout: rendered.layout || normalizeD2Layout(D2_LAYOUT)
+    layout: rendered.layout || normalizeD2Layout(D2_LAYOUT),
+    sourceErrors: rendered.sourceErrors || []
   };
 }
 
@@ -9069,7 +9104,7 @@ async function redisCommand(parts, options = {}) {
             parsed = parseRedisReply(buffer, offset);
           } catch (error) {
             if (options.markerWrite && parts[0] === 'MSET' && replies.length === commands.length - 1 &&
-                error.redisError && /^Redis error: NOPERM\b/.test(error.message)) options.markerWrite.rejected = true;
+                error.redisError && /^Redis error: (?:NOPERM|OOM)(?:\s|$)/.test(error.message)) options.markerWrite.rejected = true;
             throw error;
           }
           if (!parsed) return;
@@ -9968,6 +10003,7 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     button.primary,a.button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
     button.danger,a.button.danger{border-color:#f0b8b0;color:var(--danger);background:#fff7f5}
     button.link{border:0;background:transparent;color:var(--accent);padding:0;text-align:left}
+    .diagram-import-shell{min-width:0}.diagram-import-source{line-height:1.5}[data-diagram-import-source-errors]{overflow-wrap:anywhere}
     .lamp{width:13px;height:13px;border-radius:50%;display:inline-block;border:1px solid rgba(0,0,0,.2);background:#9aa5b1;box-shadow:0 0 0 2px rgba(0,0,0,.03)}
     .lamp.ok{background:var(--ok)}.lamp.warn{background:#d99a21}.lamp.error{background:var(--danger)}.lamp.loading{background:#3b82f6}
     .layout{display:grid;grid-template-columns:minmax(280px,1fr) minmax(460px,2fr);gap:14px}.panel{background:var(--panel);border:1px solid var(--line);padding:12px}
@@ -10131,6 +10167,7 @@ function dynamicPagesClientScript() {
       menuHelp: 'Help',
       menuAbout: 'About',
       menuTemplateList: 'List',
+      menuTemplate: 'Template',
       menuVersions: 'Versions',
       menuParams: 'Input variables',
       menuExtraction: 'Extraction',
@@ -10257,6 +10294,9 @@ function dynamicPagesClientScript() {
       code: 'Code',
       description: 'Description',
       active: 'Active',
+      templateActivationIncomplete: 'The template is not ready for activation. Correct the reported issues or clear Active and save.',
+      transferActivationNotReady: 'The imported template is not ready to run and starts inactive. Correct the reported issues before activating it.',
+      transferActivationReplacementHelp: 'Replacement preserves the saved Active status. Change it in a separate save after replacement.',
       editingTemplate: 'Modifying',
       creatingTemplate: 'Creating a new template',
       transferTitle: 'Template export / import',
@@ -10659,6 +10699,8 @@ function dynamicPagesClientScript() {
       publicationEditor: 'Publication',
       publicationHelp: 'Static snapshots are served from Redis without checking the viewer permissions for source CMDBuild objects.',
       publicationDynamicHint: 'Dynamic runtime is not a publication: the launch URL reads CMDBuild data using the viewer session and permissions.',
+      publicationInactiveTemplate: 'The template is inactive. Turn on Active in Template and save.',
+      publicationUnsavedDeactivation: 'Active was turned off in the draft. Turn it back on in Template to publish.',
       publicationMode: 'Runtime mode',
       publicationDynamic: 'Dynamic under viewer permissions',
       publicationStatic: 'Static snapshot from publisher',
@@ -10811,6 +10853,13 @@ function dynamicPagesClientScript() {
       filterAttribute: 'Attribute',
       filterOperator: 'Operator',
       filterCompareById: 'Compare by ID',
+      objectGroupCaseSensitive: 'Match case',
+      objectGroupCanPushFilter: 'Can be sent to CMDBuild',
+      objectGroupLocalFilter: 'Local only',
+      objectGroupLocalOrFilter: 'Local only: another OR condition cannot be sent to CMDBuild',
+      objectGroupRuntimeFilter: 'Depends on the value at runtime',
+      objectGroupExactTextHint: 'For an exact code, turn on Match case. For a specific card, use _id.',
+      objectGroupIdFilterHint: 'To match a specific referenced card, use Compare by ID.',
       objectGroupOperatorIn: 'Is one of',
       filterValue: 'Fixed value',
       filterParam: 'Parameter',
@@ -10893,6 +10942,8 @@ function dynamicPagesClientScript() {
       openDiagramEditor: 'Open diagram editor',
       diagramImportAnalyzing: 'D2 analysis is running.',
       diagramImportPreviewTitle: 'Source D2 template preview',
+      diagramImportSourceErrorLine: 'Line {line}',
+      diagramImportSourceErrorPosition: 'Line {line}, column {column}',
       diagramImportRuntimePreviewTitle: 'Diagram preview from data',
       diagramImportRuntimePreviewEmpty: 'Create a D2 mapping in Diagram Assistant or Diagram Editor to build the diagram from data.',
       diagramImportCurrentPreview: 'Build intermediate diagram',
@@ -11316,6 +11367,14 @@ function dynamicPagesClientScript() {
       sourceReadReason_unrestricted_source: 'No source restriction',
       sourceReadReason_selector_source: 'Source for selector options',
       sourceReadReason_unsupported_filter: 'Condition cannot restrict the source read',
+      sourceReadReason_case_insensitive_text: 'Case-insensitive text equality cannot restrict the source read',
+      sourceReadReason_missing_source_value: 'The value from a previous result is missing',
+      sourceReadCondition: 'Condition {index}',
+      sourceReadFixCase: 'In Object Group, enable “Match case” only for an exact code or text match. Otherwise use a card ID or add a server-side AND condition.',
+      sourceReadFixParam: 'Fill in the input parameter in Extraction and retry.',
+      sourceReadFixPrevious: 'Check that the previous result supplies a value for this condition.',
+      sourceReadFixInvalid: 'Check the input value and its type. For card IDs, use positive integers.',
+      sourceReadFixRestriction: 'In Object Group, add a server-side AND condition or restrict the selection to known card IDs.',
       sourceReadReason_missing_parameter: 'A filter parameter is missing',
       sourceReadReason_invalid_filter_value: 'Invalid value for an ID filter',
       sourceReadReason_upstream_rejected_filter: 'CMDBuild rejected the source filter',
@@ -11793,6 +11852,7 @@ function dynamicPagesClientScript() {
       menuHelp: 'Помощь',
       menuAbout: 'О программе',
       menuTemplateList: 'Список',
+      menuTemplate: 'Шаблон',
       menuVersions: 'Версии',
       menuParams: 'Входные переменные',
       menuExtraction: 'Извлечение',
@@ -11919,6 +11979,9 @@ function dynamicPagesClientScript() {
       code: 'Код',
       description: 'Описание',
       active: 'Активен',
+      templateActivationIncomplete: 'Шаблон не готов к активации. Исправьте указанные ошибки или снимите флажок «Активен» и сохраните.',
+      transferActivationNotReady: 'Импортированный шаблон не готов к выполнению и по умолчанию неактивен. Исправьте указанные ошибки перед активацией.',
+      transferActivationReplacementHelp: 'Замена сохраняет текущий статус активности. Измените его отдельным сохранением после замены.',
       editingTemplate: 'Модифицируем',
       creatingTemplate: 'Создаем новый шаблон',
       transferTitle: 'Экспорт / импорт шаблона',
@@ -12321,6 +12384,8 @@ function dynamicPagesClientScript() {
       publicationEditor: 'Публикация',
       publicationHelp: 'Статические снимки отдаются из Redis без проверки прав зрителя на исходные CMDBuild-объекты.',
       publicationDynamicHint: 'Динамический runtime не является публикацией: URL запуска читает данные CMDBuild в сессии и правах зрителя.',
+      publicationInactiveTemplate: 'Шаблон неактивен. Включите «Активен» в разделе «Шаблон» и сохраните.',
+      publicationUnsavedDeactivation: 'В черновике снят флажок «Активен». Включите его в разделе «Шаблон», чтобы опубликовать отчёт.',
       publicationMode: 'Режим выполнения',
       publicationDynamic: 'Динамически в правах зрителя',
       publicationStatic: 'Статический снимок от публикующего',
@@ -12473,6 +12538,13 @@ function dynamicPagesClientScript() {
       filterAttribute: 'Атрибут',
       filterOperator: 'Оператор',
       filterCompareById: 'Сравнивать по ID',
+      objectGroupCaseSensitive: 'Учитывать регистр',
+      objectGroupCanPushFilter: 'Можно передать в CMDBuild',
+      objectGroupLocalFilter: 'Только локально',
+      objectGroupLocalOrFilter: 'Только локально: другое условие в группе «ИЛИ» нельзя передать в CMDBuild',
+      objectGroupRuntimeFilter: 'Зависит от значения при запуске',
+      objectGroupExactTextHint: 'Для точного кода включите «Учитывать регистр». Для конкретной карточки используйте _id.',
+      objectGroupIdFilterHint: 'Для отбора по конкретной связанной карточке включите «Сравнивать по ID».',
       objectGroupOperatorIn: 'Одно из значений',
       filterValue: 'Фиксированное значение',
       filterParam: 'Параметр',
@@ -12555,6 +12627,8 @@ function dynamicPagesClientScript() {
       openDiagramEditor: 'Открыть редактор диаграмм',
       diagramImportAnalyzing: 'Выполняется анализ D2.',
       diagramImportPreviewTitle: 'Предпросмотр исходного D2 template',
+      diagramImportSourceErrorLine: 'Строка {line}',
+      diagramImportSourceErrorPosition: 'Строка {line}, столбец {column}',
       diagramImportRuntimePreviewTitle: 'Предпросмотр диаграммы по данным',
       diagramImportRuntimePreviewEmpty: 'Создайте D2 mapping в «Ассистенте диаграмм» или «Редакторе диаграмм», чтобы построить диаграмму по данным.',
       diagramImportCurrentPreview: 'Построить промежуточную диаграмму',
@@ -12978,6 +13052,14 @@ function dynamicPagesClientScript() {
       sourceReadReason_unrestricted_source: 'Нет ограничения источника',
       sourceReadReason_selector_source: 'Источник вариантов выбора',
       sourceReadReason_unsupported_filter: 'Условие не может ограничить чтение источника',
+      sourceReadReason_case_insensitive_text: 'Сравнение текста без учёта регистра не ограничивает чтение в CMDBuild',
+      sourceReadReason_missing_source_value: 'Нет значения из предыдущей выборки',
+      sourceReadCondition: 'Условие {index}',
+      sourceReadFixCase: 'В «Группе объектов» включите «Учитывать регистр», только если нужен точный код или текст. Иначе используйте ID карточки или добавьте серверное условие через И.',
+      sourceReadFixParam: 'Заполните входной параметр в «Извлечении» и повторите.',
+      sourceReadFixPrevious: 'Проверьте, что предыдущая выборка возвращает значение для этого условия.',
+      sourceReadFixInvalid: 'Проверьте значение условия и его тип. Если сравниваете по ID, укажите целые положительные ID карточек.',
+      sourceReadFixRestriction: 'В «Группе объектов» добавьте серверное условие через И или ограничьте выборку известными ID карточек.',
       sourceReadReason_missing_parameter: 'Не задан параметр фильтра',
       sourceReadReason_invalid_filter_value: 'Некорректное значение фильтра по ID',
       sourceReadReason_upstream_rejected_filter: 'CMDBuild отклонил фильтр источника',
@@ -13528,6 +13610,7 @@ function dynamicPagesClientScript() {
     diagramImportPreview: null,
     diagramImportPreviewSource: '',
     diagramImportPreviewError: '',
+    diagramImportSourceDiagnostics: null,
     diagramImportSelectedElementKey: '',
     diagramImportSelectedStructureItemId: '',
     diagramImportStructureViewportRestoreSnapshot: null,
@@ -15707,6 +15790,7 @@ function dynamicPagesClientScript() {
     state.diagramImportPreview = null;
     state.diagramImportPreviewSource = '';
     state.diagramImportPreviewError = '';
+    state.diagramImportSourceDiagnostics = null;
     state.diagramImportRuntimePreview = null;
     state.diagramImportRuntimePreviewError = '';
     state.diagramImportRuntimePreviewStale = false;
@@ -17145,6 +17229,10 @@ function dynamicPagesClientScript() {
     return op !== 'exists' && op !== 'isIpv4' && op !== 'isIpv4Network';
   }
 
+  function objectGroupOperatorUsesCase(op) {
+    return ['equals', 'in', 'matches', 'contains', 'startsWith', 'endsWith'].includes(op);
+  }
+
   function renderObjectGroupOperatorOptions(selected) {
     selected = normalizeObjectGroupOperator(selected);
     return objectGroupOperatorOptions().map(function (item) {
@@ -17748,7 +17836,7 @@ function dynamicPagesClientScript() {
     if (parameter) return '$' + '{param.' + parameter + '}';
     var sourceField = String(rule.valueColumn || rule.sourceColumn || rule.fromColumn || '').trim();
     if (sourceField) return '$' + '{previous.' + sourceField + '}';
-    if (rule.compareAs === 'id' && Array.isArray(rule.values)) return rule.values.join(', ');
+    if (Array.isArray(rule.values)) return rule.values.join(', ');
     if (normalizeObjectGroupOperator(operator) === 'matches') {
       return String(rule.regex !== undefined && rule.regex !== '' ? rule.regex : (rule.value !== undefined ? rule.value : rule.legacyValue || ''));
     }
@@ -17766,6 +17854,7 @@ function dynamicPagesClientScript() {
       rightExpression: objectGroupRightExpression(rule, operator)
     };
     if (rule.compareAs === 'id' && validReferenceIdComparison(normalized.path, normalized.op, normalized.negate)) normalized.compareAs = 'id';
+    if (rule.caseSensitive === true && !normalized.compareAs && !['Id', '_id'].includes(normalized.path) && objectGroupOperatorUsesCase(operator)) normalized.caseSensitive = true;
     return normalized;
   }
 
@@ -17858,14 +17947,20 @@ function dynamicPagesClientScript() {
     function visualSelectionRules(alias, rules) {
       var step = steps.find(function (candidate) { return isDataSelectionStep(candidate) && candidate.as === alias; });
       var filters = step && (step.filters || step.where);
-      var idRules = (Array.isArray(filters) ? filters : []).filter(function (filter) { return filter.compareAs === 'id'; })
-        .map(normalizeObjectSelectionRule);
+      var comparisonRules = (Array.isArray(filters) ? filters : []).map(normalizeObjectSelectionRule);
       return (Array.isArray(rules) ? rules : []).map(function (rule) {
         var normalized = normalizeObjectSelectionRule(rule);
-        if (idRules.some(function (idRule) {
-          return idRule.path === normalized.path && idRule.op === normalized.op && idRule.action === normalized.action &&
-            idRule.negate === normalized.negate && idRule.rightExpression === normalized.rightExpression;
-        })) normalized.compareAs = 'id';
+        var matchingIndex = comparisonRules.findIndex(function (candidate) {
+          return candidate.path === normalized.path && candidate.op === normalized.op && candidate.action === normalized.action &&
+            candidate.negate === normalized.negate && candidate.rightExpression === normalized.rightExpression;
+        });
+        var matchingRule = matchingIndex < 0 ? null : comparisonRules.splice(matchingIndex, 1)[0];
+        if (matchingRule?.compareAs === 'id') {
+          normalized.compareAs = 'id';
+          delete normalized.caseSensitive;
+        } else if (matchingRule?.caseSensitive && !normalized.compareAs && rule.caseSensitive === undefined) {
+          normalized.caseSensitive = true;
+        }
         return normalized;
       });
     }
@@ -19074,13 +19169,115 @@ function dynamicPagesClientScript() {
       validReferenceIdComparison(rule.path || rule.attribute, rule.op, rule.negate)) rule.compareAs = 'id';
   }
 
-  function renderObjectGroupScopeRuleRow(rule, className, selections, selectionIndex, sourceAlias, spec, ruleIndex) {
+  function objectGroupRuleAttribute(className, path) {
+    var segments = path.split('.');
+    var terminal = segments.pop();
+    for (var segment of segments) {
+      var domainPath = /^[{]([^{}:]+):([^{}:]+)[}]$/.exec(segment);
+      if (domainPath) {
+        var domain = catalogDomains().find(function (item) { return item.name === domainPath[1]; });
+        if (!catalogFieldReadable(domain) || !cachedDomainRelatedClasses(domain, className).includes(domainPath[2])) return null;
+        className = domainPath[2];
+      } else {
+        var reference = catalogAttributeOptions(className).find(function (item) { return item.name === segment; });
+        if (!catalogFieldReadable(reference) || !isReferenceAttribute(reference)) return null;
+        className = reference.targetClass || reference.targetType || '';
+      }
+      if (!catalogFieldReadable(catalogClassByName(className))) return null;
+    }
+    var attribute = catalogAttributeOptions(className).find(function (item) { return item.name === terminal; });
+    return catalogFieldReadable(attribute) ? attribute : null;
+  }
+
+  function objectGroupRuleFilterHint(rule, className) {
+    var path = rule.path;
+    var attribute = objectGroupRuleAttribute(className, path);
+    var type = String(attribute?.type || '').toLowerCase();
+    var direct = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(path);
+    var id = ['_id', 'Id'].includes(path);
+    var reference = type === 'reference';
+    var scalar = !attribute?.multiValued && !attribute?.multiple;
+    var canToggleCase = objectGroupOperatorUsesCase(rule.op) && !rule.compareAs && !id &&
+      (['string', 'text', 'reference', 'lookup'].includes(type) || !type && rule.caseSensitive === true);
+    var status = 'objectGroupLocalFilter';
+    var advice = '';
+    if (direct && scalar && rule.action !== 'exclude' && validReferenceIdComparison(path, rule.op, rule.negate)) {
+      if (!id && type === 'string' && !rule.caseSensitive) advice = 'objectGroupExactTextHint';
+      else if (reference && !rule.compareAs) advice = 'objectGroupIdFilterHint';
+      else if (id || reference && rule.compareAs === 'id' || !rule.compareAs && (
+        type === 'string' && rule.caseSensitive || ['integer', 'long', 'boolean'].includes(type) || type === 'ipaddress' && rule.op === 'equals'
+      )) {
+        var expression = rule.rightExpression;
+        if (!expression || objectGroupRightExpressionTokens(expression).length) status = 'objectGroupRuntimeFilter';
+        else {
+          var values = rule.op === 'in' ? expression.split(',').map(function (value) { return value.trim(); }) : [expression];
+          if (values.length <= 20 && values.every(function (value) {
+            if (!value || value.length > 256 || value.includes(',')) return false;
+            if (id || reference) return /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value));
+            if (type === 'integer' || type === 'long') return String(Number(value)) === value && Number.isSafeInteger(Number(value));
+            if (type === 'boolean') return /^(?:true|false)$/i.test(value);
+            if (type === 'ipaddress') {
+              var octets = value.split('.');
+              return octets.length === 4 && octets.every(function (part) { return /^(?:0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255; });
+            }
+            return true;
+          })) status = 'objectGroupCanPushFilter';
+        }
+      } else if (!type) status = 'objectGroupRuntimeFilter';
+    }
+    return { canToggleCase: canToggleCase, status: status, advice: advice };
+  }
+
+  function objectGroupFilterHints(rules, className, join) {
+    var hints = rules.map(function (rule) { return objectGroupRuleFilterHint(rule, className); });
+    if (join === 'all') return hints;
+    var includes = hints.filter(function (_, index) { return rules[index].action !== 'exclude'; });
+    var groupStatus = includes.some(function (hint) { return hint.status === 'objectGroupLocalFilter'; })
+      ? 'objectGroupLocalOrFilter'
+      : includes.some(function (hint) { return hint.status === 'objectGroupRuntimeFilter'; })
+        ? 'objectGroupRuntimeFilter' : '';
+    if (groupStatus) hints.forEach(function (hint, index) {
+      if (rules[index].action !== 'exclude' && hint.status !== 'objectGroupLocalFilter') hint.status = groupStatus;
+    });
+    return hints;
+  }
+
+  function syncObjectGroupFilterHints(selection) {
+    if (!selection) return;
+    var className = selection.querySelector('[data-object-selection-field="className"]').value;
+    var rows = Array.from(selection.querySelectorAll('[data-object-scope-row]'));
+    var rules = rows.map(function (row) {
+      var option = function (name) { return row.querySelector('[data-object-scope-field="' + name + '"]').value; };
+      return {
+        path: option('path'), op: option('op'), action: option('action'), negate: option('negate') === 'true',
+        rightExpression: option('rightExpression').trim(), caseSensitive: row.querySelector('[data-object-group-case-sensitive]').checked,
+        compareAs: row.querySelector('[data-reference-id-comparison]').checked ? 'id' : ''
+      };
+    });
+    objectGroupFilterHints(rules, className, selection.getAttribute('data-object-filter-join')).forEach(function (hint, index) {
+      var row = rows[index];
+      var checkbox = row.querySelector('[data-object-group-case-sensitive]');
+      if (!hint.canToggleCase) checkbox.checked = false;
+      checkbox.closest('[data-object-group-case-control]').hidden = !hint.canToggleCase;
+      var status = row.querySelector('[data-object-group-filter-status]');
+      var label = t(hint.status) + (hint.advice ? '. ' + t(hint.advice) : '');
+      if (status.textContent !== label) status.textContent = label;
+    });
+  }
+
+  function readObjectGroupComparison(row, rule) {
+    readReferenceIdComparison(row, rule);
+    if (!rule.compareAs && row.querySelector('[data-object-group-case-sensitive]')?.checked) rule.caseSensitive = true;
+  }
+
+  function renderObjectGroupScopeRuleRow(rule, className, selections, selectionIndex, sourceAlias, spec, ruleIndex, hint) {
     rule = rule || {};
     var action = rule.action === 'exclude' ? 'exclude' : 'include';
     var operator = normalizeObjectGroupOperator(rule.op || rule.operator || (rule.regex !== undefined ? 'matches' : 'equals'));
     var negate = normalizeObjectGroupNegate(rule.negate !== undefined ? rule.negate : rule.not, rule.op || rule.operator);
     var valueDisabled = objectGroupOperatorUsesValue(operator) ? '' : ' disabled';
     var expression = objectGroupRightExpression(rule, operator);
+    hint = hint || objectGroupRuleFilterHint({ ...rule, op: operator, path: rule.path || '', action: action, negate: negate, rightExpression: expression }, className);
     var expressionListId = objectGroupExpressionSuggestionListId(selectionIndex, ruleIndex);
     return [
       '<tr data-object-scope-row>',
@@ -19091,7 +19288,10 @@ function dynamicPagesClientScript() {
       '<td>' + renderCatalogFieldPicker('data-object-scope-field="path"', rule.path || '', [], { kind: 'scope', class: className }) + '</td>',
       '<td><select data-object-scope-field="negate">' + renderObjectGroupNegationOptions(negate, operator) + '</select></td>',
       '<td><select data-object-scope-field="op">' + renderObjectGroupOperatorOptions(operator) + '</select>' +
-        renderReferenceIdComparison(rule.path || '', operator, negate, rule.compareAs, className) + '</td>',
+        renderReferenceIdComparison(rule.path || '', operator, negate, rule.compareAs, className) +
+        '<div data-object-group-case-control' + (hint.canToggleCase ? '' : ' hidden') + '><label class="checkbox"><input type="checkbox" data-object-group-case-sensitive' +
+        (rule.caseSensitive ? ' checked' : '') + '> ' + escapeHtml(t('objectGroupCaseSensitive')) + '</label></div>' +
+        '<small class="muted" role="status" data-object-group-filter-status>' + escapeHtml(t(hint.status) + (hint.advice ? '. ' + t(hint.advice) : '')) + '</small></td>',
       '<td><input data-object-scope-field="rightExpression" value="' + escapeHtml(expression) + '" list="' + escapeHtml(expressionListId) + '" placeholder="' + escapeHtml('$' + '{param.name} / $' + '{previous.field}') + '"' + valueDisabled + '>' + renderObjectGroupExpressionSuggestions(spec, selections, selectionIndex, sourceAlias, ruleIndex) +
         (sourceAlias ? '<div class="object-group-previous-field"><span class="muted">' + escapeHtml(t('objectGroupValueColumn')) + '</span>' + renderCatalogFieldPicker('data-object-scope-field="previousField"', '', [], { kind: 'objectGroupSource' }) + '</div>' : '') + '</td>',
       '<td><button data-action="clear-object-scope-row">' + t('clear') + '</button></td>',
@@ -19315,9 +19515,10 @@ function dynamicPagesClientScript() {
     selection = normalizeObjectSelection(selection, index);
     if (!expanded) return renderCollapsedObjectGroupSelection(selection, index, spec);
     var dependencies = objectSelectionDependencyLabels(selections, index, spec);
-    var rules = selection.rules && selection.rules.length ? selection.rules : [{ action: 'include', path: 'Code', rightExpression: '.*' }];
+    var rules = selection.rules;
+    var hints = objectGroupFilterHints(rules, selection.className, selection.filterJoin);
     var ruleRows = rules.map(function (rule, ruleIndex) {
-      return renderObjectGroupScopeRuleRow(rule, selection.className, selections, index, selection.from, spec, ruleIndex);
+      return renderObjectGroupScopeRuleRow(rule, selection.className, selections, index, selection.from, spec, ruleIndex, hints[ruleIndex]);
     }).join('');
     var classId = index === 0 ? ' id="cmdp-object-class"' : '';
     var rowsId = index === 0 ? ' id="cmdp-object-scope-rows"' : '';
@@ -19946,6 +20147,7 @@ function dynamicPagesClientScript() {
       '<div class="menu-groups">',
       group(t('menuTemplates'), [
         { section: 'templates', label: t('menuTemplateList') },
+        { section: 'template', label: t('menuTemplate') },
         { section: 'versions', label: t('menuVersions') }
       ]),
       group(t('menuDesigner'), [
@@ -20800,9 +21002,12 @@ function dynamicPagesClientScript() {
   function renderTemplateEditor(selected) {
     var kind = templateKindForSpec((selected && selected.spec) || defaultSpec());
     var protectedHelp = selected && selected.protected ? '<p class="muted">' + escapeHtml(t('protectedTemplateHelp')) + '</p>' : '';
+    var staged = stagedTemplateTransfer();
+    var activationHelp = staged?.replacement ? t('transferActivationReplacementHelp') :
+      staged?.executionReady === false ? t('transferActivationNotReady') : '';
     return [
-      '<section class="section" id="cmdp-template-editor"><h2>' + t('creatingTemplate') + '</h2>',
-      '<p class="muted">' + t('templateCreateHelp') + '</p>',
+      '<section class="section" id="cmdp-template-editor"><h2>' + t(selected.id ? 'menuTemplate' : 'creatingTemplate') + '</h2>',
+      selected.id ? '' : '<p class="muted">' + t('templateCreateHelp') + '</p>',
       '<div class="form">',
       renderTemplateCopySelector(selected),
       '<label>' + t('templateKind') + '<select id="cmdp-template-kind">',
@@ -20811,6 +21016,10 @@ function dynamicPagesClientScript() {
       '</select><span class="muted">' + escapeHtml(t('templateKindHelp')) + '</span></label>',
       '<label>' + t('code') + '<input id="cmdp-code" value="' + escapeHtml(selected.code || '') + '"' + (selected.id || templateWritePending(selected.code) ? ' readonly' : '') + '></label>',
       '<label>' + t('description') + '<input id="cmdp-description" value="' + escapeHtml(selected.description || '') + '"></label>',
+      '<div><label class="checkbox"><input id="cmdp-active" type="checkbox"' +
+        (selected.active !== false ? ' checked' : '') + (staged?.replacement ? ' disabled' : '') +
+        (activationHelp ? ' aria-describedby="cmdp-active-description"' : '') + '> ' + escapeHtml(t('active')) + '</label>' +
+        (activationHelp ? '<p class="muted" id="cmdp-active-description">' + escapeHtml(activationHelp) + '</p>' : '') + '</div>',
       kind === 'dsl' ? renderSourceReadPolicy(selected) : '',
       selected && selected.protected ? '<span class="pill">' + escapeHtml(t('protectedTemplate')) + '</span>' : '',
       protectedHelp,
@@ -21061,7 +21270,8 @@ function dynamicPagesClientScript() {
     if (!templateTransferOwnerIsCurrent(draft.owner)) return;
     var imported = cloneJsonValue(prepared.template, {});
     var replace = draft.mode === 'replace';
-    var next = replace ? Object.assign({}, draft.target, imported) : { code: imported.code, active: false };
+    var next = replace ? Object.assign({}, draft.target, imported, { active: draft.target.active }) :
+      { code: imported.code, active: prepared.checks.executionReady === true };
     ['description', 'spec', 'paramsSchema', 'resultSchema'].forEach(function (key) { next[key] = imported[key]; });
     state.selectedTemplate = next;
     state.objectGroupDraft = null;
@@ -21075,6 +21285,7 @@ function dynamicPagesClientScript() {
     hydrateDesignerStateFromTemplate({ replaceRunParams: true });
     state.stagedTemplateTransfer = {
       scope: runtimeSettingsScope(), session: Number(state.sessionInstance || 0), editor: Number(state.templateEditorInstance || 0),
+      executionReady: prepared.checks.executionReady === true,
       replacement: replace ? { targetId: prepared.changes.targetId, revision: prepared.changes.targetRevision } : null
     };
     state.templateDirty = true;
@@ -21083,7 +21294,9 @@ function dynamicPagesClientScript() {
     state.message = { type: 'warning', text: t('transferNotSaved') };
     state.designerSection = 'template';
     renderDesigner();
-    templateTransferDraft().message = t('transferNotSaved');
+    var stagedDraft = templateTransferDraft();
+    stagedDraft.message = t('transferNotSaved');
+    stagedDraft.saveIssues = prepared.checks.issues;
     refreshTemplateTransfer();
   }
 
@@ -21355,6 +21568,7 @@ function dynamicPagesClientScript() {
   function renderPublicationEditor(selected) {
     var spec = (selected && selected.spec) || defaultSpec();
     var publish = publishModelForSpec(spec);
+    var inactiveReason = templatePublicationActivityBlockTitle(selected);
     var d2Workflow = d2WorkflowStatusForEditor(spec);
     var d2Warning = d2Workflow.state === 'pending'
       ? '<div class="notice warning"><strong>' + escapeHtml(t('d2WorkflowPublicationBlockedTitle')) + '</strong><br>' + escapeHtml(t('d2WorkflowPublicationBlockedHelp')) + '<div class="toolbar"><button type="button" data-action="open-assistant-d2">' + escapeHtml(t('menuDiagramAssistant')) + '</button></div></div>'
@@ -21363,6 +21577,8 @@ function dynamicPagesClientScript() {
       renderRunParamsEditor(selected),
       '<section class="section" id="cmdp-publication-editor"><h2>' + t('publicationEditor') + '</h2>',
       '<p class="muted">' + t('publicationHelp') + '</p>',
+      '<div id="cmdp-publication-inactive" class="notice warning" role="status"' + (inactiveReason ? '' : ' hidden') + '>' +
+        escapeHtml(inactiveReason) + '</div>',
       (publish.mode === 'dynamicUser' ? '<div class="notice">' + escapeHtml(t('publicationDynamicHint')) + '</div>' : ''),
       '<div class="notice error">' + escapeHtml(t('publicationWarning')) + '</div>',
       d2Warning,
@@ -21485,7 +21701,7 @@ function dynamicPagesClientScript() {
 
   function designerSectionTitle(section) {
     section = normalizeDesignerSection(section);
-    if (section === 'template') return t('creatingTemplate');
+    if (section === 'template') return t(state.selectedTemplate?.id ? 'menuTemplate' : 'creatingTemplate');
     if (section === 'schema') return t('menuSchema');
     if (section === 'versions') return t('menuVersions');
     if (section === 'assistant') return t('menuAssistantGroups');
@@ -21622,7 +21838,7 @@ function dynamicPagesClientScript() {
         title: consentMissing ? t('publicationSharedRefreshRequired') : ''
       }));
       var snapshotPublicationEnabled = publishModelForSpec(selected && selected.spec || defaultSpec()).mode === 'staticSnapshot';
-      var publishTitle = templatePublishBlockTitle(saveTitle, snapshotPublicationEnabled);
+      var publishTitle = templatePublishBlockTitle(saveTitle, snapshotPublicationEnabled, selected);
       actions.push(renderActionButton('publish-snapshot', t('publishSnapshot'), {
         primary: true,
         disabled: Boolean(publishTitle),
@@ -22617,6 +22833,7 @@ function dynamicPagesClientScript() {
       if (!read) return [];
       var validAlias = steps.some(function (step) { return step?.as === alias; });
       return [{ mode: read.mode, reason: read.reason, blocked: blocked, name: validAlias ? userFacingResultLabel(alias, spec) : '',
+        field: read.field, operator: read.operator, conditionIndex: read.conditionIndex,
         upstream: read.upstreamCount ?? '', local: read.localCount ?? '' }];
     }
     var trace = result.json?.result?.trace;
@@ -22638,8 +22855,17 @@ function dynamicPagesClientScript() {
         return '<th scope="col">' + escapeHtml(t(key)) + '</th>';
       }).join('') + '</tr></thead><tbody>' + reads.map(function (read) {
         var mode = t(read.blocked ? 'sourceReadModeBlocked' : 'sourceReadMode_' + read.mode);
+        var condition = read.blocked ? [read.conditionIndex ? t('sourceReadCondition', { index: read.conditionIndex }) : '',
+          read.field, objectGroupOperatorOptions().find(function (option) { return option.value === read.operator; })?.label].filter(Boolean).join(' · ') : '';
+        var fix = read.blocked ? ({
+          case_insensitive_text: 'sourceReadFixCase', missing_parameter: 'sourceReadFixParam',
+          missing_source_value: 'sourceReadFixPrevious', invalid_filter_value: 'sourceReadFixInvalid',
+          unsupported_filter: 'sourceReadFixRestriction', unrestricted_source: 'sourceReadFixRestriction'
+        })[read.reason] : '';
         return '<tr data-source-read-mode="' + (read.blocked ? 'blocked' : read.mode) + '"><td>' + escapeHtml(read.name) + '</td><td>' + escapeHtml(mode) + '</td><td>' +
-          read.upstream + '</td><td>' + read.local + '</td><td>' + escapeHtml(read.reason ? t('sourceReadReason_' + read.reason) : '') + '</td></tr>';
+          read.upstream + '</td><td>' + read.local + '</td><td>' + escapeHtml(read.reason ? t('sourceReadReason_' + read.reason) : '') +
+          (condition ? '<div class="muted">' + escapeHtml(condition) + '</div>' : '') +
+          (fix ? '<div>' + escapeHtml(t(fix)) + '</div>' : '') + '</td></tr>';
       }).join('') + '</tbody></table></div>';
   }
 
@@ -26469,6 +26695,79 @@ function dynamicPagesClientScript() {
     return '<div class="diagram-editor-block" data-diagram-element-binding-editor><div class="diagram-editor-heading"><h4>Элементы D2 и данные</h4></div><p class="muted">Показаны роли D2 с Notes. Notes передаются Assistant как обязательный контекст; статические фрагменты template не используют источники CMDBuild.</p><div class="diagram-notes-role-list">' + rows + '</div></div>';
   }
 
+  function normalizeDiagramSourceNewlines(source) {
+    return String(source || '').replace(/\\r\\n?/g, '\\n');
+  }
+
+  function diagramSourceSelectionRange(rawSource, range) {
+    var source = normalizeDiagramSourceNewlines(rawSource);
+    var lines = source.split('\\n');
+    var offsets = [0];
+    for (var index = 1; index < lines.length; index++) offsets.push(offsets[index - 1] + lines[index - 1].length + 1);
+    var bytes = range?.start?.byte !== undefined || range?.end?.byte !== undefined ? new TextEncoder().encode(rawSource) : null;
+    function offset(position) {
+      var line = position?.line - 1;
+      if (!Number.isSafeInteger(position?.line) || line < 0 || line >= lines.length) return null;
+      if (bytes && Number.isSafeInteger(position.byte) && position.byte >= 0 && position.byte <= bytes.length) {
+        try {
+          var prefix = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, position.byte));
+          if (!prefix.endsWith('\\r') || bytes[position.byte] !== 10) {
+            var unitOffset = normalizeDiagramSourceNewlines(prefix).length;
+            if (unitOffset >= offsets[line] && unitOffset <= offsets[line] + lines[line].length) return unitOffset;
+          }
+        } catch (_) { /* Fall back to the parser's line and column. */ }
+      }
+      if (!Number.isSafeInteger(position.column) || position.column < 1) return offsets[line];
+      var remaining = position.column - 1;
+      var units = offsets[line];
+      // D2 columns are UTF-8 byte positions; textarea offsets count UTF-16 units.
+      for (var character of lines[line]) {
+        var point = character.codePointAt(0);
+        var width = point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+        if (remaining < width) break;
+        remaining -= width;
+        units += character.length;
+      }
+      return units;
+    }
+    var start = offset(range?.start);
+    if (start === null) return null;
+    var end = offset(range.end);
+    if (end === null || end <= start) {
+      var line = range.start.line - 1;
+      var lineEnd = offsets[line] + lines[line].length;
+      end = !range.start.column ? lineEnd : Math.min(lineEnd, start + (source.codePointAt(start) > 0xffff ? 2 : 1));
+    }
+    return { start: start, end: end };
+  }
+
+  function selectDiagramSourceRange(rawSource, range) {
+    var field = document.getElementById('cmdp-diagram-import-source');
+    if (!field || field.disabled || field.value !== normalizeDiagramSourceNewlines(rawSource)) return;
+    var selection = diagramSourceSelectionRange(rawSource, range);
+    if (!selection) return;
+    field.scrollIntoView({ block: 'nearest' });
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(selection.start, selection.end);
+    var style = window.getComputedStyle(field);
+    var lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2;
+    field.scrollTop = Math.max(0, (range.start.line - 1) * lineHeight - field.clientHeight / 3);
+    var canvas = document.createElement('canvas').getContext('2d');
+    if (canvas) {
+      canvas.font = style.font;
+      var prefix = field.value.slice(field.value.lastIndexOf('\\n', selection.start - 1) + 1, selection.start);
+      var tabSize = parseInt(style.tabSize, 10) || 8;
+      var column = 0;
+      var expanded = Array.from(prefix).map(function (character) {
+        if (character !== '\\t') { column++; return character; }
+        var spaces = tabSize - column % tabSize;
+        column += spaces;
+        return ' '.repeat(spaces);
+      }).join('');
+      field.scrollLeft = Math.max(0, canvas.measureText(expanded).width - field.clientWidth / 3);
+    }
+  }
+
   function selectDiagramImportElement(elementKey) {
     var proposal = state.diagramImportProposal;
     var key = String(elementKey || '').trim();
@@ -26487,7 +26786,6 @@ function dynamicPagesClientScript() {
     if (selectedItem) diagramImportStructureTreeExpandAncestorsClient(tree, selectedItem.id, false);
     renderDesigner();
 
-    var source = document.getElementById('cmdp-diagram-import-source');
     var elements = state.diagramImportIr && state.diagramImportIr.elements || proposal.structure || {};
     var candidates = [].concat(
       Array.isArray(elements.nodes) ? elements.nodes : [],
@@ -26496,17 +26794,9 @@ function dynamicPagesClientScript() {
       Array.isArray(elements.hierarchies) ? elements.hierarchies : []
     );
     var element = candidates.find(function (candidate) { return String(candidate && candidate.key || '') === key; }) || null;
-    var range = element && element.range && element.range.start && element.range.end ? element.range : null;
-    if (!source || !range) return;
-    var lines = String(source.value || '').split('\\n');
-    var startLine = Math.max(0, Number(range.start.line || 1) - 1);
-    var endLine = Math.max(startLine, Number(range.end.line || range.start.line || 1) - 1);
-    var before = lines.slice(0, startLine).join('\\n');
-    var start = before.length + (before ? 1 : 0) + Math.max(0, Number(range.start.column || 1) - 1);
-    var selectedLines = lines.slice(startLine, endLine + 1).join('\\n');
-    var end = Math.max(start + 1, before.length + (before ? 1 : 0) + selectedLines.length - Math.max(0, lines[endLine] && lines[endLine].length - Number(range.end.column || 1) + 1));
-    source.focus();
-    source.setSelectionRange(start, Math.min(source.value.length, end));
+    if (element?.range && state.diagramImportPreviewSource === state.diagramImportSource) {
+      selectDiagramSourceRange(state.diagramImportPreviewSource, element.range);
+    }
   }
 
   function renderDiagramImportWorkbench(spec) {
@@ -26529,7 +26819,7 @@ function dynamicPagesClientScript() {
       '<div class="muted">' + t('diagramImportHelp') + '</div>',
       renderD2WorkflowStatus(spec),
       renderDiagramImportPreview(),
-      '<label>' + t('diagramImportSource') + '<textarea id="cmdp-diagram-import-source" class="diagram-import-source" spellcheck="false" placeholder="' + escapeHtml(t('diagramImportSourceExample')) + '"' + (busy ? ' disabled' : '') + '>' + escapeHtml(state.diagramImportSource || '') + '</textarea></label>',
+      '<label>' + t('diagramImportSource') + '<textarea id="cmdp-diagram-import-source" class="diagram-import-source" spellcheck="false" wrap="off" placeholder="' + escapeHtml(t('diagramImportSourceExample')) + '"' + (busy ? ' disabled' : '') + '>\\n' + escapeHtml(state.diagramImportSource || '') + '</textarea></label>',
       '<div class="diagram-import-toolbar">',
       '<label>' + t('diagramImportFile') + '<input id="cmdp-diagram-import-file" type="file" accept=".d2,text/plain"' + (busy ? ' disabled' : '') + '></label>',
       '<button type="button" data-action="diagram-import-analyze"' + (busy || authoringUnsupported ? ' disabled' : '') + '>' + t('diagramImportAnalyze') + '</button>',
@@ -26577,7 +26867,47 @@ function dynamicPagesClientScript() {
     } else {
       body = '<span class="muted">' + escapeHtml(status) + '</span>';
     }
-    return '<div class="diagram-editor-block diagram-import-preview" data-diagram-import-preview data-diagram-import-preview-state="' + escapeHtml(stateName) + '" aria-busy="' + (state.diagramImportBusy ? 'true' : 'false') + '"><div class="diagram-editor-heading"><h4>' + escapeHtml(title) + '</h4></div><div class="diagram-import-preview-canvas">' + body + '</div><div class="muted" data-diagram-import-preview-status role="status" aria-live="polite">' + escapeHtml(status) + '</div></div>';
+    return '<div class="diagram-editor-block diagram-import-preview" data-diagram-import-preview data-diagram-import-preview-state="' + escapeHtml(stateName) + '" aria-busy="' + (state.diagramImportBusy ? 'true' : 'false') + '"><div class="diagram-editor-heading"><h4>' + escapeHtml(title) + '</h4></div><div class="diagram-import-preview-canvas">' + body + '</div><div class="muted" data-diagram-import-preview-status role="status" aria-live="polite">' + escapeHtml(status) + '</div>' + renderDiagramImportSourceDiagnostics() + '</div>';
+  }
+
+  function diagramImportSourceDiagnosticOwner() {
+    return { root: state.root, rootGeneration: state.rootSelectionGeneration, session: state.session, editor: state.templateEditorInstance };
+  }
+
+  function diagramImportSourceDiagnosticOwnerIsCurrent(owner) {
+    return owner.root === state.root && owner.rootGeneration === state.rootSelectionGeneration &&
+      owner.session === state.session && owner.editor === state.templateEditorInstance;
+  }
+
+  function recordDiagramImportSourceDiagnostics(result, revision, owner) {
+    if (!diagramImportSourceDiagnosticOwnerIsCurrent(owner)) return;
+    var errors = result.ok ? result.json?.preview?.sourceErrors : result.json?.errors;
+    state.diagramImportSourceDiagnostics = Array.isArray(errors) && errors.length
+      ? { revision: revision, owner: owner, errors: errors.slice(0, 50) } : null;
+  }
+
+  function currentDiagramImportSourceDiagnostics() {
+    var diagnostics = state.diagramImportSourceDiagnostics;
+    if (state.diagramImportBusy || state.diagramImportAssistantBusy || !diagnostics ||
+        !diagramImportSourceDiagnosticOwnerIsCurrent(diagnostics.owner) ||
+        diagramImportRequestRevisionError(diagnostics.revision, null)) return null;
+    return diagnostics;
+  }
+
+  function renderDiagramImportSourceDiagnostics() {
+    var diagnostics = currentDiagramImportSourceDiagnostics();
+    if (!diagnostics) return '';
+    var lines = normalizeDiagramSourceNewlines(diagnostics.revision.source).split('\\n').length;
+    var entries = diagnostics.errors.map(function (error, index) {
+      var position = error?.range?.start;
+      var location = '';
+      if (Number.isSafeInteger(position?.line) && position.line > 0 && position.line <= lines) {
+        var label = t(Number.isSafeInteger(position.column) && position.column > 0 ? 'diagramImportSourceErrorPosition' : 'diagramImportSourceErrorLine', position);
+        location = '<button type="button" class="link" data-action="diagram-import-source-error" data-source-error-index="' + index + '">' + escapeHtml(label) + '</button> ';
+      }
+      return '<li>' + location + escapeHtml(String(error?.message || '').slice(0, 500)) + '</li>';
+    });
+    return '<ul class="steps" data-diagram-import-source-errors>' + entries.join('') + '</ul>';
   }
 
   function diagramImportRuntimePreviewDetails(preview) {
@@ -29874,7 +30204,7 @@ function dynamicPagesClientScript() {
         op: op
       };
       if (rightExpression) rule.rightExpression = rightExpression;
-      readReferenceIdComparison(row, rule);
+      readObjectGroupComparison(row, rule);
       rules.push(rule);
     });
     return rules;
@@ -29927,6 +30257,7 @@ function dynamicPagesClientScript() {
           op: op
         };
         var expression = String(rule.rightExpression || '');
+        if (rule.caseSensitive === true) filter.caseSensitive = true;
         if (rule.compareAs === 'id') {
           filter.compareAs = 'id';
           var token = /^[$][{](param|previous)[.]([A-Za-z_][A-Za-z0-9_]*(?:[.][A-Za-z_][A-Za-z0-9_]*)*)[}]$/.exec(expression);
@@ -30135,7 +30466,7 @@ function dynamicPagesClientScript() {
           op: op
         };
         if (rightExpression) rule.rightExpression = rightExpression;
-        readReferenceIdComparison(row, rule);
+        readObjectGroupComparison(row, rule);
         rules.push(rule);
       });
       return rules;
@@ -31256,7 +31587,10 @@ function dynamicPagesClientScript() {
     if (!Number.isFinite(selectionIndex) || selectionIndex < 0) selectionIndex = 0;
     var sourceAlias = selections[selectionIndex] && selections[selectionIndex].from || '';
     var ruleIndex = selection ? selection.querySelectorAll('[data-object-scope-row]').length : 0;
-    if (body) body.insertAdjacentHTML('beforeend', renderObjectGroupScopeRuleRow({ action: 'include', path: 'Code', rightExpression: '.*' }, className, selections, selectionIndex, sourceAlias, readCurrentSpec(), ruleIndex));
+    if (body) {
+      body.insertAdjacentHTML('beforeend', renderObjectGroupScopeRuleRow({ action: 'include', path: 'Code', rightExpression: '.*' }, className, selections, selectionIndex, sourceAlias, readCurrentSpec(), ruleIndex));
+      syncObjectGroupFilterHints(selection);
+    }
   }
 
   function addObjectSelection() {
@@ -31561,7 +31895,9 @@ function dynamicPagesClientScript() {
   function clearObjectGroupScopeRuleRow(button) {
     var row = button && button.closest ? button.closest('[data-object-scope-row]') : null;
     if (!row) return;
+    var selection = row.closest('[data-object-selection]');
     row.remove();
+    syncObjectGroupFilterHints(selection);
     clearDraftExecutionState({ clearExtractionSource: true });
   }
 
@@ -33165,10 +33501,24 @@ function dynamicPagesClientScript() {
       ? t('diagramImportSaveBusy') : '';
   }
 
-  function templatePublishBlockTitle(saveTitle, publishEnabled) {
+  function templateSavedInactive(selected) {
+    selected = selected || state.selectedTemplate;
+    if (selected?.id == null) return false;
+    var saved = state.templates.find(function (item) { return String(item.id) === String(selected.id); });
+    return (saved || selected).active === false;
+  }
+
+  function templatePublicationActivityBlockTitle(selected) {
+    if (templateSavedInactive(selected)) return t('publicationInactiveTemplate');
+    var draftActive = selected ? selected.active !== false : readTemplateActive();
+    return draftActive ? '' : t('publicationUnsavedDeactivation');
+  }
+
+  function templatePublishBlockTitle(saveTitle, publishEnabled, selected) {
     var check = templatePublicationNotice()?.snapshotCheck;
     return saveTitle || (check && !check.confirmed ? t('snapshotCheckRequired') :
-      stagedTemplateTransfer() ? t('transferNotSaved') : publishEnabled ? '' : t('publicationDynamicHint'));
+      stagedTemplateTransfer() ? t('transferNotSaved') :
+        templatePublicationActivityBlockTitle(selected) || (publishEnabled ? '' : t('publicationDynamicHint')));
   }
 
   function syncImportedDiagramSaveGate() {
@@ -33183,6 +33533,12 @@ function dynamicPagesClientScript() {
     var saveTitle = templateSaveBlockTitle(code);
     var publishMode = hasField('cmdp-publish-mode') ? readValue('cmdp-publish-mode') : publishModelForSpec(state.selectedTemplate && state.selectedTemplate.spec).mode;
     var publishTitle = templatePublishBlockTitle(saveTitle, publishMode === 'staticSnapshot');
+    var inactiveNotice = document.getElementById('cmdp-publication-inactive');
+    if (inactiveNotice) {
+      var inactiveReason = templatePublicationActivityBlockTitle();
+      inactiveNotice.hidden = !inactiveReason;
+      if (inactiveNotice.textContent !== inactiveReason) inactiveNotice.textContent = inactiveReason;
+    }
     syncAction('save-template', Boolean(saveTitle), saveTitle);
     syncAction('publish-snapshot', Boolean(publishTitle), publishTitle);
     var consentMissing = publicationRefreshConsentMissing();
@@ -33251,6 +33607,7 @@ function dynamicPagesClientScript() {
     state.assistantDiagramMappingResume = null;
     state.diagramImportIr = null;
     state.diagramImportPreviewError = '';
+    state.diagramImportSourceDiagnostics = null;
     state.diagramImportRuntimePreview = null;
     state.diagramImportRuntimePreviewError = '';
     state.diagramImportRuntimePreviewStale = false;
@@ -33261,6 +33618,7 @@ function dynamicPagesClientScript() {
     if (busyRenderError) return rejectedAnalysis(busyRenderError);
     var requestSource = state.diagramImportSource;
     var requestRevision = diagramImportRequestRevisionSnapshot(null, requestSource);
+    var diagnosticsOwner = diagramImportSourceDiagnosticOwner();
     var analysis = request(apiPrefix + '/draft/diagram-import/analyze', {
       method: 'POST',
       timeoutMs: 30000,
@@ -33274,6 +33632,7 @@ function dynamicPagesClientScript() {
     }).then(function (result) {
       var revisionError = diagramImportRequestRevisionError(requestRevision, null);
       if (revisionError) throw revisionError;
+      recordDiagramImportSourceDiagnostics(result, requestRevision, diagnosticsOwner);
       if (!result.ok || !result.json || !result.json.proposal) throw createRequestError(result);
       if (!diagramImportSignedProposalHasCurrentContract(result.json.proposal)) throw new Error(t('diagramImportReadinessRevisionChanged'));
       state.diagramImportSignedProposal = cloneJsonValue(result.json.proposal, null);
@@ -33338,6 +33697,7 @@ function dynamicPagesClientScript() {
     if (!source.trim()) return Promise.resolve(false);
     state.diagramImportSource = source;
     var requestRevision = diagramImportRequestRevisionSnapshot(null, source);
+    var diagnosticsOwner = diagramImportSourceDiagnosticOwner();
     state.diagramImportRestorePending = true;
     state.diagramImportRestoreError = '';
     return request(apiPrefix + '/draft/diagram-import/restore', {
@@ -33354,6 +33714,7 @@ function dynamicPagesClientScript() {
     }).then(function (result) {
       var revisionError = diagramImportRequestRevisionError(requestRevision, null);
       if (revisionError) throw revisionError;
+      recordDiagramImportSourceDiagnostics(result, requestRevision, diagnosticsOwner);
       if (!result.ok || !result.json || !result.json.proposal) throw createRequestError(result);
       if (!diagramImportSignedProposalHasCurrentContract(result.json.proposal)) {
         throw Object.assign(new Error(t('diagramImportReadinessRevisionChanged')), { code: 'diagram_import_proposal_version' });
@@ -33891,6 +34252,12 @@ function dynamicPagesClientScript() {
     var snapshot;
     var publication;
     try {
+      if (options.publish) {
+        var publishSpec = state.selectedTemplate?.spec;
+        var publishMode = hasField('cmdp-publish-mode') ? readValue('cmdp-publish-mode') : publishModelForSpec(publishSpec).mode;
+        var publishTitle = templatePublishBlockTitle(templateSaveBlockTitle(readTemplateCode()), publishMode === 'staticSnapshot');
+        if (publishTitle) throw new Error(publishTitle);
+      }
       snapshot = captureTemplateEditorSnapshot();
       if (snapshot && options.publish) {
         snapshot.payload.spec = applyPublicationToSpec(snapshot.payload.spec, true);
@@ -33963,7 +34330,7 @@ function dynamicPagesClientScript() {
         delete payload.expectedSpecHash;
         delete payload.active;
       } else {
-        payload.active = false;
+        payload.transferCreate = true;
       }
     }
     var editorInstance = Number(state.templateEditorInstance || 0);
@@ -33991,7 +34358,7 @@ function dynamicPagesClientScript() {
     }
     var rootQuery = '?root=' + encodeURIComponent(saveScope.root);
     var path = (exists ? apiPrefix + '/templates/' + encodeURIComponent(state.selectedTemplate.code) : apiPrefix + '/templates') + rootQuery;
-    var wasCreating = state.designerSection === 'template';
+    var wasCreating = !exists;
     state.pendingTemplateWrites.set(key, write);
     if (publication && !state.templatePublicationNotices.get(key)?.snapshotRevocationPending) state.templatePublicationNotices.delete(key);
     var redraw = false;
@@ -34008,16 +34375,20 @@ function dynamicPagesClientScript() {
     if (codeField) codeField.readOnly = true;
     return request(path, { method: exists ? 'PUT' : 'POST', body: payload, owner: owner, phase: 'save' }).then(async function (result) {
       if (!sameScope()) return;
-      var transferError = replacement && !result.ok && result.json && result.json.code;
-      if (sameEditor() && (transferError === 'template_transfer_revision_conflict' || transferError === 'template_transfer_incomplete')) {
+      var transferError = !result.ok && result.json?.code;
+      var transferReplacementRejected = replacement &&
+        (transferError === 'template_transfer_revision_conflict' || transferError === 'template_transfer_incomplete');
+      if (sameEditor() && (transferReplacementRejected || staged && transferError === 'template_activation_incomplete') && sameDraft()) {
         var draft = templateTransferDraft();
-        draft.saveIssues = Array.isArray(result.json.issues) ? result.json.issues : [];
-        draft.message = t(transferError === 'template_transfer_revision_conflict' ? 'transferSaveConflict' : 'transferSaveIncomplete');
+        var issuesList = transferReplacementRejected ? result.json.issues : result.json.errors;
+        draft.saveIssues = Array.isArray(issuesList) ? issuesList : [];
+        draft.message = t(transferError === 'template_activation_incomplete' ? 'templateActivationIncomplete' :
+          transferError === 'template_transfer_revision_conflict' ? 'transferSaveConflict' : 'transferSaveIncomplete');
         var issues = document.getElementById('cmdp-transfer-save-issues');
         if (issues) issues.innerHTML = renderTemplateTransferSaveIssues(draft);
         var message = document.getElementById('cmdp-transfer-message');
         if (message) message.textContent = draft.message;
-        writeNotice({ type: 'error', text: draft.message });
+        writeNotice({ type: 'error', text: draft.message, diagnostic: result.diagnostic });
         return;
       }
       validateUiResponse(result, 'save');
@@ -34202,7 +34573,8 @@ function dynamicPagesClientScript() {
         return;
       }
       state.lastDraftPreviewOk = false;
-      setUiError(error, conflict ? t('templateVersionConflict') : undefined, conflict);
+      setUiError(error, error.code === 'template_activation_incomplete' ? t('templateActivationIncomplete') :
+        conflict ? t('templateVersionConflict') : undefined, conflict);
       refreshWriteNotice();
     }).finally(function () {
       state.pendingTemplateWrites.delete(key);
@@ -37392,6 +37764,11 @@ function dynamicPagesClientScript() {
     if (action === 'clear-diagram-mapping-row') runUiMutation(function () { clearDiagramMappingRow(target); });
     if (action === 'insert-diagram-template-token') insertDiagramTemplateToken(target);
     if (action === 'diagram-import-analyze') runUiOperation(action, function () { analyzeDiagramImport(); });
+    if (action === 'diagram-import-source-error') {
+      var sourceDiagnostics = currentDiagramImportSourceDiagnostics();
+      var sourceError = sourceDiagnostics?.errors[Number(target.getAttribute('data-source-error-index'))];
+      if (sourceError?.range) selectDiagramSourceRange(sourceDiagnostics.revision.source, sourceError.range);
+    }
     if (action === 'diagram-import-reset-unsupported') runUiMutation(function () { clearUnsupportedDiagramAuthoring(); });
     if (action === 'diagram-import-select-element') selectDiagramImportElement(target.getAttribute('data-diagram-element-key') || '');
     if (action === 'diagram-import-apply') runUiOperation(action, function () { applyDiagramImport(); });
@@ -37978,6 +38355,8 @@ function dynamicPagesClientScript() {
     }
     if (event.target && event.target.id === 'cmdp-diagram-import-source') {
       state.diagramImportSource = String(event.target.value || '');
+      state.diagramImportSourceDiagnostics = null;
+      document.querySelector('[data-diagram-import-source-errors]')?.remove();
       state.diagramImportSelectedElementKey = '';
       state.diagramImportSelectedStructureItemId = '';
       state.diagramImportCollapsedStructureItemIds = {};
@@ -38059,6 +38438,10 @@ function dynamicPagesClientScript() {
 
   document.addEventListener('input', function (event) {
     var field = event.target;
+    if (field?.matches('[data-object-scope-field="rightExpression"]')) {
+      syncObjectGroupFilterHints(field.closest('[data-object-selection]'));
+      return;
+    }
     if (!field || !field.matches || !field.matches('[data-row-mode-limit]')) return;
     var output = field.parentElement.querySelector('[data-row-limit-conflict]');
     if (output) output.textContent = objectSelectionRowConflict(field.value, Number(field.dataset.rowModeLimit), field.dataset.rowCanPage === 'true');
@@ -38174,6 +38557,7 @@ function dynamicPagesClientScript() {
       var reader = new FileReader();
       reader.onload = function () {
         state.diagramImportSource = String(reader.result || '');
+        state.diagramImportSourceDiagnostics = null;
         markAssistantAuthoringChanged();
         state.diagramImportProposal = null;
         state.diagramImportSignedProposal = null;
@@ -38244,6 +38628,7 @@ function dynamicPagesClientScript() {
       if (selectionNode) selectionNode.querySelectorAll('[data-object-scope-row]').forEach(function (row) {
         syncReferenceIdComparison(row, target.value, true);
       });
+      syncObjectGroupFilterHints(selectionNode);
       var draft = captureObjectGroupDraftFromDom();
       var selectionIndex = Number(selectionNode && selectionNode.getAttribute('data-object-selection-index') || 0);
       if (draft.selections && draft.selections[selectionIndex]) draft.selections[selectionIndex].className = target.value;
@@ -38267,6 +38652,9 @@ function dynamicPagesClientScript() {
         if (expression.disabled) expression.value = '';
       }
     }
+    if (target.matches('[data-object-scope-field="action"], [data-object-scope-field="op"], [data-object-scope-field="negate"], [data-object-scope-field="path"], [data-reference-id-comparison], [data-object-group-case-sensitive]')) {
+      if (target.closest('[data-object-scope-row]')) syncObjectGroupFilterHints(target.closest('[data-object-selection]'));
+    }
     if (target.matches && target.matches('[data-matching-block-field="from"], [data-matching-block-field="with"]')) {
       refreshMatchingBlockAfterSourceChange(target.closest('[data-matching-block]'));
     }
@@ -38284,6 +38672,10 @@ function dynamicPagesClientScript() {
   document.addEventListener('input', handleTemplateTransferChange);
   document.addEventListener('change', handleTemplateTransferChange);
   function handlePublicationRefreshChange(event) {
+    if (event.target?.id === 'cmdp-active') {
+      syncImportedDiagramSaveGate();
+      return;
+    }
     if (!event.target || ['cmdp-publish-mode', 'cmdp-publish-refresh-mode', 'cmdp-publish-shared-refresh-accepted'].indexOf(event.target.id) < 0) return;
     var settings = document.getElementById('cmdp-publish-refresh-settings');
     var mode = document.getElementById('cmdp-publish-refresh-mode');
@@ -39021,7 +39413,7 @@ async function readCmdbuildClassAttributes(authToken, className, options = {}) {
 }
 
 async function readExecutionClassAttributes(cmdbuildExecRequest, className, options = {}) {
-  const response = await cmdbuildExecRequest(cmdbuildClassAttributesPath(className));
+  const response = await cmdbuildExecRequest(cmdbuildClassAttributesPath(className), { advisory: options.advisory === true });
   return {
     response,
     attributes: response.ok
@@ -64149,7 +64541,7 @@ function selectionExpressionOperand(kind, name, params, driverRow, compareIds = 
   if (value === undefined || value === null) {
     throw Object.assign(new Error(kind === 'previous'
       ? `Previous-result field ${name} is not available for this selection row.`
-      : `Template parameter ${name} is not available.`), { code: 'selection_operand_missing' });
+      : `Template parameter ${name} is not available.`), { code: 'selection_operand_missing', operandKind: kind });
   }
   return value;
 }
@@ -64169,6 +64561,17 @@ async function getPathClassAttributes(cmdbuildExecRequest, pathCache, className)
   const attributes = response.attributes;
   pathCache.attributes.set(key, attributes);
   return attributes;
+}
+
+async function getPathDiagnosticAttributes(cmdbuildExecRequest, pathCache, className) {
+  const key = String(className || '').toLowerCase();
+  if (pathCache.attributes.has(key)) return pathCache.attributes.get(key);
+  try {
+    const { attributes } = await readExecutionClassAttributes(cmdbuildExecRequest, className, { advisory: true });
+    return attributes;
+  } catch {
+    return [];
+  }
 }
 
 function referenceValueId(value) {
@@ -64468,9 +64871,14 @@ function reportSourcePredicate(filter) {
   const field = filter.path || filter.attribute || filter.column || filter.field;
   const operator = normalizeObjectGroupFilterOperator(filter);
   return {
-    ...(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(String(field || '')) ? { field } : {}),
+    ...(/^(?=.{1,128}$)[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(String(field || '')) ? { field } : {}),
     ...(/^(equals|in|exists|contains|startsWith|endsWith|matches|isIpv4|isIpv4Network|ipv4InCidr|ipv4InRange|ipv4CidrOverlaps|ipv4CidrContains)$/.test(operator) ? { operator } : {})
   };
+}
+
+function reportSourceCondition(filters, filter) {
+  const index = filters.indexOf(filter);
+  return { ...reportSourcePredicate(filter), ...(index < 0 ? {} : { conditionIndex: index + 1 }) };
 }
 
 function sourceReadError(code, message, step, reason, predicate = {}) {
@@ -64489,15 +64897,39 @@ function selectionOperandUsesDriver(filter) {
     /\$\{previous\./.test(String(filter.valueExpression ?? ''));
 }
 
+function selectionSourceOperands(filters, join) {
+  const regular = filters.filter((item) => !item.scope);
+  const include = filters.filter((item) => item.scope === 'include');
+  return join !== 'all' && include.length > 1
+    ? { required: regular, alternatives: include }
+    : { required: regular.concat(include), alternatives: [] };
+}
+
+function selectionSourceAtomField(filter) {
+  const { field, operator } = reportSourcePredicate(filter);
+  if (!field || field.includes('.') || !['equals', 'in'].includes(operator) || normalizeObjectGroupFilterNegate(filter)) return '';
+  return field === '_id' ? 'Id' : field;
+}
+
 async function compileSelectionSourceFilter(filters, join, params, driverRow, getAttributes, directRestriction, selectorRestriction) {
+  const rejected = new Map();
+  const untypedText = new Set();
+  const evidence = (filter, reason) => ({
+    reason, predicate: reportSourceCondition(filters, filter)
+  });
   async function atom(filter, required = false) {
-    const { field, operator } = reportSourcePredicate(filter);
-    if (!field || !['equals', 'in'].includes(operator) || normalizeObjectGroupFilterNegate(filter)) return null;
-    const attribute = field === '_id' ? 'Id' : field;
+    const operator = normalizeObjectGroupFilterOperator(filter);
+    const reject = (reason) => { rejected.set(filter, evidence(filter, reason)); return null; };
+    const attribute = selectionSourceAtomField(filter);
+    if (!attribute) return reject('unsupported_filter');
+    const comparesId = filter.compareAs === 'id' || attribute === 'Id';
     let raw;
     let candidates;
     try {
-      if (filter.compareAs === 'id' || attribute === 'Id') {
+      const param = filter.valueParam || filter.valuesParam;
+      if (!comparesId && param && (params[param] == null || params[param] === '') && !Object.hasOwn(filter, 'valueExpression') &&
+        !SELECTION_PREVIOUS_COLUMN_KEYS.some((key) => Object.hasOwn(filter, key))) return reject('missing_parameter');
+      if (comparesId) {
         candidates = resolveSelectionExpectedIds(filter, params, driverRow, operator);
       } else {
         raw = resolveSelectionExpected(filter, params, driverRow);
@@ -64505,13 +64937,20 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
           : Array.isArray(raw) ? raw : [raw];
       }
     } catch (error) {
-      if (error.code === 'selection_operand_missing' ||
-        error.code === 'report_source_filter_invalid' && !required) return null;
+      if (error.code === 'selection_operand_missing') {
+        if (!required || !comparesId) return reject(error.operandKind === 'param' ? 'missing_parameter' : 'missing_source_value');
+        throw Object.assign(snapshotStoreError('report_source_filter_invalid',
+          'The report source filter requires canonical positive card IDs.', 422), { sourcePredicate: reportSourceCondition(filters, filter) });
+      }
+      if (error.code === 'report_source_filter_invalid') {
+        if (!required) return reject('invalid_filter_value');
+        error.sourcePredicate = reportSourceCondition(filters, filter);
+      }
       throw error;
     }
     if (!candidates.length || candidates.length > 20 || candidates.some((value) =>
       !['string', 'number', 'boolean'].includes(typeof value) || value === '' ||
-      typeof value === 'string' && (value.length > 256 || value.includes(',')))) return null;
+      typeof value === 'string' && (value.length > 256 || value.includes(',')))) return reject('invalid_filter_value');
     let values;
     if (attribute === 'Id') {
       values = candidates;
@@ -64520,14 +64959,17 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
         /^(?:true|false|-?(?:0|[1-9][0-9]*))$/i.test(String(value)));
       // Local equals is lexical: do not normalize noncanonical IPv4 operands.
       const ipv4Candidate = operator === 'equals' && typeof raw === 'string' && net.isIPv4(raw);
-      if (!typedCandidate && !ipv4Candidate && !filter.caseSensitive) return null;
+      if (!typedCandidate && !ipv4Candidate && !filter.caseSensitive) {
+        untypedText.add(filter);
+        return reject('unsupported_filter');
+      }
       const schema = (await getAttributes()).find((item) => item.name === attribute);
-      if (!schema || schema.multiValued || schema.multiple) return null;
+      if (!schema || schema.multiValued || schema.multiple) return reject('unsupported_filter');
       const type = String(schema.type || '').toLowerCase();
       if (type === 'reference' && filter.compareAs === 'id') {
         values = candidates;
       } else if (filter.compareAs === 'id') {
-        return null;
+        return reject('unsupported_filter');
       } else if (['integer', 'long'].includes(type)) {
         values = candidates.map((value) => /^-?(?:0|[1-9][0-9]*)$/.test(String(value)) &&
           Number.isSafeInteger(Number(value)) && String(Number(value)) === String(value) ? String(value) : null);
@@ -64535,15 +64977,15 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
         values = candidates.map((value) => /^(true|false)$/i.test(String(value)) ? String(value).toLowerCase() : null);
       } else if (type === 'ipaddress' && ipv4Candidate) {
         values = candidates;
-      } else if (type === 'string' && filter.caseSensitive) {
+      } else if (type === 'string') {
+        if (!filter.caseSensitive) return reject('case_insensitive_text');
         values = candidates.map((value) => typeof value === 'string' ? value : null);
-      } else return null;
+      } else return reject('unsupported_filter');
     }
-    if (values.includes(null)) return null;
+    if (values.includes(null)) return reject('invalid_filter_value');
     return combineSourcePredicates('or', [...new Set(values)].map((value) => ({ simple: { attribute, operator: 'equal', value: [value] } })));
   }
-  const regular = filters.filter((item) => !item.scope);
-  const include = filters.filter((item) => item.scope === 'include');
+  const { required, alternatives } = selectionSourceOperands(filters, join);
   const nodes = directRestriction ? [directRestriction.attribute] : [];
   let batchIndex = -1;
   const selector = !directRestriction && selectorRestriction && await atom({
@@ -64551,7 +64993,8 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
   });
   if (selector) nodes.push(selector);
   let pushed = 0;
-  for (const rule of regular.concat(join === 'all' || include.length === 1 ? include : [])) {
+  let pushedPredicate = selector ? reportSourcePredicate({ path: selectorRestriction.field, op: 'equals' }) : undefined;
+  for (const rule of required) {
     const node = await atom(rule, true);
     if (node) {
       if (batchIndex < 0 && node.simple && normalizeObjectGroupFilterOperator(rule) === 'equals' && selectionOperandUsesDriver(rule)) {
@@ -64559,22 +65002,30 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
       }
       nodes.push(node);
       pushed++;
+      pushedPredicate ||= evidence(rule).predicate;
     }
   }
-  if (join !== 'all' && include.length > 1) {
-    const alternatives = [];
-    for (const rule of include) {
+  if (alternatives.length) {
+    const alternativeNodes = [];
+    for (const rule of alternatives) {
       const node = await atom(rule);
       if (!node) break;
-      alternatives.push(node);
+      alternativeNodes.push(node);
     }
-    if (alternatives.length === include.length) {
-      nodes.push(combineSourcePredicates('or', alternatives));
-      pushed += include.length;
+    if (alternativeNodes.length === alternatives.length) {
+      nodes.push(combineSourcePredicates('or', alternativeNodes));
+      pushed += alternatives.length;
+      pushedPredicate ||= evidence(alternatives[0]).predicate;
     }
   }
+  const [rejectedRule, rejection] = rejected.entries().next().value || [];
+  const blocker = rejection || (filters.length ? evidence(filters[0], 'unsupported_filter') :
+    selectorRestriction ? evidence({ path: selectorRestriction.field, op: 'equals' }, 'unsupported_filter') : undefined);
+  if (!nodes.length && untypedText.has(rejectedRule)) blocker.needsTextSchema = true;
   return { filter: nodes.length ? { attribute: combineSourcePredicates('and', nodes) } : undefined,
     upstreamPredicates: pushed + (directRestriction || selector ? 1 : 0), localPredicates: filters.length - pushed,
+    blocker, pushedPredicate: nodes.length === 1 && nodes[0].simple
+      ? (directRestriction ? reportSourcePredicate({ path: directRestriction.attribute.simple.attribute, op: 'equals' }) : pushedPredicate) : undefined,
     ...(batchIndex < 0 ? {} : { batchTerm: nodes[batchIndex].simple,
       batchCommon: nodes.filter((_, index) => index !== batchIndex) }) };
 }
@@ -64913,7 +65364,6 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   const seenCards = new Set();
   const cardsByClass = new Map();
   const sourceRead = { mode: 'filtered', upstreamCount: 0, localCount: 0, upstreamPredicates: 0, localPredicates: 0 };
-  let residualPredicate;
   const selectedClasses = new Set();
   let scanTruncated = false;
   let scannedCards = 0;
@@ -64943,8 +65393,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   const invalidIdAtStep = (error) => {
     if (error.code !== 'report_source_filter_invalid') return error;
     return sourceReadError(error.code, error.message, step, 'invalid_filter_value',
-      reportSourcePredicate(filters.find((filter) => filter.compareAs === 'id' ||
-        ['Id', '_id'].includes(reportSourcePredicate(filter).field)) || {}));
+      error.sourcePredicate);
   };
   const getSourcePlan = async (requestedClassName, className, driverRow) => {
     const drivers = driversByClass.get(requestedClassName);
@@ -65016,14 +65465,19 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         throw invalidIdAtStep(error);
       }
       const sourceFilter = compiled.filter;
-      residualPredicate ||= filters[0] && reportSourcePredicate(filters[0]);
       sourceRead.upstreamPredicates = Math.max(sourceRead.upstreamPredicates, compiled.upstreamPredicates);
       sourceRead.localPredicates = Math.max(sourceRead.localPredicates, compiled.localPredicates);
       if (!sourceFilter) {
         if (sourcePolicy.strict && !sourcePolicy.explicitSelector) {
+          let reason = compiled.blocker?.reason || 'unrestricted_source';
+          if (compiled.blocker?.needsTextSchema) {
+            const attributes = await getPathDiagnosticAttributes(cmdbuildExecRequest, pathCache, className);
+            const attr = attributes.find((item) => item.name === compiled.blocker.predicate.field);
+            if (String(attr?.type || '').toLowerCase() === 'string' && !attr.multiValued && !attr.multiple) reason = 'case_insensitive_text';
+          }
           throw sourceReadError('report_source_restriction_required',
             'This source needs a server-side filter or a selection anchored on specific cards. No unfiltered list was read.',
-            step, filters.length || restriction ? 'unsupported_filter' : 'unrestricted_source', residualPredicate);
+            step, reason, compiled.blocker?.predicate);
         }
         sourceRead.mode = sourcePolicy.explicitSelector ? 'bounded' : 'broad';
         sourceRead.reason = sourcePolicy.explicitSelector ? 'selector_source' : filters.length || restriction ? 'local_predicate' : 'unrestricted_source';
@@ -65052,12 +65506,12 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         } catch (error) {
           if (!sourceFilter || ![200, 400, 422].includes(error.cmdbuildStatus)) throw error;
           throw sourceReadError('report_source_filter_rejected', 'CMDBuild rejected the source filter; no unfiltered retry was attempted.',
-            step, 'upstream_rejected_filter', residualPredicate);
+            step, 'upstream_rejected_filter', compiled.pushedPredicate);
         }
         if (!cards.ok) {
           if (sourceFilter && [400, 422].includes(cards.statusCode)) {
             throw sourceReadError('report_source_filter_rejected', 'CMDBuild rejected the source filter; no unfiltered retry was attempted.',
-              step, 'upstream_rejected_filter', residualPredicate);
+              step, 'upstream_rejected_filter', compiled.pushedPredicate);
           }
           throw new Error(`CMDBuild cards request for ${className} failed with status ${cards.statusCode}.`);
         }
@@ -66375,7 +66829,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
   const deadlineAt = Number(options.deadlineAt || 0);
   const deadlineTimeoutMs = Number(options.deadlineTimeoutMs || DRAFT_PREVIEW_TIMEOUT_MS);
   const memo = options.sourceReadMemo;
-  const request = async (path, { optionalMissing = false, catalogPage = false, bypassSourceMemo = false, sourceVerification = false } = {}) => {
+  const request = async (path, { optionalMissing = false, catalogPage = false, bypassSourceMemo = false, sourceVerification = false, advisory = false } = {}) => {
     assertAccess();
     assertExecutionDeadline(deadlineAt, deadlineTimeoutMs);
     const operation = executionRestOperation(path);
@@ -66383,6 +66837,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
       operation === 'relations' || operation === 'cards');
     if (reusable && memo.responses.has(path)) return structuredClone(memo.responses.get(path));
     if (restBudget.calls >= limits.maxRestCalls) {
+      if (advisory) return { ok: false, statusCode: 0 };
       const context = options.reportLimitContext || { table: '', phase: 'rows', limits: [], step: options.activeStep?.() };
       recordReportLimit(context, reportLimitEvidence('maxRestCalls', limits.maxRestCalls, restBudget.calls, 'calls', {
         source: 'runtime-settings', configKey: 'maxRestCallsDefault', restCallsByOperation: { ...breakdown }
@@ -66395,6 +66850,8 @@ function createExecutionRequest(authToken, limits, options = {}) {
     breakdown[operation] = (breakdown[operation] || 0) + 1;
     try {
       const response = await cmdbuildRequest(path, authToken, { deadlineAt, deadlineTimeoutMs });
+      if (advisory) return response;
+      if (!sourceVerification && path === CMDB_BUILD_VIEW_TRANSLATIONS_PATH && response.statusCode === 403) return response;
       if ((sourceVerification || options.relationSensitive || options.strictDataReads) && isPermissionDeniedStatus(response.statusCode)) {
         readError = Object.assign(new Error(`CMDBuild data request failed with status ${response.statusCode}.`), {
           cmdbuildStatus: response.statusCode
@@ -66421,7 +66878,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
       const failure = executionDeadlineRemainingMs(deadlineAt) <= 0 ? executionDeadlineTimeoutError(deadlineTimeoutMs) : error;
       // Some readers treat auxiliary fetch failures as missing data. Do not
       // allow such a partial result to replace an existing publication.
-      if (options.strictDataReads && !sourceVerification && !readError) readError = failure;
+      if (options.strictDataReads && !sourceVerification && !advisory && !readError) readError = failure;
       throw failure;
     }
   };
@@ -66796,8 +67253,11 @@ function assertReportSourceParameters(spec, steps, params) {
       Array.isArray(params[name]) && params[name].length === 0)).map(([name]) => name);
   for (const { step } of steps) {
     if (!missing.some((name) => reportTableUsesParameter(step, name, { includeSources: true }))) continue;
+    const filters = step.type === 'selectCards' && (step.filters || step.where);
+    const filter = Array.isArray(filters) && filters.find((candidate) =>
+      missing.some((name) => reportTableUsesParameter(candidate, name, { includeSources: true })));
     throw sourceReadError('report_source_parameter_required', 'Provide the required source parameter before running this report.',
-      step, 'missing_parameter');
+      step, 'missing_parameter', filter ? reportSourceCondition(filters, filter) : undefined);
   }
 }
 
@@ -67698,9 +68158,9 @@ function setTemplateTransferReference(spec, path, value) {
 }
 
 // Catalog reads use destination credentials and execution budgets, never Assistant/LLM settings.
-async function validateTemplateTransferTarget(authToken, root, spec, budget = { calls: 0 }) {
+async function validateTemplateTransferTarget(authToken, root, spec, budget = { calls: 0 }, runtimeConfig) {
   const issues = [];
-  const runtime = await getRuntimeConfig(authToken, root);
+  const runtime = runtimeConfig || await getRuntimeConfig(authToken, root);
   const limits = normalizeExecutionLimitConfig(runtime);
   const classes = new Map();
   const domains = new Map();
@@ -68003,6 +68463,103 @@ function sendTransferReplacementIncomplete(res, issues) {
     message: 'An incomplete definition cannot replace an existing template.', issues });
 }
 
+async function validateActivationCatalog(authToken, root, spec, budget = { calls: 0 }) {
+  let runtime;
+  try {
+    runtime = await getReportRuntimeConfig(authToken, root);
+  } catch (error) {
+    if (error.code !== 'report_runtime_config_unavailable') throw error;
+    const issue = templateTransferIssue('$.spec', error.code, 'Target runtime settings could not be read. Save inactive and retry activation when the settings are available.');
+    return { issues: [issue], catalog: { classes: [], domains: [] }, calls: budget.calls,
+      environmentReferences: templateTransferDependencies(spec).environmentReferences.map((reference) =>
+        ({ ...reference, requiresConfirmation: reference.effective !== false })), configurationUnavailable: true };
+  }
+  return validateTemplateTransferTarget(authToken, root, spec, budget, runtime);
+}
+
+async function templateActivationSourceIssues(spec, catalog) {
+  if (spec.execution?.requireSourceRestriction !== true) return [];
+  const originalSteps = spec.steps || [];
+  const isStatic = normalizePublishConfig(spec).mode === 'staticSnapshot';
+  if (isStatic) spec = { ...spec, result: { ...spec.result, tables: publishedReportTables(spec.result || {}) } };
+  const includeDiagrams = templateOutputIncludesDiagrams(spec);
+  const scopes = [{ steps: tableShellSpec(spec, includeDiagrams).steps }];
+  for (const table of reportPagedTables(spec)) {
+    const selector = normalizeLargeTable(table.presentation.largeTable)?.selector;
+    const rows = tableExecutionScope(reportTableSourceSpec(spec, table));
+    scopes.push({ steps: rows.steps.map(({ step }) => step),
+      anchor: !isStatic && selector ? reportTablePushdown(rows, table.name, selector) : null });
+    if (selector?.kind === 'result') scopes.push({ steps: executionScopeFromAliases(spec, [selector.source]).steps.map(({ step }) => step) });
+  }
+  const assistantAliases = assistantObjectFlowSelectionAliases(spec);
+  const attributes = new Map(catalog.classes.map((cls) => [cls.name, cls.attributes]));
+  async function mayRestrict(rule, schema) {
+    const field = selectionSourceAtomField(rule);
+    if (!field) return false;
+    const attr = schema?.find((item) => item.name === field);
+    if (field !== 'Id' && !attr) return true; // Class or field type may depend on the invocation.
+    if (attr?.multiple || attr?.multiValued) return false;
+    const operator = normalizeObjectGroupFilterOperator(rule);
+    const type = String(attr?.type || '').toLowerCase();
+    const compatible = field === 'Id' || (rule.compareAs === 'id' ? type === 'reference'
+      : ['integer', 'long', 'boolean'].includes(type) || type === 'ipaddress' && operator === 'equals' ||
+        type === 'string' && rule.caseSensitive);
+    if (!compatible) return false;
+    if (rule.valueParam || rule.valuesParam || selectionOperandUsesDriver(rule) ||
+      Array.from(String(rule.valueExpression || '').matchAll(SELECTION_RIGHT_EXPRESSION_TOKEN)).length) return true;
+    const plan = await compileSelectionSourceFilter([rule], 'all', {}, {}, async () => schema || []);
+    return Boolean(plan.filter);
+  }
+  const blocked = new Set();
+  for (const { steps, anchor } of scopes) {
+    for (const step of steps) {
+      if (step.type !== 'selectCards' || blocked.has(step)) continue;
+      const schema = attributes.get(step.className);
+      if (anchor?.alias === step.as && await mayRestrict({ path: anchor.field, op: 'equals', valueParam: 'selector', caseSensitive: true }, schema)) continue;
+      const filters = step.filters || step.where || [];
+      const join = step.filterJoin || (assistantAliases.has(step.as) ? inferredAssistantSelectionFilterJoin(step) : 'any');
+      const { required, alternatives } = selectionSourceOperands(filters, join);
+      let possible = false;
+      for (const rule of required) {
+        if (await mayRestrict(rule, schema)) { possible = true; break; }
+      }
+      if (!possible && alternatives.length) {
+        possible = true;
+        for (const rule of alternatives) {
+          if (!await mayRestrict(rule, schema)) { possible = false; break; }
+        }
+      }
+      if (!possible) blocked.add(step);
+    }
+  }
+  return [...blocked].map((step) => templateTransferIssue(`$.spec.steps[${originalSteps.indexOf(step)}]`,
+    'report_source_restriction_required', `Selection ${step.as} needs a server-side filter or an anchor on specific cards.`));
+}
+
+async function templateActivationIssues(spec, execution, validation) {
+  const issues = validation.issues.filter((issue) => issue.severity === 'error');
+  if (!execution.executable) issues.push(...execution.errors.map((issue) =>
+    templateTransferIssue(issue.path, 'template_transfer_execution_incomplete', issue.message)));
+  if (!issues.length) issues.push(...await templateActivationSourceIssues(spec, validation.catalog));
+  return issues;
+}
+
+async function verifyTemplateActivation(req, res, authToken, root, templateCode, spec, execution) {
+  const slot = acquireExecutionSlot(req, res, { action: 'template-activation', templateCode });
+  if (!slot) return false;
+  try {
+    const validation = execution.executable ? await validateActivationCatalog(authToken, root, spec) : { issues: [] };
+    const issues = await templateActivationIssues(spec, execution, validation);
+    if (!issues.length) return true;
+    logInfo('template.activation_blocked', { requestId: currentRequestId(), templateCode, issueCount: issues.length });
+    sendJson(res, 422, { success: false, code: 'template_activation_incomplete',
+      message: 'The template is not ready for activation. Correct the reported issues or save it inactive.', errors: issues });
+    return false;
+  } finally {
+    slot.release();
+  }
+}
+
 async function verifyTransferReplacementTarget(authToken, res, target, templateCode, replacement) {
   if (!target.card) { sendTransferReplacementConflict(res); return false; }
   if (target.card._can_read === false || templateIsProtected(sanitizeTemplateCard(target.card))) {
@@ -68058,11 +68615,13 @@ async function handleTemplateTransfer(req, res, requestUrl, authToken) {
   }
   // Resolve schema-typed literals before accepting overrides; arbitrary JSON paths are never writable.
   const budget = { calls: 0 };
-  const validation = await validateTemplateTransferTarget(authToken, root, portable.spec, budget);
+  const validateTarget = existing ? validateTemplateTransferTarget : validateActivationCatalog;
+  const validation = await validateTarget(authToken, root, portable.spec, budget);
   if (body.overrides !== undefined && (!Array.isArray(body.overrides) || body.overrides.some((item) => !item || typeof item.path !== 'string' || !Object.hasOwn(item, 'value')))) throw Object.assign(new Error('Invalid transfer reference overrides.'), { statusCode: 400 });
   const overrides = body.overrides || [];
   const shadowedOverrides = [];
   if (overrides.length) {
+    if (validation.configurationUnavailable) throw reportRuntimeConfigUnavailable();
     const known = new Map(validation.environmentReferences.map((ref) => [ref.path, ref]));
     if (new Set(overrides.map((item) => item.path)).size !== overrides.length || overrides.some((item) => !known.has(item.path))) throw Object.assign(new Error('Unknown or duplicate transfer reference override.'), { statusCode: 400 });
     const rules = templateTransferSelectionRules(portable.spec);
@@ -68085,7 +68644,7 @@ async function handleTemplateTransfer(req, res, requestUrl, authToken) {
       // Recompile execution steps, but retain all authored table labels, ownership and visual metadata.
       portable.spec.steps = compileObjectFlowToSpec(portable.spec, objectFlowFromSpecServer(portable.spec)).steps;
     }
-    Object.assign(validation, await validateTemplateTransferTarget(authToken, root, portable.spec, budget));
+    Object.assign(validation, await validateTarget(authToken, root, portable.spec, budget));
   }
   validation.issues.push(...shadowedOverrides);
   {
@@ -68094,9 +68653,11 @@ async function handleTemplateTransfer(req, res, requestUrl, authToken) {
     if (storageErrors.length) { sendJson(res, 400, { success: false, code: 'template_transfer_invalid',
       message: 'Imported template is invalid.', ...reportSelectorOwnerConflictDetails(storageErrors), errors: storageErrors }); return; }
     const execution = executionValidationForSpec(spec);
-    validation.issues.push(...execution.errors.map((item) => templateTransferIssue(item.path, 'template_transfer_execution_incomplete', item.message, 'warning')));
-    const template = { ...portable, code, description: body.description === undefined ? portable.description : String(body.description), active: existing ? existing.active : false, owner: existing ? existing.owner : session.data.username, updatedAt: existing ? existing.updatedAt : null, ...(existing ? { id: existing.id, specHash: existing.specHash } : {}), spec };
-    const executionReady = execution.executable && !validation.issues.some((item) => item.severity === 'error');
+    const activationIssues = existing ? [] : await templateActivationIssues(spec, execution, validation);
+    const executionReady = existing ? execution.executable && !validation.issues.some((item) => item.severity === 'error') : activationIssues.length === 0;
+    if (existing) validation.issues.push(...execution.errors.map((item) => templateTransferIssue(item.path, 'template_transfer_execution_incomplete', item.message, 'warning')));
+    else for (const issue of activationIssues) if (!validation.issues.includes(issue)) validation.issues.push(issue);
+    const template = { ...portable, code, description: body.description === undefined ? portable.description : String(body.description), active: existing ? existing.active : executionReady, owner: existing ? existing.owner : session.data.username, updatedAt: existing ? existing.updatedAt : null, ...(existing ? { id: existing.id, specHash: existing.specHash } : {}), spec };
     const checks = { status: validation.issues.length || validation.environmentReferences.length ? 'needsAttention' : 'ready', executionReady, issues: validation.issues, environmentReferences: validation.environmentReferences, summary: { restCalls: validation.calls, limits: validation.limits } };
     const changes = { mode: body.mode, sourceCode: portable.code, targetCode: code, replacedSections: ['spec', 'paramsSchema', 'resultSchema', 'description'],
       previousSpecHash: existing ? existing.specHash : null, importedSpecHash: hashJson(spec),
@@ -70667,6 +71228,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       if (!requireStateChangingRequest(req, res, authToken)) return;
       if (!requireJsonContentType(req, res)) return;
       const body = await readJsonBody(req, TEMPLATE_REQUEST_MAX_BYTES);
+      if (Object.hasOwn(body, 'transferCreate') && body.transferCreate !== true) {
+        sendJson(res, 400, { success: false, code: 'invalid_transfer_create', message: 'transferCreate must be true when supplied.' });
+        return;
+      }
       const rawSpec = body.spec !== undefined ? body.spec : body.SpecJson;
       const rawTemplateSpec = safeJsonValue(rawSpec, rawSpec);
       if (diagramAuthoringStatusForSpec(rawTemplateSpec).status === 'unsupported') {
@@ -70715,6 +71280,11 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           return;
         }
 
+        const executionValidation = executionValidationForSpec(storedSpec);
+        if (body.transferCreate && payload.Active) {
+          if (!await requireTemplateClassPermission(authToken, res, existing.schema, '_can_create')) return;
+          if (!await verifyTemplateActivation(req, res, authToken, existing.schema.root, payload.Code, storedSpec, executionValidation)) return;
+        }
         const created = await cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(existing.schema.classNames.template)}/cards`, authToken, {
           method: 'POST',
           body: payload
@@ -70723,7 +71293,6 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         const versionLog = created.ok
           ? await writeTemplateVersion(authToken, existing.schema.root, payload.Code, storedSpec, session.data && session.data.username, body.changeComment || 'create')
           : null;
-        const executionValidation = executionValidationForSpec(storedSpec);
         logInfo(created.ok ? 'template.created' : 'template.create_failed', {
           requestId: req.cmdpRequestId || '',
           templateCode: payload.Code,
@@ -71554,6 +72123,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           return;
         }
         const payload = normalizeTemplatePayload(body, templateCode, session.data && session.data.username, storageOptions);
+        if (body.active === undefined && body.Active === undefined) payload.Active = currentTemplate.active;
         if (!isTransferReplace && body.owner === undefined && body.Owner === undefined && found.card.Owner !== undefined) payload.Owner = found.card.Owner;
         const storedSpec = safeJsonValue(payload.SpecJson, null);
         if (diagramAuthoringStatusForSpec(storedSpec).status === 'unsupported') {
@@ -71577,6 +72147,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         const executionChanged = executionSpecHash(currentTemplate.spec || {}) !== executionSpecHash(storedSpec);
         const executionValidation = executionValidationForSpec(storedSpec);
         let writePayload = payload;
+        if (!isTransferReplace && !currentTemplate.active && payload.Active &&
+            !await verifyTemplateActivation(req, res, authToken, found.schema.root, templateCode, storedSpec, executionValidation)) return;
         if (isTransferReplace) {
           const slot = acquireExecutionSlot(req, res, { action: 'template-transfer-replace', templateCode });
           if (!slot) return;

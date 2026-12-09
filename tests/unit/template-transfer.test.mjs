@@ -13,6 +13,21 @@ import {
 const options = { producerVersion: '00.00.00.18' };
 const invalid = { code: 'template_transfer_invalid' };
 
+test('transfer preserves only the template source restriction policy under execution', () => {
+  for (const value of [true, false]) {
+    const input = fixture();
+    input.spec.execution = { requireSourceRestriction: value };
+    const pkg = createTemplateTransferPackage(input, options);
+    assert.deepEqual(readTemplateTransferPackage(pkg).spec.execution, input.spec.execution);
+    for (const execution of [{ requireSourceRestriction: String(value) }, { maxRestCalls: 200 }, { runtimeConfig: {} }, null]) {
+      assert.throws(() => createTemplateTransferPackage({ ...input, spec: { ...input.spec, execution } }, options), invalid);
+      const changed = structuredClone(pkg);
+      changed.template.spec.execution = execution;
+      assert.throws(() => readTemplateTransferPackage(resign(changed)), invalid);
+    }
+  }
+});
+
 test('portable dependencies include selector classes and resolve projected selector fields', () => {
   const input = fixture();
   const table = (name, selector) => ({ name, presentation: { largeTable: { mode: 'key', selector } } });

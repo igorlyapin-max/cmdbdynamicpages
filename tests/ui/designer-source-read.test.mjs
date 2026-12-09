@@ -165,6 +165,134 @@ test('Object groups round-trip explicit reference ID matching through visual rul
   });
 });
 
+for (const filterJoin of ['any', 'all']) {
+  test(`Object groups explain pushdown for ${filterJoin === 'any' ? 'OR' : 'AND'} conditions`, async () => {
+    await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+      const source = template({ id: 1, policy: true });
+      Object.assign(source.spec.steps[0], {
+        filterJoin,
+        filters: [
+          { scope: 'include', path: 'Code', op: 'equals', caseSensitive: true, value: 'ASSET-1' },
+          { scope: 'include', path: 'Code', op: 'contains', caseSensitive: true, value: 'ASSET' }
+        ]
+      });
+      await seed(source, 'object-group');
+      const rows = page.locator('[data-object-scope-row]');
+      const hint = (index) => rows.nth(index).locator('[data-object-group-filter-status]');
+      const secondField = (name) => rows.nth(1).locator(`[data-object-scope-field="${name}"]`);
+      const pushed = /Can be sent to CMDBuild/;
+      const mixed = filterJoin === 'any' ? /another OR condition cannot be sent/ : pushed;
+      assert.match(await hint(0).innerText(), mixed);
+      assert.match(await hint(1).innerText(), /Local only/);
+
+      await secondField('op').selectOption('equals');
+      assert.match(await hint(0).innerText(), pushed);
+      assert.match(await hint(1).innerText(), pushed);
+      await secondField('rightExpression').fill('${param.code}');
+      assert.match(await hint(0).innerText(), filterJoin === 'any' ? /Depends on the value at runtime/ : pushed);
+      await secondField('op').selectOption('contains');
+      assert.match(await hint(0).innerText(), mixed);
+
+      await secondField('action').selectOption('exclude');
+      assert.match(await hint(0).innerText(), pushed, 'exclude is not part of the OR');
+      assert.match(await hint(1).innerText(), /Local only/);
+      await secondField('action').selectOption('include');
+      assert.match(await hint(0).innerText(), mixed);
+      await action(rows.nth(1), 'clear-object-scope-row').click();
+      assert.match(await hint(0).innerText(), pushed);
+    });
+  });
+}
+
+test('Object groups explain case-sensitive filters and round-trip them through extraction and save', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const catalog = { limits: { includeAttributes: true }, classes: [{ name: 'Asset', attributes: [
+    { name: 'Quantity', type: 'integer' }, { name: 'Owner', type: 'reference' }
+  ] }] };
+  await withDesigner(viewport, 'en', async ({ page, seed, calls, reply }) => {
+    const source = template({ id: 1, policy: true });
+    source.spec.steps[0].filters = [{ path: 'Code', op: 'equals', value: 'ASSET-1' }];
+    await seed(source, 'object-group');
+    const checkbox = page.getByRole('checkbox', { name: 'Match case' });
+    const hint = page.locator('[data-object-group-filter-status]');
+    const operator = page.locator('[data-object-scope-field="op"]');
+    const expression = page.locator('[data-object-scope-field="rightExpression"]');
+    await assertVisible(checkbox, viewport.width);
+    await assertVisible(hint, viewport.width);
+    assert.equal(await checkbox.isChecked(), false);
+    assert.match(await hint.innerText(), /Local only.*Match case.*_id/);
+
+    await action(page, 'apply-object-group').click();
+    await section(page, 'extraction').click();
+    reply({ success: false, code: 'report_source_restriction_required', message: 'UNLOCALIZED FAILURE',
+      diagnostics: { sourceRead: { ...read('broad', 0, 0, 'case_insensitive_text'), stepAlias: alias,
+        stepType: 'selectCards', field: 'Code', operator: 'equals', conditionIndex: 1 } } }, 422);
+    await action(page, 'extract-template').click();
+    const diagnostic = page.locator('[data-extraction-source-reads]');
+    await assertVisible(diagnostic.getByText(/enable .Match case/), viewport.width);
+    assert.match(await diagnostic.innerText(), /Condition 1.*Code/);
+    assert.equal(calls.at(-1).body.template.spec.steps[0].filters[0].caseSensitive, undefined);
+
+    await section(page, 'object-group').click();
+    await checkbox.check();
+    assert.match(await hint.innerText(), /Can be sent to CMDBuild/);
+    await expression.fill('${param.code}');
+    assert.match(await hint.innerText(), /Depends on the value at runtime/);
+    await expression.fill('ASSET-1');
+    await operator.selectOption('contains');
+    assert.equal(await checkbox.isChecked(), true, 'case still applies to local text comparisons');
+    assert.match(await hint.innerText(), /Local only/);
+    await operator.selectOption('equals');
+    await action(page, 'apply-object-group').click();
+    await section(page, 'extraction').click();
+    reply({ success: true, result: { tables: [{ ...table, rows: [{ Code: 'ASSET-1' }] }] } });
+    await action(page, 'extract-template').click();
+    await assertVisible(page.getByRole('cell', { name: 'ASSET-1' }), viewport.width);
+    const spec = calls.at(-1).body.template.spec;
+    assert.equal(spec.steps[0].filters[0].caseSensitive, true);
+    assert.equal(spec.visualModels[0].selections[0].scopeRules[0].caseSensitive, true);
+
+    const savedResponse = page.waitForResponse((response) => response.request().method() === 'PUT');
+    await action(page, 'save-template').click();
+    await savedResponse;
+    const saved = calls.at(-1).body;
+    assert.equal(saved.spec.steps[0].filters[0].caseSensitive, true);
+    await seed({ ...source, ...saved }, 'object-group');
+    assert.equal(await checkbox.isChecked(), true);
+    assert.match(await hint.innerText(), /Can be sent to CMDBuild/);
+    await operator.selectOption('in');
+    await expression.fill('ASSET-1, ASSET-2');
+    assert.match(await hint.innerText(), /Can be sent to CMDBuild/);
+    await action(page, 'apply-object-group').click();
+    await section(page, 'extraction').click();
+    await action(page, 'extract-template').click();
+    await assertVisible(page.getByRole('cell', { name: 'ASSET-1' }), viewport.width);
+    assert.deepEqual(calls.at(-1).body.template.spec.steps[0].filters[0], {
+      path: 'Code', op: 'in', scope: 'include', negate: false, caseSensitive: true, valueExpression: 'ASSET-1, ASSET-2'
+    });
+    await section(page, 'object-group').click();
+    await operator.selectOption('ipv4InCidr');
+    assert.equal(await checkbox.count(), 0);
+    await operator.selectOption('equals');
+    assert.equal(await checkbox.isChecked(), false);
+
+    const picker = page.locator('[data-catalog-field-picker-kind="scope"]');
+    const select = async (field) => {
+      await action(picker, 'catalog-field-picker-toggle').click();
+      await picker.locator('[data-catalog-field-picker-search]').fill(field);
+      await picker.getByRole('option').and(picker.locator('[data-catalog-field-picker-value="' + field + '"]')).click();
+    };
+    await select('Quantity');
+    assert.equal(await checkbox.count(), 0);
+    await select('Owner');
+    assert.match(await hint.innerText(), /use Compare by ID/);
+    await page.getByRole('checkbox', { name: 'Compare by ID' }).check();
+    assert.equal(await checkbox.count(), 0);
+    await expression.fill('17');
+    assert.match(await hint.innerText(), /Can be sent to CMDBuild/);
+  }, { catalog });
+});
+
 test('Designer materializes a preserved relation source path on the original card and matches its actual value', async () => {
   const classes = [
     { name: 'Asset', attributes: [{ name: 'Hub', type: 'reference', targetClass: 'Hub' }] },

@@ -40,6 +40,23 @@ test('clamp diagnostics and scoped owner survive projection without arbitrary pa
   assert.doesNotMatch(api.serialize(diagnostic), /private/);
 });
 
+test('source restriction diagnostics preserve the blocking condition without its value', () => {
+  const sourceRead = {
+    mode: 'broad', reason: 'case_insensitive_text', stepAlias: 'secGroups', stepType: 'selectCards',
+    field: 'Code', operator: 'equals', conditionIndex: 2, upstreamCount: 0, localCount: 0
+  };
+  const diagnostic = api.response(result({
+    code: 'report_source_restriction_required',
+    params: { code: 'sensitive-value' },
+    diagnostics: { sourceRead: { ...sourceRead, value: 'sensitive-value' } }
+  }, { status: 422 }), context);
+  assert.deepEqual(diagnostic.diagnostics.sourceRead, sourceRead);
+  assert.doesNotMatch(api.serialize(diagnostic), /sensitive-value/);
+  assert.equal(api.sourceRead({ ...sourceRead, field: 'Owner.Code' }).field, 'Owner.Code');
+  assert.equal(api.sourceRead({ ...sourceRead, field: 'Code?value=sensitive-value', conditionIndex: -1 }).field, undefined);
+  assert.equal(api.sourceRead({ ...sourceRead, conditionIndex: -1 }).conditionIndex, undefined);
+});
+
 test('publish and refresh preserve flat limit evidence without admitting unknown fields or values', () => {
   const rowLimit = { table: 'items', phase: 'rows', stepAlias: 'selected', stepIndex: 0, stepType: 'selectCards',
     limitName: 'maxRows', source: 'object-flow-step', configKey: 'limit', requested: 2, effectiveLimit: 2,

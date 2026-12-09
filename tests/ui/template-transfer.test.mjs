@@ -16,7 +16,8 @@ const names = [
   'readTemplateCode', 'readTemplateDescription', 'readTemplateActive', 'renderTemplateEditor', 'renderTemplateCopySelector',
   'stagedTemplateTransfer', 'templateVersionOwner', 'templateVersionOwnerIsCurrent', 'fetchVersions', 'loadVersion', 'renderVersions',
   'clearDraftExecutionState', 'selectedExtractionSource', 'renderActionButton', 'publishModelForSpec',
-  'templateWriteKey', 'templateWritePending', 'templateTransferActionState', 'templateSaveBlockTitle', 'templatePublishBlockTitle',
+  'templateWriteKey', 'templateWritePending', 'templateTransferActionState', 'templateSaveBlockTitle', 'templateSavedInactive', 'templatePublishBlockTitle',
+  'templatePublicationActivityBlockTitle',
   'templatePublicationNotice', 'verifyPublishedSnapshotRead', 'runtimeQuery', 'publicSnapshotRunPath', 'publicSnapshotRevision',
   'syncImportedDiagramSaveGate', 'renderTemplateTransferIssues', 'renderTemplateTransferSaveIssues',
   'applyPublicationToSpec', 'publicationRefreshConsentMissing', 'handlePublicationRefreshChange',
@@ -51,7 +52,7 @@ const functions = names.map((name) => {
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }).join('\n');
 const viewLargeExecutionHelpers = bindViewLargeExecutionHelpers(source)();
-const translations = [...source.matchAll(/^      ((?:transfer|publication|viewComposer|viewLarge|multiSelect|fieldPicker|fieldRequired|fieldHelpAria|ordinaryRowCeiling|pagedRowCeiling|reportRowRecommendations|sourceRead)\w*): ('[^\n]*'),$/gm)].map((match) => [match[1], Function('return ' + match[2])()]);
+const translations = [...source.matchAll(/^      ((?:active|templateActivation|transfer|publication|viewComposer|viewLarge|multiSelect|fieldPicker|fieldRequired|fieldHelpAria|ordinaryRowCeiling|pagedRowCeiling|reportRowRecommendations|sourceRead)\w*): ('[^\n]*'),$/gm)].map((match) => [match[1], Function('return ' + match[2])()]);
 const split = translations.findIndex(([key], index) => index > 0 && key === translations[0][0]);
 const en = Object.fromEntries(translations.slice(0, split));
 const ru = Object.fromEntries(translations.slice(split));
@@ -182,7 +183,7 @@ function setUiError(error) { evidence.errors.push(error.message); }
 function assistantTemplateRefClient() { return {root:state.root,templateCode:state.selectedTemplate.code,baseSpecHash:state.selectedTemplate.specHash}; }
 function request(path, options = {}) {
   evidence.requests.push({path,method:options.method,body:options.body,timeoutMs:options.timeoutMs});
-  return fetch(path,{method:options.method,body:JSON.stringify(options.body),headers:{'Content-Type':'application/json'}}).then(async response => ({ok:response.ok,json:await response.json()}));
+  return fetch(path,{method:options.method,body:JSON.stringify(options.body),headers:{'Content-Type':'application/json'}}).then(async response => ({ok:response.ok,status:response.status,json:await response.json()}));
 }
 function renderDesigner() {
   var selected=state.selectedTemplate || {code:'',description:'',spec:{},paramsSchema:{},resultSchema:{}};
@@ -192,7 +193,6 @@ function renderDesigner() {
    '<textarea id="cmdp-result-schema">'+escapeHtml(pretty(selected.resultSchema || {}))+'</textarea>' +
    '<input id="diagram-edit" value="'+escapeHtml(selected.spec.result?.diagrams?.[0]?.label || '')+'">' +
    '<textarea id="assistant-prompt">'+escapeHtml(state.prompt || '')+'</textarea>' +
-   '<input id="cmdp-active" type="checkbox"'+(selected.active ? ' checked' : '')+'>' +
    '<button data-action="save-template">Save</button>' + renderVersions() +
    (state.designerSection === 'view' ? renderViewComposerEditor(selected) +
       '<button data-action="apply-view-composer">Apply</button><button data-action="draft-preview">Preview</button>' : '') +
@@ -703,8 +703,8 @@ async function prepare(page) {
   await button(page, 'prepare').click();
   await page.waitForFunction(() => Boolean(state.templateTransfer.prepared));
 }
-async function selectOriginal(page) {
-  await page.evaluate((item) => { state.selectedTemplate=structuredClone(item);state.templates=[structuredClone(item)];state.templateVersions=[{id:4}];state.templateEditorInstance++;renderDesigner(); }, original);
+async function selectOriginal(page, template = original) {
+  await page.evaluate((item) => { state.selectedTemplate=structuredClone(item);state.templates=[structuredClone(item)];state.templateVersions=[{id:4}];state.templateEditorInstance++;renderDesigner(); }, template);
 }
 
 async function openSimpleLargeTable(page) {
@@ -1735,6 +1735,49 @@ test('Designer publication defaults to personal and publishes without extra cons
   });
 });
 
+test('Designer blocks publication during draft deactivation and until a saved inactive template is reactivated', async () => {
+  const spec = { version: 1, publish: { mode: 'staticSnapshot', warningAccepted: true } };
+  await withFullDesigner({ locale: 'en', section: 'templates', runtimeConfig: defaultRuntimeConfig(), spec }, async (page, writes) => {
+    const open = (name) => page.locator(`a[data-designer-section="${name}"]`).click();
+    const active = page.locator('#cmdp-active');
+    const publish = page.locator('[data-action="publish-snapshot"]');
+    const notice = page.locator('#cmdp-publication-inactive');
+    const save = async () => {
+      const done = page.waitForResponse((response) => response.request().method() === 'PUT');
+      await page.locator('[data-action="save-template"]').click();
+      await done;
+      await page.waitForFunction(() => !document.querySelector('[data-action="save-template"]')?.disabled);
+    };
+    await page.locator('[data-action="select-template"][data-code="existing"]').click();
+    await open('publication');
+    assert.equal(await publish.isEnabled(), true);
+    await open('template');
+    await active.uncheck();
+    await open('publication');
+    assert.equal(await publish.isDisabled(), true);
+    assert.equal(await notice.isVisible(), true);
+    assert.match(await notice.innerText(), /turned off in the draft/);
+    assert.equal(await publish.getAttribute('title'), await notice.innerText());
+    assert.equal(writes.length, 0);
+
+    await open('template');
+    await save();
+    assert.equal(await active.isVisible(), true, 'PUT stays on the Template page');
+    assert.equal(writes[0].body.active, false);
+    await active.check();
+    await open('publication');
+    assert.equal(await publish.isDisabled(), true);
+    assert.match(await notice.innerText(), /template is inactive.*save/);
+    await open('template');
+    await save();
+    assert.equal(await active.isVisible(), true);
+    assert.equal(writes[1].body.active, true);
+    await open('publication');
+    assert.equal(await publish.isEnabled(), true);
+    assert.equal(await notice.isVisible(), false);
+  });
+});
+
 test('Designer publication gates shared refresh and clears consent when switched away', async () => {
   await withPage(async (page) => {
     await selectOriginal(page);
@@ -1833,7 +1876,7 @@ test('export captures unsaved definition, schemas, diagram and assistant prompts
   });
 });
 
-test('new import is visible with no selected template, stages inactive only on confirmation, writes only on Save', async () => {
+test('ready new import defaults to active on staging, respects opt-out and writes only on Save', async () => {
   for (const viewport of [{width:1280,height:1000},{width:390,height:844}]) {
     await withPage(async (page) => {
       assert.ok(await page.locator('#cmdp-template-transfer').isVisible());
@@ -1853,14 +1896,19 @@ test('new import is visible with no selected template, stages inactive only on c
       page.once('dialog', (dialog) => dialog.accept());
       await button(page, 'stage').click();
       const staged = await page.evaluate(() => state.selectedTemplate);
-      assert.equal(staged.active, false);assert.equal(staged.id, undefined);assert.equal(staged.owner, undefined);assert.equal(staged.specHash, undefined);
+      assert.equal(staged.active, true);assert.equal(staged.id, undefined);assert.equal(staged.owner, undefined);assert.equal(staged.specHash, undefined);
+      const active = page.getByRole('checkbox', { name: 'Active', exact: true });
+      assert.equal(await active.isChecked(), true);
       assert.deepEqual(staged.spec, template.spec);
       assert.match(await page.locator('#cmdp-template-transfer').innerText(), /Imported, not saved/);
       assert.equal(await page.evaluate(() => evidence.requests.length), 1);
+      const optOut = viewport.width < 500;
+      if (optOut) await active.uncheck();
       await page.locator('[data-action="save-template"]').click();
       await page.waitForFunction(() => evidence.requests.length === 2);
       const saved = await page.evaluate(() => evidence.requests[1]);
-      assert.equal(saved.method,'POST');assert.equal(saved.path,'/api/templates?root=Root_A');assert.equal(saved.body.active,false);
+      assert.equal(saved.method,'POST');assert.equal(saved.path,'/api/templates?root=Root_A');assert.equal(saved.body.active,!optOut);
+      assert.equal(saved.body.transferCreate, true);
       await page.screenshot({path:'/tmp/cmdp-template-transfer-' + viewport.width + '.png',fullPage:true});
     }, viewport);
   }
@@ -1887,6 +1935,7 @@ test('replace retains target identity, history, activity and baseline; cancel le
     await button(page, 'stage').click();
     const staged=await page.evaluate(() => state.selectedTemplate);
     for (const key of ['id','code','active','specHash','owner','updatedAt','version']) assert.deepEqual(staged[key],original[key],key);
+    assert.equal(await page.locator('#cmdp-active').isDisabled(), true);
     assert.deepEqual(await page.evaluate(() => state.templateVersions),[]);
     assert.equal(staged.description,template.description);
     assert.equal(await page.evaluate(() => evidence.requests.length),2);
@@ -1897,6 +1946,56 @@ test('replace retains target identity, history, activity and baseline; cancel le
     assert.deepEqual(save.body.transferReplace,{targetId:original.id,revision:targetRevision});
     assert.equal(Object.hasOwn(save.body,'expectedSpecHash'),false);
     assert.equal(Object.hasOwn(save.body,'active'),false);
+  });
+});
+
+test('ready replacement does not activate an inactive target', async () => {
+  await withPage(async (page) => {
+    await selectOriginal(page, { ...original, active: false });
+    await page.route('**/template-transfer/prepare?**', route => route.fulfill({ json: replacementReady }));
+    await importFile(page);
+    await page.locator('#cmdp-transfer-mode').selectOption('replace');
+    await prepare(page);
+    page.once('dialog', dialog => dialog.accept());
+    await button(page, 'stage').click();
+    const active = page.getByRole('checkbox', { name: 'Active', exact: true });
+    assert.equal(await active.isDisabled(), true);
+    assert.equal(await active.isChecked(), false);
+    await page.locator('[data-action="save-template"]').click();
+    await page.waitForFunction(() => evidence.requests.length === 2);
+    const save = await page.evaluate(() => evidence.requests.at(-1));
+    assert.equal(save.method, 'PUT');
+    assert.deepEqual(save.body.transferReplace, { targetId: original.id, revision: targetRevision });
+    assert.equal(Object.hasOwn(save.body, 'active'), false);
+    assert.equal(Object.hasOwn(save.body, 'transferCreate'), false);
+  });
+});
+
+test('activation rejection keeps staged new import available for inactive Save', async () => {
+  await withPage(async (page) => {
+    await page.route('**/templates?**', route => route.request().postDataJSON().active
+      ? route.fulfill({ status: 422, json: { success: false, code: 'template_activation_incomplete',
+        errors: [{ path: '$.spec.steps[0]', message: 'Class missing at save' }] } })
+      : route.fallback());
+    await importFile(page);
+    await prepare(page);
+    page.once('dialog', dialog => dialog.accept());
+    await button(page, 'stage').click();
+    await page.locator('#cmdp-description').fill('Keep this import');
+    const save = page.locator('[data-action="save-template"]');
+    await save.click();
+    await page.locator('#cmdp-transfer-save-issues').getByText(/Class missing at save/).waitFor();
+    assert.match(await page.locator('#cmdp-transfer-message').innerText(), /not ready for activation/);
+    assert.equal(await page.locator('#cmdp-description').inputValue(), 'Keep this import');
+    assert.equal(await page.locator('#cmdp-active').isChecked(), true);
+    assert.equal(await page.evaluate(() => state.selectedTemplate.id), undefined);
+    await page.locator('#cmdp-active').uncheck();
+    await save.click();
+    await page.waitForFunction(() => state.selectedTemplate.id === 7);
+    const retry = await page.evaluate(() => evidence.requests.at(-1).body);
+    assert.equal(retry.transferCreate, true);
+    assert.equal(retry.active, false);
+    assert.equal(retry.description, 'Keep this import');
   });
 });
 
@@ -1921,12 +2020,15 @@ test('needsAttention shows issues, requires explicit reference acknowledgement, 
     await button(page,'stage').click();
     assert.equal(await page.evaluate(()=>state.selectedTemplate.active),false);
     assert.equal(await page.evaluate(()=>evidence.requests.length),2);
-    await page.locator('#cmdp-active').check();
+    assert.equal(await page.locator('#cmdp-active').isChecked(), false);
+    assert.match(await page.locator('#cmdp-active-description').innerText(), /not ready to run/);
+    assert.match(await page.locator('#cmdp-transfer-save-issues').innerText(), /Missing class/);
     await page.locator('[data-action="save-template"]').click();
     await page.waitForFunction(() => evidence.requests.length === 3);
     const save = await page.evaluate(() => evidence.requests.at(-1));
     assert.equal(save.method, 'POST');
-    assert.equal(save.body.active, false, 'first Save of a staged import ignores the general Active checkbox');
+    assert.equal(save.body.active, false);
+    assert.equal(save.body.transferCreate, true);
   });
 });
 

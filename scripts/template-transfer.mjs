@@ -3,7 +3,7 @@ import { normalizeLargeTablePresentation } from './report-table-pages.mjs';
 
 const FORMAT = 'cmdbdynamicpages.template';
 const TEMPLATE_KEYS = ['code', 'description', 'spec', 'paramsSchema', 'resultSchema'];
-const SPEC_KEYS = ['version', 'kind', 'protected', 'params', 'steps', 'objectFlow', 'visualModel', 'visualModels', 'result', 'authoring', 'cache', 'publish', 'endpoint', 'cmdbBuildView', 'defaults', 'paramDefaults', 'classNameFallback'];
+const SPEC_KEYS = ['version', 'kind', 'protected', 'params', 'steps', 'objectFlow', 'visualModel', 'visualModels', 'result', 'authoring', 'cache', 'publish', 'execution', 'endpoint', 'cmdbBuildView', 'defaults', 'paramDefaults', 'classNameFallback'];
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const CHECKPOINT_TRANSIENT = ['proposalId', 'deterministicSpecHash', 'source', 'sourceSignature', 'signature', 'resumeId', 'resume', 'expiresAt'];
 const CONFIG_KEYS = new Set(['runtime', 'runtimeConfig', 'credentials', 'llm', 'mcp', 'apiKey', 'authorization', 'headers', 'accessToken', 'password']);
@@ -110,6 +110,12 @@ function portableSpec(spec) {
   if (spec.version !== 1) fail('Unsupported template DSL version.');
   if (spec.protected !== undefined && typeof spec.protected !== 'boolean') fail('Invalid protected template flag.');
   if (spec.protected === true) fail('Protected templates are not portable.');
+  if (spec.execution !== undefined) {
+    keys(spec.execution, ['requireSourceRestriction'], '$.template.spec.execution', []);
+    if (Object.hasOwn(spec.execution, 'requireSourceRestriction') && typeof spec.execution.requireSourceRestriction !== 'boolean') {
+      fail('Invalid portable source restriction policy.');
+    }
+  }
   const authoring = spec.authoring;
   if (authoring !== undefined) {
     keys(authoring, ['version', 'assistant', 'd2'], '$.template.spec.authoring', []);

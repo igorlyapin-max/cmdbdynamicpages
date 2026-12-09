@@ -42,7 +42,8 @@ function clientScript() {
   // Suppress only startup I/O; retain the real renderers, event handlers and request pipeline.
   return script.replace(startup, `window.remediation = { state, assistantDiagnosticsUi, renderDesigner,
     captureVisibleDesignerState, captureRuntimeSettings, runtimeSettingsDraft, defaultRuntimeConfig, defaultSpec,
-    hydrateDesignerStateFromTemplate, getRunParamsFromSpec, matchingPickerQuery, flowColumnOptionRows, renderMatchingFieldPage };
+    hydrateDesignerStateFromTemplate, getRunParamsFromSpec, matchingPickerQuery, flowColumnOptionRows, renderMatchingFieldPage,
+    diagramSourceSelectionRange };
     setupLanguageSelector();`);
 }
 
@@ -656,6 +657,56 @@ async function selectWriteFixture(page, expectRequest, code) {
   versions.respond({ success: true, data: [{ id: 1, templateCode: code, spec: {} }] });
   await page.waitForFunction(() => window.remediation.state.templateVersions.length === 1);
 }
+
+test('Designer explains why saved inactive templates cannot publish and unlocks only after activation is saved', async () => {
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    const first = await openWriteFixture(page, 'publication');
+    await page.evaluate(() => {
+      const ui = window.remediation;
+      ui.state.selectedTemplate.active = false;
+      ui.state.templates[0].active = false;
+      ui.renderDesigner();
+    });
+    const publish = writeAction(page, 'publish-snapshot');
+    const reason = page.locator('#cmdp-publication-inactive');
+    assert.equal(await publish.isDisabled(), true);
+    assert.match(await reason.innerText(), /Turn on Active in Template and save/);
+    assert.equal(await reason.isVisible(), true);
+    await publish.dispatchEvent('click');
+    assert.equal(writes.length, 0);
+
+    await openSection(page, 'template');
+    await page.getByRole('checkbox', { name: 'Active', exact: true }).check();
+    await page.locator('#cmdp-description').fill('Keep this activation draft');
+    await openSection(page, 'publication');
+    assert.equal(await publish.isDisabled(), true, 'checking Active does not update the saved state');
+    const path = templateApi + '/' + first.code;
+    const rejected = expectRequest('PUT', path);
+    await writeAction(page, 'save-template').click();
+    const { body: rejectedBody } = await rejected.received;
+    assert.equal(rejectedBody.active, true);
+    assert.equal(Object.hasOwn(rejectedBody, 'transferCreate'), false);
+    rejected.respond({ success: false, code: 'template_activation_incomplete', errors: [
+      { path: '$.spec.steps[0]', message: 'Missing class' }
+    ] }, 422);
+    await page.locator('#cmdp-designer-current-notice').getByText('The template is not ready for activation.', { exact: false }).waitFor();
+    assert.equal(await publish.isDisabled(), true);
+    await openSection(page, 'template');
+    assert.equal(await page.locator('#cmdp-description').inputValue(), 'Keep this activation draft');
+    assert.equal(await page.locator('#cmdp-active').isChecked(), true);
+
+    await openSection(page, 'publication');
+    const saved = expectRequest('PUT', path);
+    await writeAction(page, 'save-template').click();
+    const { body } = await saved.received;
+    saved.respond({ success: true, template: { ...first, ...body }, executionValidation: { executable: true } });
+    await reason.waitFor({ state: 'hidden' });
+    assert.equal(await publish.isEnabled(), true);
+    await openSection(page, 'templates');
+    assert.equal(await page.locator('#cmdp-template-list tr', { has: page.getByRole('button', { name: first.code, exact: true }) }).locator('td').nth(2).innerText(), 'yes');
+    assert.equal(writes.length, 2, 'only the two explicit saves were sent');
+  });
+});
 
 test('pending template writes survive A-B-A reselection and ACKs update the list without replacing the new draft', async () => {
   await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
@@ -1832,6 +1883,77 @@ function reviewedD2Fixture(templateCode = 'write-a') {
   return { source, proposal };
 }
 
+test('D2 source errors navigate by keyboard and pointer without editing the template', async () => {
+  await withClient({ width: 390, height: 800 }, async ({ page, expectRequest, writes }) => {
+    await openWriteFixture(page, 'diagram-assistant');
+    const source = page.locator('#cmdp-diagram-import-source');
+    const raw = '\r\n# заголовок 😀\r\n"😀Ж": ошибочный\r\nпоследняя строка';
+    const normalized = raw.replaceAll('\r\n', '\n');
+    await page.locator('#cmdp-diagram-import-file').setInputFiles({ name: 'preview.d2', mimeType: 'text/plain', buffer: Buffer.from(raw) });
+    await page.waitForFunction((expected) => document.getElementById('cmdp-diagram-import-source').value === expected, normalized);
+    const token = 'ошибочный';
+    const position = (input, relative = 0) => ({ line: 3, column: 11 + Buffer.byteLength(token.slice(0, relative)),
+      byte: Buffer.byteLength(input.slice(0, input.indexOf(token) + relative)) });
+    const range = (input) => ({ start: position(input), end: position(input, token.length) });
+    const expected = { start: normalized.indexOf(token), end: normalized.indexOf(token) + token.length };
+    assert.deepEqual(await page.evaluate(({ source, range }) => window.remediation.diagramSourceSelectionRange(source, range),
+      { source: raw, range: range(raw) }), expected);
+    const analyze = expectRequest('POST', '/cmdbuild/custom-api/draft/diagram-import/analyze');
+    await writeAction(page, 'diagram-import-analyze').click();
+    const call = await analyze.received;
+    assert.equal(call.body.d2Source, normalized);
+    analyze.respond({ success: false, code: 'd2_import_parse_error', message: 'Invalid D2', errors: [
+      { message: 'Located token', range: range(normalized) },
+      { message: 'Located line', range: { start: { line: 4 } } },
+      { message: 'No source location' }
+    ] }, 422);
+    const list = page.locator('[data-diagram-import-source-errors]');
+    const target = list.getByRole('button', { name: 'Line 3, column 11' });
+    await target.focus();
+    await page.keyboard.press('Enter');
+    async function selection() {
+      return await source.evaluate((field) => ({ text: field.value.slice(field.selectionStart, field.selectionEnd),
+        focused: document.activeElement === field }));
+    }
+    assert.deepEqual(await selection(), { text: token, focused: true });
+    await list.getByRole('button', { name: 'Line 4', exact: true }).click();
+    assert.deepEqual(await selection(), { text: 'последняя строка', focused: true });
+    assert.equal(await list.getByRole('button').count(), 2);
+    assert.equal(await list.getByText('No source location').count(), 1);
+    assert.equal(await source.inputValue(), normalized);
+    await source.press('End');
+    await page.keyboard.type('!');
+    assert.equal(await list.count(), 0);
+    assert.deepEqual(writes.map(({ path }) => path), ['/cmdbuild/custom-api/draft/diagram-import/analyze']);
+  });
+});
+
+test('D2 source preview uses renderer error coordinates and retains SVG navigation on retry', async () => {
+  const { source: text, proposal } = reviewedD2Fixture();
+  const sourceText = '# 😀x\n' + text;
+  await withClient(writeViewport, async ({ page, expectRequest }) => {
+    await openWriteFixture(page, 'diagram-assistant');
+    const field = page.locator('#cmdp-diagram-import-source');
+    await field.fill(sourceText);
+    const submit = async (preview, ir) => {
+      const analyze = expectRequest('POST', '/cmdbuild/custom-api/draft/diagram-import/analyze');
+      await writeAction(page, 'diagram-import-analyze').click();
+      await analyze.received;
+      analyze.respond({ success: true, proposal: { ...proposal, sourceText }, preview, ir });
+    };
+    await submit({ rendered: false, renderError: 'Renderer rejected source', sourceErrors: [
+      { message: 'Renderer rejected source', range: { start: { line: 1, column: 7 } } }
+    ] });
+    await page.getByRole('button', { name: 'Line 1, column 7' }).click();
+    assert.equal(await field.evaluate((element) => element.value.slice(element.selectionStart, element.selectionEnd)), 'x');
+    await submit({ rendered: true, content: '<svg width="100" height="50"><rect width="100" height="50" data-cmdp-d2-key="group"/></svg>' },
+      { elements: { groups: [{ key: 'group', range: { start: { line: 2, column: 1, byte: 8 }, end: { line: 2, column: 6, byte: 13 } } }] } });
+    await page.locator('[data-diagram-import-preview] [data-cmdp-d2-key="group"]').click();
+    assert.equal(await field.evaluate((element) => element.value.slice(element.selectionStart, element.selectionEnd)), 'group');
+    assert.equal(await page.locator('[data-diagram-import-source-errors]').count(), 0);
+  });
+});
+
 test('Designer output mode retains the active D2 draft without implicit D2 operations', async () => {
   const { source, proposal } = reviewedD2Fixture();
   await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
@@ -2021,7 +2143,7 @@ test('full client transfer preserves staged Save/export artifacts, defaults and 
           { path: '$.spec.result.diagrams[0]', code: 'template_transfer_execution_incomplete', severity: 'error', message: 'Invalid mapping' }
         ] }, 422);
       } else {
-        assert.deepEqual(saved.body, dirtyCall.body.template, 'Save and export use the same entire current artifact');
+        assert.deepEqual(saved.body, { ...dirtyCall.body.template, transferCreate: true }, 'Save sends the current artifact with the create marker');
         save.respond({ success: true, template: { ...saved.body, id: 7, specHash: 'saved-hash' }, executionValidation: { executable: false } });
       }
       await page.waitForFunction(() => !window.remediation.state.savingTemplate);

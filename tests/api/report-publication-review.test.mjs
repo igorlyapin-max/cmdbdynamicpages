@@ -486,6 +486,51 @@ test('CMDB model class-only reports distinguish access denial from a readable em
   }
 });
 
+test('CMDB model uses original labels on translation 403 but denies translation 401 and core catalog 403', async (t) => {
+  const code = 'ModelTranslationAccess';
+  const dynamicCode = code + 'Dynamic';
+  const spec = { version: 1, kind: 'cmdbBuildView', publish: SHARED,
+    cmdbBuildView: { sections: ['classes', 'domains', 'lookups'] } };
+  const dynamicSpec = { ...spec, publish: { mode: 'dynamicUser' } };
+  let translationStatus = 403;
+  let domainStatus = 200;
+  const mock = await upstream(t, { [code]: spec, [dynamicCode]: dynamicSpec }, ({ pathname }) => {
+    if (pathname.endsWith('/translations')) return { status: translationStatus };
+    if (pathname.endsWith('/classes')) return { data: [{ name: 'Asset', description: 'Original Asset Label', active: true }] };
+    if (pathname.endsWith('/domains')) return { status: domainStatus };
+  });
+  const redis = await redisFixture(t);
+  const request = await backend(t, mock, redis.origin);
+  const readDynamic = () => request('/templates/' + dynamicCode + '/run?json=true&noCache=1', { token: 'reader' });
+  const readSnapshot = () => request('/public-snapshots/' + code + '/run?json=1');
+  const dynamic = await readDynamic();
+  assert.equal(dynamic.status, 200, JSON.stringify(dynamic.json));
+  assert.match(dynamic.json.html, /Original Asset Label/);
+  const published = await publish(request, code, spec);
+  assert.equal(published.status, 200, JSON.stringify(published.json));
+  const before = await readSnapshot();
+  assert.match(before.json.html, /Original Asset Label/);
+  const revision = before.json.cache.snapshotRevision;
+  assert.ok(revision);
+  const refresh = () => request('/templates/' + code + '/refresh-snapshot', {
+    method: 'POST', token: 'editor', body: { expectedMode: 'shared', expectedSnapshotRevision: revision }
+  });
+  for (const [translation, domain, upstreamStatus] of [[401, 200, 401], [403, 403, 403]]) {
+    translationStatus = translation;
+    domainStatus = domain;
+    const denied = await readDynamic();
+    assert.equal(denied.status, 403, JSON.stringify(denied.json));
+    assert.equal(denied.json.reason, 'data_access_denied');
+    assert.equal(denied.json.cmdbuildStatus, upstreamStatus);
+    assert.equal(denied.json.html, undefined);
+    for (const rejected of [await publish(request, code, spec), await refresh()]) {
+      assert.equal(rejected.status, 403, JSON.stringify(rejected.json));
+      assert.equal(rejected.json.reason, 'data_access_denied');
+    }
+    assert.deepEqual(await readSnapshot(), before);
+  }
+});
+
 function snapshotStorageFailure(response, phase, cause) {
   assert.equal(response.status, 503, JSON.stringify(response));
   assert.equal(response.json.success, false);
@@ -3323,6 +3368,94 @@ test('source read treats text and reference labels as local and strict policy bl
     assertSourceRead(response.json.result, 'items', 'broad', 2, 1);
   }
   assert.deepEqual(reads.map(({ rawFilter }) => rawFilter), [null, null]);
+});
+
+test('source read diagnoses the blocking text rule and pushes exact strings without a broad retry', async (t) => {
+  const needle = 'CaseProbe';
+  let reject = false;
+  const { reads, draft } = await sourceReadFixture(t, {
+    rejectFilter: () => reject,
+    cards: () => [
+      { _id: 501, Code: needle, Description: 'DEMO' },
+      { _id: 502, Code: needle.toLowerCase(), Description: 'demo' }
+    ]
+  });
+  const run = (filters, filterJoin = 'all', params = {}, definitions = {}) =>
+    draft('preview', { ...sourceSpec([{ ...SELECT, filters, filterJoin }]), params: definitions }, { params });
+  const exact = { path: 'Code', op: 'equals', scope: 'include', valueExpression: '${param.code}', caseSensitive: true };
+  const id = eq('_id', 501, { scope: 'include' });
+  const definitions = { code: { type: 'string', required: true } };
+  const lower = { ...exact, caseSensitive: false };
+  const blocked = await run([id, lower], 'any', { code: needle }, definitions);
+  assert.equal(blocked.status, 422, JSON.stringify(blocked.json));
+  assert.equal(blocked.json.code, 'report_source_restriction_required');
+  assert.deepEqual(blocked.json.diagnostics.sourceRead, {
+    mode: 'broad', reason: 'case_insensitive_text', stepAlias: 'items', stepType: 'selectCards',
+    upstreamCount: 0, localCount: 0, field: 'Code', operator: 'equals', conditionIndex: 2
+  });
+  assert.doesNotMatch(JSON.stringify([blocked.json.diagnostics, blocked.json.result.trace]), /CaseProbe/);
+  const missing = await run([exact], 'all', {}, definitions);
+  assert.equal(missing.status, 422, JSON.stringify(missing.json));
+  assert.equal(missing.json.code, 'report_source_parameter_required');
+  assert.equal(missing.json.diagnostics.sourceRead.reason, 'missing_parameter');
+  assert.equal(missing.json.diagnostics.sourceRead.conditionIndex, 1);
+  assert.deepEqual(reads, []);
+
+  const success = await run([exact, eq('Description', 'demo')], 'all', { code: needle }, definitions);
+  assert.equal(success.status, 200, JSON.stringify(success.json));
+  assert.deepEqual(success.json.result.tables[0].rows, [{ Code: needle }]);
+  assert.deepEqual(reads.map(({ terms }) => terms), [[['Code', needle]]]);
+  const list = await run([{ ...exact, op: 'in', valueExpression: 'CaseProbe,caseprobe' }]);
+  assert.equal(list.status, 200, JSON.stringify(list.json));
+  assert.deepEqual(reads.at(-1).terms, [['Code', needle], ['Code', needle.toLowerCase()]]);
+  const anchored = await run([id, lower], 'all', { code: needle.toLowerCase() }, definitions);
+  assert.equal(anchored.status, 200, JSON.stringify(anchored.json));
+  assert.deepEqual(anchored.json.result.tables[0].rows, [{ Code: needle }]);
+  assert.deepEqual(reads.at(-1).terms, [['Id', '501']]);
+
+  reject = true;
+  const failed = await run([exact], 'all', { code: needle }, definitions);
+  assert.equal(failed.status, 422, JSON.stringify(failed.json));
+  assert.equal(failed.json.code, 'report_source_filter_rejected');
+  assert.equal(failed.json.diagnostics.sourceRead.field, 'Code');
+  assert.ok(reads.every(({ rawFilter }) => rawFilter !== null));
+});
+
+test('source read validates mandatory IDs before reading and keeps diagnostics within the REST budget', async (t) => {
+  let attributeCalls = 0;
+  let denyAttributes = false;
+  const { reads, request, draft } = await sourceReadFixture(t, {
+    cards: () => [],
+    readExtra: (url) => {
+      if (!url.pathname.endsWith('/Asset/attributes')) return;
+      attributeCalls++;
+      if (denyAttributes) return { status: 403 };
+    }
+  });
+  const missingId = {
+    ...sourceSpec([{ ...SELECT, filters: [eq('_id', 501), { path: 'Site', op: 'equals', compareAs: 'id', valueParam: 'site' }] }]),
+    params: { site: { type: 'integer', default: 42 } }, defaults: { site: '' }
+  };
+  const invalid = await draft('preview', missingId);
+  assert.equal(invalid.status, 422, JSON.stringify(invalid.json));
+  assert.equal(invalid.json.code, 'report_source_filter_invalid');
+  assert.equal(invalid.json.diagnostics.sourceRead.conditionIndex, 2);
+  const strictText = sourceSpec([{ ...SELECT, filters: [eq('Code', 'ABC')] }]);
+  const before = attributeCalls;
+  const withinBudget = await request('/draft/preview?includeDiagrams=false&maxRestCalls=1', {
+    token: 'editor', method: 'POST', body: { template: { code: 'SourceReadFixture', spec: strictText } }
+  });
+  assert.equal(withinBudget.status, 422, JSON.stringify(withinBudget.json));
+  assert.equal(withinBudget.json.code, 'report_source_restriction_required');
+  assert.equal(withinBudget.json.diagnostics.sourceRead.conditionIndex, 1);
+  assert.equal(attributeCalls, before);
+  denyAttributes = true;
+  const noSchema = await draft('preview', strictText);
+  assert.equal(noSchema.status, 422, JSON.stringify(noSchema.json));
+  assert.equal(noSchema.json.code, 'report_source_restriction_required');
+  assert.equal(noSchema.json.diagnostics.sourceRead.reason, 'unsupported_filter');
+  assert.equal(attributeCalls, before + 1);
+  assert.deepEqual(reads, []);
 });
 
 test('source read never falls back to an unfiltered list on a filtered miss or upstream rejection', async (t) => {

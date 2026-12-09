@@ -2202,7 +2202,7 @@ test('snapshot publication saves static settings, reads a baseline and skips sta
 test('dynamic runtime explains that snapshot publication is unavailable', () => {
   assert.match(proxySource, /publicationDynamicHint/);
   assert.match(proxySource, /snapshotPublicationEnabled/);
-  assert.match(proxySource, /var publishTitle = templatePublishBlockTitle\(saveTitle, snapshotPublicationEnabled\)/);
+  assert.match(proxySource, /var publishTitle = templatePublishBlockTitle\(saveTitle, snapshotPublicationEnabled, selected\)/);
   assert.match(proxySource, /publishEnabled \? '' : t\('publicationDynamicHint'\)/);
 });
 
@@ -2291,7 +2291,7 @@ test('object group editor uses one right expression for literals, parameters, an
   const normalizeStart = proxySource.indexOf('function normalizeObjectSelection(selection, index)');
   const inferStart = proxySource.indexOf('function inferObjectGroupModel(spec)');
   const renderStart = proxySource.indexOf('function renderObjectGroupSelection(selection, index, spec, expanded, selections)');
-  const renderRuleStart = proxySource.indexOf('function renderObjectGroupScopeRuleRow(rule, className, selections, selectionIndex, sourceAlias, spec, ruleIndex)');
+  const renderRuleStart = proxySource.indexOf('function renderObjectGroupScopeRuleRow(');
   const renderRuleEnd = proxySource.indexOf('function objectGroupPathHintOptions(className)');
   const buildStart = proxySource.indexOf('function buildObjectGroupSpec(model, previousSpec)');
   const captureStart = proxySource.indexOf('function captureObjectGroupDraftFromDom()');

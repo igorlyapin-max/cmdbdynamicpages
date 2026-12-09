@@ -737,7 +737,8 @@ paths:
       description: >
         Обычное глобальное `Сохранить` для нового шаблона. Требует create
         permission, сохраняет canonical `spec.authoring` вместе с executable
-        Spec и записывает версию CMDB. Хранилище принимает неполное authoring.
+        Spec и записывает версию CMDB. Для активного импорта (`transferCreate: true`)
+        повторно проверяет готовность определения и модель назначения.
       security:
         - cmdbuildCookie: []
           csrfHeader: []
@@ -748,10 +749,12 @@ paths:
             schema:
               $ref: "#/components/schemas/TemplatePayload"
       responses:
-        "200":
+        "201":
           description: Шаблон создан
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
+        "422":
+          $ref: "#/components/responses/TemplateActivationIncomplete"
   /cmdbuild/custom-api/templates/{code}:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
@@ -785,6 +788,9 @@ paths:
         При наличии transferReplace применяется отдельная ветка: проверяются
         identity, revision и права назначения, повторно валидируется итоговый
         нормализованный spec, затем отправляется частичный PUT без Code, Active и Owner.
+        Обычный PUT с переходом из неактивного состояния в активное повторно
+        проверяет готовность определения и модель назначения; пропуск active
+        сохраняет текущую активность.
       security:
         - cmdbuildCookie: []
           csrfHeader: []
@@ -824,20 +830,22 @@ paths:
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
         "422":
-          description: Итоговое определение transferReplace не готово к выполнению; шаблон и история не изменены
+          description: Определение не готово к замене или активации; шаблон и история не изменены
           content:
             application/json:
               schema:
-                type: object
-                required: [success, code, message, issues]
-                properties:
-                  success: { type: boolean, enum: [false] }
-                  code: { type: string, enum: [template_transfer_incomplete] }
-                  message: { type: string }
-                  issues:
-                    type: array
-                    items:
-                      $ref: "#/components/schemas/TemplateTransferIssue"
+                oneOf:
+                  - $ref: "#/components/schemas/TemplateActivationBlocked"
+                  - type: object
+                    required: [success, code, message, issues]
+                    properties:
+                      success: { type: boolean, enum: [false] }
+                      code: { type: string, enum: [template_transfer_incomplete] }
+                      message: { type: string }
+                      issues:
+                        type: array
+                        items:
+                          $ref: "#/components/schemas/TemplateTransferIssue"
         "502":
           $ref: "#/components/responses/TemplateMutationFailed"
         "503":
@@ -2860,6 +2868,12 @@ components:
                   success: { type: boolean, enum: [false] }
                   reason: { type: string, enum: [runtime_cache_unavailable] }
                   message: { type: string }
+    TemplateActivationIncomplete:
+      description: Шаблон не готов к активации; запись не выполнялась. В errors указана причина, включая блокируемый источник или недоступность конфигурации контура.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/TemplateActivationBlocked"
     TemplateMutationFailed:
       description: >
         CMDB отклонила запрос или результат записи не подтверждён. При
@@ -3256,11 +3270,12 @@ components:
               required: [mode, reason, upstreamCount, localCount]
               properties:
                 mode: { type: string, enum: [filtered, anchored, bounded, broad] }
-                reason: { type: string, enum: [unsupported_filter, unrestricted_source, missing_parameter, upstream_rejected_filter, invalid_filter_value] }
+                reason: { type: string, enum: [unsupported_filter, unrestricted_source, case_insensitive_text, missing_parameter, missing_source_value, upstream_rejected_filter, invalid_filter_value] }
                 stepAlias: { type: string }
                 stepType: { type: string }
                 field: { type: string }
                 operator: { type: string }
+                conditionIndex: { type: integer, minimum: 1, description: "One-based position of the condition in the selection." }
                 upstreamCount: { type: integer, minimum: 0 }
                 localCount: { type: integer, minimum: 0 }
     DraftPreviewExecutionLimitError:
@@ -3574,7 +3589,7 @@ components:
               items:
                 $ref: "#/components/schemas/TemplateTransferReference"
             summary: { type: object, additionalProperties: true }
-            executionReady: { type: boolean, description: 'false не мешает staging; сохранение незавершённого определения допускается только как новой неактивной копии' }
+            executionReady: { type: boolean, description: 'false не мешает staging; для нового импорта проверяются доступность конфигурации и отсутствие заведомо блокируемых источников. Незавершённое определение можно сохранить только как новую неактивную копию.' }
         changes:
           type: object
           additionalProperties: true
@@ -4793,6 +4808,10 @@ components:
           type: string
           description: Необязательная оптимистическая защита обновления. Если передана при обновлении, backend возвращает 409 при несовпадении хэша сохранённого spec шаблона.
           pattern: "^[a-f0-9]{64}$"
+        transferCreate:
+          type: boolean
+          enum: [true]
+          description: Только POST. Сохранение подготовленного нового импорта. При active=true проверяется итоговое определение и модель назначения.
         transferReplace:
           type: object
           description: Только PUT. Явная замена после Prepare; при её наличии expectedSpecHash, Active и Owner не применяются.
@@ -4866,6 +4885,17 @@ components:
               type: object
               description: Статус строгой execution-валидации сохранённого Spec. Успешное Save может вернуть неполный неисполняемый authoring draft.
               additionalProperties: true
+    TemplateActivationBlocked:
+      type: object
+      required: [success, code, message, errors]
+      properties:
+        success: { type: boolean, enum: [false] }
+        code: { type: string, enum: [template_activation_incomplete] }
+        message: { type: string }
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/TemplateTransferIssue"
     TemplateMutationResponse:
       allOf:
         - $ref: "#/components/schemas/TemplateResponse"
@@ -5288,7 +5318,8 @@ components:
         interpretation: { type: object, additionalProperties: true }
         mapping: { type: object, additionalProperties: true }
         assistantRestoreWarning: { type: string }
-        preview: { type: object, additionalProperties: true }
+        preview:
+          $ref: "#/components/schemas/DiagramImportSourcePreview"
         catalog: { type: object, additionalProperties: true }
     DiagramImportRefreshResponse:
       type: object
@@ -5364,6 +5395,30 @@ components:
           description: CMDP_D2_IMPORT_MAX_ELEMENTS по умолчанию 5000, абсолютный предел 50000; также действует суммарный бюджет входа.
           items:
             $ref: "#/components/schemas/DiagramImportEndpointProfile"
+    DiagramImportSourcePreview:
+      type: object
+      description: Ограниченные данные о рендеринге исходного шаблона D2 и очищенные данные SVG.
+      additionalProperties: true
+      properties:
+        sourceErrors:
+          type: array
+          maxItems: 20
+          description: Только ошибки рендера с подтверждённой позицией в исходнике stdin. Строки и байтовые столбцы UTF-8 начинаются с 1.
+          items:
+            type: object
+            required: [message, range]
+            properties:
+              message: { type: string, maxLength: 500 }
+              range:
+                type: object
+                required: [start]
+                properties:
+                  start:
+                    type: object
+                    required: [line, column]
+                    properties:
+                      line: { type: integer, minimum: 1 }
+                      column: { type: integer, minimum: 1 }
     DiagramImportAnalyzeResponse:
       type: object
       additionalProperties: false
@@ -5383,9 +5438,7 @@ components:
         diagnostics:
           $ref: "#/components/schemas/DiagramImportDiagnostics"
         preview:
-          type: object
-          description: Ограниченные данные о состоянии рендеринга D2 и очищенные метаданные предварительного просмотра SVG.
-          additionalProperties: true
+          $ref: "#/components/schemas/DiagramImportSourcePreview"
         catalog:
           type: object
           description: Каталог CMDBuild с учётом прав доступа, используемый для детерминированной проверки.

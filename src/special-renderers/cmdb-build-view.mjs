@@ -1,5 +1,6 @@
 export const CMDB_BUILD_VIEW_KIND = 'cmdbBuildView';
 export const DEFAULT_CMDB_BUILD_VIEW_CODE = 'CmdbBuildView';
+export const CMDB_BUILD_VIEW_TRANSLATIONS_PATH = '/cmdbuild/services/rest/v3/translations?scope=service&limit=100000';
 
 const SYSTEM_ATTRIBUTE_NAMES = new Set(['Id', 'IdClass', 'IdTenant']);
 const ANCHOR_SAFE_RE = /[^A-Za-z0-9_-]+/g;
@@ -219,7 +220,7 @@ async function loadTranslationMap(cmdbuildExecRequest) {
   const translations = {};
   let rows;
   try {
-    rows = await readCmdbData(cmdbuildExecRequest, '/cmdbuild/services/rest/v3/translations?scope=service&limit=100000');
+    rows = await readCmdbData(cmdbuildExecRequest, CMDB_BUILD_VIEW_TRANSLATIONS_PATH);
   } catch (error) {
     // Translations are optional, but an expired session must still stop the view.
     if ([error?.cmdbuildStatus, error?.statusCode].some((status) => Number(status) === 401)) throw error;

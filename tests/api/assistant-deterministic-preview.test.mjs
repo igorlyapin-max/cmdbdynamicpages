@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { URL } from 'node:url';
 import { compileObjectFlowToSpec, objectFlowStageSummaries } from '../../scripts/assistant-object-flow.mjs';
 import {
@@ -4605,6 +4608,56 @@ test('D2 import preview adds frames for styled Markdown nodes', async (t) => {
   assert.match(analyzed.json.preview.content, /data-cmdp-d2-markdown-frame="true"/);
   assert.match(analyzed.json.preview.content, /fill="#EFF6FF" stroke="#1D4ED8" stroke-width="2" rx="8" stroke-dasharray="14,14" x="20" y="30" width="180" height="64"/);
   assert.match(analyzed.json.preview.content, /Markdown frame preview/);
+  assert.deepEqual(analyzed.json.preview.sourceErrors, []);
+});
+
+test('D2 import preview reports only complete renderer diagnostics located in stdin', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'cmdp-d2-source-errors-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const binary = join(directory, 'd2');
+  const located = 'err: failed to compile -: -:2:20: unknown shape "nonsense"\nerr: -:3:16: unknown shape "nope"\n';
+  const generic = 'err: renderer failure (see log -:2:20: details)\nerr: -:2:20: not a compile diagnostic\n';
+  const external = 'err: failed to compile -: imported.d2:2:20: unknown shape "nonsense"\n';
+  const bounds = 'err: failed to compile -: -:2:3: inside a UTF-8 character\nerr: -:3:999: outside the line\nerr: -:999:1: outside the source\n';
+  const truncated = located + 'x'.repeat(4096);
+  const outputs = { located, generic, external, bounds, truncated, partial: located.trimEnd(), timeout: located };
+  await writeFile(binary, '#!/usr/bin/env node\n' + [
+    'let source = "";',
+    'process.stdin.setEncoding("utf8");',
+    'process.stdin.on("data", (chunk) => { source += chunk; });',
+    'process.stdin.on("end", () => {',
+    '  const mode = source.split(/\\r?\\n/)[0].slice(2);',
+    '  process.stderr.write((' + JSON.stringify(outputs) + ')[mode] || "unexpected input\\n");',
+    '  process.exitCode = 1;',
+    '  if (mode === "timeout") setTimeout(() => {}, 10000);',
+    '});'
+  ].join('\n'), { mode: 0o700 });
+  const mock = await startMockCmdbuild(t);
+  const backendPort = await freePort();
+  await startBackend(t, backendPort, mock.origin, {
+    CMDP_D2_BINARY: binary, CMDP_D2_RENDER_ENABLED: 'true', CMDP_D2_TIMEOUT_MS: '500'
+  });
+  const origin = 'http://127.0.0.1:' + backendPort;
+  const cookie = testCmdbuildAuthorizationCookie('d2-source-errors');
+  const csrf = await requestJson('GET', origin + '/cmdbuild/custom-api/csrf', undefined, { cookie });
+  const headers = { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token };
+  const currentSpec = apiObjectFlowSpec([{ alias: 'assets', className: 'ARM', columns: ['Code'] }]);
+
+  for (const mode of Object.keys(outputs)) {
+    // Keep the CLI byte offsets for a quoted key containing Cyrillic and an astral character.
+    const source = '# ' + mode + '\r\n"\u0430\u{1f600}": { shape: nonsense }\r\nnext: { shape: nope }\r\n';
+    const result = await requestJson('POST', origin + '/cmdbuild/custom-api/draft/diagram-import/analyze', {
+      templateCode: 'PreviewSourceErrors', baseSpecHash: hashJson(currentSpec), currentSpec, d2Source: source
+    }, headers);
+    assert.equal(result.statusCode, 200, result.body);
+    assert.ok(result.json.proposal);
+    assert.equal(result.json.preview.rendered, false, mode);
+    assert.equal(result.json.preview.reason, mode === 'timeout' ? 'timeout' : 'exit_code', mode);
+    assert.deepEqual(result.json.preview.sourceErrors, mode === 'located' ? [
+      { message: 'unknown shape "nonsense"', range: { start: { line: 2, column: 20 } } },
+      { message: 'unknown shape "nope"', range: { start: { line: 3, column: 16 } } }
+    ] : [], mode);
+  }
 });
 
 test('D2 import analysis keeps the structural proposal when preview rendering is unavailable', async (t) => {
@@ -4629,6 +4682,7 @@ test('D2 import analysis keeps the structural proposal when preview rendering is
   assert.equal(response.json.preview.rendered, false);
   assert.equal(response.json.preview.content, '');
   assert.equal(response.json.preview.reason, 'disabled');
+  assert.deepEqual(response.json.preview.sourceErrors, []);
   assert.match(response.json.preview.renderError, /disabled/i);
   assert.equal(backend.exitCode, null);
 });
@@ -7660,6 +7714,7 @@ async function startSnapshotRedisFixture(t) {
           return socket.end('+OK\r\n');
         case 'MSET': {
           if (faults.mset === 'denied') return socket.end("-NOPERM this user has no permissions to run the 'mset' command\r\n");
+          if (faults.mset === 'oom') return socket.end("-OOM command not allowed when used memory > 'maxmemory'.\r\n");
           if (faults.mset === true) return socket.end('-ERR cannot persist revocation\r\n');
           const pairs = [key, ...args];
           for (let i = 0; i < pairs.length; i += 2) values.set(pairs[i], pairs[i + 1]);
@@ -7778,30 +7833,32 @@ test('snapshot revocation with a lost MSET ACK leaves both rename markers discov
   assert.ok(!mock.requests.some(({ method }) => method === 'DELETE'));
 });
 
-test('snapshot revocation reports a rejected MSET without pending markers or a CMDB write', async (t) => {
-  const code = 'DeniedRevocationMarker';
-  const spec = publishSpec();
-  const redis = await startSnapshotRedisFixture(t);
-  const { templateUrl, headers, backend, mock } = await startTemplateRace(t, code, {
-    templates: [templateCard(code, spec)]
-  }, redis.env);
-  redis.faults.mset = 'denied';
-  const requestId = 'denied-revocation-marker-fixture';
-  const result = await requestJson('PUT', templateUrl, { code: code + 'Renamed', expectedSpecHash: hashJson(spec), spec },
-    { ...headers, 'x-request-id': requestId });
-  assert.equal(result.statusCode, 503, result.body);
-  assert.equal(result.json.code, 'snapshot_revocation_unavailable');
-  assert.notEqual(result.json.snapshotRevocationPending, true);
-  const diagnostic = result.json.diagnostics.snapshotRevocation;
-  assert.equal(diagnostic.templateOutcome, 'not_started');
-  assert.equal(diagnostic.markerOutcome, 'rejected');
-  assert.equal(diagnostic.cause, 'access_denied');
-  const [attempt, failure] = await assertSnapshotRevocationLog(backend, requestId, diagnostic.operationId, ['attempted', 'unavailable'], 2);
-  assert.equal(failure.reason, 'pending_write_rejected');
-  assert.deepEqual(failure.snapshotRevocation, diagnostic);
-  assert.ok(attempt.stateKeys.every((key) => !redis.values.has(key)));
-  assert.ok(!mock.requests.some(({ method }) => method === 'PUT'));
-});
+for (const [fault, cause] of [['denied', 'access_denied'], ['oom', 'unavailable']]) {
+  test(`snapshot revocation reports a rejected MSET (${fault}) without pending markers or a CMDB write`, async (t) => {
+    const code = 'DeniedRevocationMarker';
+    const spec = publishSpec();
+    const redis = await startSnapshotRedisFixture(t);
+    const { templateUrl, headers, backend, mock } = await startTemplateRace(t, code, {
+      templates: [templateCard(code, spec)]
+    }, redis.env);
+    redis.faults.mset = fault;
+    const requestId = fault + '-revocation-marker-fixture';
+    const result = await requestJson('PUT', templateUrl, { code: code + 'Renamed', expectedSpecHash: hashJson(spec), spec },
+      { ...headers, 'x-request-id': requestId });
+    assert.equal(result.statusCode, 503, result.body);
+    assert.equal(result.json.code, 'snapshot_revocation_unavailable');
+    assert.notEqual(result.json.snapshotRevocationPending, true);
+    const diagnostic = result.json.diagnostics.snapshotRevocation;
+    assert.equal(diagnostic.templateOutcome, 'not_started');
+    assert.equal(diagnostic.markerOutcome, 'rejected');
+    assert.equal(diagnostic.cause, cause);
+    const [attempt, failure] = await assertSnapshotRevocationLog(backend, requestId, diagnostic.operationId, ['attempted', 'unavailable'], 2);
+    assert.equal(failure.reason, 'pending_write_rejected');
+    assert.deepEqual(failure.snapshotRevocation, diagnostic);
+    assert.ok(attempt.stateKeys.every((key) => !redis.values.has(key)));
+    assert.ok(!mock.requests.some(({ method }) => method === 'PUT'));
+  });
+}
 
 test('snapshot revocation reports pending if restoration of a rejected write cannot be confirmed', async (t) => {
   const code = 'RejectedSnapshotRestoreUnavailable';
@@ -10689,7 +10746,7 @@ test('template transfer export uses current unsaved authoring without writes or 
   assert.equal(fixture.backend.exitCode, null);
 });
 
-test('template transfer prepare new is inactive and preserves IDs, names and prompts without writes', async (t) => {
+test('template transfer prepare recommends activity from readiness and preserves IDs, names and prompts without writes', async (t) => {
   const fixture = await transferApiFixture(t);
   const source = transferAuthoringTemplate();
   const exported = await fixture.post('export', { template: source });
@@ -10700,7 +10757,7 @@ test('template transfer prepare new is inactive and preserves IDs, names and pro
   assert.equal(prepared.statusCode, 200, prepared.body);
   assert.equal(prepared.json.template.code, 'PortableNew');
   assert.equal(prepared.json.template.description, 'Target description');
-  assert.equal(prepared.json.template.active, false);
+  assert.equal(prepared.json.template.active, prepared.json.checks.executionReady);
   assert.ok(!prepared.json.template.id);
   assert.deepEqual(prepared.json.template.spec.visualModel, source.spec.visualModel);
   assert.deepEqual(prepared.json.template.spec.visualModels, source.spec.visualModels);
@@ -10711,6 +10768,101 @@ test('template transfer prepare new is inactive and preserves IDs, names and pro
   assert.ok(Array.isArray(prepared.json.checks.environmentReferences));
   assert.ok(Object.hasOwn(prepared.json, 'changes'));
   assertTransferReadOnly(fixture.mock);
+});
+
+test('template transfer validates active creation and inactive-to-active changes before writing', async (t) => {
+  const fixture = await transferApiFixture(t, { persistNewTemplates: true, templateCodeFilter: true, templates: [] });
+  const ready = apiObjectFlowSpec([{ alias: 'assets', className: 'ARM', columns: ['Code'] }]);
+  const incomplete = apiObjectFlowSpec([{ alias: 'assets', className: 'MissingActivationClass', columns: ['Code'] }]);
+  const run = (code, spec, active) => fixture.create({ code, spec, active, transferCreate: true });
+  const blocked = await run('BlockedActivation', incomplete, true);
+  assert.equal(blocked.statusCode, 422, blocked.body);
+  assert.equal(blocked.json.code, 'template_activation_incomplete');
+  assert.ok(blocked.json.errors.length);
+  assertTransferReadOnly(fixture.mock);
+
+  const active = await run('ReadyActivation', ready, true);
+  assert.equal(active.statusCode, 201, active.body);
+  assert.equal(active.json.template.active, true);
+  const inactive = await run('BlockedActivation', incomplete, false);
+  assert.equal(inactive.statusCode, 201, inactive.body);
+  assert.equal(inactive.json.template.active, false);
+  const unchanged = await fixture.put('BlockedActivation', { code: 'BlockedActivation', spec: incomplete, description: 'Draft' });
+  assert.equal(unchanged.statusCode, 200, unchanged.body);
+  assert.equal(unchanged.json.template.active, false, 'omitting activity does not activate a draft');
+
+  const before = fixture.mock.requests.length;
+  const rejected = await fixture.put('BlockedActivation', { code: 'BlockedActivation', spec: incomplete, active: true });
+  assert.equal(rejected.statusCode, 422, rejected.body);
+  assert.equal(rejected.json.code, 'template_activation_incomplete');
+  assert.ok(fixture.mock.requests.slice(before).every(({ method }) => method === 'GET'));
+  const activated = await fixture.put('BlockedActivation', { code: 'BlockedActivation', spec: ready, active: true });
+  assert.equal(activated.statusCode, 200, activated.body);
+  assert.equal(activated.json.template.active, true);
+});
+
+test('template transfer activation checks effective source restrictions and strict runtime settings', async (t) => {
+  let denyConfig = false;
+  const fixture = await transferApiFixture(t, {
+    persistNewTemplates: true, templateCodeFilter: true, templates: [],
+    responseOverride(url, request) {
+      if (denyConfig && request.method === 'GET' && url.pathname.endsWith('/Cst_QueryToolConfig/cards')) {
+        return { statusCode: 403, body: { success: false } };
+      }
+    }
+  });
+  const spec = {
+    version: 1, execution: { requireSourceRestriction: true },
+    params: { is: { type: 'string', required: true } },
+    steps: [{ type: 'selectCards', as: 'assets', className: 'ARM' }],
+    result: { tables: [{ name: 'assets', columns: ['Code'] }] }
+  };
+  const eligible = { ...spec, steps: [{ ...spec.steps[0], filters: [{ path: 'Code', op: 'equals', valueParam: 'is', caseSensitive: true }] },
+    { type: 'selectCards', as: 'unused', className: 'ARM' }] };
+  const prepare = async (definition, code) => {
+    const exported = await fixture.post('export', { template: { code, spec: definition } });
+    assert.equal(exported.statusCode, 200, exported.body);
+    const result = await fixture.post('prepare', { package: exported.json.package, mode: 'new', targetCode: code });
+    assert.equal(result.statusCode, 200, result.body);
+    return result.json;
+  };
+  const create = (code, definition, active = true) => fixture.create({ code, spec: definition, active, transferCreate: true });
+  const blocked = await prepare(spec, 'BlockedSource');
+  assert.equal(blocked.template.active, false);
+  assert.equal(blocked.checks.executionReady, false);
+  assert.ok(blocked.checks.issues.some(({ code, path }) => code === 'report_source_restriction_required' && path === '$.spec.steps[0]'));
+  const rejected = await create('BlockedSource', spec);
+  assert.equal(rejected.statusCode, 422, rejected.body);
+  assert.equal(rejected.json.errors[0].code, 'report_source_restriction_required');
+  const ready = await prepare(eligible, 'Eligible');
+  assert.equal(ready.template.active, true, JSON.stringify(ready.checks));
+  assert.equal(ready.checks.executionReady, true);
+  const keyed = { ...spec, result: { tables: [{ ...spec.result.tables[0], presentation: { largeTable: {
+    mode: 'key', selector: { kind: 'class', source: 'ARM', idField: 'Code', labelField: 'Code', matchField: 'Code' }
+  } } }] } };
+  assert.equal((await prepare(keyed, 'AnchoredDynamic')).template.active, true);
+  const staticKeyed = { ...keyed, publish: { mode: 'staticSnapshot', warningAccepted: true } };
+  assert.equal((await prepare(staticKeyed, 'UnanchoredStatic')).template.active, false);
+  denyConfig = true;
+  const configBlocked = await prepare(eligible, 'ConfigDenied');
+  assert.equal(configBlocked.template.active, false);
+  assert.equal(configBlocked.checks.issues[0].code, 'report_runtime_config_unavailable');
+  const configRejected = await create('ConfigDenied', eligible);
+  assert.equal(configRejected.statusCode, 422, configRejected.body);
+  assert.equal(configRejected.json.errors[0].code, 'report_runtime_config_unavailable');
+  assertTransferReadOnly(fixture.mock);
+  const inactive = await create('ConfigDenied', eligible, false);
+  assert.equal(inactive.statusCode, 201, inactive.body);
+  const before = fixture.mock.requests.length;
+  const refused = await fixture.put('ConfigDenied', { code: 'ConfigDenied', spec: eligible, active: true });
+  assert.equal(refused.statusCode, 422, refused.body);
+  assert.equal(refused.json.errors[0].code, 'report_runtime_config_unavailable');
+  assert.ok(fixture.mock.requests.slice(before).every(({ method }) => method === 'GET'));
+  assert.ok(fixture.mock.requests.every(({ pathname }) => !pathname.includes('/classes/ARM/cards')));
+  denyConfig = false;
+  const activated = await fixture.put('ConfigDenied', { code: 'ConfigDenied', spec: eligible, active: true });
+  assert.equal(activated.statusCode, 200, activated.body);
+  assert.equal(activated.json.template.active, true);
 });
 
 test('template transfer replace keeps target identity/activity/hash and rejects stale hash or new collision', async (t) => {

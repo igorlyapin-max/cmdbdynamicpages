@@ -66,12 +66,13 @@ async function findFixture(get) {
     const cards = await get(path, { limit: 8 });
     for (const { name: ref } of refs) {
       const usable = Array.isArray(cards.json?.data) ? cards.json.data.filter((row) => validId(row._id) && validId(row[ref])) : [];
-      const a = usable?.[0];
-      const b = usable?.find((row) => String(row[ref]) !== String(a[ref]));
-      if (a && b) return { cls, ref, a, b, path: `${rest}${path}` };
+      const a = usable?.find(({ Code }) => typeof Code === 'string' && /[a-z]/i.test(Code) && Code.length <= 256 && !Code.includes(','));
+      if (!a) continue;
+      const b = usable.find((row) => String(row[ref]) !== String(a[ref]));
+      if (b) return { cls, ref, a, b, path: `${rest}${path}` };
     }
   }
-  throw new SmokeError('No readable class with two sampled cards having distinct direct reference IDs; no fixture was created.');
+  throw new SmokeError('No readable sample with a case-testable Code and distinct direct reference IDs; no fixture was created.');
 }
 
 async function listen(server) {
@@ -211,6 +212,27 @@ async function main() {
       `${name}: BFF result IDs or filtered trace counts did not match.`);
       emit({ case: name, cmdbuild: direct.status, preview: preview.status, wireMatch: observed,
         upstreamCount: trace.upstreamCount, localCount: trace.localCount });
+    }
+
+    matches.clear();
+    const localCode = await draft('preview', [eq('Code', a.Code)]);
+    check(localCode.status === 422 && localCode.json?.diagnostics?.sourceRead?.reason === 'case_insensitive_text' && matches.size === 0,
+      `Case-insensitive Code was not blocked before the cards read (HTTP ${localCode.status}).`);
+    emit({ case: 'code-default-blocked', http: localCode.status, cardReads: matches.size });
+
+    const alternateCode = a.Code.replace(/[a-z]/i, (ch) => ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase());
+    for (const [name, value, expectedIds] of [
+      ['code-exact-case', a.Code, [String(a._id)]], ['code-different-case', alternateCode, []]
+    ]) {
+      matches.clear();
+      const wire = both(leaf('Id', a._id), leaf('Code', value));
+      const direct = await get(path.slice(rest.length), { limit: 4, filter: wire });
+      const preview = await draft('preview', [eq('_id', a._id), eq('Code', value, { caseSensitive: true })]);
+      const observed = matches.size === 1 && [...matches].every((item) => item !== null && same(JSON.parse(item), wire));
+      const rows = ids(preview.json?.result?.tables?.[0]?.rows);
+      check(direct.status === 200 && Array.isArray(direct.json?.data) && preview.status === 200 && observed && same(rows, expectedIds),
+        `${name}: exact Code did not produce the expected preview (HTTP ${preview.status}, wire match ${observed}).`);
+      emit({ case: name, cmdbuild: direct.status, cmdbuildMatches: direct.json.data.length, preview: preview.status, previewMatches: rows.length, wireMatch: observed });
     }
 
     matches.clear();
