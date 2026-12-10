@@ -53,6 +53,8 @@ import {
   d2RendererConfigSummary,
   d2CacheContext,
   d2WorkflowStatusForSpec,
+  runtimeD2ExecutableAttested,
+  scopeRuntimeD2Download,
   diagramAuthoringStatusForSpec,
   decorateD2MarkdownFrames,
   diagramSvgExecutionContract,
@@ -2229,6 +2231,65 @@ test('D2 mapping keeps its signed executable inputs on reload and ignores a prom
   assert.equal(reviewedImport.mappingValidation.status, 'valid');
   assert.equal(diagramImportMappingValidationIsCurrent(reviewedImport), true);
   assert.equal((await d2WorkflowStatusForSpec(reviewed)).state, 'applied');
+});
+
+test('runtime D2 attests the saved graph and relevant steps against signed compiler output', async () => {
+  const { currentSpec, proposal, roles } = d2StructureTreeFixture();
+  const base = structureTreeWithStage(proposal.structureTree, roles.vlan.id, 'selection:systemsA');
+  const vlan = base.items.find((item) => item.roleId === roles.vlan.id);
+  const tree = structureTreeItemWithSource(base, vlan.id, 'selection:systemsA', {
+    conditions: { ruleJoin: 'all', rules: [{
+      action: 'include', op: 'equals', leftColumn: 'Description',
+      rightStageId: 'selection:systemsB', rightColumn: 'Description'
+    }] }
+  });
+  const applied = JSON.parse(JSON.stringify(applyDiagramImportProposal(currentSpec, proposal, [], [], tree)));
+  const diagram = applied.result.diagrams[0];
+  const unchanged = structuredClone(applied);
+  assert.equal(await runtimeD2ExecutableAttested(applied, diagram), true);
+  assert.deepEqual(applied, unchanged);
+  const changed = structuredClone(applied);
+  const altered = changed.result.diagrams[0];
+  altered.nodeMappings[0].labelTemplate += ' (edited)';
+  assert.equal((await d2WorkflowStatusForSpec(changed)).state, 'applied', 'authoring signature alone covers neither the outer mapping nor the rendered label');
+  assert.equal(await runtimeD2ExecutableAttested(changed, altered), false);
+  const changedStep = structuredClone(applied);
+  const condition = changedStep.steps.find((step) => step.type === 'semiJoinRows' && step.managedBy === 'd2ImportV3');
+  assert.ok(condition);
+  condition.limit = 17;
+  assert.equal((await d2WorkflowStatusForSpec(changedStep)).state, 'applied');
+  assert.equal(await runtimeD2ExecutableAttested(changedStep, changedStep.result.diagrams[0]), false);
+  const scoped = { ...applied, steps: [] };
+  assert.equal(await runtimeD2ExecutableAttested(applied, diagram, scoped), false);
+  const download = scopeRuntimeD2Download(applied, diagram.id);
+  assert.equal(await runtimeD2ExecutableAttested(applied, diagram, download.spec), true);
+});
+
+test('runtime D2 download scopes by saved identity before executing any dependencies', () => {
+  const blocked = { id: 'blocked-id', name: 'Blocked', nodeMappings: [{ from: 'blocked' }] };
+  const allowed = { id: 'allowed-id', name: 'Allowed', nodeMappings: [{ from: 'graph' }] };
+  const template = { version: 1, steps: [
+    { type: 'selectCards', as: 'base', className: 'Asset' },
+    { type: 'selectCards', as: 'blocked', className: 'Blocked' },
+    { type: 'filterRows', as: 'graph', from: 'base' }
+  ], result: { diagrams: [blocked, allowed], tables: [{ name: 'blocked' }], presentation: { tables: [{ name: 'blocked' }] } } };
+  for (const selector of ['allowed-id', 'Allowed', '1']) {
+    const scoped = scopeRuntimeD2Download(template, selector, 1);
+    assert.equal(scoped.diagram, allowed);
+    assert.equal(scoped.index, 1);
+    assert.deepEqual(scoped.spec.result.diagrams, [allowed]);
+    assert.deepEqual(scoped.spec.result.tables, []);
+    assert.deepEqual(scoped.spec.result.presentation.tables, []);
+    assert.deepEqual(scoped.spec.steps.map(({ as }) => as), ['base', 'graph']);
+  }
+  assert.equal(scopeRuntimeD2Download(template, '').diagram, blocked, 'no fallback to a later surviving diagram');
+  assert.equal(scopeRuntimeD2Download(template, '1').diagram, blocked, 'plain numeric URLs keep their original first match');
+  assert.equal(scopeRuntimeD2Download(template, '2').diagram, allowed);
+  assert.throws(() => scopeRuntimeD2Download(template, 'Allowed', 0), { statusCode: 404 });
+  assert.throws(() => scopeRuntimeD2Download(template, 'missing'), { statusCode: 404 });
+  const ambiguous = { ...template, result: { diagrams: [allowed, { ...blocked, title: allowed.name }] } };
+  assert.throws(() => scopeRuntimeD2Download(ambiguous, 'Allowed'), { statusCode: 404 });
+  assert.equal(scopeRuntimeD2Download(ambiguous, 'allowed-id').diagram, allowed);
 });
 
 test('normal template Save keeps applied D2 validation and does not upgrade a retired analysis checkpoint', async () => {

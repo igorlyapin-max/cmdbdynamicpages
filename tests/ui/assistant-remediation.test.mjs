@@ -40,10 +40,10 @@ function clientScript() {
   const startup = "  updateChrome();\n  setupLanguageSelector();\n  if (boot.mode === 'runtime') loadRuntime();\n  else loadDesigner();";
   assert.ok(script.includes(startup));
   // Suppress only startup I/O; retain the real renderers, event handlers and request pipeline.
-  return script.replace(startup, `window.remediation = { state, assistantDiagnosticsUi, renderDesigner,
-    captureVisibleDesignerState, captureRuntimeSettings, runtimeSettingsDraft, defaultRuntimeConfig, defaultSpec,
+  return script.replace(startup, `window.remediation = { state, assistantDiagnosticsUi, renderDesigner, loadDesigner,
+    captureVisibleDesignerState, captureAssistantSettings, runtimeSettingsDraft, defaultRuntimeConfig, defaultSpec,
     hydrateDesignerStateFromTemplate, getRunParamsFromSpec, matchingPickerQuery, flowColumnOptionRows, renderMatchingFieldPage,
-    diagramSourceSelectionRange };
+    diagramSourceSelectionRange, renderCatalogClassSelector };
     setupLanguageSelector();`);
 }
 
@@ -103,11 +103,12 @@ async function withClient(viewport, scenario) {
       };
     });
     await page.addScriptTag({ content: clientScript() });
+    assert.deepEqual(errors, [], 'generated client initializes');
     await page.evaluate(() => {
       const ui = window.remediation;
       ui.state.session = { rolePrivileges: { admin_classes_modify: true } };
       ui.state.config = { exists: true, runtimeConfig: ui.defaultRuntimeConfig() };
-      ui.state.designerSection = 'settings';
+      ui.state.designerSection = 'assistant-settings';
       ui.renderDesigner();
     });
     await scenario({ page, expectRequest, writes });
@@ -143,6 +144,8 @@ const semanticPath = '/cmdbuild/custom-api/assistant/object-flow/semantic-plan';
 const flowPath = '/cmdbuild/custom-api/assistant/object-flow/plan';
 const applyPath = '/cmdbuild/custom-api/draft/object-flow/apply';
 const extractionPath = '/cmdbuild/custom-api/draft/preview';
+const analyzePath = '/cmdbuild/custom-api/draft/diagram-import/analyze';
+const d2ApplyPath = '/cmdbuild/custom-api/draft/diagram-import/apply';
 const widgetRoot = 'Widget_QueryTool';
 const widgetTemplate = { id: 7, code: 'widget-extraction', active: true, specHash: 'saved-widget-spec' };
 const widgetBlock = { id: 'widgets', name: 'Карточки Widget', description: 'Все карточки класса Widget без фильтров', resultKind: 'sourceCards', uses: [] };
@@ -164,24 +167,135 @@ const archiveSelection = { ...widgetFlow.selections[0], id: 'selection:archive',
 const archiveFlow = { ...widgetFlow, selections: [archiveSelection], publishedAlias: 'archive' };
 const combinedWidgetFlow = { ...widgetFlow, selections: [archiveSelection, ...widgetFlow.selections] };
 
-async function openWidgetTemplate(page, section, spec, proposal) {
+for (const width of [1280, 390]) {
+  test(`CMDBuild class pickers share labels, substring search and technical values at ${width}px`, async () => {
+    const viewport = { width, height: 850 };
+    await withClient(viewport, async ({ page, expectRequest }) => {
+      const css = renderDynamicPagesShell({ mode: 'designer', session: {} }).match(/<style>([\s\S]*?)<\/style>/)[1];
+      await page.addStyleTag({ content: css });
+      await openWidgetTemplate(page, 'object-group', draftWithArchive());
+      await page.evaluate(() => {
+        const { state, renderDesigner } = window.remediation;
+        state.catalog = { classes: [
+          { name: 'Widget', description: 'Информационная система' },
+          { name: 'VirtualCI', description: 'Информационная система', parent: 'Widget' },
+          { name: 'NoDescription' },
+          { name: 'SameDescription', description: 'SameDescription' },
+          ...Array.from({ length: 64 }, (_, n) => ({ name: 'Fixture' + String(n).padStart(2, '0'), description: 'Тестовая группа' }))
+        ], domains: [] };
+        state.catalogAttributeLoaded = { widget: true, virtualci: true };
+        state.schemaParents = [{ name: 'ParentCatalog', description: 'Родительская система' }];
+        renderDesigner();
+      });
+      const picker = (field) => page.locator('[data-catalog-class-picker]').filter({ has: page.locator(field) });
+      const toggle = (part) => part.locator('[data-action="catalog-field-picker-toggle"]');
+      const search = (part) => part.getByRole('combobox');
+      const choose = (part, value) => part.locator('[role="option"][data-catalog-field-picker-value="' + value + '"]');
+      const showSection = async (section) => page.evaluate((next) => {
+        const ui = window.remediation;
+        ui.captureVisibleDesignerState();
+        ui.state.designerSection = next;
+        ui.renderDesigner();
+      }, section);
+      const select = async (part, query, value) => {
+        await toggle(part).click();
+        await search(part).fill(query);
+        await choose(part, value).click();
+      };
+      const objectField = '[data-object-selection-field="className"]';
+      const source = picker(objectField);
+      assert.equal(await toggle(source).innerText(), 'Информационная система (Widget)');
+      await toggle(source).click();
+      const menu = source.locator('[data-catalog-field-picker-menu]');
+      const bounds = await menu.boundingBox();
+      assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+      await search(source).fill('СИСТЕМА');
+      assert.deepEqual(await source.getByRole('option').allTextContents(), ['Информационная система (Widget)', 'Информационная система (VirtualCI)']);
+      await search(source).fill('description');
+      assert.deepEqual(await source.getByRole('option').allTextContents(), ['NoDescription', 'SameDescription']);
+      await search(source).fill('не существует');
+      assert.equal(await source.getByRole('option').count(), 0);
+      await search(source).fill('группа');
+      assert.equal(await source.getByRole('option').count(), 60);
+      await source.locator('[data-catalog-field-picker-page="next"]').click();
+      assert.equal(await source.getByRole('option').count(), 4);
+      assert.equal(await choose(source, 'Fixture63').count(), 1);
+      await search(source).fill('RTUAL');
+      await search(source).press('ArrowDown');
+      assert.ok(await search(source).getAttribute('aria-activedescendant'));
+      await search(source).press('Escape');
+      assert.equal(await menu.isVisible(), false);
+      assert.equal(await page.locator(objectField).inputValue(), 'Widget');
+      assert.equal(await toggle(source).evaluate((el) => el === document.activeElement), true);
+      await toggle(source).press('Enter');
+      await search(source).fill('RTUAL');
+      await search(source).press('ArrowDown');
+      await search(source).press('Enter');
+      assert.equal(await page.locator(objectField).inputValue(), 'VirtualCI');
+      assert.equal(await toggle(source).innerText(), 'Информационная система (VirtualCI)');
+      await page.waitForFunction(() => window.remediation.state.selectedTemplate.spec.steps[0].className === 'VirtualCI');
+      assert.equal(await writeAction(page, 'apply-object-group').count(), 0);
+      const save = expectRequest('PUT', '/cmdbuild/custom-api/templates/widget-extraction');
+      await writeAction(page, 'save-template').click();
+      const { body } = await save.received;
+      assert.equal(body.spec.steps[0].className, 'VirtualCI');
+      const savedTemplate = { ...widgetTemplate, ...body, specHash: 'a'.repeat(64) };
+      save.respond({ success: true, template: savedTemplate, executionValidation: { executable: true } });
+      await writeAction(page, 'save-template').waitFor();
+      await openWidgetTemplate(page, 'object-group', savedTemplate.spec);
+      assert.equal(await toggle(source).innerText(), 'Информационная система (VirtualCI)');
+      await showSection('relations');
+      for (const [action, field] of [['add-relation-operation', '[data-relation-operation-field="targetClass"]'],
+        ['add-exists-related-operation', '[data-exists-related-field="targetClass"]']]) {
+        await writeAction(page, action).click();
+        await select(picker(field), 'RTUAL', 'VirtualCI');
+        assert.equal(await page.locator(field).inputValue(), 'VirtualCI');
+        assert.equal(await toggle(picker(field)).innerText(), 'Информационная система (VirtualCI)');
+      }
+
+      await showSection('final-view');
+      await page.locator('#cmdp-view-large-mode').selectOption('key');
+      await page.locator('#cmdp-view-large-selector-mode').selectOption('advanced');
+      await page.locator('#cmdp-view-large-kind').selectOption('class');
+      const largeSource = picker('[data-view-large-field="source"]');
+      await select(largeSource, 'RTUAL', 'VirtualCI');
+      assert.equal(await page.locator('[data-view-large-field="source"]').inputValue(), 'VirtualCI');
+      assert.equal(await toggle(largeSource).innerText(), 'Информационная система (VirtualCI)');
+
+      await showSection('schema');
+      const parent = picker('#cmdp-schema-parent');
+      await select(parent, 'родительская', 'ParentCatalog');
+      assert.equal(await toggle(parent).innerText(), 'Родительская система (ParentCatalog)');
+      await select(parent, 'ManualParent', 'ManualParent');
+      assert.equal(await page.locator('#cmdp-schema-parent').inputValue(), 'ManualParent');
+      assert.equal(await toggle(parent).innerText(), 'ManualParent');
+
+      await page.evaluate(() => {
+        const { renderCatalogClassSelector } = window.remediation;
+        document.querySelector('#app').insertAdjacentHTML('beforeend', renderCatalogClassSelector('MissingClass'));
+      });
+      const catalog = picker('#cmdp-catalog-class');
+      assert.equal(await toggle(catalog).innerText(), 'MissingClass');
+      await toggle(catalog).press('Enter');
+      await search(catalog).fill('RTUAL');
+      await search(catalog).press('Enter');
+      assert.equal(await page.evaluate(() => window.remediation.state.selectedClass), 'VirtualCI');
+    });
+  });
+}
+
+async function openWidgetTemplate(page, section, spec, intent = widgetIntent) {
   await page.locator('#cmdp-language').selectOption('ru');
-  await page.evaluate(({ template, intent, root, section, spec, proposal }) => {
+  await page.evaluate(({ template, intent, root, section, spec }) => {
     const ui = window.remediation;
     ui.state.root = root;
     ui.state.selectedTemplate = { ...template, spec: spec || { ...ui.defaultSpec(), params: {}, steps: [], result: { tables: [] } } };
     ui.state.templates = [structuredClone(ui.state.selectedTemplate)];
     ui.hydrateDesignerStateFromTemplate({ replaceRunParams: true });
     ui.state.assistantObjectFlowIntent = intent;
-    if (proposal) {
-      ui.state.assistantFlowProposal = proposal;
-      ui.state.assistantFlowCanApply = true;
-      ui.state.assistantFlowOutputBindings = intent.blocks.map((block) => ({ blockId: block.id, alias: block.id }));
-    }
     ui.state.designerSection = section;
     ui.renderDesigner();
-  }, { template: widgetTemplate, intent: proposal?.selections.length === 2 ? { ...widgetIntent, blocks: [archiveBlock, widgetBlock] } : widgetIntent,
-    root: widgetRoot, section, spec, proposal });
+  }, { template: widgetTemplate, intent, root: widgetRoot, section, spec });
 }
 
 function draftWithArchive() {
@@ -206,10 +320,10 @@ function draftWithBothSources() {
   } });
 }
 
-async function prepareWidgetFlow(page, expectRequest) {
-  const semanticPlan = { version: 1, blocks: [{ ...widgetBlock, dependencies: [],
-    resultContract: { outputKind: 'sourceCards', outputClass: 'Widget', dependencyPaths: [], relationPredicates: [], attributePredicates: [] }
-  }] };
+async function prepareWidgetFlow(page, expectRequest, { flow = widgetFlow, blocks = [widgetBlock], canApply = true } = {}) {
+  const semanticPlan = { version: 1, blocks: blocks.map((block, index) => ({ ...block, dependencies: [],
+    resultContract: { outputKind: 'sourceCards', outputClass: flow.selections[index].className, dependencyPaths: [], relationPredicates: [], attributePredicates: [] }
+  })) };
   const context = expectRequest('POST', semanticPath);
   await page.locator('[data-action="assistant-flow-prepare"]').click();
   const initial = await context.received;
@@ -228,8 +342,8 @@ async function prepareWidgetFlow(page, expectRequest) {
   assert.equal(generated.root, widgetRoot);
   assert.equal(generated.body.resumeId, initial.body.resumeId);
   assert.deepEqual(generated.body.semanticPlan, semanticPlan);
-  const outputBindings = [{ blockId: widgetBlock.id, alias: 'widgets' }];
-  generate.respond({ success: true, flow: widgetFlow, canApply: true, outputBindings });
+  const outputBindings = blocks.map((block, index) => ({ blockId: block.id, alias: flow.selections[index].alias }));
+  generate.respond({ success: true, flow, canApply, outputBindings });
   return outputBindings;
 }
 
@@ -525,8 +639,7 @@ test('[required:final-data-picker] Designer resolves readable attributes and rel
     await option(bulkGroup, bulkValue).click();
     await assertSelected(bulkPicker, bulkLabel);
 
-    await writeAction(page, 'apply-view-composer').click();
-    await page.locator('#cmdp-designer-notice').getByText('Итоговые данные применены к Spec JSON.', { exact: true }).waitFor();
+    assert.equal(await writeAction(page, 'apply-view-composer').count(), 0);
     const saveResponse = page.waitForResponse((response) =>
       new URL(response.url()).pathname === templateApi + '/' + saved.code && response.request().method() === 'PUT');
     await writeAction(page, 'save-template').click();
@@ -652,7 +765,11 @@ async function openWriteFixture(page, section, params) {
 
 async function selectWriteFixture(page, expectRequest, code) {
   const versions = expectRequest('GET', templateApi + '/' + code + '/versions');
-  await page.locator('[data-action="select-template"][data-code="' + code + '"]').click();
+  const confirmDiscard = (dialog) => dialog.accept();
+  page.on('dialog', confirmDiscard);
+  try {
+    await page.locator('[data-action="select-template"][data-code="' + code + '"]').click();
+  } finally { page.off('dialog', confirmDiscard); }
   await versions.received;
   versions.respond({ success: true, data: [{ id: 1, templateCode: code, spec: {} }] });
   await page.waitForFunction(() => window.remediation.state.templateVersions.length === 1);
@@ -721,16 +838,18 @@ test('pending template writes survive A-B-A reselection and ACKs update the list
     assert.equal(body.spec.publish.paramsMode, 'ignore');
     await openSection(page, 'templates');
     await selectWriteFixture(page, expectRequest, 'write-b');
+    assert.equal(await save.count(), 0, 'the template list has no Save command');
+    await openSection(page, 'template');
     assert.equal(await save.isEnabled(), true, 'a different template is not locked');
+    await openSection(page, 'templates');
     await selectWriteFixture(page, expectRequest, 'write-a');
+    await openSection(page, 'publication');
     assert.equal(await save.isDisabled(), true);
     await save.dispatchEvent('click');
-    await openSection(page, 'publication');
     assert.equal(await publish.isDisabled(), true);
     await page.locator('#cmdp-publish-public-d2-source').check();
     await openSection(page, 'templates');
-    await page.locator('[data-action="select-template"][data-code="write-a"]').click();
-    assert.equal(await save.isDisabled(), true);
+    assert.equal(await save.count(), 0);
 
     const savedHash = 'c'.repeat(64);
     write.respond({ success: true, template: { ...first, ...body, description: 'ACK list description', specHash: savedHash }, executionValidation: { executable: true } });
@@ -769,21 +888,23 @@ test('publish failure survives section navigation and preserves a newer notice',
     baseline.respond(publishBaselineResponse(specHash));
     assert.deepEqual((await publish.received).body, { params: writePublishParams, savedSpecHash: specHash, publishBaseline });
     await openSection(page, 'cache');
-    await writeAction(page, 'apply-cache').click();
+    await page.locator('#cmdp-cache-ttl-hours').fill('0');
+    await page.locator('#cmdp-cache-ttl-hours').press('Tab');
     const notice = page.locator('#cmdp-designer-notice');
-    const newer = (await notice.innerText()).trim();
-    assert.ok(newer && !newer.includes('Publishing'));
+    const fieldNotice = page.locator('#cmdp-manual-draft-error');
+    await fieldNotice.waitFor();
+    const newer = (await fieldNotice.innerText()).trim();
     const code = 'snapshot_storage_unavailable';
     const message = 'Published report storage is temporarily unavailable.';
     publish.respond({ success: false, action: 'publish', reason: code, code, message }, 503);
     const failure = notice.getByRole('alert').filter({ hasText: message });
     await failure.waitFor();
     assert.ok((await failure.boundingBox()).height > 0);
-    assert.ok((await notice.innerText()).includes(newer));
+    assert.equal((await fieldNotice.innerText()).trim(), newer);
     const diagnostic = JSON.parse(await notice.locator('[data-ui-diagnostic-report]').textContent());
     assert.equal(diagnostic.phase, 'publish');
     assert.equal(diagnostic.code, code);
-    assert.equal(await writeAction(page, 'save-template').isEnabled(), true);
+    assert.equal(await writeAction(page, 'save-template').isEnabled(), false);
     await openSection(page, 'publication');
     assert.equal(await failure.isVisible(), true);
   });
@@ -908,9 +1029,9 @@ for (const [cause, message] of [
 
 test('Designer retries only the published snapshot read after a Redis timeout', async () => {
   await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
-    const first = await openWriteFixture(page, 'assistant', typedPublishParamSpec);
+    const first = await openWriteFixture(page, 'run', typedPublishParamSpec);
     const preview = expectRequest('POST', extractionPath);
-    await writeAction(page, 'draft-preview').click();
+    await writeAction(page, 'visualize-editor').click();
     const draft = await preview.received;
     assert.equal(draft.root, writeRoot);
     assert.deepEqual(draft.body.params, typedPublishParams);
@@ -990,12 +1111,11 @@ test('Designer keeps the exact verified URL per template, including late readbac
     async function assertExactLink(code, params) {
       await link.waitFor();
       await assertVisible(link, writeViewport);
-      for (const locator of [link, page.locator('#cmdp-run-launch-url')]) {
-        const url = new URL(await locator.getAttribute('href'), page.url());
-        assert.equal(url.pathname, '/cmdbuild/dynamicpages/ui/run/' + code);
-        assert.equal(url.searchParams.get('root'), writeRoot);
-        assert.deepEqual(JSON.parse(url.searchParams.get('snapshotParams')), Object.entries(params));
-      }
+      assert.equal(await page.locator('#cmdp-run-launch-url').count(), 0);
+      const url = new URL(await link.getAttribute('href'), page.url());
+      assert.equal(url.pathname, '/cmdbuild/dynamicpages/ui/run/' + code);
+      assert.equal(url.searchParams.get('root'), writeRoot);
+      assert.deepEqual(JSON.parse(url.searchParams.get('snapshotParams')), Object.entries(params));
     }
     await assertExactLink(second.code, secondParams);
 
@@ -1133,7 +1253,7 @@ test('pending snapshot revocation keeps the Save ACK, localizes the warning and 
     assert.match(await warning.innerText(), /Шаблон сохранён.*завершить отзыв/);
     assert.match(await warning.innerText(), /Redis не ответил за 2000 мс/);
     expectDesignerReload(expectRequest, [saved], saved.code);
-    await writeAction(page, 'refresh').click();
+    await page.evaluate(() => { void window.remediation.loadDesigner(); });
     await warning.waitFor();
     await copyRevocationDetails(page, page.locator('#cmdp-designer-publication-notice'), committedRevocation);
     await openSection(page, 'cache');
@@ -1219,7 +1339,7 @@ for (const change of ['session', 'access context']) {
       expectDesignerReload(expectRequest, [saved], saved.code,
         change === 'session' ? '2'.repeat(64) : revocationSessionIdentity,
         change === 'access context' ? { ...revocationSession, tenant: 'other' } : revocationSession);
-      await writeAction(page, 'refresh').click();
+      await page.evaluate(() => window.remediation.loadDesigner());
       await page.waitForFunction(() => window.remediation.state.sessionIdentity &&
         window.remediation.state.templatePublicationNotices.size === 0);
       assert.equal(await page.locator('#cmdp-designer-publication-notice [data-ui-error-diagnostics]').count(), 0);
@@ -1341,7 +1461,7 @@ for (const change of ['draft', 'template']) {
 
 test('pending writes for the same template code in different roots do not unlock or amend each other', async () => {
   await withClient(writeViewport, async ({ page, expectRequest }) => {
-    const first = await openWriteFixture(page, 'templates');
+    const first = await openWriteFixture(page, 'template');
     const button = writeAction(page, 'save-template');
     const writeA = expectRequest('PUT', templateApi + '/write-a');
     await button.click();
@@ -1365,13 +1485,13 @@ test('pending writes for the same template code in different roots do not unlock
     writeA.respond({ success: true, template: { ...first, description: 'Do not copy across roots', specHash: 'c'.repeat(64) } });
     await page.waitForFunction(() => window.remediation.state.pendingTemplateWrites.size === 1);
     assert.equal(await button.isDisabled(), true);
-    assert.equal(await page.getByRole('cell', { name: 'Do not copy across roots' }).count(), 0);
-    assert.equal(await page.getByRole('cell', { name: second.description }).isVisible(), true);
+    assert.equal(await page.locator('#cmdp-description').inputValue(), second.description);
     writeB.respond({ success: true, template: { ...second, description: 'Other root ACK', specHash: 'd'.repeat(64) } });
+    await openSection(page, 'templates');
     const cell = page.getByRole('cell', { name: 'Other root ACK' });
     await cell.waitFor();
     assert.ok((await cell.boundingBox()).height > 0);
-    assert.equal(await button.isEnabled(), true);
+    assert.equal(await button.count(), 0);
   });
 });
 
@@ -1392,10 +1512,12 @@ test('Save unlocks transfer actions without replacing transfer inputs or prepare
     const stage = writeAction(page, 'template-transfer-stage');
     await page.locator('button[data-action="template-transfer-stage"]:enabled').waitFor();
     const overrides = await page.locator('#cmdp-transfer-overrides').inputValue();
-    const originalInput = await description.elementHandle();
+    await openSection(page, 'template');
     const save = expectRequest('PUT', templateApi + '/write-a');
     await writeAction(page, 'save-template').click();
     const { body } = await save.received;
+    await openSection(page, 'templates');
+    const originalInput = await description.elementHandle();
     for (const action of ['export', 'prepare', 'stage']) assert.equal(await writeAction(page, 'template-transfer-' + action).isDisabled(), true);
     await description.focus();
     await description.evaluate((field) => field.setSelectionRange(5, 9));
@@ -1410,6 +1532,36 @@ test('Save unlocks transfer actions without replacing transfer inputs or prepare
     assert.equal(await page.locator('#cmdp-transfer-overrides').inputValue(), overrides);
     assert.equal(await page.locator('#cmdp-transfer-code').inputValue(), 'transfer-target');
     assert.equal(await page.getByText(fileName, { exact: true }).isVisible(), true);
+  });
+});
+
+test('Designer rereads the selected template explicitly and asks before discarding local edits', async () => {
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    const first = await openWriteFixture(page, 'template');
+    await page.locator('#cmdp-description').fill('Unsaved local description');
+    await openSection(page, 'templates');
+    assert.equal(await writeAction(page, 'save-template').count(), 0);
+    assert.equal(await writeAction(page, 'refresh').count(), 0);
+    const row = page.locator('[data-action="select-template"][data-code="write-a"]');
+    page.once('dialog', (dialog) => dialog.dismiss());
+    await row.click();
+    await openSection(page, 'template');
+    assert.equal(await page.locator('#cmdp-description').inputValue(), 'Unsaved local description');
+    await openSection(page, 'templates');
+    const reload = expectRequest('GET', templateApi + '/' + first.code);
+    const versions = expectRequest('GET', templateApi + '/' + first.code + '/versions');
+    page.once('dialog', (dialog) => dialog.accept());
+    await row.click();
+    await reload.received;
+    const fresh = { ...first, description: 'Changed on CMDBuild', specHash: 'e'.repeat(64) };
+    reload.respond({ success: true, template: fresh });
+    await versions.received;
+    versions.respond({ success: true, data: [] });
+    await page.getByRole('cell', { name: fresh.description }).waitFor();
+    await openSection(page, 'template');
+    assert.equal(await page.locator('#cmdp-description').inputValue(), fresh.description);
+    assert.equal(await writeAction(page, 'save-template').innerText(), 'Save template');
+    assert.equal(writes.length, 0);
   });
 });
 
@@ -1428,15 +1580,13 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
       const initialReason = applyStatus.filter({ hasText: 'Сначала сформируйте поток данных.' });
       await initialReason.waitFor();
       await assertVisible(initialReason, viewport);
-      assert.equal(await applyButton.isDisabled(), true);
-      assert.equal(await applyButton.getAttribute('aria-describedby'), await initialReason.getAttribute('id'));
+      assert.equal(await applyButton.count(), 0);
       assert.deepEqual(writes, []);
 
-      const outputBindings = await prepareWidgetFlow(page, expectRequest);
       const apply = expectRequest('POST', applyPath);
-      await applyButton.click();
+      const outputBindings = await prepareWidgetFlow(page, expectRequest);
       const applied = await apply.received;
-      assert.equal(await applyButton.isDisabled(), true);
+      assert.equal(await applyButton.count(), 0);
       await assertVisible(applyStatus, viewport);
       assert.match(await applyStatus.innerText(), /Применяем цепочку/);
       assert.doesNotMatch(await applyStatus.innerText(), /Цепочка применена|Изменения готовы/);
@@ -1472,7 +1622,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
       await page.locator('[data-designer-section="assistant"]').click();
       const appliedStatus = applyStatus.filter({ hasText: 'Цепочка применена к черновику. Данные ещё не извлечены.' });
       await assertVisible(appliedStatus, viewport);
-      assert.equal(await applyButton.isDisabled(), true);
+      assert.equal(await applyButton.count(), 0);
       await page.locator('[data-designer-section="extraction"]').click();
 
       const extract = expectRequest('POST', extractionPath);
@@ -1566,7 +1716,8 @@ test('Extraction explains why it cannot run with no executable source', async ()
 test('Apply keeps a still-executable non-default Extraction source but clears old rows', async () => {
   const viewport = { width: 1280, height: 900 };
   await withClient(viewport, async ({ page, expectRequest }) => {
-    await openWidgetTemplate(page, 'extraction', draftWithBothSources(), combinedWidgetFlow);
+    const blocks = [archiveBlock, widgetBlock];
+    await openWidgetTemplate(page, 'extraction', draftWithBothSources(), { ...widgetIntent, blocks });
     const source = page.locator('#cmdp-extraction-source');
     assert.equal(await source.inputValue(), 'archive');
     await source.selectOption('widgets');
@@ -1577,7 +1728,7 @@ test('Apply keeps a still-executable non-default Extraction source but clears ol
     await page.getByRole('cell', { name: 'W-001' }).waitFor();
     await page.locator('[data-designer-section="assistant"]').click();
     const apply = expectRequest('POST', applyPath);
-    await page.locator('[data-action="assistant-flow-apply"]').click();
+    await prepareWidgetFlow(page, expectRequest, { flow: combinedWidgetFlow, blocks });
     const applied = await apply.received;
     await page.locator('[data-designer-section="extraction"]').click();
     assert.equal(await page.getByRole('cell', { name: 'W-001' }).count(), 0);
@@ -1594,12 +1745,13 @@ test('Apply error stays visible after navigating to Extraction and does not repl
   const viewport = { width: 1280, height: 900 };
   await withClient(viewport, async ({ page, expectRequest, writes }) => {
     const saved = draftWithArchive();
-    await openWidgetTemplate(page, 'assistant', saved, widgetFlow);
+    await openWidgetTemplate(page, 'assistant', saved);
     const apply = expectRequest('POST', applyPath);
     const applyButton = page.locator('[data-action="assistant-flow-apply"]');
-    await applyButton.click();
+    await prepareWidgetFlow(page, expectRequest);
     await apply.received;
     await page.locator('[data-designer-section="extraction"]').click();
+    const unsavedBefore = await page.locator('[data-authoring-unsaved]').count();
     apply.respond({ success: false, code: 'object_flow_invalid', message: 'Поток данных не прошёл проверку.' }, 422);
     const error = page.locator('[data-authoring-operation-message]').filter({ hasText: 'Поток данных не прошёл проверку.' });
     await error.waitFor();
@@ -1608,11 +1760,25 @@ test('Apply error stays visible after navigating to Extraction and does not repl
     assert.equal(JSON.parse(await page.locator('[data-ui-diagnostic-report]').innerText()).code, 'object_flow_invalid');
     assert.equal(await page.locator('#cmdp-extraction-source').inputValue(), 'archive');
     assert.equal(await page.locator('[data-action="extract-template"]').isEnabled(), true);
-    assert.equal(await page.locator('[data-authoring-unsaved]').count(), 0);
+    assert.equal(await page.locator('[data-authoring-unsaved]').count(), unsavedBefore);
+    assert.deepEqual(await page.evaluate(() => window.remediation.state.selectedTemplate.spec.steps), saved.steps);
     await page.locator('[data-designer-section="assistant"]').click();
     await assertVisible(error, viewport);
-    assert.equal(await applyButton.isEnabled(), true);
-    assert.deepEqual(writes.map((call) => call.path), [applyPath]);
+    assert.equal(await applyButton.count(), 0);
+    assert.deepEqual(writes.map((call) => call.path), [semanticPath, semanticPath, flowPath, applyPath]);
+  });
+});
+
+test('Assistant leaves a generated flow in review when the API denies Apply', async () => {
+  const viewport = { width: 1280, height: 900 };
+  await withClient(viewport, async ({ page, expectRequest, writes }) => {
+    const saved = draftWithArchive();
+    await openWidgetTemplate(page, 'assistant', saved);
+    await prepareWidgetFlow(page, expectRequest, { canApply: false });
+    await page.locator('[data-assistant-flow-proposal]').waitFor();
+    assert.equal(await page.locator('[data-action="assistant-flow-apply"]').count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.remediation.state.selectedTemplate.spec.steps), saved.steps);
+    assert.deepEqual(writes.map(({ path }) => path), [semanticPath, semanticPath, flowPath]);
   });
 });
 
@@ -1667,9 +1833,9 @@ for (const change of ['root', 'session', 'editor', 'template', 'base revision', 
     const viewport = { width: 1280, height: 900 };
     await withClient(viewport, async ({ page, expectRequest }) => {
       const saved = draftWithArchive();
-      await openWidgetTemplate(page, 'assistant', saved, widgetFlow);
+      await openWidgetTemplate(page, 'assistant', saved);
       const apply = expectRequest('POST', applyPath);
-      await page.locator('[data-action="assistant-flow-apply"]').click();
+      await prepareWidgetFlow(page, expectRequest);
       const sent = await apply.received;
       await page.locator('[data-designer-section="extraction"]').click();
       await page.locator('[data-extraction-state="apply-pending"]').waitFor();
@@ -1691,11 +1857,12 @@ for (const change of ['root', 'session', 'editor', 'template', 'base revision', 
         renderDesigner();
       }, change);
       assert.equal(await page.locator('[data-action="extract-template"]').isEnabled(), true, 'stale Apply must not block current draft');
+      const unsavedBefore = await page.locator('[data-authoring-unsaved]').count();
       apply.respond({ success: true, spec: compileAppliedFlow(sent) });
       await page.waitForFunction(() => window.remediation.state.assistantFlowApplyOperation === null);
       const source = page.locator('#cmdp-extraction-source');
       assert.equal(await source.inputValue(), 'archive');
-      assert.equal(await page.locator('[data-authoring-unsaved]').count(), 0);
+      assert.equal(await page.locator('[data-authoring-unsaved]').count(), unsavedBefore);
       await assertVisible(page.getByText('Текущее состояние редактора', { exact: true }), viewport);
       assert.deepEqual(await page.evaluate(() => window.remediation.state.selectedTemplate.spec.steps),
         change === 'spec' ? [{ ...saved.steps[0], limit: 35 }] : saved.steps);
@@ -1722,7 +1889,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
         const rejected = page.locator('[data-assistant-flow-rejected]');
         await assertVisible(rejected, viewport);
         assert.match(await rejected.innerText(), language === 'ru' ? /Модель вернула текст вместо JSON-плана; результат не применен/ : /model returned text instead of a JSON plan; not applied/);
-        assert.equal(await page.locator('[data-action="assistant-flow-apply"]').isDisabled(), true);
+        assert.equal(await page.locator('[data-action="assistant-flow-apply"]').count(), 0);
         await page.waitForTimeout(100);
         assert.equal(writes.filter((call) => call.path === semanticPath).length, 2, 'no automatic retry');
         const manual = expectRequest('POST', semanticPath);
@@ -1930,6 +2097,7 @@ test('D2 source errors navigate by keyboard and pointer without editing the temp
 
 test('D2 source preview uses renderer error coordinates and retains SVG navigation on retry', async () => {
   const { source: text, proposal } = reviewedD2Fixture();
+  proposal.structureTree.items[0].mapping.materialization = { kind: 'stage', stageId: '' };
   const sourceText = '# 😀x\n' + text;
   await withClient(writeViewport, async ({ page, expectRequest }) => {
     await openWriteFixture(page, 'diagram-assistant');
@@ -1954,18 +2122,19 @@ test('D2 source preview uses renderer error coordinates and retains SVG navigati
   });
 });
 
-test('Designer output mode retains the active D2 draft without implicit D2 operations', async () => {
+test('D2 analysis auto-applies once without preview or overwriting newer output mode', async () => {
   const { source, proposal } = reviewedD2Fixture();
   await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
     await openWriteFixture(page, 'diagram-assistant');
     await page.locator('#cmdp-diagram-import-source').fill(source);
     const analyze = expectRequest('POST', '/cmdbuild/custom-api/draft/diagram-import/analyze');
+    const applyRequest = expectRequest('POST', '/cmdbuild/custom-api/draft/diagram-import/apply');
     await writeAction(page, 'diagram-import-analyze').click();
     await analyze.received;
     analyze.respond({ success: true, proposal });
-    const apply = writeAction(page, 'diagram-import-apply');
-    await apply.waitFor();
-    assert.equal(await apply.isEnabled(), true, 'fixture has a current, applicable proposal');
+    const call = await applyRequest.received;
+    assert.deepEqual(call.body.proposal, proposal, 'Auto-apply sends the original signed proposal');
+    assert.equal(await writeAction(page, 'diagram-import-apply').count(), 0);
 
     await openSection(page, 'diagram');
     await page.locator('[data-action="diagram-structure-select"][data-diagram-structure-item-id="group"]').click();
@@ -1980,8 +2149,7 @@ test('Designer output mode retains the active D2 draft without implicit D2 opera
     assert.equal(await page.locator('input[name="cmdp-output-mode"]:checked').inputValue(), 'diagrams');
     assert.equal(await label.inputValue(), 'Current draft mapping');
     await openSection(page, 'diagram-assistant');
-    assert.equal(await apply.isVisible(), true, 'the active proposal remains visible after navigation');
-    assert.equal(await apply.isEnabled(), true, 'a presentation-only change does not require another analysis');
+    assert.equal(await writeAction(page, 'diagram-import-apply').count(), 0);
     const current = await page.evaluate(() => {
       const state = window.remediation.state;
       return { proposalId: state.diagramImportProposal?.proposalId, preview: state.diagramImportRuntimePreview,
@@ -1990,17 +2158,95 @@ test('Designer output mode retains the active D2 draft without implicit D2 opera
     assert.deepEqual(current, { proposalId: proposal.proposalId, preview, stale: false, pending: false }, 'mode-only action keeps the D2 draft and preview');
     assert.equal(writes.length, priorWrites, 'mode-only action does not call a D2 endpoint or write the template');
 
-    const applyRequest = expectRequest('POST', '/cmdbuild/custom-api/draft/diagram-import/apply');
-    await apply.click();
-    const call = await applyRequest.received;
-    assert.deepEqual(call.body.proposal, proposal, 'Apply sends the original signed proposal');
-    assert.equal(call.body.currentSpec.result.presentation.outputMode, 'diagrams');
-    await openSection(page, 'diagram');
-    await page.locator('label:has(input[name="cmdp-output-mode"][value="tables"])').click();
     applyRequest.respond({ success: true, spec: call.body.currentSpec });
     await page.waitForFunction(() => window.remediation.state.diagramImportAppliedPendingPreview);
-    assert.equal(await page.locator('input[name="cmdp-output-mode"]:checked').inputValue(), 'tables',
+    await openSection(page, 'diagram');
+    assert.equal(await page.locator('input[name="cmdp-output-mode"]:checked').inputValue(), 'diagrams',
       'an Apply response cannot overwrite a newer presentation change');
+    assert.deepEqual(writes.map(({ path }) => path), [analyzePath, d2ApplyPath]);
+  });
+});
+
+test('Assistant auto-applies D2 only after a pending mapping edit resolves the proposal', async () => {
+  const { source, proposal } = reviewedD2Fixture();
+  proposal.structureTree.items[0].mapping.materialization = { kind: 'stage', stageId: '' };
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    await openWriteFixture(page, 'diagram-assistant');
+    const analyze = expectRequest('POST', analyzePath);
+    await page.locator('#cmdp-diagram-import-source').fill(source);
+    await writeAction(page, 'diagram-import-analyze').click();
+    await analyze.received;
+    analyze.respond({ success: true, proposal });
+    await page.waitForFunction(() => !window.remediation.state.diagramImportBusy && window.remediation.state.diagramImportProposal?.unresolved.length > 0);
+    assert.deepEqual(writes.map(({ path }) => path), [analyzePath]);
+
+    await openSection(page, 'diagram');
+    await page.locator('[data-action="diagram-structure-select"][data-diagram-structure-item-id="group"]').click();
+    const apply = expectRequest('POST', d2ApplyPath);
+    await page.locator('[data-diagram-import-placement-field="materialization.kind"]').selectOption('structural');
+    const call = await apply.received;
+    assert.deepEqual(call.body.proposal, proposal);
+    assert.equal(call.body.structureTree.items[0].mapping.materialization.kind, 'structural');
+    apply.respond({ success: true, spec: call.body.currentSpec });
+    await page.waitForFunction(() => window.remediation.state.diagramImportAppliedPendingPreview);
+    assert.deepEqual(writes.map(({ path }) => path), [analyzePath, d2ApplyPath]);
+  });
+});
+
+test('Assistant D2 mapping auto-applies once after the final stage, not at its checkpoint', async () => {
+  const { source, proposal } = reviewedD2Fixture();
+  proposal.structureTree.items[0].mapping.materialization = { kind: 'stage', stageId: '' };
+  const mappingPath = '/cmdbuild/custom-api/assistant/diagram-import/map-selections';
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    await openWriteFixture(page, 'diagram-assistant');
+    await page.evaluate((spec) => {
+      const { state, renderDesigner } = window.remediation;
+      state.selectedTemplate.spec = spec;
+      renderDesigner();
+    }, draftWithArchive());
+    await page.locator('#cmdp-diagram-import-source').fill(source);
+    await page.locator('#cmdp-assistant-diagram-intent-prompt').fill('Map the container.');
+    const analyze = expectRequest('POST', analyzePath);
+    await writeAction(page, 'diagram-import-analyze').click();
+    await analyze.received;
+    analyze.respond({ success: true, proposal });
+    const roles = expectRequest('POST', mappingPath);
+    await writeAction(page, 'assistant-diagram-map').click();
+    const first = await roles.received;
+    assert.equal(first.body.stage, 'roles');
+    const topology = expectRequest('POST', mappingPath);
+    roles.respond({ success: true, checkpoint: { resumeId: first.body.resumeId, nextStage: 'topology' } }, 202);
+    assert.equal((await topology.received).body.stage, 'topology');
+    assert.deepEqual(writes.map(({ path }) => path), [analyzePath, mappingPath, mappingPath]);
+    const apply = expectRequest('POST', d2ApplyPath);
+    topology.respond({ success: true, mapping: { status: 'complete' }, mappings: [{
+      roleId: 'role-container', structureItemId: 'group', mapping: { materialization: { kind: 'structural' } }
+    }] });
+    const call = await apply.received;
+    assert.equal(call.body.structureTree.items[0].mapping.materialization.kind, 'structural');
+    apply.respond({ success: true, spec: call.body.currentSpec, status: 'complete' });
+    await page.waitForFunction(() => window.remediation.state.diagramImportAppliedPendingPreview);
+    assert.deepEqual(writes.map(({ path }) => path), [analyzePath, mappingPath, mappingPath, d2ApplyPath]);
+  });
+});
+
+test('stale D2 auto-apply response does not replace the draft after a prompt edit', async () => {
+  const { source, proposal } = reviewedD2Fixture();
+  await withClient(writeViewport, async ({ page, expectRequest, writes }) => {
+    const saved = await openWriteFixture(page, 'diagram-assistant');
+    const analyze = expectRequest('POST', analyzePath);
+    const apply = expectRequest('POST', d2ApplyPath);
+    await page.locator('#cmdp-diagram-import-source').fill(source);
+    await writeAction(page, 'diagram-import-analyze').click();
+    await analyze.received;
+    analyze.respond({ success: true, proposal });
+    const call = await apply.received;
+    await page.locator('#cmdp-assistant-diagram-intent-prompt').fill('Revised intent');
+    apply.respond({ success: true, spec: { ...call.body.currentSpec, steps: [] } });
+    await page.waitForFunction(() => !window.remediation.state.diagramImportBusy);
+    assert.deepEqual(await page.evaluate(() => window.remediation.state.selectedTemplate.spec.steps), saved.spec.steps);
+    assert.equal(await page.locator('#cmdp-assistant-diagram-intent-prompt').inputValue(), 'Revised intent');
+    assert.deepEqual(writes.map(({ path }) => path), [analyzePath, d2ApplyPath]);
   });
 });
 
@@ -2031,11 +2277,15 @@ test('an incompatible restored D2 proposal cannot Apply before explicit analysis
     await page.waitForFunction(() => window.remediation.state.message?.type === 'error');
     assert.equal(writes.length, 1, 'Restore does not reanalyze or apply implicitly');
 
-    const analyze = expectRequest('POST', '/cmdbuild/custom-api/draft/diagram-import/analyze');
+    const analyze = expectRequest('POST', analyzePath);
+    const apply = expectRequest('POST', d2ApplyPath);
     await writeAction(page, 'diagram-import-analyze').click();
     await analyze.received;
     analyze.respond({ success: true, proposal });
-    await writeAction(page, 'diagram-import-apply').and(page.locator(':enabled')).waitFor();
+    const call = await apply.received;
+    apply.respond({ success: true, spec: call.body.currentSpec });
+    await page.waitForFunction(() => window.remediation.state.diagramImportAppliedPendingPreview);
+    assert.equal(await writeAction(page, 'diagram-import-apply').count(), 0);
   });
 });
 
@@ -2132,6 +2382,7 @@ test('full client transfer preserves staged Save/export artifacts, defaults and 
       assert.deepEqual(dirtySpec.authoring.assistant, imported.spec.authoring.assistant);
       dirtyExport.respond({ success: false, message: 'Mock download complete' }, 400);
       await page.waitForFunction(() => window.remediation.state.templateTransfer.message === 'Mock download complete');
+      await page.locator('[data-designer-section="template"]').click();
       const savePath = '/cmdbuild/custom-api/templates' + (mode === 'replace' ? '/existing' : '');
       const save = expectRequest(mode === 'replace' ? 'PUT' : 'POST', savePath);
       await page.locator('[data-action="save-template"]').click();
@@ -2160,6 +2411,108 @@ test('full client transfer preserves staged Save/export artifacts, defaults and 
   }
 });
 
+test('Diagnostics resolves report refresh stages from one ID and distinguishes the browser outcome', async () => {
+  await withClient({ width: 1280, height: 850 }, async ({ page, expectRequest }) => {
+    await page.locator('#cmdp-language').selectOption('ru');
+    await openSection(page, 'diagnostics');
+    const id = '93837579-8634-45d8-9ae6-e33250ad0d03';
+    const endpoint = '/cmdbuild/custom-api/assistant/diagnostics/traces';
+    const stages = [
+      { id: 'trace-run', requestId: id, templateCode: 'report', action: 'report-refresh.run', statusCode: 200, refreshOutcome: 'completed' },
+      { id: 'trace-rows', requestId: id, templateCode: 'report', action: 'report-refresh.rows', statusCode: 503, refreshOutcome: 'rejected', refreshCode: 'runtime_cache_unavailable' }
+    ];
+    await page.locator('#cmdp-assistant-debug-request').fill(id);
+    const search = async (traces) => {
+      const request = expectRequest('GET', endpoint);
+      await page.locator('[data-action="assistant-debug-search"]').click();
+      assert.equal((await request.received).query.get('requestId'), id);
+      request.respond({ success: true, traces });
+    };
+    await search(stages);
+    await page.getByText('Подтверждение от браузера не получено.').waitFor();
+    await page.getByText(/HTTP 503.*runtime_cache_unavailable/).waitFor();
+    await search([...stages, { id: 'trace-browser', requestId: id, templateCode: 'report',
+      action: 'report-refresh.browser', refreshOutcome: 'display_preserved' }]);
+    await page.getByText('Сохранены прежние данные на экране').waitFor();
+    assert.equal(await page.getByText('Подтверждение от браузера не получено.').count(), 0);
+  });
+});
+
+test('Diagnostics saves capture policy independently, applies it only after ACK, and retains trace actions', async () => {
+  await withClient({ width: 1280, height: 900 }, async ({ page, expectRequest, writes }) => {
+    const open = (section) => page.locator(`[data-designer-section="${section}"]`).click();
+    const panel = page.locator('#cmdp-assistant-debug-panel');
+    const action = (name) => panel.locator(`[data-action="assistant-debug-${name}"]`);
+    const mode = panel.locator('#cmdp-assistant-debug-mode');
+    const duration = page.locator('#cmdp-assistant-debug-duration');
+    const api = '/cmdbuild/custom-api';
+    const diag = api + '/assistant/diagnostics';
+    const configReply = async (pending, call, effectiveDuration) => {
+      assert.equal(call.query.get('scope'), 'assistant-diagnostics');
+      assert.deepEqual(Object.keys(call.body.runtimeConfig), ['assistant']);
+      assert.deepEqual(Object.keys(call.body.runtimeConfig.assistant), ['diagnostics']);
+      assert.equal(call.body.runtimeConfig.assistant.diagnostics.captureDurationSec, 45);
+      const current = await page.evaluate(() => window.remediation.state.config.runtimeConfig);
+      const diagnostics = { ...call.body.runtimeConfig.assistant.diagnostics, captureDurationSec: effectiveDuration };
+      pending.respond({ success: true, config: { exists: true, runtimeConfig: {
+        ...current, assistant: { ...current.assistant, diagnostics }
+      } }, effectiveAssistantDiagnostics: diagnostics });
+    };
+
+    assert.equal(await panel.count(), 0);
+    assert.equal(await duration.count(), 0);
+    await page.locator('#cmdp-assistant-llm-max-tokens').fill('unsaved invalid value');
+    await open('diagnostics');
+    await duration.fill('45');
+    const manual = expectRequest('PUT', api + '/config');
+    await action('save-policy').click();
+    await configReply(manual, await manual.received, 45);
+    await action('save-policy').and(page.locator(':enabled')).waitFor();
+    assert.deepEqual(writes.map(({ method, path }) => [method, path]), [['PUT', api + '/config']]);
+    assert.equal(await mode.inputValue(), 'Off');
+
+    await mode.selectOption('Basic');
+    const rejected = expectRequest('PUT', api + '/config');
+    await action('apply').click();
+    await rejected.received;
+    rejected.respond({ success: false, code: 'runtime_config_invalid', message: 'Policy was not saved' }, 422);
+    await panel.getByRole('alert').waitFor();
+    assert.equal(writes.length, 2, 'rejection must not start capture');
+
+    const policy = expectRequest('PUT', api + '/config');
+    const capture = expectRequest('POST', diag + '/capture');
+    await action('apply').click();
+    const savedPolicy = await policy.received;
+    assert.equal(writes.length, 3, 'capture waits for saved policy');
+    await configReply(policy, savedPolicy, 30);
+    assert.deepEqual((await capture.received).body, { mode: 'Basic', durationSec: 30, confirmed: true });
+    capture.respond({ success: true, status: { mode: 'Basic', activeUntil: new Date(Date.now() + 60000).toISOString() } });
+
+    const traceId = '11111111-1111-4111-8111-111111111111';
+    const list = expectRequest('GET', diag + '/traces');
+    await panel.locator('#cmdp-assistant-debug-request').fill('example-request');
+    await action('search').click();
+    assert.equal((await list.received).query.get('requestId'), 'example-request');
+    list.respond({ success: true, traces: [{ id: traceId, requestId: 'example-request' }] });
+    const detail = expectRequest('GET', diag + '/traces/' + traceId);
+    await action('open').click();
+    await detail.received;
+    detail.respond({ success: true, trace: { id: traceId, requestId: 'example-request', mode: 'Basic', spans: [] } });
+    await panel.locator(`a[href*="/traces/${traceId}/export"]`).waitFor();
+
+    await mode.selectOption('Off');
+    const stop = expectRequest('DELETE', diag + '/capture');
+    await action('apply').click();
+    await stop.received;
+    stop.respond({ success: true, status: { mode: 'Off' } });
+    await panel.locator(`a[href*="/traces/${traceId}/export"]`).waitFor();
+    await open('assistant-settings');
+    assert.equal(await page.locator('#cmdp-assistant-llm-max-tokens').inputValue(), 'unsaved invalid value');
+    assert.equal(await panel.count(), 0);
+    assert.equal(writes.length, 5);
+  });
+});
+
 for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 }]) {
   test(`embedded client raw settings and trace filters survive rerender at ${viewport.width}px`, async () => {
     await withClient(viewport, async ({ page, expectRequest, writes }) => {
@@ -2171,20 +2524,21 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
       await page.locator('#cmdp-language').selectOption('en');
       await page.locator('[data-designer-section="about"]').click();
       assert.equal(await page.locator('#cmdp-assistant-llm-model').count(), 0);
-      await page.locator('[data-designer-section="settings"]').click();
+      await page.locator('[data-designer-section="assistant-settings"]').click();
       assert.equal(await page.locator('#cmdp-assistant-llm-max-tokens').inputValue(), 'not-a-number');
       assert.equal(await page.locator('#cmdp-assistant-system-prompt').inputValue(), 'unsaved prompt\nsecond line');
       assert.equal(await page.locator('#cmdp-assistant-llm-model').inputValue(), 'unsaved-model');
       assert.equal(await page.locator('#cmdp-assistant-llm-response-format').inputValue(), 'prompt');
       await page.locator('#cmdp-assistant-llm-max-tokens').fill('16384');
-      assert.equal(await page.evaluate(() => window.remediation.captureRuntimeSettings('Cst_QueryTool').runtimeConfig.assistant.llm.responseFormat), 'prompt');
+      assert.equal(await page.evaluate(() => window.remediation.captureAssistantSettings('Cst_QueryTool').runtimeConfig.assistant.llm.responseFormat), 'prompt');
       await page.locator('#cmdp-assistant-llm-max-tokens').fill('not-a-number');
       assert.equal(await page.locator('#cmdp-assistant-mcp-enabled').isChecked(), true);
       await assertVisible(page.locator('#cmdp-assistant-llm-model'), viewport);
-      assert.equal(await page.evaluate(() => { try { window.remediation.captureRuntimeSettings('Cst_QueryTool'); return false; } catch { return true; } }), true);
+      assert.equal(await page.evaluate(() => { try { window.remediation.captureAssistantSettings('Cst_QueryTool'); return false; } catch { return true; } }), true);
       assert.doesNotMatch(await page.evaluate(() => JSON.stringify(localStorage)), /unsaved-model|unsaved prompt|not-a-number/);
       const status = expectRequest('GET', '/cmdbuild/custom-api/assistant/diagnostics/status');
-      await page.evaluate(() => { void window.remediation.assistantDiagnosticsUi.refresh(); });
+      assert.equal(await page.locator('#cmdp-assistant-debug-panel').count(), 0);
+      await page.locator('[data-designer-section="diagnostics"]').click();
       await status.received;
       const filter = page.locator('#cmdp-assistant-debug-request');
       await filter.fill('unsent filter');
@@ -2242,9 +2596,14 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
     await withClient(viewport, async ({ page, expectRequest, writes }) => {
       const config = expectRequest('PUT', '/cmdbuild/custom-api/config');
       await page.locator('#cmdp-assistant-llm-model').fill('old-root-unsaved-model');
+      await page.locator('[data-designer-section="diagnostics"]').click();
+      await page.locator('#cmdp-assistant-debug-duration').fill('60');
       await page.locator('#cmdp-assistant-debug-mode').selectOption('Basic');
       await page.locator('[data-action="assistant-debug-apply"]').click();
       const pending = await config.received;
+      assert.equal(pending.query.get('scope'), 'assistant-diagnostics');
+      assert.deepEqual(Object.keys(pending.body.runtimeConfig.assistant), ['diagnostics']);
+      assert.equal(pending.body.runtimeConfig.assistant.diagnostics.captureDurationSec, 60);
       await page.evaluate(() => {
         const ui = window.remediation;
         const root = ui.state.root;
@@ -2259,8 +2618,13 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
       await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 100)));
       assert.equal(await page.locator('#cmdp-assistant-debug-mode').inputValue(), 'Off');
       assert.deepEqual(writes.map((call) => [call.method, call.path]), [['PUT', '/cmdbuild/custom-api/config']]);
-      assert.notEqual(await page.locator('#cmdp-assistant-llm-model').inputValue(), 'old-root-unsaved-model');
       await assertVisible(page.locator('#cmdp-assistant-debug-request'), viewport);
+      const rootState = await page.evaluate(() => ({
+        config: window.remediation.state.config,
+        llmDraft: window.remediation.runtimeSettingsDraft().fields['cmdp-assistant-llm-model']
+      }));
+      assert.equal(rootState.config, null, 'an old policy ACK must not replace the new root settings');
+      assert.equal(rootState.llmDraft, undefined);
     });
   });
 }

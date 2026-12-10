@@ -11,6 +11,7 @@ const functions = ['responseResult', 'parseResponse', 'validateUiResponse', 'cre
   'templateWriteKey', 'templateWritePending', 'templatePublicationNotice', 'exactReportLaunchQuery',
   'isSnapshotHash', 'isSnapshotResult', 'isPersistedSnapshotCache', 'validateSnapshotMutationResponse', 'snapshotMutationOutcomeUnknown',
   'draftPreviewRequestTimeoutMs', 'reportRequestTimeoutMs', 'executionLimitCap', 'boundedReportSetting',
+  'manualDraftState', 'manualDraftError', 'flushManualDraft', 'requireManualDraftReady',
   'saveTemplate', 'extractByTemplate', 'extractionIsRunning', 'extractionMatchesDraft', 'extractionCaptureDetails', 'runDraftAction',
   'visualizeInEditor', 'queueDiagramImportRuntimePreview', 'runDiagramImportRuntimePreview'];
 const helpers = functions.map((name) => {
@@ -32,6 +33,7 @@ async function harness(body, { status = 200, current = true, mode = 'applied' } 
     selectedTemplate: edited, designerSection: 'assistant', lastDraftPreviewOk: true };
   const sandbox = vm.createContext({
     state, boot: {}, apiPrefix: '/api', window: { history: {} },
+    pendingManualDraft: null, designerSectionTitle: (section) => section,
     document: { getElementById: () => null, querySelector: () => null },
     cloneJsonValue: (value) => structuredClone(value),
     uiRequestDiagnostics: createUiRequestDiagnostics(),
@@ -295,6 +297,15 @@ test('actual saveTemplate still reports synchronous payload errors normally', as
   h.sandbox.readEditorPayload = () => { throw error; };
   await invoke(h, 'saveTemplate');
   assert.equal(h.errors[0], error);
+  assert.equal(h.calls.length, 0);
+});
+
+test('actual saveTemplate does not dispatch while a manual draft section is invalid', async () => {
+  const h = await harness('{}');
+  h.sandbox.manualDraftState().errors.relations = 'invalid relation';
+  await invoke(h, 'saveTemplate');
+  assert.equal(h.errors.length, 1);
+  assert.equal(h.errors[0].message, 'draftFieldError');
   assert.equal(h.calls.length, 0);
 });
 

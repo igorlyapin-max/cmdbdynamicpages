@@ -18,6 +18,7 @@ const names = [
   'clearDraftExecutionState', 'selectedExtractionSource', 'renderActionButton', 'publishModelForSpec',
   'templateWriteKey', 'templateWritePending', 'templateTransferActionState', 'templateSaveBlockTitle', 'templateSavedInactive', 'templatePublishBlockTitle',
   'templatePublicationActivityBlockTitle',
+  'publicationCacheClearBlockTitle',
   'templatePublicationNotice', 'verifyPublishedSnapshotRead', 'runtimeQuery', 'publicSnapshotRunPath', 'publicSnapshotRevision',
   'syncImportedDiagramSaveGate', 'renderTemplateTransferIssues', 'renderTemplateTransferSaveIssues',
   'applyPublicationToSpec', 'publicationRefreshConsentMissing', 'handlePublicationRefreshChange',
@@ -31,12 +32,15 @@ const names = [
   'viewLargeAdvancedResultFields', 'viewLargeResultFieldAvailable', 'boundedReportSetting', 'currentReportRowLimits', 'reportRowRecommendationHelp',
   'executionLimitCap', 'reportRequestTimeoutMs', 'draftPreviewRequestTimeoutMs',
   'diagramImportUniqueStageCardSources',
+  'diagramImportLabelAutocompleteQuery', 'diagramImportLabelAutocompleteHost', 'closeDiagramImportLabelAutocomplete',
+  'diagramTemplateExpressionCandidates', 'diagramTemplateParameterTokenRows', 'renderDiagramImportLabelAutocomplete',
   'viewLargeSimpleSelector', 'viewLargeSelectorMode', 'renderViewLargeChoiceOptions', 'renderFieldHelp',
   'renderViewLargeField', 'renderViewLargeSelect', 'renderViewLargePicker', 'renderViewLargeSelectorFields',
   'renderViewLargeFilter', 'renderViewLargeReductionFields', 'renderViewLargeReductions',
   'renderViewLargeTableDetails', 'renderViewLargeGroupPicker', 'renderViewLargeTable', 'renderViewComposerColumnRow', 'renderViewComposerEditor', 'unavailableSourceOption',
   'renderSourceReadPolicy', 'defaultsToRestrictedSourceRead', 'applySourceReadPolicy',
   'renderColumnSelectOptions', 'normalizeColumnOption', 'columnOptionLabel', 'uniqueList', 'renderCatalogFieldPicker',
+  'classPickerKinds', 'classPickerSelectedOptions', 'catalogClassLabel', 'refreshClassPicker', 'renderCatalogPickerPagination',
   'catalogFieldPickerSelectedLabel', 'renderCatalogFieldPickerPrompt', 'renderCompactMultiSelect', 'compactMultiSelectSummary',
   'catalogFieldPickerOptions', 'catalogFieldPickerMatches', 'renderCatalogFieldPickerRows', 'selectCatalogFieldPickerField',
   'catalogFieldReadable', 'viewColumnQueryText', 'catalogPickerSearchQuery', 'viewColumnSearchContext',
@@ -53,7 +57,7 @@ const functions = names.map((name) => {
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }).join('\n');
 const viewLargeExecutionHelpers = bindViewLargeExecutionHelpers(source)();
-const translations = [...source.matchAll(/^      ((?:active|templateActivation|transfer|publication|viewComposer|viewLarge|multiSelect|fieldPicker|fieldRequired|fieldHelpAria|ordinaryRowCeiling|pagedRowCeiling|reportRowRecommendations|sourceRead)\w*): ('[^\n]*'),$/gm)].map((match) => [match[1], Function('return ' + match[2])()]);
+const translations = [...source.matchAll(/^      ((?:active|templateActivation|templateParameterLabel|diagramImportLabelAutocompleteEmpty|transfer|publication|viewComposer|viewLarge|multiSelect|fieldPicker|classPicker|fieldRequired|fieldHelpAria|ordinaryRowCeiling|pagedRowCeiling|reportRowRecommendations|sourceRead)\w*): ('[^\n]*'),$/gm)].map((match) => [match[1], Function('return ' + match[2])()]);
 const split = translations.findIndex(([key], index) => index > 0 && key === translations[0][0]);
 const en = Object.fromEntries(translations.slice(0, split));
 const ru = Object.fromEntries(translations.slice(split));
@@ -148,6 +152,7 @@ function catalogClassByName(name) {
   ) };
 }
 function catalogClassOptionRows() { return [{name:'Parent',label:'Parent'}]; }
+function scheduleFieldPickerMenuPosition() {}
 function isReferenceAttribute(attribute) { return attribute.type === 'reference'; }
 function inferObjectGroupModel() { return {}; }
 function objectSelectionsFromModel() { return []; }
@@ -180,6 +185,11 @@ function updateSelectedFromEditor(spec) { state.selectedTemplate.spec=spec; }
 function hydrateDesignerStateFromTemplate() { state.templateEditorInstance++; state.viewComposerDraft=null; state.prompt=state.selectedTemplate.spec.authoring?.assistant?.diagramIntentPrompt || ''; }
 function uiRequestOwner() { return { revision:0 }; }
 function uiDiagnosticIsCurrent() { return true; }
+function requireManualDraftReady() {}
+function manualDraftError() { return ''; }
+var pendingManualDraft, manualDraftTimer;
+function manualDraftState() { return { fields: {} }; }
+function scheduleManualDraft() {}
 function runUiOperation(_action, callback) { return callback(); }
 function runUiMutation(callback) { return callback(); }
 function diagramImportExecutionValidationHasMappingBlocker() { return false; }
@@ -218,7 +228,7 @@ document.addEventListener('change', function(event) {
  var target = event.target;
  ${viewSourceChange}
  if (target.matches('[data-compact-multi-select-option]')) syncCompactMultiSelectOption(target);
- else if (target.closest('#cmdp-view-large-table')) handleViewLargeTableChange(target);
+ else if (target.closest('#cmdp-view-large-table') && !target.matches('[data-catalog-field-picker-search]')) handleViewLargeTableChange(target);
 });
 ${helpEvents}
 document.addEventListener('keydown', function (event) {
@@ -229,7 +239,9 @@ document.addEventListener('input', function(event) {
  if (!event.target.matches('[data-catalog-field-picker-search]')) return;
  var picker = event.target.closest('[data-catalog-field-picker]');
  var results = picker.querySelector('[data-catalog-field-picker-results]');
- if (event.target.value.trim() && picker.hasAttribute('data-catalog-field-picker-paged')) {
+ if (picker.hasAttribute('data-catalog-class-picker')) {
+   refreshClassPicker(picker, event.target, picker.querySelector('[data-catalog-field-picker-value]'), results, picker.getAttribute('data-catalog-field-picker-kind'));
+ } else if (event.target.value.trim() && picker.hasAttribute('data-catalog-field-picker-paged')) {
    const { rows, query } = pagedCatalogPickerRows(picker, readCurrentSpec(), event.target.value);
    renderMatchingFieldPage(picker, results, rows, query, '', {page: 0});
  } else {
@@ -246,6 +258,11 @@ document.addEventListener('click', function(event) {
  if (action === 'catalog-field-picker-toggle') {
    var menu = target.parentNode.querySelector('[data-catalog-field-picker-menu]');
    menu.hidden = !menu.hidden;
+   if (!menu.hidden && target.parentNode.hasAttribute('data-catalog-class-picker')) {
+     var search = menu.querySelector('[data-catalog-field-picker-search]');
+     search.value = '';
+     search.dispatchEvent(new Event('input', { bubbles: true }));
+   }
  }
  if (action === 'catalog-field-picker-select') selectCatalogFieldPickerField(target);
  if (action === 'apply-view-composer') applyViewComposerEditor();
@@ -306,12 +323,13 @@ async function withPage(run, viewport = { width: 1280, height: 1000 }, contextOp
   } finally { await browser.close(); }
 }
 
-async function withFullDesigner({ locale, section, runtimeConfig, spec, attributes, root, viewport, configResponse, previewResponse }, run) {
+async function withFullDesigner({ locale, section, runtimeConfig, spec, attributes, root, viewport, configResponse, previewResponse, templateList }, run) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/google-chrome' });
   const origin = 'https://designer.test';
   const base = '/cmdbuild/dynamicpages/ui/designer';
   const session = { username: 'editor', role: 'Admin', rolePrivileges: { admin_classes_modify: true } };
   let saved = { ...original, spec };
+  let listedTemplates = templateList;
   const config = { exists: true, runtimeConfig: structuredClone(runtimeConfig) };
   const writes = [];
   try {
@@ -337,7 +355,11 @@ async function withFullDesigner({ locale, section, runtimeConfig, spec, attribut
       if (name === 'session') json.session = session;
       if (name === 'schema') json.schema = { root: root || 'Cst_QueryTool', ready: true };
       if (name === 'csrf') json.token = 'test-csrf';
-      if (name === 'templates') json.data = spec ? [saved] : [];
+      if (name === 'templates') json.data = listedTemplates || (spec ? [saved] : []);
+      if (listedTemplates && method === 'DELETE' && url.pathname.includes('/templates/')) {
+        const code = decodeURIComponent(name);
+        listedTemplates = listedTemplates.filter((entry) => entry.code !== code);
+      }
       if (name === 'preview' && previewResponse) return route.fulfill(previewResponse);
       if (name === 'config') {
         if (method === 'PUT') {
@@ -365,6 +387,95 @@ async function withFullDesigner({ locale, section, runtimeConfig, spec, attribut
   } finally { await browser.close(); }
 }
 
+test('Designer sorts template rows locally with localized dates and preserves action targets', async () => {
+  const entries = [
+    { code: 'zulu', description: 'Gamma', active: true },
+    { code: 'bravo', description: 'Alpha', active: false, updatedAt: '2026-12-10T10:30:00+03:00' },
+    { code: 'delta', description: 'Beta', active: true, updatedAt: '2026-12-10T08:30:00Z' },
+    { code: 'alpha', description: 'Beta', active: false, updatedAt: '2026-12-10T11:30:00+03:00' },
+    { code: 'echo', description: 'Delta', active: false, updatedAt: 'invalid-date' }
+  ].map((entry, index) => ({ ...original, id: index + 1, updatedAt: null, ...entry }));
+  for (const locale of ['ru', 'en']) {
+    const viewport = locale === 'ru' ? { width: 390, height: 844 } : { width: 1280, height: 900 };
+    await withFullDesigner({ locale, viewport, section: 'templates', templateList: entries, runtimeConfig: defaultRuntimeConfig() }, async (page) => {
+      const list = page.locator('#cmdp-template-list');
+      const rows = list.locator('tbody tr');
+      const header = (column) => list.locator(`button[data-action="sort-templates"][data-column="${column}"]`);
+      const order = () => list.locator('tbody [data-action="select-template"]').evaluateAll((buttons) => buttons.map((button) => button.dataset.code));
+      const rowFor = (code) => rows.filter({ has: page.locator(`[data-action="select-template"][data-code="${code}"]`) });
+      await rows.nth(entries.length - 1).waitFor();
+      assert.deepEqual(await list.locator('thead th').evaluateAll((cells) => cells.map((cell) =>
+        cell.querySelector('[data-action="sort-templates"]')?.dataset.column || null)),
+      ['description', 'code', 'active', 'updatedAt', null]);
+      assert.deepEqual(await order(), entries.map(({ code }) => code), 'initially keep the API order');
+      const sorted = list.locator('thead th[aria-sort]');
+      assert.equal(await sorted.count(), 0);
+      for (const { code, description, updatedAt } of entries) {
+        const cells = rowFor(code).locator('td');
+        assert.equal(await cells.count(), 5);
+        assert.equal((await cells.nth(0).innerText()).trim(), description);
+        assert.equal(await cells.nth(1).locator('[data-action="select-template"]').getAttribute('data-code'), code);
+        assert.equal(await cells.nth(4).locator('[data-action="delete-template"]').getAttribute('data-code'), code);
+        if (Number.isFinite(Date.parse(updatedAt))) {
+          const expected = await page.evaluate(([locale, value]) => new Intl.DateTimeFormat(locale, {
+            dateStyle: 'short', timeStyle: 'short'
+          }).format(new Date(value)), [locale === 'ru' ? 'ru-RU' : 'en', updatedAt]);
+          assert.equal((await cells.nth(3).innerText()).trim(), expected);
+          assert.equal(await cells.nth(3).locator('time').getAttribute('datetime'), new Date(updatedAt).toISOString());
+        } else {
+          assert.equal((await cells.nth(3).innerText()).trim(), '\u2014');
+          assert.equal(await cells.nth(3).locator('time').count(), 0);
+        }
+      }
+
+      const requests = [];
+      page.on('request', (request) => requests.push({ method: request.method(), path: new URL(request.url()).pathname }));
+      const scenarios = [
+        ['description', 'ascending', ['bravo', 'alpha', 'delta', 'echo', 'zulu']],
+        ['description', 'descending', ['zulu', 'echo', 'alpha', 'delta', 'bravo']],
+        ['code', 'ascending', ['alpha', 'bravo', 'delta', 'echo', 'zulu']],
+        ['code', 'descending', ['zulu', 'echo', 'delta', 'bravo', 'alpha']],
+        ['active', 'descending', ['delta', 'zulu', 'alpha', 'bravo', 'echo'], 'Space'],
+        ['active', 'ascending', ['alpha', 'bravo', 'echo', 'delta', 'zulu'], 'Enter'],
+        ['updatedAt', 'descending', ['alpha', 'delta', 'bravo', 'echo', 'zulu'], 'Enter'],
+        ['updatedAt', 'ascending', ['bravo', 'alpha', 'delta', 'echo', 'zulu'], 'Space']
+      ];
+      for (const [column, direction, expected, key] of scenarios) {
+        const control = header(column);
+        if (key) {
+          await control.focus();
+          await control.press(key);
+        } else {
+          await control.click();
+        }
+        assert.deepEqual(await order(), expected, `${locale}: ${column} ${direction}`);
+        assert.equal(await sorted.count(), 1);
+        assert.equal(await sorted.getAttribute('aria-sort'), direction);
+        assert.equal(await sorted.locator('[data-action="sort-templates"]').getAttribute('data-column'), column);
+        assert.equal(await control.evaluate((button) => button === document.activeElement), true, `${column} retains focus`);
+      }
+      assert.deepEqual(requests, [], 'sorting must not call any endpoint');
+
+      const selected = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/templates/delta/versions'));
+      await rowFor('delta').locator('[data-action="select-template"]').click();
+      assert.ok((await selected).ok());
+      assert.equal(await rowFor('delta').evaluate((row) => row.classList.contains('selected')), true);
+
+      page.once('dialog', (dialog) => dialog.accept());
+      const deleted = page.waitForResponse((response) => response.request().method() === 'DELETE');
+      const reloaded = page.waitForResponse((response) => response.request().method() === 'GET' &&
+        new URL(response.url()).pathname.endsWith('/templates'));
+      await rowFor('bravo').locator('[data-action="delete-template"]').click();
+      const response = await deleted;
+      assert.ok(response.ok());
+      assert.match(new URL(response.url()).pathname, /\/templates\/bravo$/);
+      assert.ok((await reloaded).ok());
+      await rowFor('delta').waitFor();
+      await rowFor('bravo').waitFor({ state: 'detached' });
+    });
+  }
+});
+
 for (const [ttlSeconds, hours, editedHours, savedSeconds] of [
   [undefined, '600', '600', 2_160_000],
   [28_800, '8', '36.5', 131_400],
@@ -383,6 +494,7 @@ for (const [ttlSeconds, hours, editedHours, savedSeconds] of [
       await page.locator('a[data-designer-section="cache"]').click();
       const input = page.getByRole('spinbutton', { name: 'Template cache TTL, hours' });
       const save = page.locator('.designer-actionbar [data-action="save-template"]');
+      const error = page.locator('#cmdp-manual-draft-error');
       await input.waitFor({ state: 'visible' });
       const bounds = await input.boundingBox();
       assert.ok(bounds?.width > 0 && bounds?.height > 0);
@@ -394,15 +506,15 @@ for (const [ttlSeconds, hours, editedHours, savedSeconds] of [
         await input.press('End');
         await input.press('e');
         assert.equal(await input.evaluate((field) => field.validity.badInput), true);
-        await save.click();
-        await page.getByText('Invalid value for Template cache TTL, hours.', { exact: true }).waitFor();
+        await error.filter({ hasText: 'Invalid value for Template cache TTL, hours.' }).waitFor();
+        assert.equal(await save.isDisabled(), true);
         assert.equal(writes.length, 0);
         await input.fill(hours);
       }
       if (ttlSeconds === undefined) {
         await input.fill('600.01');
-        await save.click();
-        await page.getByText('Invalid value for Template cache TTL, hours.', { exact: true }).waitFor();
+        await error.filter({ hasText: 'Invalid value for Template cache TTL, hours.' }).waitFor();
+        assert.equal(await save.isDisabled(), true);
         assert.equal(writes.length, 0);
       }
       if (editedHours !== undefined) await input.fill(editedHours);
@@ -482,6 +594,89 @@ for (const section of ['visualization', 'diagram']) {
     });
   });
 }
+
+test('Designer table title autocomplete inserts only declared parameters and saves surrounding text', async () => {
+  const spec = {
+    version: 1,
+    params: { region: { type: 'string' }, service: { type: 'string', description: 'Service name' } },
+    steps: [
+      { type: 'selectCards', as: 'items', className: 'Item', columns: ['Code'] },
+      { type: 'enrichRows', as: 'itemsView', from: 'items', purpose: 'viewComposer', columns: [{ path: 'Code', as: 'Code' }] }
+    ],
+    result: { tables: [{ name: 'itemsView', columns: ['Code'], title: 'Inventory/{active}' }] }
+  };
+  await withFullDesigner({ locale: 'ru', section: 'templates', runtimeConfig: defaultRuntimeConfig(), spec }, async (page, writes) => {
+    await page.locator('[data-action="select-template"][data-code="existing"]').click();
+    await page.locator('a[data-designer-section="final-view"]').click();
+    const title = page.getByRole('combobox', { name: 'Заголовок таблицы', exact: true });
+    const list = page.locator('#cmdp-view-title-options');
+    const options = list.getByRole('option');
+    assert.equal(await title.inputValue(), 'Inventory/{active}');
+    assert.equal(await title.getAttribute('aria-controls'), 'cmdp-view-title-options');
+    assert.equal(await title.getAttribute('aria-autocomplete'), 'list');
+    assert.equal(await title.getAttribute('aria-expanded'), 'false');
+    await title.focus();
+    await title.evaluate((input) => input.setSelectionRange('Inventory'.length, 'Inventory'.length));
+    await title.pressSequentially(' ${');
+    await list.waitFor({ state: 'visible' });
+    const box = await list.boundingBox();
+    assert.ok(box?.width > 40 && box?.height > 20);
+    assert.equal(await title.getAttribute('aria-expanded'), 'true');
+    assert.deepEqual(await options.evaluateAll((items) => items.map((item) => item.getAttribute('data-diagram-import-label-option'))), ['param.region', 'param.service']);
+    assert.match(await options.nth(1).innerText(), /Service name/);
+    await title.press('ArrowDown');
+    assert.equal(await title.getAttribute('aria-activedescendant'), await options.nth(1).getAttribute('id'));
+    assert.equal(await options.nth(1).getAttribute('aria-selected'), 'true');
+    await title.press('Enter');
+    assert.equal(await title.inputValue(), 'Inventory ${param.service}/{active}');
+    assert.equal(await title.getAttribute('aria-expanded'), 'false');
+    assert.equal(await title.getAttribute('aria-activedescendant'), null);
+
+    await title.press('End');
+    await title.pressSequentially(' ${Code');
+    await list.waitFor({ state: 'visible' });
+    assert.equal(await options.count(), 0);
+    await title.press('Escape');
+    assert.equal(await list.isVisible(), false);
+    assert.equal(await title.inputValue(), 'Inventory ${param.service}/{active} ${Code');
+
+    await title.fill('Inventory ${pa} / active');
+    await title.evaluate((input) => input.setSelectionRange('Inventory ${pa'.length, 'Inventory ${pa'.length));
+    await title.pressSequentially('ram.r');
+    const region = options.filter({ hasText: '${param.region}' });
+    await region.waitFor({ state: 'visible' });
+    const regionBox = await region.boundingBox();
+    assert.ok(regionBox?.width > 40 && regionBox?.height > 20);
+    assert.equal(await options.count(), 1);
+    await region.click();
+    assert.equal(await title.evaluate((input) => input === document.activeElement), true);
+    const expected = 'Inventory ${param.region} / active';
+    assert.equal(await title.inputValue(), expected);
+
+    assert.equal(await page.locator('.designer-actionbar [data-action="apply-view-composer"]').count(), 0);
+    assert.deepEqual(writes, [], 'editing the title only changes the local draft');
+    await Promise.all([
+      page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith('/templates/existing')),
+      page.locator('.designer-actionbar [data-action="save-template"]').click()
+    ]);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].body.spec.result.tables[0].title, expected);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(new URL('templates?lang=ru', page.url()).href);
+    await page.locator('[data-action="select-template"][data-code="existing"]').click();
+    await page.locator('a[data-designer-section="final-view"]').click();
+    assert.equal(await title.inputValue(), expected);
+    assert.equal(await list.isVisible(), false);
+    await title.press('End');
+    await title.pressSequentially(' ${');
+    await options.first().waitFor({ state: 'visible' });
+    const mobileBox = await list.boundingBox();
+    const inputBox = await title.boundingBox();
+    assert.ok(mobileBox?.width > 40 && mobileBox.x >= 0 && mobileBox.x + mobileBox.width <= 390);
+    assert.ok(mobileBox.y >= inputBox.y + inputBox.height, 'suggestions must not cover the input');
+  });
+});
 
 test('Designer output mode preserves saved diagrams and unsaved editor fields', async () => {
   const diagrams = [
@@ -576,7 +771,11 @@ test('Designer validates and saves all execution limits without overwriting sibl
   let rejected = false;
   await withFullDesigner({ locale: 'ru', section: 'settings', root: 'Root_Limits', runtimeConfig,
     viewport: { width: 430, height: 900 },
-    configResponse(write) {
+    configResponse(write, config) {
+      if (write.scope === 'assistant') {
+        Object.assign(config.runtimeConfig.assistant, write.body.runtimeConfig.assistant);
+        return { status: 200, json: { success: true, config } };
+      }
       if (write.scope !== 'execution' || rejected) return;
       rejected = true;
       return { status: 422, json: { success: false, code: 'runtime_config_invalid', errors: [
@@ -586,7 +785,19 @@ test('Designer validates and saves all execution limits without overwriting sibl
   }, async (page, writes) => {
     const form = page.locator('[data-report-limit-controls]');
     const save = page.locator('[data-action="save-config"]');
+    const saveAssistant = page.locator('[data-action="save-assistant-settings"]');
+    const saveGeneral = page.locator('[data-action="save-general-settings"]');
+    const model = page.locator('#cmdp-assistant-llm-model');
+    const cooldown = page.locator('#cmdp-runtime-refresh-cooldown-sec');
+    const open = async (section, target) => {
+      await page.locator('a[data-designer-section="' + section + '"]').click();
+      await target.waitFor();
+    };
     await form.waitFor();
+    assert.equal(await model.count(), 0);
+    assert.equal(await cooldown.count(), 0);
+    assert.equal(await saveAssistant.count(), 0);
+    assert.equal(await saveGeneral.count(), 0);
     assert.equal(await form.locator('input:not([readonly])').count(), Object.keys(previousLimits).length);
     assert.equal(await form.locator('section').count(), 3);
     assert.ok(await form.evaluate((el) => el.scrollWidth <= el.clientWidth), 'execution fields fit the narrow layout');
@@ -608,8 +819,17 @@ test('Designer validates and saves all execution limits without overwriting sibl
     await fail('cmdp-runtime-max-rest-calls-max', '1', /Запросов к CMDBuild.*Максимум REST-вызовов/);
     await fail('cmdp-report-timeout', '37,5011', /не более трёх знаков/);
 
-    await page.locator('#cmdp-assistant-llm-model').fill('unsaved-operator-model');
-    await page.locator('#cmdp-runtime-refresh-cooldown-sec').fill('240');
+    await open('assistant-settings', model);
+    assert.equal(await form.count(), 0);
+    assert.equal(await cooldown.count(), 0);
+    assert.equal(await save.count(), 0);
+    await model.fill('unsaved-operator-model');
+    await open('general-settings', cooldown);
+    assert.equal(await form.count(), 0);
+    assert.equal(await model.count(), 0);
+    assert.equal(await saveAssistant.count(), 0);
+    await cooldown.fill('240');
+    await open('settings', form);
     await page.locator('#cmdp-report-timeout').fill('37,501');
     await page.locator('#cmdp-runtime-max-paged-rows').fill(String(previousLimits.maxPagedRows - 1));
     await page.locator('#cmdp-runtime-max-rows-max').fill(String(previousLimits.maxRowsMax - 1));
@@ -625,18 +845,27 @@ test('Designer validates and saves all execution limits without overwriting sibl
       ...previousLimits, maxRowsMax: previousLimits.maxRowsMax - 1, maxPagedRows: previousLimits.maxPagedRows - 1, executionTimeoutMs: 36501
     } } } });
     assert.equal(await page.locator('#cmdp-report-timeout').inputValue(), '36.501');
-    assert.equal(await page.locator('#cmdp-assistant-llm-model').inputValue(), 'unsaved-operator-model');
-    assert.equal(await page.locator('#cmdp-runtime-refresh-cooldown-sec').inputValue(), '240');
-
     await page.locator('#cmdp-report-timeout').fill('80');
-    await page.locator('[data-action="save-assistant-settings"]').click();
-    await page.waitForFunction(() => document.querySelector('.notice.ok')?.textContent.includes('Настройки сохранены'));
-    assert.equal(writes[2].scope, null);
-    assert.equal(writes[2].body.runtimeConfig.assistant.llm.model, 'unsaved-operator-model');
-    assert.equal(writes[2].body.runtimeConfig.runtimeCache.refreshCooldownSec, runtimeConfig.runtimeCache.refreshCooldownSec);
-    assert.equal(Object.hasOwn(writes[2].body.runtimeConfig, 'executionLimits'), false);
+    await open('assistant-settings', model);
+    assert.equal(await model.inputValue(), 'unsaved-operator-model');
+    await Promise.all([
+      page.waitForResponse((response) => response.request().method() === 'PUT' &&
+        new URL(response.url()).searchParams.get('scope') === 'assistant'),
+      saveAssistant.click()
+    ]);
+    assert.equal(writes[2].scope, 'assistant');
+    assert.equal(writes[2].root, 'Root_Limits');
+    assert.deepEqual(Object.keys(writes[2].body), ['runtimeConfig']);
+    assert.deepEqual(Object.keys(writes[2].body.runtimeConfig), ['assistant']);
+    const assistant = writes[2].body.runtimeConfig.assistant;
+    assert.deepEqual(Object.keys(assistant).sort(), ['llm', 'mcp', 'prompt', 'semanticPlan']);
+    assert.equal(assistant.llm.model, 'unsaved-operator-model');
+    await open('general-settings', cooldown);
+    assert.equal(await cooldown.inputValue(), '240');
+    await open('settings', form);
     assert.equal(await page.locator('#cmdp-report-timeout').inputValue(), '80');
     assert.match(await page.locator('#cmdp-report-timeout-description').innerText(), /36.501 с/);
+    assert.equal(writes.length, 3);
   });
 });
 
@@ -671,29 +900,33 @@ test('Designer rejects bad numeric input and removes a selection limit only on d
     await page.locator('[data-action="select-template"][data-code="existing"]').click();
     await page.locator('a[data-designer-section="object-group"]').click();
     const field = page.locator('#cmdp-object-row-limit-0');
+    const save = page.locator('.designer-actionbar [data-action="save-template"]');
+    const error = page.locator('#cmdp-manual-draft-error');
+    const invalid = error.filter({ hasText: 'должен быть положительным целым числом' });
     await field.waitFor();
     assert.ok((await field.boundingBox()).width > 0);
     assert.equal(await field.inputValue(), '100');
     await field.fill('');
     await field.press('-');
     assert.equal(await field.evaluate((input) => input.validity.badInput), true);
-    await page.locator('[data-action="apply-object-group"]').click();
-    await page.getByRole('alert').filter({ hasText: 'должен быть положительным целым числом' }).waitFor();
-    assert.equal(await field.inputValue(), '100');
+    await invalid.waitFor();
+    assert.equal(await save.isDisabled(), true);
+    assert.equal(await field.evaluate((input) => input.validity.badInput), true);
+    assert.equal(await page.locator('.designer-actionbar [data-action="apply-object-group"]').count(), 0);
     for (const value of ['0', '1.5']) {
       await field.fill(value);
-      await page.locator('[data-action="apply-object-group"]').click();
-      await page.getByRole('alert').filter({ hasText: 'должен быть положительным целым числом' }).waitFor();
-      assert.equal(await field.inputValue(), '100');
+      await invalid.waitFor();
+      assert.equal(await save.isDisabled(), true);
+      assert.equal(await field.inputValue(), value);
     }
     assert.deepEqual(writes, []);
     await field.fill('');
-    await page.locator('[data-action="apply-object-group"]').click();
-    await page.locator('.notice.ok').filter({ hasText: 'Спецификация группы объектов применена' }).waitFor();
+    await error.waitFor({ state: 'hidden' });
     assert.equal(await field.inputValue(), '');
+    assert.equal(await save.isEnabled(), true);
     await Promise.all([
       page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/templates/existing') && response.request().method() === 'PUT'),
-      page.locator('[data-action="save-template"]').click()
+      save.click()
     ]);
     assert.equal(writes.length, 1);
     assert.equal(Object.hasOwn(writes[0].body.spec.steps[0], 'limit'), false);
@@ -1171,8 +1404,7 @@ test('Designer saves a relation filter field from the effective targetClassParam
   } }, async (page, writes) => {
     const field = await openRelationFilter(page);
     await field.selectOption({ label: 'Vendor (VendorName)' });
-    await page.locator('[data-action="apply-view-composer"]').click();
-    await page.locator('.notice.ok').filter({ hasText: 'Final data applied to Spec JSON.' }).waitFor();
+    assert.deepEqual(writes, [], 'selecting a field only updates the draft');
     await saveRelationFilter(page);
     assert.deepEqual(classes, ['Software']);
     assert.equal(writes.length, 1);
@@ -1632,8 +1864,9 @@ test('Designer saves, previews and transfers large-table settings on the result 
     async function pick(name, value) {
       const picker = field(name).locator('..');
       await pickerToggle(name).click();
-      assert.equal(await picker.getByRole('option').count(), 0);
-      await picker.getByRole('searchbox').fill(value);
+      const classPicker = await picker.getAttribute('data-catalog-class-picker') !== null;
+      if (!classPicker) assert.equal(await picker.getByRole('option').count(), 0);
+      await picker.getByRole(classPicker ? 'combobox' : 'searchbox').fill(value);
       await picker.locator(`[role="option"][data-catalog-field-picker-value="${value}"]`).click();
       assert.equal(await field(name).inputValue(), value);
     }
@@ -1709,6 +1942,183 @@ test('Designer saves, previews and transfers large-table settings on the result 
     await page.waitForFunction(() => evidence.requests.length === 4 && !state.savingTemplate);
     assert.equal(await page.evaluate(() => evidence.requests[3].body.spec.result.tables[0].presentation?.largeTable), undefined);
   }, { width: 390, height: 844 });
+});
+
+test('Designer separates Publication and Run actions and switches static mode in the draft without saving', async () => {
+  const spec = { version: 1, publish: { mode: 'dynamicUser' } };
+  await withFullDesigner({ locale: 'ru', section: 'templates', runtimeConfig: defaultRuntimeConfig(), spec }, async (page, writes) => {
+    const actionbar = page.locator('.designer-actionbar');
+    const action = (name) => actionbar.locator(`[data-action="${name}"]`);
+    const open = (section) => page.locator(`a[data-designer-section="${section}"]`).click();
+    const publish = action('publish-snapshot');
+    const mode = page.locator('#cmdp-publish-mode');
+    const dynamicHint = page.locator('#cmdp-publication-dynamic-hint');
+    const launch = actionbar.locator('#cmdp-run-launch-url');
+    const assertActions = async (expected) => {
+      assert.deepEqual(await actionbar.locator('button[data-action]:visible').evaluateAll(
+        (buttons) => buttons.map((button) => button.dataset.action)), expected);
+    };
+
+    await page.locator('[data-action="select-template"][data-code="existing"]').click();
+    await open('cache');
+    await assertActions(['save-template']);
+    await open('publication');
+    await page.locator('#cmdp-publication-editor').getByRole('heading', { name: 'Публикация', exact: true }).waitFor();
+    assert.equal(await mode.inputValue(), 'dynamicUser');
+    assert.equal(await dynamicHint.isVisible(), true);
+    assert.equal(await publish.isVisible(), false, 'publish action must be hidden in the initial dynamic mode');
+    await assertActions(['save-template', 'clear-template-cache']);
+    assert.equal(await action('save-template').innerText(), 'Сохранить шаблон');
+    assert.equal(await launch.count(), 0);
+
+    await mode.selectOption('staticSnapshot');
+    assert.equal(await dynamicHint.isVisible(), false);
+    assert.equal(await publish.isVisible(), true);
+    const button = publish.and(actionbar.getByRole('button', { name: 'Опубликовать статический снимок', exact: true }));
+    assert.equal(await button.isVisible(), true);
+    const bounds = await button.boundingBox();
+    assert.ok(bounds?.width > 0 && bounds?.height > 0);
+    await assertActions(['save-template', 'publish-snapshot', 'clear-template-cache']);
+
+    await mode.selectOption('dynamicUser');
+    assert.equal(await dynamicHint.isVisible(), true);
+    assert.equal(await publish.isVisible(), false, 'publish action must be hidden again after switching to dynamic mode');
+    await assertActions(['save-template', 'clear-template-cache']);
+
+    await open('run');
+    await assertActions(['draft-validate', 'visualize-editor', 'force-refresh-editor']);
+    assert.equal(await action('draft-validate').innerText(), 'Проверить черновик');
+    assert.equal(await action('visualize-editor').innerText(), 'Прогнать черновик');
+    assert.equal(await action('force-refresh-editor').innerText(), 'Обновить кэш сохранённого отчёта');
+    assert.equal(new URL(await launch.getAttribute('href'), page.url()).pathname, '/cmdbuild/dynamicpages/ui/run/existing');
+    await open('publication');
+    assert.equal(await mode.inputValue(), 'dynamicUser', 'the last local mode survives navigation');
+    assert.deepEqual(writes, []);
+  });
+});
+
+for (const mode of ['dynamicUser', 'staticSnapshot']) {
+  test(`Designer clears only the saved template cache using Publication parameters (${mode})`, async () => {
+    const expectedSpecHash = 'a'.repeat(64);
+    const spec = { version: 1, params: { site: { type: 'integer', default: 42 } },
+      publish: { mode, warningAccepted: true } };
+    const templateList = [{ ...original, canUpdate: true, specHash: expectedSpecHash, spec }];
+    await withFullDesigner({ locale: 'ru', section: 'templates', root: 'Root_A', runtimeConfig: defaultRuntimeConfig(), templateList }, async (page, writes) => {
+      const mutations = [];
+      page.on('request', (request) => {
+        if (['POST', 'PUT', 'DELETE'].includes(request.method())) mutations.push(request);
+      });
+      const endpoint = '**/templates/existing/cache/clear?*';
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      await page.route(endpoint, async (route) => {
+        await gate;
+        await route.fulfill({ json: { success: true, action: 'clear-template-cache', mode, message: 'Server response' } });
+      });
+      try {
+        await page.locator('[data-action="select-template"][data-code="existing"]').click();
+        await page.locator('a[data-designer-section="publication"]').click();
+        const clear = page.getByRole('button', { name: 'Очистить кэш для шаблона', exact: true });
+        const save = page.locator('[data-action="save-template"]');
+        assert.equal(await clear.isEnabled(), true);
+        await page.locator('[data-run-param-field="site"]').fill('27');
+        if (mode === 'staticSnapshot') {
+          const cancelled = page.waitForEvent('dialog').then(async (dialog) => {
+            assert.match(dialog.message(), /для всех читателей/u);
+            await dialog.dismiss();
+          });
+          await Promise.all([cancelled, clear.click()]);
+          assert.deepEqual(mutations, []);
+        }
+        if (mode === 'staticSnapshot') page.once('dialog', (dialog) => dialog.accept());
+        const posted = page.waitForRequest((request) => new URL(request.url()).pathname.endsWith('/cache/clear'));
+        await clear.click();
+        const request = await posted;
+        assert.equal(request.method(), 'POST');
+        assert.equal(new URL(request.url()).searchParams.get('root'), 'Root_A');
+        assert.equal(request.headers()['x-cmdbdynamicpages-csrf'], 'test-csrf');
+        assert.deepEqual(request.postDataJSON(), { expectedSpecHash, params: { site: 27 } });
+        assert.equal(await clear.isDisabled(), true);
+        assert.equal(await save.isDisabled(), true, 'do not race an explicit save with cache maintenance');
+        release();
+        await page.getByText(mode === 'staticSnapshot' ? 'Статический снимок пересобран для всех читателей.' : 'Кэш шаблона очищен.',
+          { exact: true }).waitFor();
+        assert.equal(await clear.isEnabled(), true);
+        assert.deepEqual(mutations.map((entry) => new URL(entry.url()).pathname), ['/cmdbuild/custom-api/templates/existing/cache/clear']);
+        assert.deepEqual(writes, []);
+
+        await page.locator('#cmdp-publish-params-mode').selectOption('ignore');
+        await clear.and(page.locator(':disabled')).waitFor();
+        assert.match(await page.locator('#cmdp-publication-cache-clear-blocked').innerText(), /Сохраните шаблон/u);
+        assert.equal(mutations.length, 1, 'dirty publication settings must not trigger another request');
+      } finally {
+        release();
+      }
+    });
+  });
+}
+
+for (const failure of ['commit-unconfirmed', 'connection-lost']) {
+  test(`Designer checks the current snapshot before repeating an unconfirmed cache clear (${failure})`, async () => {
+    const spec = { version: 1, params: { site: { type: 'integer', default: 42 } },
+      publish: { mode: 'staticSnapshot', paramsMode: 'exact', warningAccepted: true } };
+    const specHash = 'a'.repeat(64);
+    const templateList = [{ ...original, canUpdate: true, specHash, spec }];
+    await withFullDesigner({ locale: 'en', section: 'templates', root: 'Root_A', runtimeConfig: defaultRuntimeConfig(), templateList }, async (page, writes) => {
+      let posts = 0;
+      let checks = 0;
+      let readUrl;
+      await page.route('**/templates/existing/cache/clear?*', (route) => {
+        posts++;
+        if (failure === 'connection-lost') return route.abort();
+        return route.fulfill({ status: 503, json: { success: false, action: 'publish', code: 'snapshot_commit_outcome_unknown' } });
+      });
+      await page.route('**/public-snapshots/existing/run?*', (route) => {
+        readUrl = new URL(route.request().url());
+        if (++checks === 1) return route.fulfill({ status: 503, json: { success: false } });
+        return route.fulfill({ json: { success: true, action: 'run', snapshotFound: true, template: { code: 'existing' },
+          params: { site: 27 }, result: { tables: [] }, cache: { enabled: true, scope: 'staticSnapshot', status: 'snapshot-hit',
+            sharedAcrossUsers: true, backend: 'memory', key: 'a'.repeat(16), specHash, paramsHash: 'b'.repeat(64),
+            publishedAt: '2026-01-01T00:00:00Z', snapshotRevision: 'd'.repeat(64) } } });
+      });
+      await page.locator('[data-action="select-template"][data-code="existing"]').click();
+      await page.locator('a[data-designer-section="publication"]').click();
+      await page.locator('[data-run-param-field="site"]').fill('27');
+      const clear = page.getByRole('button', { name: 'Clear template cache', exact: true });
+      const publish = page.locator('[data-action="publish-snapshot"]');
+      const check = page.locator('[data-action="check-current-snapshot"]');
+      page.once('dialog', (dialog) => dialog.accept());
+      await clear.click();
+      await check.waitFor();
+      assert.equal(await clear.isDisabled(), true);
+      assert.equal(await publish.isDisabled(), true);
+      await page.locator('[data-run-param-field="site"]').fill('99');
+      const failed = page.waitForResponse((response) => response.status() === 503 && response.url().includes('/public-snapshots/'));
+      await check.click();
+      await failed;
+      await check.and(page.locator('[aria-disabled="false"]')).waitFor();
+      assert.equal(await clear.isDisabled(), true);
+      await check.click();
+      await check.waitFor({ state: 'detached' });
+      assert.equal(await clear.isEnabled(), true);
+      assert.equal(readUrl.searchParams.get('root'), 'Root_A');
+      assert.match(readUrl.searchParams.get('snapshotParams'), /27/);
+      assert.equal(posts, 1, 'checking does not replay the mutation');
+      assert.deepEqual(writes, []);
+    });
+  });
+}
+
+test('Designer requires confirmed template update permission to clear its cache', async () => {
+  const spec = { version: 1 };
+  const templateList = [{ ...original, canUpdate: false, specHash: 'a'.repeat(64), spec }];
+  await withFullDesigner({ locale: 'en', section: 'templates', runtimeConfig: defaultRuntimeConfig(), templateList }, async (page) => {
+    await page.locator('[data-action="select-template"][data-code="existing"]').click();
+    await page.locator('a[data-designer-section="publication"]').click();
+    const clear = page.getByRole('button', { name: 'Clear template cache', exact: true });
+    assert.equal(await clear.isDisabled(), true);
+    assert.match(await page.locator('#cmdp-publication-cache-clear-blocked').innerText(), /permission to update this template/);
+  });
 });
 
 test('Designer publication defaults to personal and publishes without extra consent', async () => {

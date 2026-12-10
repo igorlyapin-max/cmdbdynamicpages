@@ -17,7 +17,8 @@ const spec = {
   steps: [select('independent', 'Independent'), ...['keyed', 'dependent', 'dependentPaged'].map((as) =>
     select(as, 'Asset', [{ path: 'Enabled', op: 'equals', valueParam: 'chosen' }]))],
   result: { tables: [{ name: 'independent', columns: ['Code'] }, selectorTable,
-    { name: 'dependent', columns: ['Code'] }, { name: 'dependentPaged', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } }] }
+    { name: 'dependent', columns: ['Code'] }, { name: 'dependentPaged', title: 'Choice [${param.chosen}]',
+      columns: ['Code'], presentation: { largeTable: { mode: 'all' } } }] }
 };
 const duplicateOwnerSpec = { ...spec, result: { tables: spec.result.tables.map((table) =>
   table.name === 'dependent' ? { ...selectorTable, name: 'dependent' } : table) } };
@@ -30,12 +31,23 @@ async function listen(server, t) {
   return server.address().port;
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function redisFixture(t) {
   const epochs = new Map();
+  const templateEpochs = new Map();
+  const templateMutations = new Map();
   const resultGenerations = new Map();
   const results = new Map();
   const generationIndexes = new Map();
-  const faults = { missingEpoch: false, delayedStore: false };
+  const faults = { missingEpoch: false, delayedStore: false, invalidTemplateEpoch: false };
+  let generationWrites = 0;
+  let templateEpochWrites = 0;
+  const sourceEpochs = [];
   const sockets = new Set();
   const bulk = (value) => `$${Buffer.byteLength(value)}\r\n${value}\r\n`;
   const server = net.createServer((socket) => {
@@ -60,7 +72,8 @@ async function redisFixture(t) {
         }
         buffer = buffer.subarray(offset);
         const [command, , , key, action, cooldown, id] = parts;
-        if (command === 'EVAL' && key.includes(':report-source-epoch:')) {
+        if (command === 'EVAL' && (key.includes(':report-source-epoch:') || key.includes(':runtime-viewer-refresh:'))) {
+          if (key.includes(':report-source-epoch:')) sourceEpochs.push(key);
           if (faults.missingEpoch) { socket.write('$-1\r\n'); continue; }
           let epoch = epochs.get(key);
           let status = 'read';
@@ -77,6 +90,7 @@ async function redisFixture(t) {
           if (faults.delayedStore) setTimeout(() => socket.write(bulk('stored')), 1100).unref();
           else socket.write(bulk('stored'));
         } else if (command === 'EVAL' && key.includes(':runtime-result-generation:')) {
+          generationWrites++;
           const count = Number(parts[2]);
           const args = parts.slice(3 + count);
           if (count === 2) {
@@ -98,6 +112,32 @@ async function redisFixture(t) {
           assert.equal(Number(parts[2]), 1);
           for (const id of generationIndexes.get(key) || []) resultGenerations.delete(parts[4] + id);
           socket.write(generationIndexes.delete(key) ? ':1\r\n' : ':0\r\n');
+        } else if (command === 'SET' && parts[1].includes(':template-cache-mutation:')) {
+          if (templateMutations.has(parts[1])) socket.write('$-1\r\n');
+          else {
+            templateMutations.set(parts[1], parts[2]);
+            socket.write('+OK\r\n');
+          }
+        } else if (command === 'EVAL' && key.includes(':template-cache-mutation:')) {
+          const released = templateMutations.get(key) === parts[4] && templateMutations.delete(key);
+          socket.write(released ? ':1\r\n' : ':0\r\n');
+        } else if (command === 'EVAL' && key.includes(':template-cache-epoch:')) {
+          assert.equal(Number(parts[2]), 1);
+          const [expected, next] = parts.slice(4);
+          const changed = (templateEpochs.get(key) || '') === expected;
+          if (changed) {
+            templateEpochs.set(key, next);
+            templateEpochWrites++;
+          }
+          socket.write(changed ? ':1\r\n' : ':0\r\n');
+        } else if (command === 'GET' && parts[1].includes(':template-cache-epoch:')) {
+          const epoch = faults.invalidTemplateEpoch ? 'unconfirmed' : templateEpochs.get(parts[1]);
+          socket.write(epoch ? bulk(epoch) : '$-1\r\n');
+        } else if (command === 'SET' && parts[1].includes(':template-cache-epoch:')) {
+          templateEpochs.set(parts[1], parts[2]);
+          socket.write('+OK\r\n');
+        } else if (command === 'GET' && resultGenerations.has(parts[1])) {
+          socket.write(bulk(resultGenerations.get(parts[1])));
         } else if (command === 'GET' && results.has(parts[1])) {
           socket.write(bulk(results.get(parts[1])));
         } else if (command === 'PING') socket.write('+PONG\r\n');
@@ -112,7 +152,8 @@ async function redisFixture(t) {
     for (const socket of sockets) socket.destroy();
     server.close(resolve);
   }));
-  return { faults, url: 'redis://127.0.0.1:' + port };
+  return { faults, sourceEpochs, get generationWrites() { return generationWrites; },
+    get templateEpochWrites() { return templateEpochWrites; }, url: 'redis://127.0.0.1:' + port };
 }
 
 function matchesFilter(rule, card) {
@@ -122,9 +163,54 @@ function matchesFilter(rule, card) {
   return value.includes(String(card[attribute]));
 }
 
+async function startViewer(t, redis, upstream, classAccess = '0') {
+  const upstreamPort = upstream.listening ? upstream.address().port : await listen(upstream, t);
+  const reservation = http.createServer();
+  const port = await listen(reservation);
+  await new Promise((resolve) => reservation.close(resolve));
+  const origin = 'http://127.0.0.1:' + port;
+  const bff = spawn(process.execPath, ['scripts/dev-proxy-server.mjs'], { env: {
+    ...process.env, NODE_ENV: 'test', PROXY_HOST: '127.0.0.1', PROXY_PORT: String(port), CMDBUILD_ORIGIN: 'http://127.0.0.1:' + upstreamPort,
+    CMDBDYNAMIC_REDIS_ENABLED: 'true', CMDBDYNAMIC_REDIS_URL: redis.url, CMDBDYNAMIC_REDIS_TIMEOUT_MS: '2500',
+    CMDBDYNAMIC_REDIS_REQUIRED: 'false', CMDBDYNAMIC_HEALTH_REDIS_REQUIRED: 'false',
+    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: classAccess,
+    CMDBDYNAMICPAGES_CSRF_SECRET: 'selector-test-csrf', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'silent'
+  }, stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  bff.stderr.on('data', (data) => { stderr += data; });
+  t.after(async () => {
+    if (bff.exitCode !== null || bff.signalCode !== null) return;
+    const exited = once(bff, 'exit');
+    bff.kill('SIGTERM');
+    await exited;
+  });
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    try { if ((await fetch(origin + '/health/live', { signal: AbortSignal.timeout(250) })).ok) break; } catch { /* Starting. */ }
+    assert.ok(Date.now() < deadline && bff.exitCode === null, stderr);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return async function call(path, { args, token = 'one', method = 'GET', body, csrf } = {}) {
+    const response = await fetch(`${origin}${api}/${path}?${new URLSearchParams({ root, ...args })}`, {
+      method, headers: { cookie: 'CMDBuild-Authorization=' + token,
+        ...(csrf ? { origin, 'x-cmdbdynamicpages-csrf': csrf, 'content-type': 'application/json' } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(8000)
+    });
+    return { status: response.status, body: await response.json() };
+  };
+}
+
 test('dynamic shell defers only selector-dependent blocks and resolves scoped, typed keys', async (t) => {
   const redis = await redisFixture(t);
   const templates = { [name]: spec,
+    TableTitle: { version: 1, params: {
+      system: { type: 'string', default: 'Default system' },
+      optional: { type: 'string', required: false }
+    }, steps: [select('independent', 'Independent', [
+      { path: 'Code', op: 'equals', valueParam: 'optional', skipIfParamMissing: true }
+    ])], result: { tables: [{
+      ...spec.result.tables[0], title: 'NAT for ${param.system} [${param.optional}]', presentation: { largeTable: { mode: 'all' } }
+    }] } },
     OrdinaryRefresh: { version: 1, cache: { scopeMode: 'privateUser' },
       steps: [spec.steps[0]], result: { tables: [spec.result.tables[0]] } },
     ExpiringSelector: { ...spec, cache: { ttlSeconds: 1 } },
@@ -176,39 +262,7 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ success: true, data, meta: { total: Array.isArray(data) ? data.length : 1 } }));
   });
-  const upstreamPort = await listen(upstream, t);
-  const reservation = http.createServer();
-  const port = await listen(reservation);
-  await new Promise((resolve) => reservation.close(resolve));
-  const origin = 'http://127.0.0.1:' + port;
-  const bff = spawn(process.execPath, ['scripts/dev-proxy-server.mjs'], { env: {
-    ...process.env, NODE_ENV: 'test', PROXY_HOST: '127.0.0.1', PROXY_PORT: String(port), CMDBUILD_ORIGIN: 'http://127.0.0.1:' + upstreamPort,
-    CMDBDYNAMIC_REDIS_ENABLED: 'true', CMDBDYNAMIC_REDIS_URL: redis.url, CMDBDYNAMIC_REDIS_TIMEOUT_MS: '2500',
-    CMDBDYNAMIC_REDIS_REQUIRED: 'false', CMDBDYNAMIC_HEALTH_REDIS_REQUIRED: 'false',
-    CMDBDYNAMICPAGES_CSRF_SECRET: 'selector-test-csrf', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'silent'
-  }, stdio: ['ignore', 'ignore', 'pipe'] });
-  let stderr = '';
-  bff.stderr.on('data', (data) => { stderr += data; });
-  t.after(async () => {
-    if (bff.exitCode !== null || bff.signalCode !== null) return;
-    const exited = once(bff, 'exit');
-    bff.kill('SIGTERM');
-    await exited;
-  });
-  const deadline = Date.now() + 8000;
-  for (;;) {
-    try { if ((await fetch(origin + '/health/live', { signal: AbortSignal.timeout(250) })).ok) break; } catch { /* Starting. */ }
-    assert.ok(Date.now() < deadline && bff.exitCode === null, stderr);
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  async function call(path, { args, token = 'one', method = 'GET', body, csrf } = {}) {
-    const response = await fetch(`${origin}${api}/${path}?${new URLSearchParams({ root, ...args })}`, {
-      method, headers: { cookie: 'CMDBuild-Authorization=' + token,
-        ...(csrf ? { origin, 'x-cmdbdynamicpages-csrf': csrf, 'content-type': 'application/json' } : {}) },
-      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(8000)
-    });
-    return { status: response.status, body: await response.json() };
-  }
+  const call = await startViewer(t, redis, upstream);
   const get = (action, args, token, code = name) => call(`templates/${code}/${action}`, { args, token });
   const shell = (args, token, code) => get('run', { cmdpTableShell: '1', ...args }, token, code);
   const page = (query, args, code) => get('table-page', { cmdpTable: JSON.stringify({ table: 'keyed', ...query }), ...args }, 'one', code);
@@ -219,12 +273,17 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   const cold = await shell();
   assert.equal(cold.status, 200, JSON.stringify(cold.body));
   assert.equal(cold.body.tableView.kind, 'dynamic');
+  assert.equal(cold.body.cache.configuredScopeMode, 'permissionOnly');
+  assert.equal(cold.body.cache.resultScopeReason, 'paged_viewer');
+  assert.equal(cold.body.cache.status, 'ready');
+  assert.equal(cold.body.cache.scopeMode, undefined);
   const initial = cold.body.result.tables;
   assert.deepEqual(initial.map(({ name }) => name), ['independent', 'keyed', 'dependent', 'dependentPaged']);
   assert.deepEqual(initial[0].rows, [{ Code: 'Independent row' }]);
   assert.equal(initial[1].presentation.largeTable.mode, 'key');
   assert.equal(initial[2].awaitingSelection, true);
   assert.equal(initial[3].awaitingSelection, true);
+  assert.equal(initial[3].title, 'Choice []');
   assert.deepEqual(reads, [['Independent', null]]);
 
   const missing = await shell({}, 'one', 'MissingOwner');
@@ -258,6 +317,7 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   const completed = changed.body.result.tables.find((table) => table.name === 'dependent');
   assert.equal(completed.awaitingSelection, false);
   assert.deepEqual(completed.rows, [{ Code: 'Disabled asset' }]);
+  assert.equal(changed.body.result.tables.find((table) => table.name === 'dependentPaged').title, 'Choice [false]');
   const paged = await page({ op: 'rows', table: 'dependentPaged', selections: selection });
   assert.equal(paged.status, 200, JSON.stringify(paged.body));
   assert.deepEqual(paged.body.table.rows, [{ Code: 'Disabled asset' }]);
@@ -293,6 +353,7 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   assert.equal(cleared.body.result.tables.find((table) => table.name === 'dependent').awaitingSelection, true);
 
   for (const code of ['OrdinaryRefresh', name]) {
+    const scopeReason = code === name ? 'paged_viewer' : 'configured_private';
     const refresh = (args) => shell({ refresh: '1', ...args }, 'one', code);
     const beforeUnavailable = reads.length;
     redis.faults.missingEpoch = true;
@@ -305,11 +366,13 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
     const refreshed = await refresh();
     assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
     assert.equal(refreshed.body.cache.status, 'refresh');
+    assert.equal(refreshed.body.cache.resultScopeReason, scopeReason);
     assert.ok(refreshed.body.result);
     const beforeWait = reads.length;
     const waiting = await refresh({ maxRows: '7' });
     assert.equal(waiting.status, 200, JSON.stringify(waiting.body));
     assert.equal(waiting.body.cache.status, 'refresh-wait');
+    assert.equal(waiting.body.cache.resultScopeReason, scopeReason);
     assert.ok(Date.parse(waiting.body.cache.nextRefreshAllowedAt) > Date.now());
     assert.equal(waiting.body.result, undefined);
     assert.equal(reads.length, beforeWait);
@@ -353,4 +416,293 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   }
   assert.deepEqual(writes, [], 'conflicts must not write a CMDBuild card');
   assert.equal(reads.length, beforeConflict, 'conflicts must not read business data or reuse a prepared view');
+
+  for (const [params, expected] of [
+    [[], 'NAT for Default system []'],
+    [[['system', 'Database system'], ['optional', 'prod']], 'NAT for Database system [prod]']
+  ]) {
+    const titled = await shell({ snapshotParams: JSON.stringify(params) }, 'one', 'TableTitle');
+    assert.equal(titled.status, 200, JSON.stringify(titled.body));
+    assert.equal(titled.body.result.tables[0].title, expected);
+    assert.deepEqual(titled.body.result.tables[0].rows, []);
+  }
+  assert.equal(reads.length, beforeConflict, 'rendering a paged title must not read data');
+});
+
+test('class-checked Viewer verifies new views but never re-probes prepared indexes during paging', async (t) => {
+  const redis = await redisFixture(t);
+  const names = ['Choice', 'Independent', 'Asset'];
+  const attributes = [{ name: 'Code', type: 'string' }, { name: 'Enabled', type: 'boolean' }]
+    .map((field) => ({ ...field, active: true, _can_read: true }));
+  const cards = {
+    Choice: [{ _id: 1, Enabled: false, Code: 'Off' }, { _id: 2, Enabled: true, Code: 'On' }],
+    Independent: [{ _id: 1, Code: 'Independent row' }],
+    Asset: [{ _id: 1, Enabled: false, Code: 'Disabled asset', privateField: 'DO NOT LEAK' }]
+  };
+  const partialSpec = {
+    ...spec, cache: { scopeMode: 'visibilityHash' },
+    result: { tables: spec.result.tables.map((table) => table.name === 'dependentPaged'
+      ? { ...table, columns: ['Code', 'privateField'] } : table) }
+  };
+  const groupedSpec = {
+    ...spec, cache: { enabled: false },
+    result: { tables: spec.result.tables.map((table) => table.name === 'dependentPaged'
+      ? { ...table, presentation: { largeTable: { mode: 'all', groupKeys: ['Code'] } } } : table) }
+  };
+  const independentSelectorSpec = {
+    ...spec, steps: [...spec.steps, select('choices', 'Choice')],
+    result: { tables: spec.result.tables.map((table) => table === selectorTable ? {
+      ...table, presentation: { largeTable: { mode: 'key',
+        selector: { ...selectorTable.presentation.largeTable.selector, kind: 'result', source: 'choices' } } }
+    } : table) }
+  };
+  const templates = { [name]: spec, PersonalShell: { ...spec, cache: { shareMode: 'user' } },
+    PartialShell: partialSpec, LegacyGrouped: groupedSpec, ExpiringShell: { ...spec, cache: { ttlSeconds: 1 } },
+    ResultSelector: independentSelectorSpec };
+  const reads = [];
+  const upstreamPaths = [];
+  let denied = '';
+  let assetProbesUntilDenial = 0;
+  let onTemplateRead;
+  let onAssetRead;
+  const upstream = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://fixture');
+    const { pathname } = url;
+    upstreamPaths.push(pathname);
+    const className = pathname.match(/\/classes\/([^/]+)/)?.[1];
+    const token = req.headers['cmdbuild-authorization'];
+    const tenantUnconfirmed = token.startsWith('tenant-reader-');
+    let data = [];
+    if (pathname.endsWith('/sessions/current')) {
+      data = { username: token, role: 'Reader', ...(tenantUnconfirmed ? { availableTenants: ['north', 'south'] } : {}) };
+    } else if (pathname.endsWith('/Cst_QueryTemplate/cards')) {
+      data = Object.entries(templates).map(([code, entry]) => ({
+        _id: code, Code: code, Description: code, Active: true, _can_read: true, _can_update: true,
+        SpecJson: JSON.stringify(entry)
+      }));
+      if (onTemplateRead) data = await onTemplateRead(data, token);
+    } else if (pathname.endsWith('/Cst_QueryToolConfig/cards')) {
+      data = [{ _id: 1, Code: root, RootCode: root, Active: true, RuntimeConfigJson: '{}' }];
+    } else if (pathname.endsWith('/classes')) {
+      data = names.map((name) => ({ name, active: true }));
+    } else if (names.includes(className)) {
+      if (pathname.endsWith('/attributes')) data = className === 'Asset'
+        ? [...attributes, { name: 'privateField', type: 'string', active: true, _can_read: false }] : attributes;
+      else if (pathname.endsWith('/cards')) {
+        reads.push(className);
+        const filter = JSON.parse(url.searchParams.get('filter'));
+        data = filter ? cards[className].filter((card) => matchesFilter(filter.attribute, card)) : cards[className];
+        if (tenantUnconfirmed && ['Asset', 'Independent'].includes(className)) {
+          data = data.map((card) => ({ ...card, Code: token }));
+        }
+        if (className === 'Asset' && onAssetRead) await onAssetRead(token);
+      } else {
+        if (className === 'Asset' && assetProbesUntilDenial > 0 && --assetProbesUntilDenial === 0) denied = className;
+        data = { name: className, active: true, _can_read: className !== denied };
+      }
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ success: true, data, meta: { total: Array.isArray(data) ? data.length : 1 } }));
+  });
+  const call = await startViewer(t, redis, upstream, '1');
+  const shell = (options = {}, token, code = name) => call(`templates/${code}/run`, {
+    args: { cmdpTableShell: '1', ...options }, token
+  });
+  const page = (query, token, code = name, argumentsFromUrl = {}) => call(`templates/${code}/table-page`, {
+    args: { cmdpTable: JSON.stringify(query), ...argumentsFromUrl }, token
+  });
+  const options = (token) => page({ op: 'options', table: 'keyed' }, token);
+  const update = (selections, token) => shell({
+    cmdpTable: JSON.stringify({ op: 'dependents', changed: ['keyed'], selections })
+  }, token);
+  const ok = (result) => {
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    return result.body;
+  };
+
+  assert.equal(ok(await shell()).cache.status, 'miss');
+  assert.equal(ok(await shell({}, 'two')).cache.status, 'hit');
+  assert.deepEqual(reads, ['Independent']);
+  for (const token of ['one', 'two']) assert.equal(ok(await shell({}, token, 'PersonalShell')).cache.status, 'miss');
+  assert.equal(ok(await shell({}, 'one', 'PersonalShell')).cache.status, 'hit');
+  assert.equal(ok(await shell({ refresh: '1' }, 'one', 'PersonalShell')).cache.status, 'refresh');
+  assert.equal(ok(await shell({}, 'two', 'PersonalShell')).cache.status, 'hit');
+
+  const [{ key }] = ok(await options()).items;
+  const selections = [['keyed', key]];
+  const unowned = await update(selections, 'two');
+  assert.equal(unowned.status, 404, JSON.stringify(unowned.body));
+  assert.equal(ok(await options('two')).items[0].key, key);
+  assert.equal(reads.filter((item) => item === 'Choice').length, 1);
+  assert.equal(ok(await update(selections)).cache.status, 'miss');
+  assert.equal(ok(await update(selections, 'two')).cache.status, 'hit');
+
+  const [{ key: resultKey }] = ok(await page({ op: 'options', table: 'keyed' }, 'one', 'ResultSelector')).items;
+  const choiceReads = reads.filter((item) => item === 'Choice').length;
+  const resultPage = ok(await page({ op: 'rows', table: 'keyed', key: resultKey }, 'one', 'ResultSelector'));
+  assert.deepEqual(resultPage.table.rows, [{ Code: 'Disabled asset', Enabled: 'false' }]);
+  assert.equal(reads.filter((item) => item === 'Choice').length, choiceReads,
+    'independent selector steps belong to the permission proof, not row execution');
+
+  const rows = { op: 'rows', table: 'dependentPaged', selections };
+  const first = ok(await page(rows));
+  const cached = ok(await page(rows, 'two'));
+  assert.deepEqual(cached.table.rows, [{ Code: 'Disabled asset' }]);
+  assert.notEqual(cached.viewId, first.viewId, 'an index hit mints a new session-bound view');
+  assert.equal(reads.filter((item) => item === 'Asset').length, 3, 'dependents and each paged index have separate cache entries');
+  assert.equal((await page({ ...rows, viewId: first.viewId }, 'two')).status, 409);
+  const beforePaging = upstreamPaths.length;
+  const beforeFenceWrites = redis.generationWrites;
+  const narrowed = ok(await page({ ...rows, viewId: cached.viewId, search: 'Disabled', sort: 'Code', limit: 1 }, 'two'));
+  assert.equal(narrowed.viewId, cached.viewId);
+  assert.deepEqual(narrowed.table.rows, cached.table.rows);
+  assert.deepEqual(ok(await page({ ...rows, viewId: cached.viewId, offset: 1 }, 'two')).table.rows, []);
+  assert.ok(upstreamPaths.slice(beforePaging).every((path) => /\/(?:sessions\/current|Cst_QueryTemplate\/cards)$/.test(path)));
+  assert.equal(redis.generationWrites, beforeFenceWrites, 'paging must not touch or rotate any result generation');
+  assert.equal((await page({ ...rows, viewId: cached.viewId, selections: [] }, 'two')).status, 409);
+  templates[name] = { ...spec, cache: { ttlSeconds: 601 } };
+  assert.equal((await page({ ...rows, viewId: cached.viewId }, 'two')).status, 409);
+  templates[name] = spec;
+
+  const partialQuery = (query, token) => page({ op: 'rows', table: 'dependentPaged', ...query }, token,
+    'PartialShell', { snapshotParams: JSON.stringify([['chosen', false]]) });
+  const partial = ok(await partialQuery({}));
+  const sharedPartial = ok(await partialQuery({}, 'two'));
+  for (const result of [partial, sharedPartial, ok(await partialQuery({ viewId: sharedPartial.viewId }, 'two'))]) {
+    assert.deepEqual(result.reportAccess, { partial: true });
+    assert.deepEqual(result.table.columns, ['Code']);
+    assert.doesNotMatch(JSON.stringify(result), /privateField|DO NOT LEAK/);
+  }
+
+  const beforeRecheck = reads.length;
+  assetProbesUntilDenial = 2;
+  const midHitDenial = await page(rows, 'two');
+  assert.equal(midHitDenial.status, 403, JSON.stringify(midHitDenial.body));
+  assert.equal(midHitDenial.body.table, undefined);
+  assert.equal(reads.length, beforeRecheck, 'a denied hit does not recalculate or return cached rows');
+  for (const result of [await update(selections, 'two'), await page(rows, 'two')]) {
+    assert.equal(result.status, 403, JSON.stringify(result.body));
+    assert.equal(result.body.table, undefined);
+  }
+  assert.equal(ok(await page({ ...rows, viewId: cached.viewId }, 'two')).viewId, cached.viewId,
+    'fresh dependency denial applies to new indexes, not to an already authorized bounded view');
+  denied = '';
+  assert.equal(ok(await shell({ refresh: '1' })).cache.status, 'refresh');
+  assert.equal(ok(await shell({ refresh: '1' })).cache.status, 'refresh-wait');
+  assert.equal((await page({ ...rows, viewId: cached.viewId }, 'two')).status, 409);
+  assert.equal((await update(selections, 'two')).status, 404);
+
+  const csrf = ok(await call('csrf')).token;
+  const clear = async (code) => {
+    const expectedSpecHash = ok(await call(`templates/${code}`)).template.specHash;
+    return ok(await call(`templates/${code}/cache/clear`, { method: 'POST', csrf, body: { expectedSpecHash, params: {} } }));
+  };
+  const pageParams = { snapshotParams: JSON.stringify([['chosen', false]]) };
+  for (const code of [name, 'LegacyGrouped']) {
+    const [{ key }] = ok(await page({ op: 'options', table: 'keyed' }, 'one', code)).items;
+    const query = { ...rows, selections: [['keyed', key]] };
+    const existing = ok(await page(query, 'one', code));
+    if (code === 'LegacyGrouped') {
+      const beforeDetails = upstreamPaths.length;
+      assert.deepEqual(ok(await page({ ...query, op: 'details', group: existing.groupIds[0], viewId: existing.viewId },
+        'one', code)).table.rows, [{ Code: 'Disabled asset' }]);
+      assert.ok(upstreamPaths.slice(beforeDetails).every((path) => /\/(?:sessions\/current|Cst_QueryTemplate\/cards)$/.test(path)));
+    }
+    redis.faults.invalidTemplateEpoch = true;
+    assert.equal((await page({ ...query, viewId: existing.viewId }, 'one', code)).status, 503);
+    redis.faults.invalidTemplateEpoch = false;
+    assert.equal((await clear(code)).mode, 'dynamicUser');
+    const expired = await page({ ...query, viewId: existing.viewId }, 'one', code);
+    assert.equal(expired.status, 409);
+    assert.equal(expired.body.reason, 'table_view_expired');
+    assert.equal((await page(query, 'one', code)).status, 404, 'a stale selector token cannot build another view');
+    if (code === name) {
+      assert.equal((await update([['keyed', key]], 'one')).status, 404, 'dependents also reject selectors issued before Clear');
+      assert.equal(ok(await shell()).cache.status, 'miss', 'a cache hit from before Clear cannot serve the shell');
+    }
+    assert.equal(ok(await page({ op: 'options', table: 'keyed' }, 'one', code)).items[0].key, key);
+    assert.notEqual(ok(await page(query, 'one', code)).viewId, existing.viewId);
+  }
+
+  for (const token of ['tenant-reader-one', 'tenant-reader-two', 'tenant-reader-one']) {
+    const response = ok(await shell({}, token));
+    assert.equal(response.cache.status, 'bypass');
+    assert.deepEqual(response.result.tables.find(({ name }) => name === 'independent').rows, [{ Code: token }]);
+    assert.deepEqual(ok(await page({ ...rows, selections: [] }, token, name, pageParams)).table.rows, [{ Code: token }]);
+  }
+
+  const savedHash = ok(await call(`templates/${name}`)).template.specHash;
+  const clearSaved = (client, token, csrf) => client(`templates/${name}/cache/clear`, {
+    method: 'POST', token, csrf, body: { expectedSpecHash: savedHash }
+  });
+  for (const [change, status, cause] of [
+    [{ _id: 'replaced-template' }, 409, 'template_identity_changed'],
+    [{ SpecJson: JSON.stringify({ ...spec, cache: { ttlSeconds: 601 } }) }, 409, 'spec_hash_changed'],
+    [{ Active: false }, 409, 'template_activity_changed'],
+    [{ _can_update: false }, 403],
+    [{ _can_read: false }, 403]
+  ]) {
+    const before = redis.templateEpochWrites;
+    let checks = 0;
+    onTemplateRead = (data) => ++checks === 2
+      ? data.map((card) => card.Code === name ? { ...card, ...change } : card) : data;
+    const lateChange = await clearSaved(call, 'one', csrf);
+    assert.equal(lateChange.status, status, JSON.stringify(lateChange.body));
+    if (cause) assert.equal(lateChange.body.diagnostics?.cause, cause);
+    assert.equal(redis.templateEpochWrites, before);
+  }
+
+  const other = await startViewer(t, redis, upstream, '1');
+  const otherCsrf = ok(await other('csrf')).token;
+  const entered = deferred();
+  const release = deferred();
+  let currentReads = 0;
+  onTemplateRead = async (data, token) => {
+    if (token === 'one' && ++currentReads === 2) {
+      entered.resolve();
+      await release.promise;
+    }
+    return data;
+  };
+  const beforeRace = redis.templateEpochWrites;
+  const waitingClear = clearSaved(call, 'one', csrf);
+  try {
+    await Promise.race([entered.promise, waitingClear.then((result) => assert.fail(JSON.stringify(result)))]);
+    const competing = await clearSaved(other, 'one', otherCsrf);
+    assert.equal(competing.status, 409, JSON.stringify(competing.body));
+    assert.equal(competing.body.reason, 'template_cache_mutation_busy');
+  } finally {
+    release.resolve();
+  }
+  assert.equal(ok(await waitingClear).mode, 'dynamicUser');
+  assert.equal(redis.templateEpochWrites, beforeRace + 1);
+  onTemplateRead = null;
+
+  const drawing = deferred();
+  const drawn = deferred();
+  onAssetRead = async (token) => {
+    if (token === 'two') {
+      drawing.resolve();
+      await drawn.promise;
+    }
+  };
+  const oldRows = page({ ...rows, selections: [] }, 'two', name, { ...pageParams, noCache: '1' });
+  try {
+    await Promise.race([drawing.promise, oldRows.then((result) => assert.fail(JSON.stringify(result)))]);
+    assert.equal(ok(await clearSaved(other, 'one', otherCsrf)).mode, 'dynamicUser');
+  } finally {
+    drawn.resolve();
+  }
+  const staleRows = await oldRows;
+  assert.equal(staleRows.status, 409);
+  assert.equal(staleRows.body.viewId, undefined);
+  onAssetRead = null;
+
+  const shortPage = (query = {}) => page({ ...rows, selections: [], ...query }, 'one', 'ExpiringShell', pageParams);
+  const short = ok(await shortPage());
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.equal(ok(await shortPage({ viewId: short.viewId })).viewId, short.viewId);
+  await new Promise((resolve) => setTimeout(resolve, 550));
+  assert.equal((await shortPage({ viewId: short.viewId })).status, 409, 'paging does not extend reported view lifetime');
+  assert.deepEqual(redis.sourceEpochs, []);
 });

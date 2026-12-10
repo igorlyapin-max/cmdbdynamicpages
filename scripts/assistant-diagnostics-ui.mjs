@@ -2,28 +2,48 @@
 export function createAssistantDiagnosticsUi(deps) {
   const dict = {
     ru: {
-      title: 'Диагностика Assistant', off: 'Выключено', basic: 'Основная', verbose: 'Подробная', mode: 'Режим захвата',
-      apply: 'Применить режим', refresh: 'Обновить', clear: 'Удалить записи', search: 'Найти записи', request: 'Request ID', template: 'Шаблон',
+      title: 'Захват диагностики', off: 'Выключено', basic: 'Основная', verbose: 'Подробная', mode: 'Режим захвата',
+      apply: 'Применить режим', refresh: 'Обновить', clear: 'Удалить записи', search: 'Найти записи', request: 'Request ID / ID обновления', template: 'Шаблон',
+      scope: 'Записываются операции Assistant и обновление отчётов. Обновление отчёта не сохраняет строки, значения параметров или тела HTTP.',
+      reportTrace: 'Диагностика обновления отчёта', browserUnconfirmed: 'Подтверждение от браузера не получено.',
+      run: 'Пересчёт отчёта', snapshot: 'Обновление снимка', options: 'Варианты выбора', dependents: 'Зависимые блоки', rows: 'Страница строк', browser: 'Результат на экране',
+      completed: 'Выполнено сервером', in_progress: 'Сервер выполняет запрос', rejected: 'Запрос отклонён', incomplete: 'Результат неполный', refresh_wait: 'Пауза между обновлениями',
+      response_not_sent: 'Ответ не сформирован', refresh_not_acknowledged: 'Пересчёт не подтверждён',
+      commit_unknown: 'Результат записи неизвестен', display_replaced: 'Данные на экране заменены', display_preserved: 'Сохранены прежние данные на экране',
+      display_cleared: 'Отчёт недоступен на экране', display_unconfirmed: 'Отображение новых данных не подтверждено',
+      access_denied: 'Нет доступа к данным', cancelled: 'Обновление прервано',
+      replaced: 'Общий снимок заменён', not_replaced: 'Общий снимок не заменён', snapshotUnknown: 'Замена общего снимка не подтверждена',
+      savePolicy: 'Сохранить настройки захвата',
       unknown: 'Статус не загружен', until: 'Действует до', expired: 'Окно захвата завершено', empty: 'Записей нет', open: 'Открыть', download: 'Скачать JSON',
       loading: 'Загрузка…', copy: 'Копировать', copied: 'Скопировано', copyFailed: 'Не удалось скопировать',
       sensitive: 'Подробный режим сохраняет промты, Notes и модель CMDBuild всех пользователей текущего контура. Эти данные остаются чувствительными после маскирования секретов.',
       confirm: 'Включить подробный захват для всех пользователей текущего контура? Промты и схема будут сохранены с ограниченным сроком хранения.',
-      confirmClear: 'Удалить все сохранённые трассировки Assistant текущего контура?', admin: 'Подробные записи доступны только администратору.',
+      confirmClear: 'Удалить все сохранённые трассировки текущего контура?', admin: 'Подробные записи доступны только администратору.',
       trace: 'Запросы и ответы Assistant', unavailable: 'Подробная запись недоступна', partial: 'Запись содержит пропуски или ограничения объёма',
       progress: 'Запись ещё формируется. Обновите её после завершения запроса.', stored: 'Объём хранилища', evicted: 'Удалено старых записей',
-      phase: 'Этап', status: 'Статус', time: 'Время', limits: 'Настройки захвата сохраняются общей кнопкой «Сохранить». Применение режима также сохраняет текущие настройки. Выключение не удаляет записи.'
+      phase: 'Этап', status: 'Статус', time: 'Время', limits: 'Сохранение настроек не включает захват. Включение режима также сохраняет настройки. Выключение не удаляет записи.'
     },
     en: {
-      title: 'Assistant diagnostics', off: 'Off', basic: 'Basic', verbose: 'Verbose', mode: 'Capture mode',
-      apply: 'Apply mode', refresh: 'Refresh', clear: 'Delete records', search: 'Find records', request: 'Request ID', template: 'Template',
+      title: 'Diagnostic capture', off: 'Off', basic: 'Basic', verbose: 'Verbose', mode: 'Capture mode',
+      apply: 'Apply mode', refresh: 'Refresh', clear: 'Delete records', search: 'Find records', request: 'Request ID / Refresh ID', template: 'Template',
+      scope: 'Captures Assistant operations and report refreshes. Report refresh traces do not store rows, parameter values or HTTP bodies.',
+      reportTrace: 'Report refresh diagnostics', browserUnconfirmed: 'Confirmation from the browser was not received.',
+      run: 'Report execution', snapshot: 'Snapshot refresh', options: 'Selector options', dependents: 'Dependent blocks', rows: 'Table page', browser: 'Displayed result',
+      completed: 'Completed on the server', in_progress: 'Running on the server', rejected: 'Request rejected', incomplete: 'Incomplete result', refresh_wait: 'Refresh cooldown',
+      response_not_sent: 'No response produced', refresh_not_acknowledged: 'Execution not confirmed',
+      commit_unknown: 'Commit outcome unknown', display_replaced: 'Displayed data replaced', display_preserved: 'Previous data kept on screen',
+      display_cleared: 'Report removed from view', display_unconfirmed: 'Display of new data not confirmed',
+      access_denied: 'Data access denied', cancelled: 'Refresh interrupted',
+      replaced: 'Shared snapshot replaced', not_replaced: 'Shared snapshot not replaced', snapshotUnknown: 'Shared snapshot replacement not confirmed',
+      savePolicy: 'Save capture settings',
       unknown: 'Status has not been loaded', until: 'Active until', expired: 'The capture window has ended', empty: 'No records', open: 'Open', download: 'Download JSON',
       loading: 'Loading…', copy: 'Copy', copied: 'Copied', copyFailed: 'Copy failed',
       sensitive: 'Verbose mode stores prompts, Notes and the CMDBuild model for all users in this deployment scope. This data remains sensitive after secret redaction.',
       confirm: 'Enable verbose capture for all users in this deployment scope? Prompts and schema will be stored for a limited time.',
-      confirmClear: 'Delete all stored Assistant traces in this scope?', admin: 'Detailed records are available only to administrators.',
+      confirmClear: 'Delete all stored traces in this scope?', admin: 'Detailed records are available only to administrators.',
       trace: 'Assistant requests and responses', unavailable: 'Detailed record is unavailable', partial: 'This record contains omissions or size limits',
       progress: 'The record is still being captured. Refresh it after the request finishes.', stored: 'Stored bytes', evicted: 'Older records removed',
-      phase: 'Phase', status: 'Status', time: 'Time', limits: 'Capture settings use the main Save button. Applying a mode also saves the current settings. Stopping capture does not delete records.'
+      phase: 'Phase', status: 'Status', time: 'Time', limits: 'Saving settings does not start capture. Starting capture also saves the settings. Stopping capture does not delete records.'
     }
   };
   let ui = {};
@@ -41,6 +61,15 @@ export function createAssistantDiagnosticsUi(deps) {
   const path = (suffix) => deps.apiPrefix + '/assistant/diagnostics/' + suffix;
   const query = () => '?root=' + encodeURIComponent(sync());
   const id = (trace) => String(trace && (trace.id || trace.traceId) || '');
+  const reportStage = (trace) => typeof trace?.action === 'string' && trace.action.startsWith('report-refresh.')
+    ? trace.action.slice('report-refresh.'.length) : '';
+  const reportResult = (trace) => [
+    trace.statusCode ? 'HTTP ' + trace.statusCode : '',
+    text(trace.refreshOutcome || trace.status || ''),
+    trace.snapshotOutcome && trace.snapshotOutcome !== 'not_applicable'
+      ? text(trace.snapshotOutcome === 'unknown' ? 'snapshotUnknown' : trace.snapshotOutcome) : '',
+    trace.refreshCode
+  ].filter(Boolean).join(' · ');
   function redraw() {
     if (typeof document === 'undefined') return;
     const panel = document.getElementById('cmdp-assistant-debug-panel');
@@ -82,7 +111,7 @@ export function createAssistantDiagnosticsUi(deps) {
     const traceId = id(trace);
     const spans = Array.isArray(trace.spans) ? trace.spans : [];
     const partial = trace.truncated || trace.capture?.truncated || trace.capture?.omitted || trace.diagnostics?.truncated || trace.diagnostics?.omitted || trace.omissions?.length;
-    return '<section data-assistant-debug-trace="' + e(traceId) + '"><h4>' + e(text('trace')) + '</h4>'
+    return '<section data-assistant-debug-trace="' + e(traceId) + '"><h4>' + e(text(reportStage(trace) ? 'reportTrace' : 'trace')) + '</h4>'
       + '<p class="code-inline">' + e(String(trace.requestId || traceId)) + '</p>'
       + (partial ? '<p class="notice warning">' + e(text('partial')) + '</p>' : '')
       + (['running', 'in_progress'].includes(trace.status) ? '<p role="status">' + e(text('progress')) + '</p>' : '')
@@ -101,6 +130,7 @@ export function createAssistantDiagnosticsUi(deps) {
     return '<div class="visual-grid"><label>' + e(text('mode')) + '<select id="cmdp-assistant-debug-mode"' + (ui.busy ? ' disabled' : '') + '>'
       + [['Off', 'off'], ['Basic', 'basic'], ['Verbose', 'verbose']].map(([value, key]) => '<option value="' + value + '"' + (ui.mode === value ? ' selected' : '') + '>' + e(text(key)) + '</option>').join('')
       + '</select></label></div><div class="toolbar"><button type="button" data-action="assistant-debug-apply"' + (ui.busy ? ' disabled' : '') + '>' + e(text('apply')) + '</button>'
+      + '<button type="button" data-action="assistant-debug-save-policy"' + (ui.busy ? ' disabled' : '') + '>' + e(text('savePolicy')) + '</button>'
       + '<button type="button" data-action="assistant-debug-status"' + (ui.busy ? ' disabled' : '') + '>' + e(text('refresh')) + '</button>'
       + '<button type="button" class="danger" data-action="assistant-debug-clear"' + (ui.busy ? ' disabled' : '') + '>' + e(text('clear')) + '</button></div>'
       + '<p role="status">' + e(ui.busy ? text('loading') : status ? text(mode === 'Verbose' && active ? 'verbose' : mode === 'Basic' && active ? 'basic' : 'off') + (status.activeUntil ? ' · ' + text('until') + ': ' + status.activeUntil : '') : text('unknown')) + '</p>'
@@ -110,14 +140,17 @@ export function createAssistantDiagnosticsUi(deps) {
       + '<label>' + e(text('template')) + '<input id="cmdp-assistant-debug-template" maxlength="128" value="' + e(ui.templateCode) + '"></label></div>'
       + '<button type="button" data-action="assistant-debug-search"' + (ui.busy ? ' disabled' : '') + '>' + e(text('search')) + '</button>'
       + '<div class="table-wrap" style="max-width:100%;min-width:0;overflow-x:auto"><table class="compact"><thead><tr>' + ['time', 'request', 'template', 'phase', 'status'].map((key) => '<th>' + e(text(key)) + '</th>').join('') + '<th></th></tr></thead><tbody>'
-      + (ui.traces.length ? ui.traces.map((trace) => '<tr><td>' + e(String(trace.startedAt || '')) + '</td><td class="code-inline">' + e(String(trace.requestId || '')) + '</td><td>' + e(String(trace.templateCode || '')) + '</td><td>' + e(String(trace.action || trace.phase || '')) + '</td><td>' + e(String(trace.statusCode || trace.status || '')) + '</td><td><button type="button" data-action="assistant-debug-open" data-trace-id="' + e(id(trace)) + '">' + e(text('open')) + '</button></td></tr>').join('') : '<tr><td colspan="6">' + e(text('empty')) + '</td></tr>')
-      + '</tbody></table></div>' + renderTrace(ui.trace);
+      + (ui.traces.length ? ui.traces.map((trace) => '<tr><td>' + e(String(trace.startedAt || '')) + '</td><td class="code-inline">' + e(String(trace.requestId || '')) + '</td><td>' + e(String(trace.templateCode || '')) + '</td><td>' + e(reportStage(trace) ? text(reportStage(trace)) : String(trace.action || trace.phase || '')) + '</td><td>' + e(reportStage(trace) ? reportResult(trace) : String(trace.statusCode || trace.status || '')) + '</td><td><button type="button" data-action="assistant-debug-open" data-trace-id="' + e(id(trace)) + '">' + e(text('open')) + '</button></td></tr>').join('') : '<tr><td colspan="6">' + e(text('empty')) + '</td></tr>')
+      + '</tbody></table></div>' + (ui.searchedRequestId && ui.searchedRequestId === ui.requestId &&
+        ui.traces.some((trace) => reportStage(trace)) && !ui.traces.some((trace) => reportStage(trace) === 'browser')
+        ? '<p role="status">' + e(text('browserUnconfirmed')) + '</p>' : '') + renderTrace(ui.trace);
   }
-  function render() {
+  function render(policyFields = '') {
     sync();
     if (!canManage()) return '';
     if (!ui.loaded) { ui.loaded = true; Promise.resolve().then(refresh); }
-    return '<h3>' + e(text('title')) + '</h3><p class="notice warning">' + e(text('sensitive')) + '</p><p class="muted">' + e(text('limits')) + '</p>'
+    return '<h3>' + e(text('title')) + '</h3><p class="notice warning">' + e(text('sensitive')) + '</p><p class="muted">' + e(text('scope')) + ' ' + e(text('limits')) + '</p>'
+      + policyFields
       + '<div id="cmdp-assistant-debug-panel" style="min-width:0" data-debug-root="' + e(ui.root) + '">' + renderPanel() + '</div>';
   }
   function renderReference(ref) {
@@ -150,7 +183,13 @@ export function createAssistantDiagnosticsUi(deps) {
     ui.templateCode = document.getElementById('cmdp-assistant-debug-template')?.value || '';
     ui.mode = document.getElementById('cmdp-assistant-debug-mode')?.value || ui.mode;
     if (action === 'assistant-debug-status') { refresh(); return true; }
-    if (action === 'assistant-debug-apply') {
+    if (action === 'assistant-debug-save-policy') {
+      if (!ui.busy) update(async () => {
+        const snapshot = deps.capturePolicy(token.root);
+        await deps.savePolicy(token.root, snapshot);
+      }, token);
+    } else if (action === 'assistant-debug-apply') {
+      if (ui.busy) return true;
       const mode = ui.mode;
       if (mode === 'Verbose' && !window.confirm(text('confirm'))) return true;
       update(async () => {
@@ -171,9 +210,10 @@ export function createAssistantDiagnosticsUi(deps) {
       const requestId = ui.requestId, templateCode = ui.templateCode;
       update(async () => {
         const suffix = 'traces';
-        const result = await deps.request(path(suffix) + '?root=' + encodeURIComponent(token.root) + '&requestId=' + encodeURIComponent(requestId) + '&templateCode=' + encodeURIComponent(templateCode));
+        const result = await deps.request(path(suffix) + '?root=' + encodeURIComponent(token.root) + '&requestId=' + encodeURIComponent(requestId) + '&templateCode=' + encodeURIComponent(templateCode) +
+          (requestId ? '&limit=100' : ''));
         if (!result.ok || result.json?.success !== true) throw deps.createRequestError(result);
-        return () => { ui.traces = result.json.traces || []; };
+        return () => { ui.traces = result.json.traces || []; ui.searchedRequestId = requestId; };
       });
     } else if (action === 'assistant-debug-open') {
       const traceId = target.getAttribute('data-trace-id') || '';

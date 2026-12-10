@@ -58,6 +58,28 @@ const viewGroup = (root, name = 'Table view') => root.getByRole('group', { name,
 const viewButton = (group, view, name) => group.getByRole('button', { name, exact: true })
   .and(action(group, 'table-view')).and(group.locator('[data-large-view="' + view + '"]'));
 const tableQuery = (request) => JSON.parse(new URL(request.url()).searchParams.get('cmdpTable'));
+const refreshReceiptPath = api + '/templates/Report/refresh-diagnostics';
+const capturedRefreshHeaders = { 'X-CMDP-Refresh-Captured': '1' };
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function waitForRefreshReceipt(page) {
+  return page.waitForResponse((response) => new URL(response.url()).pathname === refreshReceiptPath);
+}
+
+function assertRefreshReceipt(calls, primary, outcome, phase, reason, related) {
+  assert.match(primary.refreshId, uuid);
+  assert.equal(primary.requestId, primary.refreshId);
+  const receipts = calls.filter((call) => call.path === refreshReceiptPath && call.refreshId === primary.refreshId);
+  assert.equal(receipts.length, 1);
+  const [receipt] = receipts;
+  assert.equal(receipt.method, 'POST');
+  assert.equal(receipt.params.root, 'Root_A');
+  assert.equal(receipt.csrf, 'fixture');
+  assert.deepEqual(receipt.body, { outcome, phase, reason, ...(related ? { httpRequestId: related.requestId } : {}) });
+  const requests = calls.filter((call) => call.refreshId === primary.refreshId);
+  assert.ok(requests.every((call) => uuid.test(call.requestId)));
+  assert.equal(new Set(requests.map(({ requestId }) => requestId)).size, requests.length);
+}
 
 function deferred() {
   let resolve;
@@ -91,11 +113,16 @@ async function withViewer({ kind, snapshotRefreshSessionPresent = false, locale 
       }) });
       if (url.pathname === api + '/client-log') return route.fulfill({ status: 204 });
       const wire = url.searchParams.get('cmdpTable');
+      const headers = route.request().headers();
       const call = { path: url.pathname, method: route.request().method(), params: Object.fromEntries(url.searchParams),
+        refreshId: headers['x-cmdp-refresh-id'], requestId: headers['x-request-id'], csrf: headers['x-cmdbdynamicpages-csrf'],
         query: wire === null ? null : JSON.parse(wire), body: route.request().postData() ? route.request().postDataJSON() : null };
       calls.push(call);
+      if (call.path.endsWith('/csrf')) return route.fulfill({ json: { success: true, token: 'fixture' } });
+      if (call.path === refreshReceiptPath) return route.fulfill({ status: 202, json: { success: true } });
       const answer = await respond(call);
-      await route.fulfill({ status: answer.status || 200, json: answer.body || answer }).catch((error) => {
+      if (answer.abort) return route.abort('failed');
+      await route.fulfill({ status: answer.status || 200, json: answer.body || answer, headers: answer.headers }).catch((error) => {
         if (!/aborted|closed|interception/i.test(error.message)) throw error;
       });
     });
@@ -167,7 +194,7 @@ test('public paged cells do not interpolate legacy templates in the browser', as
   });
 });
 
-test('public Summary, Rows and Details render only safe server-resolved explicit links', async () => {
+test('public grouped Summary and Rows render safe server-resolved links without source-row controls', async () => {
   const pageTable = { ...all, columns: ['value', 'Card', 'Unsafe'], presentation: {
     largeTable: { mode: 'all', groupKeys: ['value'] }, columnLinks: {
       value: { mode: 'link', urlTemplate: '/search?q=${mysource.value}&region=${param.region}' },
@@ -178,11 +205,13 @@ test('public Summary, Rows and Details render only safe server-resolved explicit
   const index = buildLargeTableIndex({ ...pageTable, rows: [
     { value: 'West', Card: 'First', Unsafe: 'Unsafe' }, { value: 'West', Card: 'Second', Unsafe: 'Unsafe' }
   ] });
-  await withViewer({ kind: 'public', respond: ({ query: q }) => !q
-    ? shellPayload({ kind: 'public', snapshotRevision: 'revision-1', pageSize: 1 }, [pageTable],
-      { snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: 'revision-1' } })
-    : tablePageResult(index, q, { region: 42 })
-  }, async (page) => {
+  await withViewer({ kind: 'public', respond: ({ query: q }) => {
+    if (!q) return shellPayload({ kind: 'public', snapshotRevision: 'revision-1', pageSize: 1 }, [pageTable],
+      { snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: 'revision-1' } });
+    const result = tablePageResult(index, q, { region: 42 });
+    if (q.op === 'rows' && !q.view) assert.match(result.groupIds?.[0] ?? '', /\S/);
+    return result;
+  } }, async (page, calls) => {
     const region = page.getByRole('region', { name: all.name });
     async function assertLink(container) {
       const link = container.getByRole('link', { name: 'West', exact: true });
@@ -191,16 +220,17 @@ test('public Summary, Rows and Details render only safe server-resolved explicit
       assert.equal(await container.getByRole('link').count(), 1);
     }
     await assertLink(region);
-    await action(region, 'details').click();
-    const detail = region.locator('[data-large-detail]');
-    await assertLink(detail);
-    await action(detail, 'details-next').click();
-    await detail.getByRole('cell', { name: 'Second', exact: true }).waitFor();
-    await assertLink(detail);
+    assert.equal(await region.getByRole('columnheader').count(), pageTable.columns.length);
+    assert.equal(await region.getByRole('button', { name: /^Source rows\b/ }).count(), 0);
+    assert.equal(await action(region, 'details').count(), 0);
     await viewButton(viewGroup(page), 'rows', 'Rows').click();
     await region.getByRole('cell', { name: 'First', exact: true }).waitFor();
     await assertLink(region);
+    await action(region, 'rows-next').click();
+    await region.getByRole('cell', { name: 'Second', exact: true }).waitFor();
+    await assertLink(region);
     assert.equal(await action(region, 'details').count(), 0);
+    assert.deepEqual(calls.filter(({ query }) => query?.op === 'details'), []);
   });
 });
 
@@ -301,19 +331,215 @@ test('report limit controls and remediation use deployment values in both locale
   }
 });
 
-for (const paged of [false, true]) test(`${paged ? 'paged' : 'ordinary'} refresh retains rows without an ACK and removes them on denied access`, async () => {
+const privateCacheLabel = /личн|персональн|пользовател/iu;
+const sharedCacheLabel = /общ|совмест|разделяем/iu;
+const unpersistedCacheLabel = /не используется|не кэш|без кэш|отключ|не сохран|не запис|нет кэш|обход|постранич/iu;
+const cacheTooltipCases = [
+  { name: 'shared', scope: 'endpoint', scopeMode: 'permissionOnly', result: sharedCacheLabel },
+  { name: 'configured private', scopeMode: 'privateUser', configured: 'privateUser',
+    resultScopeReason: 'configured_private', result: privateCacheLabel, why: privateCacheLabel },
+  { name: 'relation visibility', scopeMode: 'privateUser',
+    resultScopeReason: 'relation_visibility', result: privateCacheLabel, why: /связ/iu },
+  { name: 'shared source', scopeMode: 'privateUser',
+    resultScopeReason: 'shared_source_scope', result: privateCacheLabel, why: /исходн.*данн|источник/iu },
+  { name: 'visibility unconfirmed', scopeMode: 'privateUser', configured: 'visibilityHash',
+    resultScopeReason: 'visibility_unconfirmed', result: privateCacheLabel, why: /видимост|права|доступ/iu },
+  { name: 'verified class access', scope: 'endpoint', scopeMode: 'visibilityHash', configured: 'visibilityHash',
+    resultScopeReason: 'verified_class_access', result: sharedCacheLabel, why: /дополнительно подтверждены текущие права на классы/iu },
+  { name: 'bypass', status: 'bypass', scope: 'disabled', scopeMode: 'disabled',
+    reason: 'source_restriction_policy', result: unpersistedCacheLabel, why: /ограничен|фильтр/iu },
+  { name: 'ready paged viewer', status: 'ready',
+    resultScopeReason: 'paged_viewer', result: unpersistedCacheLabel, why: /страниц/iu }
+];
+
+for (const scenario of cacheTooltipCases) {
+  test(`Refresh tooltip explains the cache without a request: ${scenario.name}`, async () => {
+    const { scope = 'per-user', scopeMode, configured = 'permissionOnly', status = 'hit', resultScopeReason, reason } = scenario;
+    const paged = status === 'ready';
+    const cache = { enabled: true, status, ...(!paged ? { scope, scopeMode } : {}), configuredScopeMode: configured,
+      ...(resultScopeReason ? { resultScopeReason } : {}), ...(reason ? { reason } : {}) };
+    await withViewer({
+      kind: 'dynamic', locale: 'ru',
+      ...(paged ? { viewport: { width: 390, height: 840 } } : {}),
+      respond: ({ query }) => query ? rowPage(query, ['Fixture row']) :
+        shellPayload(paged ? { kind: 'dynamic' } : undefined, paged ? [all] : [ordinary], { cache })
+    }, async (page, calls) => {
+      await page.getByText(paged ? 'Fixture row' : 'Ordinary row', { exact: true }).waitFor();
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const tooltip = page.locator('[data-runtime-cache-tooltip][role="tooltip"]');
+      await tooltip.waitFor({ state: 'hidden' });
+      const baseline = calls.length;
+      const focused = () => refresh.evaluate((button) => button === document.activeElement);
+      for (let index = 0; index < 20 && !await focused(); index++) await page.keyboard.press('Tab');
+      assert.equal(await focused(), true, 'refresh remains reachable via Tab');
+      await tooltip.waitFor({ state: 'visible' });
+      const tooltipId = await tooltip.getAttribute('id');
+      assert.ok(tooltipId);
+      assert.ok((await refresh.getAttribute('aria-describedby'))?.split(/\s+/).includes(tooltipId));
+      const text = await tooltip.innerText();
+      const parts = text.split(/Настройка шаблона\s*:?|Кэш готового результата\s*:?|Почему\s*:?/u);
+      assert.match(text, /Настройка шаблона/u);
+      assert.match(text, /Кэш готового результата/u);
+      assert.match(parts[1] || '', configured === 'privateUser' ? privateCacheLabel : /прав|доступ|видимост/iu);
+      assert.match(parts[2] || '', scenario.result);
+      if (scenario.why) {
+        assert.match(text, /Почему/u);
+        assert.match(parts[3] || '', scenario.why);
+      } else assert.doesNotMatch(text, /Почему/u);
+      if (status === 'bypass') assert.match(text, /рассчитан заново/iu);
+      if (paged) {
+        assert.doesNotMatch(text, /рассчитан заново|построено/iu);
+        const bounds = await tooltip.boundingBox();
+        assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390 && bounds.y >= 0 && bounds.y + bounds.height <= 840);
+      }
+      for (const token of [configured, scopeMode, resultScopeReason, reason].filter(Boolean)) {
+        assert.ok(!text.includes(token), `technical cache token ${token} must not be shown as a label`);
+      }
+      assert.equal(await focused(), true, 'the tooltip must not take focus');
+      await page.keyboard.press('Tab');
+      assert.equal(await focused(), false);
+      await tooltip.waitFor({ state: 'hidden' });
+      assert.equal(calls.length, baseline, 'inspection must not request a run, refresh, or additional table pages');
+    });
+  });
+}
+
+for (const locale of ['ru', 'en']) {
+  test(`Viewer scopes partial access to the current table page (${locale})`, async () => {
+    const warning = locale === 'ru' ? 'Недостаточно прав на полный отчёт. Часть полей скрыта.' :
+      'You do not have access to the full report. Some fields are hidden.';
+    const independent = table('Independent table', 'all');
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all, independent], { cache: {
+        enabled: true, status: 'hit', configuredScopeMode: 'visibilityHash', resultScopeReason: 'verified_class_access'
+      } });
+      const restricted = query.table === all.name;
+      const filtered = query.search === 'complete';
+      return {
+        ...rowPage(query, [restricted ? (filtered ? 'Complete page' : 'Visible row ' + (query.offset + 1)) : 'Independent row']),
+        total: restricted && !filtered ? 2 : 1,
+        viewId: restricted ? 'restricted-view' : 'independent-view',
+        ...(restricted && !filtered ? { reportAccess: { partial: true } } : {})
+      };
+    } }, async (page, calls) => {
+      const limited = page.getByRole('region', { name: all.title, exact: true });
+      const other = page.getByRole('region', { name: independent.title, exact: true });
+      const notice = limited.getByRole('status').filter({ hasText: warning });
+      const visibleWarnings = page.getByRole('status').filter({ hasText: warning });
+      await limited.getByText('Visible row 1', { exact: true }).waitFor();
+      await other.getByText('Independent row', { exact: true }).waitFor();
+      await notice.waitFor();
+      assert.equal(await visibleWarnings.count(), 1);
+      assert.equal(await other.getByRole('status').filter({ hasText: warning }).count(), 0);
+      const initialCount = calls.length;
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      const tooltip = page.getByRole('tooltip').and(page.locator('[data-runtime-cache-tooltip]'));
+      assert.match(await tooltip.innerText(), locale === 'ru' ? /Почему: Дополнительно подтверждены текущие права на классы/iu :
+        /Why: Current access rights to the report classes were also verified/iu);
+      assert.equal(calls.length, initialCount);
+      await action(limited, 'rows-next').press('Enter');
+      await limited.getByText('Visible row 2', { exact: true }).waitFor();
+      assert.equal(await notice.isVisible(), true);
+      assert.equal(await visibleWarnings.count(), 1);
+      assert.deepEqual(await limited.getByRole('columnheader').allTextContents(), ['Value']);
+      assert.deepEqual(calls.slice(initialCount).map(({ query }) => [query.op, query.table, query.offset, query.viewId]), [
+        ['rows', all.name, 1, 'restricted-view']
+      ]);
+      await limited.locator('[data-large-row-search]').fill('complete');
+      await limited.getByText('Complete page', { exact: true }).waitFor();
+      assert.equal(await visibleWarnings.count(), 0, 'a later page without the flag clears only the table warning');
+      assert.equal(await other.getByText('Independent row', { exact: true }).isVisible(), true);
+    });
+  });
+
+  test(`Viewer warns about hidden fields after a partial report refresh (${locale})`, async () => {
+    const warning = locale === 'ru' ? 'Недостаточно прав на полный отчёт. Часть полей скрыта.' :
+      'You do not have access to the full report. Some fields are hidden.';
+    const configured = locale === 'ru' ? /Настройка шаблона: Проверка видимости полей/u :
+      /Template setting: Check field visibility/u;
+    const effective = locale === 'ru' ? /Кэш готового результата: Персональный кэш/u :
+      /Report result cache: Personal cache/u;
+    const reason = locale === 'ru' ? /Почему: Не удалось подтвердить одинаковую видимость данных и полей/u :
+      /Why: Matching data and field visibility could not be confirmed/u;
+    const full = { ...ordinary, columns: ['value', 'restricted'], columnLabels: { value: 'Value', restricted: 'Restricted field' },
+      rows: [{ value: 'Ordinary row', restricted: 'Restricted value' }] };
+    await withViewer({ kind: 'dynamic', locale, respond(call) {
+      const partial = call.params.refresh === '1';
+      const payload = shellPayload(undefined, [partial ? ordinary : full], { cache: {
+        enabled: true, status: partial ? 'refresh' : 'hit', configuredScopeMode: 'visibilityHash',
+        ...(partial ? { scope: 'per-user', scopeMode: 'privateUser', resultScopeReason: 'visibility_unconfirmed' } :
+          { scope: 'endpoint', scopeMode: 'visibilityHash' })
+      } });
+      if (partial) payload.result.reportAccess = { partial: true };
+      return { body: payload, ...(partial ? { headers: capturedRefreshHeaders } : {}) };
+    } }, async (page, calls) => {
+      const notice = page.getByRole('status').filter({ hasText: warning });
+      await page.getByText('Restricted value', { exact: true }).waitFor();
+      assert.equal(await notice.count(), 0);
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const requestCount = calls.length;
+      await Promise.all([waitForRefreshReceipt(page), refresh.click()]);
+      await notice.waitFor();
+      assert.equal(await notice.count(), 1);
+      await page.getByText('Ordinary row', { exact: true }).waitFor();
+      assert.equal(await page.getByRole('columnheader', { name: 'Restricted field', exact: true }).count(), 0);
+      assert.doesNotMatch(await page.locator('#app').innerHTML(), /Restricted field|Restricted value|\brestricted\b/);
+      const refreshCalls = calls.slice(requestCount);
+      assert.deepEqual(refreshCalls.map(({ method, path }) => [method, path]), [
+        ['GET', api + '/templates/Report/run'], ['GET', api + '/csrf'], ['POST', refreshReceiptPath]
+      ], 'the only requests are the explicit refresh and its existing diagnostic receipt flow');
+      const beforeInspection = calls.length;
+      await refresh.focus();
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      await tooltip.waitFor({ state: 'visible' });
+      const details = await tooltip.innerText();
+      assert.match(details, configured);
+      assert.match(details, effective);
+      assert.match(details, reason);
+      assert.doesNotMatch(details, /visibilityHash|privateUser|visibility_unconfirmed/u);
+      assert.equal(calls.length, beforeInspection, 'reading the warning and tooltip does not fetch anything');
+    });
+  });
+}
+
+test('Refresh tooltip localizes a recalculated personal result and Escape keeps focus', async () => {
+  const cache = { enabled: true, status: 'miss', scope: 'per-user', scopeMode: 'privateUser',
+    configuredScopeMode: 'permissionOnly', resultScopeReason: 'relation_visibility' };
+  await withViewer({ kind: 'dynamic', locale: 'en',
+    respond: () => shellPayload(undefined, [ordinary], { cache }) }, async (page, calls) => {
+    await page.getByText('Ordinary row', { exact: true }).waitFor();
+    const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+    const tooltip = page.locator('[data-runtime-cache-tooltip]');
+    const baseline = calls.length;
+    await refresh.focus();
+    await tooltip.waitFor({ state: 'visible' });
+    const text = await tooltip.innerText();
+    assert.match(text, /Template setting: Permission/iu);
+    assert.match(text, /Report result cache: Personal cache/u);
+    assert.match(text, /Why: This report reads relations/u);
+    assert.match(text, /Recalculated/u);
+    assert.doesNotMatch(text, /Cached result/u);
+    await page.keyboard.press('Escape');
+    await tooltip.waitFor({ state: 'hidden' });
+    assert.equal(await refresh.evaluate((button) => document.activeElement === button), true);
+    assert.equal(calls.length, baseline);
+  });
+});
+
+for (const [paged, revoked] of [[false, 401], [true, 403], [true, 409]]) test(`${paged ? 'paged' : 'ordinary'} refresh retains rows without an ACK and removes them on HTTP ${revoked}`, async () => {
   let actionResult = 'fail';
   let version = 'old-view';
   await withViewer({ kind: 'dynamic', respond(call) {
     if (call.query) return rowPage(call.query, [version], { viewId: version });
     if (call.params.refresh === '1') {
-      if (actionResult === 'fail') return { status: 502, body: { success: false } };
-      if (actionResult === 'incomplete') return { status: 422, body: { success: false, code: 'table_result_incomplete' } };
-      if (actionResult === 'malformed') return { success: true, cache: { status: 'refresh' }, result: {} };
-      if (actionResult === 'denied') return paged
-        ? { status: 403, body: { success: false, reason: 'data_access_denied' } }
-        : { status: 401, body: { success: false, reason: 'cmdbuild_session_invalid' } };
-      if (actionResult === 'wait') return { success: true, cache: { status: 'refresh-wait', nextRefreshAllowedAt: new Date(Date.now() + 60_000).toISOString() } };
+      const headers = capturedRefreshHeaders;
+      if (actionResult === 'fail') return { status: 502, headers, body: { success: false } };
+      if (actionResult === 'incomplete') return { status: 422, headers, body: { success: false, code: 'table_result_incomplete' } };
+      if (actionResult === 'malformed') return { headers, body: { success: true, cache: { status: 'refresh' }, result: {} } };
+      if (actionResult === 'denied') return { status: revoked, headers,
+        body: { success: false, reason: { 401: 'cmdbuild_session_invalid', 403: 'data_access_denied', 409: 'report_class_access_changed' }[revoked] } };
+      if (actionResult === 'wait') return { headers, body: { success: true,
+        cache: { status: 'refresh-wait', nextRefreshAllowedAt: new Date(Date.now() + 60_000).toISOString() } } };
       version = 'new-view';
     }
     return shellPayload(paged ? { kind: 'dynamic' } : undefined, paged ? [all] : [{ ...ordinary, rows: [{ value: version }] }],
@@ -321,20 +547,27 @@ for (const paged of [false, true]) test(`${paged ? 'paged' : 'ordinary'} refresh
   } }, async (page, calls) => {
     const oldRow = page.getByText('old-view', { exact: true });
     const refresh = page.getByRole('button', { name: 'Refresh', exact: true });
+    const primary = () => calls.findLast(({ params }) => params.refresh === '1');
+    const attempt = async (outcome, reason) => {
+      await Promise.all([waitForRefreshReceipt(page), refresh.click()]);
+      assertRefreshReceipt(calls, primary(), outcome, 'run', reason, primary());
+    };
     await assertVisibleInWidth(oldRow, 1280);
-    await refresh.click();
+    await attempt('display_preserved', 'http_error');
     await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not confirm the refresh' }), 1280);
+    assert.equal(await page.locator('[data-runtime-refresh-id]').innerText(), primary().refreshId);
+    assert.match(await page.getByRole('alert').innerText(), /Refresh ID:/);
     assert.equal(await oldRow.isVisible(), true);
     actionResult = 'incomplete';
-    await refresh.click();
+    await attempt('display_preserved', 'http_error');
     await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not confirm the refresh' }), 1280);
     assert.equal(await oldRow.isVisible(), true);
     actionResult = 'malformed';
-    await refresh.click();
+    await attempt('display_preserved', 'unexpected_response');
     await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not confirm the refresh' }), 1280);
     assert.equal(await oldRow.isVisible(), true);
     actionResult = 'wait';
-    await refresh.click();
+    await attempt('refresh_wait', 'none');
     await assertVisibleInWidth(page.locator('[data-runtime-refresh-notice="wait"]'), 1280);
     assert.equal(await oldRow.isVisible(), true);
     assert.equal(calls.filter(({ query }) => query?.op === 'rows').length, Number(paged));
@@ -344,17 +577,21 @@ for (const paged of [false, true]) test(`${paged ? 'paged' : 'ordinary'} refresh
     await refresh.click();
     await assertVisibleInWidth(page.getByText('new-view', { exact: true }), 1280);
     assert.equal(await oldRow.count(), 0);
+    const uncapturedRefresh = primary().refreshId;
     if (paged) assert.equal(calls.filter(({ query }) => query?.op === 'rows').at(-1).query.viewId, undefined);
     actionResult = 'denied';
-    await refresh.click();
+    await attempt('access_denied', 'http_error');
     await assertVisibleInWidth(page.getByRole('alert'), 1280);
     assert.equal(await page.getByText('new-view', { exact: true }).count(), 0);
     assert.equal(await refresh.count(), 0);
+    assert.equal(await page.locator('[data-runtime-refresh-id]').innerText(), primary().refreshId);
+    assert.equal(calls.some((call) => call.path === refreshReceiptPath && call.refreshId === uncapturedRefresh), false);
     assert.equal(calls.filter(({ params }) => params.refresh === '1').length, 6, 'manual Refresh must not retry automatically');
+    assert.equal(new Set(calls.filter(({ params }) => params.refresh === '1').map(({ refreshId }) => refreshId)).size, 6);
   });
 });
 
-test('dynamic refresh commits active pages together and clears visible data on table-page denial', async () => {
+test('dynamic refresh commits active pages together and clears visible data on table-page access change', async () => {
   const failedPage = deferred();
   const readyPage = deferred();
   const deniedPage = deferred();
@@ -367,9 +604,10 @@ test('dynamic refresh commits active pages together and clears visible data on t
     await withViewer({ kind: 'dynamic', respond: async ({ params, query: q }) => {
       if (!q) {
         if (params.refresh === '1') version = next;
-        return shellPayload({ kind: 'dynamic', pageSize: 3 }, [all, grouped(keyed), { ...dependent, awaitingSelection: true }], {
+        const body = shellPayload({ kind: 'dynamic', pageSize: 3 }, [all, grouped(keyed), { ...dependent, awaitingSelection: true }], {
           cache: { enabled: true, status: params.refresh === '1' ? 'refresh' : 'ready' }
         });
+        return params.refresh === '1' ? { body, headers: capturedRefreshHeaders } : body;
       }
       if (q.op === 'options') return version === 'old'
         ? { items: [{ key, label: 'Chosen object' }], total: 1, offset: 0, limit: q.limit }
@@ -393,7 +631,7 @@ test('dynamic refresh commits active pages together and clears visible data on t
       if (q.view === 'rows' && current === 'ready') await readyPage.promise;
       if (q.view === 'rows' && current === 'denied') {
         await deniedPage.promise;
-        return { status: 403, body: { reason: 'data_access_denied' } };
+        return { status: 409, body: { reason: 'report_class_access_changed' } };
       }
       return rowPage(q, [[q.view || 'summary', current, q.search || '-', q.sort || '-'].join(' ')], {
         viewId: 'keyed-' + current, selectedOption: { key, label: 'Chosen object ' + current }
@@ -406,6 +644,8 @@ test('dynamic refresh commits active pages together and clears visible data on t
       const search = region.getByRole('searchbox', { name: 'Search table' });
       const refresh = page.locator('[data-action="runtime-refresh"]');
       const row = (name) => page.getByRole('cell', { name, exact: true });
+      const primary = () => calls.findLast(({ params }) => params.refresh === '1');
+      const children = () => calls.filter(({ query, refreshId }) => query && refreshId === primary().refreshId);
       const startRefresh = () => Promise.all([
         page.waitForRequest((req) => {
           const q = tableQuery(req);
@@ -437,8 +677,13 @@ test('dynamic refresh commits active pages together and clears visible data on t
       await assertVisibleInWidth(old, 1280);
       await assertVisibleInWidth(row('All old'), 1280);
       assert.equal(await row('All failed').count(), 0);
+      const failedReceipt = waitForRefreshReceipt(page);
       failedPage.resolve();
-      await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not confirm the refresh' }), 1280);
+      await failedReceipt;
+      await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'The refresh was confirmed' }), 1280);
+      assert.deepEqual(children().map(({ query }) => query.op), ['options', 'dependents', 'rows', 'rows', 'rows']);
+      assertRefreshReceipt(calls, primary(), 'display_preserved', 'rows', 'http_error', children().at(-1));
+      assert.equal(await page.locator('[data-runtime-refresh-id]').innerText(), primary().refreshId);
       assert.equal(await old.getAttribute('data-retained'), 'yes');
       await assertVisibleInWidth(row('Dependent old'), 1280);
 
@@ -447,10 +692,13 @@ test('dynamic refresh commits active pages together and clears visible data on t
       await assertVisibleInWidth(old, 1280);
       assert.equal(await row('All ready').count(), 0);
       const cancelled = page.waitForEvent('requestfailed', (req) => req === outdated);
+      const successReceipt = waitForRefreshReceipt(page);
       readyPage.resolve();
       await assertVisibleInWidth(row('rows ready needle value'), 1280);
       await assertVisibleInWidth(row('All ready'), 1280);
       await assertVisibleInWidth(row('Dependent ready'), 1280);
+      await successReceipt;
+      assertRefreshReceipt(calls, primary(), 'display_replaced', 'render', 'none');
       assert.match((await cancelled).failure().errorText, /abort/i);
       obsolete.resolve();
       assert.equal(await row('Obsolete row').count(), 0);
@@ -462,8 +710,12 @@ test('dynamic refresh commits active pages together and clears visible data on t
       next = 'denied';
       await startRefresh();
       await assertVisibleInWidth(row('rows ready needle value'), 1280);
+      const deniedReceipt = waitForRefreshReceipt(page);
       deniedPage.resolve();
       await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: /access/i }), 1280);
+      await deniedReceipt;
+      assertRefreshReceipt(calls, primary(), 'access_denied', 'rows', 'http_error', children().at(-1));
+      assert.equal(await page.locator('[data-runtime-refresh-id]').innerText(), primary().refreshId);
       assert.equal(await page.locator('[data-result-table], [data-result-diagram]').count(), 0);
       assert.equal(await refresh.count(), 0);
       assert.equal(calls.filter(({ params }) => params.refresh === '1').length, 3);
@@ -473,6 +725,89 @@ test('dynamic refresh commits active pages together and clears visible data on t
     readyPage.resolve();
     deniedPage.resolve();
     obsolete.resolve();
+  }
+});
+
+test('dynamic refresh sends a network-failure receipt when the primary response is lost', async () => {
+  await withViewer({ kind: 'dynamic', respond: ({ params }) => params.refresh === '1' ? { abort: true } :
+    shellPayload(undefined, [ordinary], { cache: { enabled: true, status: 'ready' } })
+  }, async (page, calls) => {
+    await assertVisibleInWidth(page.getByText('Ordinary row', { exact: true }), 1280);
+    await Promise.all([waitForRefreshReceipt(page), page.getByRole('button', { name: 'Refresh', exact: true }).click()]);
+    const primary = calls.find(({ params }) => params.refresh === '1');
+    assertRefreshReceipt(calls, primary, 'display_preserved', 'run', 'network_error', primary);
+    assert.equal(await page.locator('[data-runtime-refresh-id]').innerText(), primary.refreshId);
+    assert.equal(await page.getByText('Ordinary row', { exact: true }).isVisible(), true);
+  });
+});
+
+for (const status of [404, 410]) test(`dynamic refresh reports a cleared display after HTTP ${status}`, async () => {
+  await withViewer({ kind: 'dynamic', respond: ({ params }) => params.refresh === '1' ? {
+    status, headers: capturedRefreshHeaders, body: { success: false }
+  } : shellPayload(undefined, [ordinary], { cache: { enabled: true, status: 'ready' } }) }, async (page, calls) => {
+    await assertVisibleInWidth(page.getByText('Ordinary row', { exact: true }), 1280);
+    await Promise.all([waitForRefreshReceipt(page), page.getByRole('button', { name: 'Refresh', exact: true }).click()]);
+    const primary = calls.find(({ params }) => params.refresh === '1');
+    assertRefreshReceipt(calls, primary, 'display_cleared', 'run', 'http_error', primary);
+    assert.equal(await page.getByText('Ordinary row', { exact: true }).count(), 0);
+    assert.equal(await page.locator('[data-runtime-refresh-id]').innerText(), primary.refreshId);
+  });
+});
+
+test('dynamic refresh reports an unconfirmed display if render fails after replacing the DOM', async () => {
+  await withViewer({ kind: 'dynamic', respond: ({ params }) => params.refresh === '1' ? {
+    headers: capturedRefreshHeaders, body: shellPayload(undefined, [{ ...ordinary, rows: [{ value: 'New row' }] }], {
+      cache: { enabled: true, status: 'refresh' }
+    })
+  } : shellPayload(undefined, [ordinary], { cache: { enabled: true, status: 'ready' } }) }, async (page, calls) => {
+    await assertVisibleInWidth(page.getByText('Ordinary row', { exact: true }), 1280);
+    await page.locator('#app').evaluate((app) => {
+      app.querySelectorAll = function (selector) {
+        if (selector === '[data-cmdp-model-view]' && this.textContent.includes('New row')) {
+          delete this.querySelectorAll;
+          throw new Error('Test render failure after DOM replacement');
+        }
+        return Element.prototype.querySelectorAll.call(this, selector);
+      };
+    });
+    await Promise.all([waitForRefreshReceipt(page), page.getByRole('button', { name: 'Refresh', exact: true }).click()]);
+    const primary = calls.find(({ params }) => params.refresh === '1');
+    assertRefreshReceipt(calls, primary, 'display_unconfirmed', 'render', 'unexpected_response');
+    await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Could not display the refreshed report' }), 1280);
+    assert.equal(await page.getByText('Ordinary row', { exact: true }).count(), 0);
+    assert.equal(await page.locator('[data-runtime-refresh-id]').innerText(), primary.refreshId);
+  });
+});
+
+test('dynamic refresh reports cancellation when filters change during page preparation', async () => {
+  const holdPage = deferred();
+  try {
+    await withViewer({ kind: 'dynamic', async respond(call) {
+      if (!call.query) return { body: shellPayload({ kind: 'dynamic' }, [all], {
+        cache: { enabled: true, status: call.refreshId ? 'refresh' : 'ready' }
+      }), headers: call.refreshId ? capturedRefreshHeaders : undefined };
+      if (call.refreshId) await holdPage.promise;
+      return rowPage(call.query, [call.refreshId ? 'Obsolete refresh' : call.query.search || 'Original row']);
+    } }, async (page, calls) => {
+      await page.getByText('Original row', { exact: true }).waitFor();
+      await Promise.all([
+        page.waitForRequest((request) => tableQuery(request)?.op === 'rows' && request.headers()['x-cmdp-refresh-id']),
+        page.getByRole('button', { name: 'Refresh', exact: true }).click()
+      ]);
+      const primary = calls.find(({ params }) => params.refresh === '1');
+      await page.getByRole('searchbox', { name: 'Search table' }).fill('New filter');
+      await page.getByText('New filter', { exact: true }).waitFor();
+      const receipt = waitForRefreshReceipt(page);
+      holdPage.resolve();
+      await receipt;
+      const child = calls.find(({ query, refreshId }) => query?.op === 'rows' && refreshId === primary.refreshId);
+      assert.ok(child);
+      assertRefreshReceipt(calls, primary, 'cancelled', 'rows', 'none', child);
+      await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Refresh cancelled' }), 1280);
+      assert.equal(await page.getByText('Obsolete refresh', { exact: true }).count(), 0);
+    });
+  } finally {
+    holdPage.resolve();
   }
 });
 
@@ -600,7 +935,6 @@ test('dynamic viewer separates table views and rejects late keyed rows', async (
     }
     if (q.table === all.name) return rowPage(q, ['All table data'], { viewId: 'all-view' });
     if (q.key === 'slow') { startedFirst(); await slow; finishFirst(); return rowPage(q, ['Late row'], { viewId: 'slow-view' }); }
-    if (q.op === 'details') return rowPage(q, ['Detail ' + q.offset], { total: 51 });
     if (expire && q.viewId) return { status: 409, body: { reason: 'table_view_expired' } };
     return rowPage(q, ['Keyed row ' + q.offset], { viewId: 'keyed-view', total: 61, groupIds: ['group-' + q.offset], incomplete: Boolean(q.search) });
   } }, async (page, calls) => {
@@ -629,12 +963,6 @@ test('dynamic viewer separates table views and rejects late keyed rows', async (
     await action(scoped, 'rows-next').click();
     await scoped.getByText('Keyed row 50', { exact: true }).waitFor();
     assert.equal(await page.getByText('Late row', { exact: true }).count(), 0);
-    await action(scoped, 'details').click();
-    await scoped.getByText('Detail 0', { exact: true }).waitFor();
-    await action(scoped, 'details-next').click();
-    await scoped.getByText('Detail 50', { exact: true }).waitFor();
-    await action(scoped, 'details').click();
-    assert.equal(await scoped.getByText('Detail 50', { exact: true }).isVisible(), false);
     await action(scoped, 'sort').click();
     await scoped.locator('[aria-sort="ascending"]').waitFor();
     await scoped.getByRole('searchbox', { name: 'Search table' }).fill('tcp');
@@ -651,9 +979,6 @@ test('dynamic viewer separates table views and rejects late keyed rows', async (
     assert.deepEqual(keyedRows.slice(-2).map(({ query: q }) => [q.sort, q.direction, q.search, q.viewId]), [
       ['value', 'asc', '', 'keyed-view'], ['value', 'asc', 'tcp', 'keyed-view']
     ]);
-    assert.deepEqual(queries.filter(({ query }) => query.op === 'details').map(({ query: q }) => [q.key, q.group, q.offset, q.viewId]), [
-      ['typed:&+/', 'group-50', 0, 'keyed-view'], ['typed:&+/', 'group-50', 50, 'keyed-view']
-    ]);
     expire = true;
     await action(scoped, 'rows-next').click();
     await scoped.getByText('This table view has expired.', { exact: false }).waitFor();
@@ -661,6 +986,7 @@ test('dynamic viewer separates table views and rejects late keyed rows', async (
     await scoped.getByText('Keyed row 0', { exact: true }).waitFor();
     const reopened = calls.findLast((call) => call.query?.table === keyed.name && call.query.op === 'rows').query;
     assert.deepEqual([reopened.key, reopened.search, reopened.viewId], ['typed:&+/', 'tcp', undefined]);
+    assert.deepEqual(calls.filter(({ query }) => query?.op === 'details'), []);
   });
 });
 
@@ -733,8 +1059,7 @@ test('with multiple visible tables, only grouped tables have separate header con
   }
 });
 
-test('dynamic grouped view reuses its index when switching and aborts obsolete rows and detail', async () => {
-  const detail = deferred();
+test('dynamic grouped view reuses its index when switching and aborts obsolete rows', async () => {
   const pendingSummary = deferred();
   let holdSummary = false;
   const key = 'typed:&+/';
@@ -743,10 +1068,6 @@ test('dynamic grouped view reuses its index when switching and aborts obsolete r
     await withViewer({ kind: 'dynamic', respond: async ({ query: q }) => {
       if (!q) return shellPayload({ kind: 'dynamic', pageSize: 3 }, [grouped(keyed)]);
       if (q.op === 'options') return { items: [{ key, label: 'Selected object' }], total: 1, offset: q.offset, limit: q.limit };
-      if (q.op === 'details') {
-        await detail.promise;
-        return rowPage(q, ['Obsolete detail']);
-      }
       if (holdSummary && !q.view) {
         holdSummary = false;
         await pendingSummary.promise;
@@ -776,25 +1097,16 @@ test('dynamic grouped view reuses its index when switching and aborts obsolete r
       await action(region, 'rows-next').click();
       await region.getByText('Group 3 needle value', { exact: true }).waitFor();
       await region.getByText('Groups: 4–6 of 8', { exact: true }).waitFor();
+      assert.equal(await region.getByRole('columnheader').count(), keyed.columns.length);
+      assert.equal(await action(region, 'details').count(), 0);
 
-      await Promise.all([
-        page.waitForRequest((request) => tableQuery(request)?.op === 'details'),
-        action(region, 'details').click()
-      ]);
       await summary.focus();
       await page.keyboard.press('Tab');
       assert.equal(await rows.evaluate((button) => button === document.activeElement), true);
-      const [cancelledDetail] = await Promise.all([
-        page.waitForEvent('requestfailed', (request) => tableQuery(request)?.op === 'details'),
-        page.keyboard.press('Space')
-      ]);
-      assert.match(cancelledDetail.failure().errorText, /abort/i);
+      await page.keyboard.press('Space');
       await region.getByText('Row 0 needle value', { exact: true }).waitFor();
       await region.getByText('Rows: 1–3 of 8', { exact: true }).waitFor();
-      detail.resolve();
       await assertViewMode(summary, rows, 'rows');
-      assert.equal(await action(region, 'details').count(), 0);
-      assert.equal(await region.locator('[data-large-detail-row]').count(), 0);
       assert.equal(await search.inputValue(), 'needle');
       assert.equal(await picker.innerText(), 'Selected object');
       assert.equal(await region.locator('[aria-sort="ascending"]').count(), 1);
@@ -820,6 +1132,7 @@ test('dynamic grouped view reuses its index when switching and aborts obsolete r
       await region.locator('[data-large-rows][aria-busy]').waitFor({ state: 'detached' });
       await assertViewMode(summary, rows, 'rows');
       assert.equal(await region.getByText(/^Obsolete /).count(), 0);
+      assert.deepEqual(calls.filter(({ query }) => query?.op === 'details'), []);
       const requests = calls.filter(({ query }) => query?.op === 'rows');
       assert.ok(requests.every(({ path, method, query }) => path === api + '/templates/Report/table-page' &&
         method === 'GET' && query.key === key && query.limit === 3 && !Object.hasOwn(query, 'snapshotRevision')));
@@ -834,7 +1147,6 @@ test('dynamic grouped view reuses its index when switching and aborts obsolete r
       ]);
     });
   } finally {
-    detail.resolve();
     pendingSummary.resolve();
   }
 });
@@ -1029,7 +1341,10 @@ test('a dependent rows error resets the selector owner and preserves independent
       return { items: [{ key, label: 'Only object' }], total: 1, offset: q.offset, limit: q.limit };
     }
     if (q.op === 'dependents') {
-      return shellPayload({ kind: 'dynamic' }, [{ ...block, awaitingSelection: !q.selections.length }]);
+      return shellPayload({ kind: 'dynamic' }, [{
+        ...block, title: q.selections.length ? 'Dependent rows for Only object' : block.title,
+        awaitingSelection: !q.selections.length
+      }]);
     }
     if (q.table === block.name && expire) return { status: 404, body: {
       reason: 'table_key_unavailable', diagnostics: { selectorOwner: { table: keyed.name, parameter: 'choice' } }
@@ -1037,13 +1352,14 @@ test('a dependent rows error resets the selector owner and preserves independent
     return rowPage(q, [q.table + ' ' + optionsReads], { viewId: q.table + optionsReads });
   } }, async (page, calls) => {
     const owner = page.getByRole('region', { name: keyed.name });
-    const dependent = page.getByRole('region', { name: block.name });
+    const dependent = page.getByRole('region', { name: /^Dependent rows/ });
     const independent = page.getByRole('cell', { name: 'Ordinary row' });
     await independent.evaluate((cell) => { cell.dataset.retained = 'yes'; });
     await action(owner, 'picker').click();
     const option = owner.getByRole('button', { name: 'Only object', exact: true });
     await option.click();
     await assertVisibleInWidth(dependent.getByRole('cell', { name: 'Dependent rows 1' }), width);
+    await assertVisibleInWidth(dependent.getByRole('heading', { name: 'Dependent rows for Only object', exact: true }), width);
 
     expire = true;
     await viewButton(viewGroup(dependent), 'rows', 'Rows').press('Enter');
@@ -1122,60 +1438,6 @@ test('reopening a dynamic report replaces the table shell when grouping is remov
     });
   } finally {
     finishShell.resolve();
-  }
-});
-
-test('details expiry exposes table-level recovery and ignores a retired details response', async () => {
-  const oldStarted = deferred();
-  const finishOld = deferred();
-  const expired = { status: 409, body: { reason: 'table_view_expired' } };
-  let revision = 1;
-  try {
-    await withViewer({ kind: 'dynamic', viewport: { width: 390, height: 740 }, async respond({ query: q }) {
-      if (!q) return shellPayload({ kind: 'dynamic', pageSize: 3 }, [grouped(all)]);
-      if (q.op === 'details') {
-        if (q.group === 'group-1') { oldStarted.resolve(); await finishOld.promise; }
-        return expired;
-      }
-      if (q.viewId && q.viewId !== 'view-' + revision) return expired;
-      return rowPage(q, ['Group ' + revision], { viewId: 'view-' + revision, groupIds: ['group-' + revision] });
-    } }, async (page, calls) => {
-      const region = page.getByRole('region', { name: all.name });
-      const details = action(region, 'details');
-      const reopen = action(region, 'reopen');
-      const rows = viewButton(viewGroup(region), 'rows', 'Rows');
-      await details.click();
-      await oldStarted.promise;
-      revision = 2;
-      await rows.press('Enter');
-      await reopen.press('Enter');
-      await region.getByText('Group 2', { exact: true }).waitFor();
-      const search = region.getByRole('searchbox', { name: 'Search table' });
-      await search.focus();
-      finishOld.resolve();
-      const noRequest = (request) => new URL(request.url()).pathname.startsWith(api + '/templates/Report/');
-      await assert.rejects(page.waitForRequest(noRequest, { timeout: 350 }), { name: 'TimeoutError' });
-      assert.equal(await reopen.count(), 0);
-      assert.equal(await rows.isEnabled(), true);
-      assert.equal(await search.evaluate((field) => field === document.activeElement), true);
-
-      const before = calls.length;
-      await details.press('Enter');
-      await assertVisibleInWidth(reopen, 390);
-      assert.equal(await reopen.evaluate((button) => button === document.activeElement), true);
-      assert.equal(await reopen.locator('xpath=parent::*').getAttribute('data-large-message-action'), '');
-      assert.equal(await region.locator('[data-large-detail-row]').count(), 0);
-      assert.equal(await rows.isDisabled(), true);
-      assert.equal(await region.locator('[data-large-rows][aria-busy]').count(), 0);
-      await assert.rejects(page.waitForRequest(noRequest, { timeout: 350 }), { name: 'TimeoutError' });
-      assert.deepEqual(calls.slice(before).map(({ query }) => query?.op), ['details']);
-      revision = 3;
-      await reopen.click();
-      await region.getByText('Group 3', { exact: true }).waitFor();
-      assert.equal(await rows.isEnabled(), true);
-    });
-  } finally {
-    finishOld.resolve();
   }
 });
 
@@ -1279,9 +1541,9 @@ test('public reload and personal refresh keep their transport, selected key and 
     if (path.endsWith('/csrf')) return { success: true, token: 'fixture' };
     if (path.endsWith('/refresh-snapshot')) {
       if (call.method === 'GET') return { available: true, mode: 'personal', snapshotRevision: revision };
-      return shellPayload({ kind: 'personal', viewId: 'personal-id' }, [grouped(keyed)], {
+      return { headers: capturedRefreshHeaders, body: shellPayload({ kind: 'personal', viewId: 'personal-id' }, [grouped(keyed)], {
         snapshotFound: true, action: 'refresh-snapshot', mode: 'personal', template: { code: 'Report', active: true }, cache: null
-      });
+      }) };
     }
     if (!q) return shellPayload({ kind: 'public', snapshotRevision: revision }, [grouped(keyed)], {
       snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: revision }
@@ -1319,18 +1581,24 @@ test('public reload and personal refresh keep their transport, selected key and 
     await scoped.getByText('Снимок изменился или истёк. Перечитайте снимок.', { exact: false }).waitFor();
     await action(scoped, 'reload').click();
     await scoped.getByText('Снимок after строки', { exact: true }).waitFor();
+    assert.ok(calls.every(({ refreshId }) => !refreshId), 'Public reload and its page requests must not be correlated.');
     await assertViewMode(summary, rows, 'rows');
-    await refresh.click();
+    await Promise.all([waitForRefreshReceipt(page), refresh.click()]);
     await scoped.getByText('Личный результат one', { exact: true }).waitFor();
     await assertViewMode(summary, rows, 'rows');
     assert.equal(await page.locator('[data-d2-source-download]').count(), 0);
     await picker.click();
     await scoped.getByRole('button', { name: 'Вторая' }).click();
     await scoped.getByText('Личный результат two', { exact: true }).waitFor();
-    assert.ok(calls.filter((call) => call.path.endsWith('/run') || call.method === 'POST').every((call) => call.params.cmdpTableShell === '1'));
+    assert.ok(calls.filter((call) => call.path.endsWith('/run') || call.method === 'POST' && call.path.endsWith('/refresh-snapshot'))
+      .every((call) => call.params.cmdpTableShell === '1'));
     const personalCalls = calls.filter((call) => call.query && call.path === api + '/templates/Report/table-page');
+    const primary = calls.find((call) => call.method === 'POST' && call.path.endsWith('/refresh-snapshot'));
+    assertRefreshReceipt(calls, primary, 'display_replaced', 'render', 'none');
+    assert.deepEqual(personalCalls.map(({ refreshId }) => refreshId), [primary.refreshId, primary.refreshId, undefined, undefined]);
     assert.deepEqual(personalCalls.map(({ query: q }) => [q.op, q.key, q.viewId, q.view]), [
-      ['rows', 'one', 'personal-id', 'rows'], ['options', undefined, 'personal-id', undefined], ['rows', 'two', 'personal-id', 'rows']
+      ['options', undefined, 'personal-id', undefined], ['rows', 'one', 'personal-id', 'rows'],
+      ['options', undefined, 'personal-id', undefined], ['rows', 'two', 'personal-id', 'rows']
     ]);
     const publicCalls = calls.filter((call) => call.query && call.path === api + '/public-snapshots/Report/table-page');
     assert.ok(publicCalls.every(({ query: q }) => q.snapshotRevision && !q.viewId));
@@ -1398,31 +1666,34 @@ for (const revisionChanged of [false, true]) {
   });
 }
 
-test('shared refresh keeps Rows mode and changes the row and detail page size but not option size', async () => {
+test('shared refresh keeps Rows mode and changes table page size but not option size', async () => {
   const before = 'a'.repeat(64);
   const after = 'b'.repeat(64);
+  const pendingRows = deferred();
   let capabilityRevision = before;
   const cache = (snapshotRevision, status) => ({
     scope: 'staticSnapshot', status, enabled: true, sharedAcrossUsers: true, backend: 'redis',
     key: 'a'.repeat(16), publishedAt: '2026-11-26T06:00:00Z', specHash: 'c'.repeat(64), paramsHash: 'any', snapshotRevision
   });
-  await withViewer({ kind: 'public', snapshotRefreshSessionPresent: true, respond(call) {
+  await withViewer({ kind: 'public', snapshotRefreshSessionPresent: true, async respond(call) {
     if (call.path.endsWith('/csrf')) return { success: true, token: 'fixture' };
     if (call.path.endsWith('/refresh-snapshot')) {
       if (call.method === 'GET') return { available: true, mode: 'shared', snapshotRevision: capabilityRevision };
       capabilityRevision = after;
-      return shellPayload({ kind: 'public', snapshotRevision: after, pageSize: 2 }, [grouped(keyed)], {
+      return { headers: capturedRefreshHeaders, body: shellPayload({ kind: 'public', snapshotRevision: after, pageSize: 2 }, [grouped(keyed)], {
         snapshotFound: true, action: 'refresh-snapshot', mode: 'shared', template: { code: 'Report', active: true },
         cache: cache(after, 'snapshot-published')
-      });
+      }) };
     }
     const q = call.query;
     if (!q) return shellPayload({ kind: 'public', snapshotRevision: before, pageSize: 3 }, [grouped(keyed)], {
       snapshotFound: true, action: 'run', cache: cache(before, 'snapshot-hit')
     });
     if (q.op === 'options') return { items: [{ key: 'item', label: 'Item' }], total: 1, offset: 0, limit: q.limit };
-    if (q.op === 'details') return rowPage(q, ['Detail page ' + q.limit]);
-    if (q.view === 'rows') return rowPage(q, ['Row page ' + q.limit]);
+    if (q.view === 'rows') {
+      if (q.snapshotRevision === after) await pendingRows.promise;
+      return rowPage(q, ['Row page ' + q.limit]);
+    }
     return rowPage(q, ['Group page ' + q.limit], { groupIds: ['group-1'] });
   } }, async (page, calls) => {
     const region = page.getByRole('region', { name: keyed.name });
@@ -1433,24 +1704,126 @@ test('shared refresh keeps Rows mode and changes the row and detail page size bu
     await trigger.click();
     await region.getByRole('button', { name: 'Item', exact: true }).click();
     await region.getByText('Group page 3', { exact: true }).waitFor();
-    await action(region, 'details').click();
-    await region.getByText('Detail page 3', { exact: true }).waitFor();
     await rows.click();
     await region.getByText('Row page 3', { exact: true }).waitFor();
     page.once('dialog', (dialog) => dialog.accept());
-    await page.getByRole('button', { name: 'Refresh shared snapshot' }).click();
+    await Promise.all([
+      page.waitForRequest((request) => tableQuery(request)?.snapshotRevision === after && tableQuery(request)?.op === 'rows'),
+      page.getByRole('button', { name: 'Refresh shared snapshot' }).click()
+    ]);
+    await assertVisibleInWidth(region.getByText('Row page 3', { exact: true }), 1280);
+    assert.equal(calls.some(({ path }) => path === refreshReceiptPath), false);
+    const receipt = waitForRefreshReceipt(page);
+    pendingRows.resolve();
+    await receipt;
     await region.getByText('Row page 2', { exact: true }).waitFor();
     await assertViewMode(summary, rows, 'rows');
     await summary.click();
     await region.getByText('Group page 2', { exact: true }).waitFor();
-    await action(region, 'details').click();
-    await region.getByText('Detail page 2', { exact: true }).waitFor();
     await trigger.click();
     await action(region, 'option').and(region.getByRole('button', { name: 'Item', exact: true })).waitFor();
+    const primary = calls.find((call) => call.method === 'POST' && call.path.endsWith('/refresh-snapshot'));
+    assertRefreshReceipt(calls, primary, 'display_replaced', 'render', 'none');
+    assert.deepEqual(calls.filter(({ query }) => query).map(({ refreshId }) => refreshId),
+      [undefined, undefined, undefined, primary.refreshId, primary.refreshId, undefined, undefined]);
     const requests = calls.filter(({ query }) => query).map(({ query }) => [query.snapshotRevision, query.op, query.limit, query.view]);
     assert.deepEqual(requests, [
-      [before, 'options', 10, undefined], [before, 'rows', 3, undefined], [before, 'details', 3, undefined], [before, 'rows', 3, 'rows'],
-      [after, 'rows', 2, 'rows'], [after, 'rows', 2, undefined], [after, 'details', 2, undefined], [after, 'options', 10, undefined]
+      [before, 'options', 10, undefined], [before, 'rows', 3, undefined], [before, 'rows', 3, 'rows'],
+      [after, 'options', 10, undefined], [after, 'rows', 2, 'rows'], [after, 'rows', 2, undefined], [after, 'options', 10, undefined]
     ]);
+  }).finally(() => pendingRows.resolve());
+});
+
+test('personal snapshot refresh preserves the visible snapshot when the initial protected rows fail', async () => {
+  const revision = 'a'.repeat(64);
+  await withViewer({ kind: 'public', snapshotRefreshSessionPresent: true, respond(call) {
+    if (call.path.endsWith('/refresh-snapshot')) {
+      if (call.method === 'GET') return { available: true, mode: 'personal', snapshotRevision: revision };
+      return { headers: capturedRefreshHeaders, body: shellPayload({ kind: 'personal', viewId: 'personal-id' }, [all], {
+        snapshotFound: true, action: 'refresh-snapshot', mode: 'personal', template: { code: 'Report', active: true }, cache: null
+      }) };
+    }
+    if (!call.query) return shellPayload({ kind: 'public', snapshotRevision: revision }, [all], {
+      snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: revision }
+    });
+    if (call.query.viewId === 'personal-id') return { status: 502, body: { success: false } };
+    return rowPage(call.query, ['Published row']);
+  } }, async (page, calls) => {
+    const row = page.getByRole('cell', { name: 'Published row', exact: true });
+    await assertVisibleInWidth(row, 1280);
+    await Promise.all([waitForRefreshReceipt(page), page.getByRole('button', { name: 'Refresh for me', exact: true }).click()]);
+    const primary = calls.find(({ method, path }) => method === 'POST' && path.endsWith('/refresh-snapshot'));
+    const child = calls.find(({ query }) => query?.viewId === 'personal-id');
+    assert.equal(child.refreshId, primary.refreshId);
+    assertRefreshReceipt(calls, primary, 'display_preserved', 'rows', 'http_error', child);
+    await assertVisibleInWidth(row, 1280);
+    assert.match(await page.locator('[data-snapshot-status]').innerText(), /The refresh was confirmed.*Refresh ID:/);
+    assert.equal(await page.locator('[data-runtime-refresh-id]').innerText(), primary.refreshId);
+  });
+});
+
+for (const denialAt of ['snapshot', 'rows', 'paging']) {
+  test(`revoked personal snapshot access clears protected output (${denialAt})`, async () => {
+    const revision = 'a'.repeat(64);
+    const denied = { status: 403, body: { success: false, reason: 'data_access_denied' } };
+    let revoked = false;
+    await withViewer({ kind: 'public', snapshotRefreshSessionPresent: true, respond(call) {
+      if (call.path.endsWith('/refresh-snapshot')) {
+        if (call.method === 'GET') return { available: true, mode: 'personal', snapshotRevision: revision };
+        if (revoked && denialAt === 'snapshot') return { ...denied, headers: capturedRefreshHeaders };
+        return { headers: capturedRefreshHeaders, body: shellPayload({ kind: 'personal', viewId: 'personal' }, [all], {
+          snapshotFound: true, action: 'refresh-snapshot', mode: 'personal', template: { code: 'Report', active: true }, cache: null
+        }) };
+      }
+      if (!call.query) return shellPayload({ kind: 'public', snapshotRevision: revision }, [all], {
+        snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: revision }
+      });
+      if (call.query.viewId === 'personal') return revoked ? denied : rowPage(call.query, ['Protected row'], { total: 51 });
+      return rowPage(call.query, ['Published row']);
+    } }, async (page) => {
+      const refresh = page.getByRole('button', { name: 'Refresh for me', exact: true });
+      const personal = page.getByRole('cell', { name: 'Protected row', exact: true });
+      await refresh.click();
+      await personal.waitFor();
+      revoked = true;
+      if (denialAt === 'paging') await action(page.getByRole('region', { name: all.name }), 'rows-next').click();
+      else await refresh.click();
+      await personal.waitFor({ state: 'detached' });
+      await page.getByRole('alert').waitFor();
+      const reload = page.locator('[data-action="snapshot-reload"]');
+      assert.equal(await reload.evaluate((button) => button === document.activeElement), true);
+      await reload.press('Enter');
+      await page.getByRole('cell', { name: 'Published row', exact: true }).waitFor();
+    });
+  });
+}
+
+test('dependent-only partial access is announced on selector change and full refresh', async () => {
+  const key = 'k_' + 'A'.repeat(43);
+  const dependent = { ...ordinary, viewerBlock: 'table-1', viewerSelectors: [keyed.name] };
+  let partial = true;
+  await withViewer({ kind: 'dynamic', respond({ query, params }) {
+    if (!query) return shellPayload({ kind: 'dynamic' }, [keyed, { ...dependent, awaitingSelection: true }], {
+      cache: { enabled: true, status: params.refresh === '1' ? 'refresh' : 'ready' }
+    });
+    if (query.op === 'options') return { items: [{ key, label: 'Object' }], total: 1, offset: 0, limit: 10 };
+    if (query.op === 'dependents') {
+      const payload = shellPayload({ kind: 'dynamic' }, [{ ...dependent, rows: [{ value: 'Dependent row' }] }]);
+      if (partial) payload.result.reportAccess = { partial: true };
+      return payload;
+    }
+    return rowPage(query, ['Object row'], { viewId: 'keyed' });
+  } }, async (page) => {
+    const warning = page.getByText('You do not have access to the full report. Some fields are hidden.', { exact: true });
+    const owner = page.getByRole('region', { name: keyed.name });
+    await action(owner, 'picker').click();
+    await owner.getByRole('button', { name: 'Object', exact: true }).click();
+    await page.locator('[data-viewer-dependent-access]').getByRole('status').waitFor();
+    await page.locator('[data-action="runtime-refresh"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-viewer-dependent-access]')?.textContent);
+    await warning.waitFor();
+    partial = false;
+    await page.locator('[data-action="runtime-refresh"]').click();
+    await warning.waitFor({ state: 'detached' });
   });
 });

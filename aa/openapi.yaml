@@ -466,6 +466,18 @@ paths:
         без перезапуска BFF и не пересчитывают уже опубликованный снимок.
         executionLimits.reportPageSize принимает целое от 1 до 100; при публикации
         новой версии снимка сохраняется только как настройка отображения.
+        С scope=assistant объединяет переданные редактируемые поля
+        runtimeConfig.assistant.llm, mcp, semanticPlan и prompt с текущими настройками
+        выбранного корня. Требуется хотя бы одно редактируемое поле. Другие поля
+        (в том числе assistant.diagnostics), активация и описание карточки не меняются.
+        Требуются текущая сессия, тот же origin, CSRF и права CMDBuild на запись
+        конфигурации. При неоднозначном или неполном чтении запись не выполняется.
+        С scope=assistant-diagnostics заменяет только runtimeConfig.assistant.diagnostics
+        выбранного корня. Требуются все пять числовых полей policy, право CMDBuild
+        admin_classes_modify, доступ на чтение класса конфигурации, тот же origin
+        и CSRF-токен текущей сессии. Другие настройки и активность карточки не меняются.
+        Без scope сохранённая policy сохраняется, если assistant.diagnostics не передан;
+        явно переданная policy обрабатывается как прежде.
       parameters:
         - name: root
           in: query
@@ -476,7 +488,7 @@ paths:
           description: Без параметра сохраняется полная конфигурация.
           schema:
             type: string
-            enum: [general, execution]
+            enum: [general, execution, assistant, assistant-diagnostics]
       security:
         - cmdbuildCookie: []
           csrfHeader: []
@@ -492,6 +504,11 @@ paths:
                   properties:
                     executionLimits:
                       $ref: "#/components/schemas/ReportExecutionSettings"
+                    assistant:
+                      type: object
+                      properties:
+                        diagnostics:
+                          $ref: "#/components/schemas/AssistantDiagnosticsPolicyInput"
             examples:
               execution:
                 summary: Частичное обновление лимитов с scope=execution
@@ -501,6 +518,27 @@ paths:
                       maxPagedRows: 15000
                       maxSelectionScanRowsDefault: 15000
                       maxSelectionScanRowsMax: 50000
+              assistantDiagnostics:
+                summary: Сохранение policy с scope=assistant-diagnostics без включения capture
+                value:
+                  runtimeConfig:
+                    assistant:
+                      diagnostics:
+                        captureDurationSec: 900
+                        retentionSec: 86400
+                        maxBodyBytes: 8388608
+                        maxTraceBytes: 33554432
+                        maxStoredBytes: 268435456
+              assistant:
+                summary: Частичное обновление Assistant с scope=assistant
+                value:
+                  runtimeConfig:
+                    assistant:
+                      llm:
+                        model: report-assistant
+                        responseFormat: json_object
+                      semanticPlan:
+                        checkpointTtlSec: 900
       responses:
         "200":
           description: Конфигурация сохранена
@@ -508,14 +546,20 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RuntimeConfigResponse"
+        "400":
+          description: Недопустимый scope, корень diagnostics или тело запроса
+        "401":
+          description: Сессия CMDBuild недействительна либо истекла
         "403":
-          description: Не пройдена проверка origin, CSRF-токена или права admin_classes_modify для изменения лимитов
+          description: Не пройдена проверка origin, CSRF-токена, права admin_classes_modify или доступа к карточке конфигурации
         "422":
           description: Некорректные настройки выполнения; CMDBuild write не выполнялся
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RuntimeConfigInvalidResponse"
+        "502":
+          description: Чтение или запись конфигурации в CMDBuild не подтверждены
   /cmdbuild/custom-api/assistant/object-flow/plan:
     post:
       x-flow-id: OAPI16
@@ -937,6 +981,7 @@ paths:
         выбранного root. События проходят через стандартное логирование backend.
       parameters:
         - $ref: "#/components/parameters/RuntimeSnapshotParams"
+        - $ref: "#/components/parameters/ReportRefreshId"
         - name: refresh
           in: query
           description: >
@@ -983,11 +1028,13 @@ paths:
         "404":
           $ref: "#/components/responses/RuntimeViewerNotFound"
         "422":
-          description: Переданный параметр отчёта конфликтует со значением выбранного селектора
+          description: Конфликт параметра с выбранным селектором или зависимости отчёта не подтверждены по метаданным
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RuntimeSelectorParameterConflict"
+                oneOf:
+                  - $ref: "#/components/schemas/RuntimeSelectorParameterConflict"
+                  - $ref: "#/components/schemas/RuntimeClassAccessUnconfirmed"
         "502":
           description: Для динамической оболочки не удалось подтвердить настройки выполнения
         "503":
@@ -1022,8 +1069,57 @@ paths:
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404":
           description: Шаблон не найден в выбранном root
+        "422":
+          description: Зависимости отчёта не подтверждены по метаданным
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeClassAccessUnconfirmed"
         "503":
           $ref: "#/components/responses/RuntimeRunStorageUnavailable"
+  /cmdbuild/custom-api/templates/{code}/cache/clear:
+    parameters:
+      - $ref: "#/components/parameters/TemplateCode"
+      - name: root
+        in: query
+        schema: { type: string }
+    post:
+      x-flow-id: OAPI64
+      tags: [runtime]
+      summary: Очистить кэш шаблона или пересобрать опубликованный снимок
+      security:
+        - cmdbuildCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expectedSpecHash]
+              properties:
+                expectedSpecHash: { type: string, pattern: '^[0-9a-f]{64}$' }
+                params: { type: object, additionalProperties: true }
+      responses:
+        "200":
+          description: Поколение динамического кэша сменилось либо статический снимок заменён атомарно.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, action, mode, message]
+                properties:
+                  success: { type: boolean, enum: [true] }
+                  action: { type: string, enum: [clear-template-cache] }
+                  mode: { type: string, enum: [dynamicUser, staticSnapshot] }
+                  message: { type: string }
+        "400": { description: Недопустимые параметры, версия или настройки публикации }
+        "401":
+          $ref: "#/components/responses/RuntimeSessionRequired"
+        "403": { description: Нет права изменения шаблона, доступа к данным либо корректного CSRF }
+        "404": { description: Не найден шаблон или статический снимок для этих параметров }
+        "409": { description: Шаблон или снимок изменился во время операции }
+        "422": { description: Новый снимок не может быть сформирован; прежний не заменён }
+        "503": { description: Операция с хранилищем не подтверждена }
   /cmdbuild/custom-api/templates/{code}/publish:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
@@ -1226,6 +1322,8 @@ paths:
       security:
         - cmdbuildCookie: []
           csrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/ReportRefreshId"
       requestBody:
         required: true
         content:
@@ -1291,12 +1389,62 @@ paths:
                     properties:
                       reason: { type: string, enum: [snapshot_refresh_timeout] }
                       code: { type: string, enum: [snapshot_refresh_timeout] }
+  /cmdbuild/custom-api/templates/{code}/refresh-diagnostics:
+    parameters:
+      - $ref: "#/components/parameters/TemplateCode"
+      - $ref: "#/components/parameters/RuntimeRoot"
+    post:
+      x-flow-id: OAPI63
+      tags: [runtime]
+      summary: Передать технический итог отображения обновлённого отчёта
+      description: >
+        Не пересчитывает отчёт и не меняет снимок. Квитанция принимается только
+        при активном захвате, для записанного обновления той же сессии,
+        технического корня и шаблона. Приём асинхронный, без гарантии записи.
+      security:
+        - cmdbuildCookie: []
+          csrfHeader: []
+      parameters:
+        - name: X-CMDP-Refresh-ID
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [outcome, phase, reason]
+              properties:
+                outcome: { type: string, enum: [display_replaced, display_preserved, display_cleared, display_unconfirmed, access_denied, cancelled, refresh_wait] }
+                phase: { type: string, enum: [run, options, dependents, rows, snapshot, render] }
+                reason: { type: string, enum: [http_error, network_error, unexpected_response, none] }
+                httpRequestId: { type: string, format: uuid }
+      responses:
+        "202":
+          description: Квитанция принята к записи или пропущена при отсутствии исходной трассировки
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, accepted]
+                properties:
+                  success: { type: boolean, enum: [true] }
+                  accepted: { type: boolean }
+        "400": { description: Невалидный ID или квитанция }
+        "401":
+          $ref: "#/components/responses/RuntimeSessionRequired"
+        "403":
+          $ref: "#/components/responses/RuntimeAccessDenied"
   /cmdbuild/custom-api/templates/{code}/table-page:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
       - $ref: "#/components/parameters/RuntimeRoot"
       - $ref: "#/components/parameters/RuntimeSnapshotParams"
       - $ref: "#/components/parameters/RuntimeTableRequest"
+      - $ref: "#/components/parameters/ReportRefreshId"
     get:
       x-flow-id: OAPI60
       tags: [runtime]
@@ -1332,6 +1480,7 @@ paths:
       - $ref: "#/components/parameters/RuntimeRoot"
       - $ref: "#/components/parameters/RuntimeSnapshotParams"
       - $ref: "#/components/parameters/RuntimeTableRequest"
+      - $ref: "#/components/parameters/ReportRefreshId"
     get:
       x-flow-id: OAPI61
       tags: [runtime]
@@ -2585,7 +2734,8 @@ components:
     RuntimeTableBudgetExceeded:
       description: >
         Шаблон не исполняется в заданных пределах, результат неполный,
-        превышен бюджет индекса или параметр отчёта конфликтует с селектором.
+        превышен бюджет индекса, параметр отчёта конфликтует с селектором
+        или зависимости отчёта не подтверждены по метаданным.
       content:
         application/json:
           schema:
@@ -2644,6 +2794,8 @@ components:
               limit: { type: integer, minimum: 1, maximum: 100 }
               incomplete: { type: boolean }
               viewId: { type: string }
+              reportAccess:
+                $ref: "#/components/schemas/RuntimePartialFieldAccess"
               selectedOption:
                 type: object
                 description: Актуальная подпись проверенного ключа при первом чтении динамической таблицы.
@@ -2842,14 +2994,14 @@ components:
               value:
                 success: true
                 action: run
-                cache: { status: refresh, nextRefreshAllowedAt: "2026-11-27T12:00:30Z" }
+                cache: { status: refresh, configuredScopeMode: permissionOnly, resultScopeReason: paged_viewer, nextRefreshAllowedAt: "2026-11-27T12:00:30Z" }
                 result: { tables: [], diagrams: [] }
             pagedRefreshWait:
               summary: Действует интервал ожидания, Refresh не выполнен
               value:
                 success: true
                 action: run
-                cache: { status: refresh-wait, nextRefreshAllowedAt: "2026-11-27T12:00:30Z" }
+                cache: { status: refresh-wait, configuredScopeMode: permissionOnly, resultScopeReason: paged_viewer, nextRefreshAllowedAt: "2026-11-27T12:00:30Z" }
     RuntimeRunStorageUnavailable:
       description: >
         Не удалось прочитать снимок либо подтвердить обновление поколения кэша
@@ -3080,6 +3232,18 @@ components:
         type: string
         pattern: "^[A-Za-z][A-Za-z0-9_]*$"
         example: Cst_QueryTool
+    ReportRefreshId:
+      name: X-CMDP-Refresh-ID
+      in: header
+      required: false
+      description: >
+        Общий ID поиска в захвате диагностики для запросов одного обновления.
+        Viewer отправляет этот же UUID как X-Request-ID основного запроса;
+        связанные страницы и блоки отправляют собственный X-Request-ID.
+        Корреляция не зависит от замены X-Request-ID шлюзом. Допуск к захвату
+        основного запроса отмечается X-CMDP-Refresh-Captured: 1; это не гарантия
+        сохранения. Заголовок не меняет права доступа и не включает захват.
+      schema: { type: string, format: uuid }
     RuntimeD2:
       name: d2
       in: query
@@ -3747,13 +3911,19 @@ components:
         maxTraceBytes, maxTraceBytes не больше maxStoredBytes.
         Effective captureDurationSec/retentionSec дополнительно ограничены 3600/604800.
         Валидные RAW значения выше caps сохраняются без clamp.
-      required: [captureDurationSec, retentionSec, maxBodyBytes, maxTraceBytes, maxStoredBytes]
+      allOf:
+        - $ref: "#/components/schemas/AssistantDiagnosticsPolicyInput"
+        - type: object
+          required: [captureDurationSec, retentionSec, maxBodyBytes, maxTraceBytes, maxStoredBytes]
+    AssistantDiagnosticsPolicyInput:
+      type: object
+      description: В scope=assistant-diagnostics обязательны все пять числовых полей, другие поля policy не допускаются.
       properties:
         captureDurationSec: { type: integer, minimum: 1, maximum: 9007199254740991, default: 900 }
         retentionSec: { type: integer, minimum: 1, maximum: 9007199254740991, default: 86400 }
-        maxBodyBytes: { type: integer, minimum: 1, default: 8388608 }
-        maxTraceBytes: { type: integer, minimum: 1, default: 33554432 }
-        maxStoredBytes: { type: integer, minimum: 1, default: 268435456 }
+        maxBodyBytes: { type: integer, minimum: 1, maximum: 9007199254740991, default: 8388608 }
+        maxTraceBytes: { type: integer, minimum: 1, maximum: 9007199254740991, default: 33554432 }
+        maxStoredBytes: { type: integer, minimum: 1, maximum: 9007199254740991, default: 268435456 }
     AssistantDiagnosticsPolicyCaps:
       type: object
       description: >
@@ -3855,6 +4025,21 @@ components:
               $ref: "#/components/schemas/AssistantDiagnosticReference"
           additionalProperties: true
       additionalProperties: true
+    RuntimePartialFieldAccess:
+      type: object
+      description: Недоступные поля отображения или непроверенные блоки исключены из результата.
+      anyOf:
+        - required: [partial]
+        - required: [unavailableBlocks]
+      properties:
+        partial: { type: boolean, enum: [true] }
+        unavailableBlocks: { type: integer, minimum: 1 }
+    RuntimeClassAccessUnconfirmed:
+      type: object
+      required: [reason, message]
+      properties:
+        reason: { type: string, enum: [report_class_access_unconfirmed] }
+        message: { type: string }
     RuntimeJsonResult:
       type: object
       description: JSON-результат выполнения. При json=true таблицы и диаграммы на верхнем уровне; обычный ответ API содержит result. Разрешённый пустой результат не является ошибкой доступа.
@@ -3866,6 +4051,8 @@ components:
           example: run
         snapshotFound:
           type: boolean
+        reportAccess:
+          $ref: "#/components/schemas/RuntimePartialFieldAccess"
         result:
           type: object
           description: >
@@ -3873,6 +4060,9 @@ components:
             блоки в tables и diagrams могут содержать viewerBlock (ID блока),
             viewerSelectors (имена управляющих таблиц), awaitingSelection (нет
             обязательного выбора) и для диаграмм viewerDiagramIndex (индекс для D2).
+          properties:
+            reportAccess:
+              $ref: "#/components/schemas/RuntimePartialFieldAccess"
           additionalProperties: true
         tableView:
           type: object
@@ -3968,19 +4158,36 @@ components:
             status:
               type: string
               description: >
-                bypass означает расчёт без повторного использования исходных данных из Redis.
-                При расхождении двух многостраничных чтений или невозможности проверки
-                исходные строки и производный результат не сохраняются. Для успешного
-                запроса Refresh динамической постраничной оболочки статус равен
+                bypass означает обход кэша результата; отдельный кэш исходных данных
+                отражается в sourceCache. Для обработанного запроса Refresh динамической
+                постраничной оболочки статус равен
                 refresh или refresh-wait. refresh-wait не обновляет данные и
                 не возвращает новый результат: сохраняйте текущую выдачу.
+            configuredScopeMode:
+              type: string
+              enum: [permissionOnly, visibilityHash, privateUser, disabled]
+              description: Настроенный режим динамического кэша до выбора фактической области результата.
+            resultScopeReason:
+              type: string
+              enum: [configured_private, relation_visibility, shared_source_scope, visibility_unconfirmed, paged_viewer]
+              description: >
+                Причина фактической области результата, если применима. configured_private —
+                персональный кэш выбран в настройках; relation_visibility — видимость связей
+                не подтверждается общей проверкой; shared_source_scope — для источника
+                выбрана общая область, но результат остаётся персональным; visibility_unconfirmed —
+                общего подтверждения видимости нет, поэтому используется персональная область.
+                paged_viewer обозначает постраничную оболочку, а не попадание в кэш результата;
+                её статус ready означает готовность оболочки.
             nextRefreshAllowedAt:
               type: string
               format: date-time
               description: Момент следующего разрешённого Refresh в ISO 8601, когда действует интервал ожидания.
             reason:
               type: string
-              description: access_probe_unconfirmed при успешном прямом выполнении после неподтверждённой проверки доступа.
+              description: >
+                Причина обхода кэша результата: access_probe_unconfirmed при неподтверждённой
+                проверке доступа, source_restriction_policy при строгой политике выборки,
+                relation_visibility_recheck при повторной проверке связей с общим кэшем источника.
     RuntimeDiagram:
       type: object
       properties:

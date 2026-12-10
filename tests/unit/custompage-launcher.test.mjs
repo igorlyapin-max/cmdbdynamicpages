@@ -1053,7 +1053,7 @@ test('Assistant explains why deterministic flow generation is blocked by unresol
   assert.match(proxySource, /assistantSemanticPlanNeedsClarification/);
   assert.match(proxySource, /assistantFlowBlockedByUnresolved/);
   assert.match(proxySource, /data-assistant-flow-unresolved/);
-  assert.match(proxySource, /aria-describedby="cmdp-assistant-flow-unresolved"/);
+  assert.match(proxySource, /data-action="assistant-flow-generate" aria-describedby="' \+ \(unresolvedBlocks\.length \? 'cmdp-assistant-flow-unresolved' : 'cmdp-assistant-flow-apply-status'\)/);
   assert.match(proxySource, /var flowGenerationBlocked = !semanticPlan \|\| state\.assistantFlowBusy \|\| unresolvedBlocks\.length > 0/);
 });
 
@@ -1468,31 +1468,27 @@ test('designer blocks template-bound menu sections until a template is selected'
   assert.match(loadDesignerSource, /else if \(!redirectedToTemplates \|\| !state\.message\) state\.message = null/);
 });
 
-test('designer action bar exposes the global template Save in every selected-template section', () => {
+test('designer action bar exposes one template Save in authoring sections, not the template list', () => {
   const actionBarStart = proxySource.indexOf('function renderDesignerActionBar(selected)');
   const actionBarEnd = proxySource.indexOf('function renderDesigner(', actionBarStart);
   assert.ok(actionBarStart > -1);
   assert.ok(actionBarEnd > actionBarStart);
 
   const actionBarSource = proxySource.slice(actionBarStart, actionBarEnd);
-  const globalSaveStart = actionBarSource.indexOf("if (section !== 'templates')");
+  const globalSaveStart = actionBarSource.indexOf('if (templateSelected && (sectionPersistsTemplate(section)');
   const templatesStart = actionBarSource.indexOf("if (section === 'templates')");
-  const assistantStart = actionBarSource.indexOf("else if (section === 'assistant')");
-  const diagramAssistantStart = actionBarSource.indexOf("else if (section === 'diagram-assistant')");
   const diagramStart = actionBarSource.indexOf("else if (section === 'diagram')");
-  assert.ok(globalSaveStart > -1);
-  assert.ok(templatesStart > -1);
   assert.ok(templatesStart > globalSaveStart);
-  assert.ok(assistantStart > templatesStart);
-  assert.ok(diagramAssistantStart > assistantStart);
-  assert.ok(diagramStart > diagramAssistantStart);
+  assert.ok(globalSaveStart >= 0 && diagramStart > templatesStart);
 
-  const templatesSource = actionBarSource.slice(templatesStart, assistantStart);
+  const templatesSource = actionBarSource.slice(templatesStart, diagramStart);
   const globalSaveSource = actionBarSource.slice(globalSaveStart, templatesStart);
   assert.match(actionBarSource, /var templateSelected = Boolean\(state\.selectedTemplate\)/);
   assert.match(actionBarSource, /var saveTitle = templateSaveBlockTitle\(selected\.code, selected\.spec \|\| null\)/);
-  assert.match(templatesSource, /renderActionButton\('save-template', t\('save'\)/);
-  assert.match(globalSaveSource, /renderActionButton\('save-template', t\('save'\), \{/);
+  assert.doesNotMatch(templatesSource, /renderActionButton\('save-template'/);
+  assert.match(globalSaveSource, /sectionPersistsTemplate\(section\) \|\| section === 'assistant' \|\| section === 'diagram-assistant'/);
+  assert.match(globalSaveSource, /renderActionButton\('save-template', t\('saveTemplateAction'\), \{/);
+  assert.equal(actionBarSource.match(/renderActionButton\('save-template'/g)?.length, 1);
   assert.match(globalSaveSource, /disabled: saveDisabled/);
 });
 
@@ -1725,13 +1721,16 @@ test('Assistant owns D2 analysis while Diagram saves its current structure and d
   assert.doesNotMatch(assistantSource, /currentSpec:\s*currentSpec/);
   assert.match(assistantSource, /ensureDiagramImportProposalForCurrentRevision/);
   assert.match(applySource, /\/draft\/diagram-import\/apply/);
-  assert.match(applySource, /var proposal = state\.diagramImportProposal/);
+  assert.match(applySource, /var candidate = state\.assistantDiagramAutoApply/);
+  assert.match(applySource, /assistantDiagramCandidateIsCurrent\(candidate\)/);
+  assert.match(applySource, /proposal: candidate\.signed/);
   assert.doesNotMatch(applySource, /var proposal = captureDiagramImportProposalFromDom\(\)/);
   assert.match(applySource, /state\.lastDraftPreviewOk = false/);
-  assert.match(applySource, /updateSelectedFromEditor\(result\.json\.spec\)/);
+  assert.match(applySource, /var appliedSpec = result\.json\.spec/);
+  assert.match(applySource, /updateSelectedFromEditor\(appliedSpec\)/);
   assert.doesNotMatch(proxySource, /assistantSpecWithPrompts\(result\.json\.spec\)/);
   assert.match(applySource, /state\.diagramImportAppliedPendingPreview = true/);
-  assert.match(applySource, /changesReadyToSave/);
+  assert.match(applySource, /state\.templateDirty = true/);
   assert.match(applySource, /state\.diagramImportRuntimePreview = null/);
   assert.doesNotMatch(applySource, /state\.diagramImportPreview = null/);
   assert.match(appliedEditorSource, /authoring\.d2Import/);
@@ -1903,7 +1902,7 @@ test('Assistant owns D2 analysis while Diagram saves its current structure and d
   assert.match(proxySource, /data-diagram-mapping-id/);
   assert.match(proxySource, /data-import-role-key/);
   assert.match(proxySource, /state\.diagramImportStale/);
-  assert.match(proxySource, /diagramImportProposalHasReviewBlocker/);
+  assert.match(applySource, /if \(!readiness\.canApply \|\| readiness\.partial\) return/);
   assert.match(proxySource, /'diagram',[\s\S]*?'visualization'/);
   assert.match(proxySource, /diagramImportAppliedPendingPreview && !state\.lastDraftPreviewOk/);
   const saveFunctionStart = proxySource.indexOf('function saveTemplate(options)');
@@ -2152,8 +2151,7 @@ test('runtime diagram view exposes D2 rendered SVG and source download affordanc
   assert.match(runtimeSource, /result\.downloadMode === 'draft'/);
   assert.match(proxySource, /result\.downloadMode = 'draft'/);
   assert.match(proxySource, /\^<svg\[\\\\s>\]/);
-  assert.match(proxySource, /templateAction === 'run' && !cacheDisabled/);
-  assert.doesNotMatch(proxySource, /templateAction === 'run' && !cacheDisabled && !d2Output/);
+  assert.match(proxySource, /templateAction === 'run' && \(!cacheDisabled \|\| reportClassAccessEnabled\(normalizeTemplateCacheConfig\(template\.spec\)\)\)\) \{\s*const cached = await executeTemplateRunWithCache\(/);
   assert.match(runtimeSource, /renderRuntimeViewerBlock\(diagram, true, toolbar, result, diagramIndex\)/);
   assert.match(runtimeSource, /function renderRuntimeIntoApp\(result, restoringDynamic, preparedTables\)/);
   assert.match(runtimeSource, /initializeDiagramViewports\(app\)/);
@@ -2166,12 +2164,12 @@ test('runtime diagram view exposes D2 rendered SVG and source download affordanc
 
 test('snapshot publication saves static settings, reads a baseline and skips stale drafts before POST', () => {
   const publishStart = proxySource.indexOf('function publishSnapshot()');
-  const launchStart = proxySource.indexOf('function refreshTemplateLaunchUrl()');
+  const publishEnd = proxySource.indexOf('\n  }', publishStart);
   const saveStart = proxySource.indexOf('function saveTemplate(options)');
   const saveEnd = proxySource.indexOf('function openAssistantSection()', saveStart);
   assert.ok(publishStart > -1);
-  assert.ok(launchStart > publishStart);
-  const publishSource = proxySource.slice(publishStart, launchStart);
+  assert.ok(publishEnd > publishStart);
+  const publishSource = proxySource.slice(publishStart, publishEnd);
 
   assert.match(publishSource, /return saveTemplate\(\{ publish: true \}\)/);
   assert.doesNotMatch(publishSource, /request\(/);

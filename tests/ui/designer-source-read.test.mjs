@@ -33,6 +33,7 @@ async function withDesigner(viewport, locale, run, { catalog, attributes = {} } 
     const generated = renderDynamicPagesShell({ mode: 'designer', session, root: 'Root_A' });
     assert.ok(generated.includes(startup));
     const html = generated.replace(startup, `
+      window.hasDesignerAttributes = (name) => state.catalogAttributeLoaded[catalogAttributeLoadKey(name)] === true;
       window.seedDesigner = (template, section, imported, config, catalog) => {
         state.config = { exists: true, runtimeConfig: config };
         state.selectedTemplate = template;
@@ -139,15 +140,8 @@ test('Object group rules stay empty until added and deleting the last rule survi
     const group = page.locator('[data-object-selection][data-object-selection-index="1"]');
     const rows = group.locator('[data-object-scope-row]');
     const add = action(group, 'add-object-scope-row');
-    const apply = action(page, 'apply-object-group');
     const save = action(page, 'save-template');
-    const notice = page.locator('#cmdp-designer-current-notice');
     const field = (name) => rows.locator(`[data-object-scope-field="${name}"]`);
-    const applyRules = async () => {
-      await apply.click();
-      await assertVisible(notice.getByText(/Object group spec applied/), viewport.width);
-      assert.equal(await save.isEnabled(), true);
-    };
     const addBlank = async () => {
       await add.click();
       assert.equal(await rows.count(), 1);
@@ -161,14 +155,16 @@ test('Object group rules stay empty until added and deleting the last rule survi
     const groupId = await group.getAttribute('data-object-selection-id');
     const groupAlias = await group.locator('[data-object-selection-field="alias"]').inputValue();
     await addBlank();
-    await applyRules();
+    await section(page, 'relations').click();
+    await section(page, 'object-group').click();
+    if (!await add.isVisible()) {
+      await page.locator(`[data-action="object-selection-expand"][data-object-selection-id="${groupId}"]`).click();
+    }
     assert.equal(await rows.count(), 0, 'an untouched blank row is not a filter');
 
     await addBlank();
     await field('rightExpression').fill('ASSET-1');
-    await apply.click();
-    await assertVisible(notice.getByText(/requires an attribute\/path/i), viewport.width);
-    assert.equal(await save.isDisabled(), true);
+    await save.and(page.locator(':disabled')).waitFor();
     assert.equal(await field('rightExpression').inputValue(), 'ASSET-1');
 
     await field('rightExpression').fill('');
@@ -176,21 +172,18 @@ test('Object group rules stay empty until added and deleting the last rule survi
     await action(picker, 'catalog-field-picker-toggle').click();
     await picker.getByRole('searchbox').fill('Code');
     await picker.getByRole('option').and(picker.locator('[data-catalog-field-picker-value="Code"]')).click();
-    await apply.click();
-    await assertVisible(notice.getByText(/requires a value or regular expression/i), viewport.width);
-    assert.equal(await save.isDisabled(), true);
+    await save.and(page.locator(':disabled')).waitFor();
     assert.equal(await field('path').inputValue(), 'Code');
     assert.deepEqual(calls, [], 'partial rules must not write a template');
 
     await field('rightExpression').fill('ASSET-1');
-    await applyRules();
+    await save.and(page.locator(':enabled')).waitFor();
     const remove = action(rows, 'clear-object-scope-row');
     await assertVisible(remove, viewport.width);
     const deleteRuleLabel = await remove.innerText();
     await remove.click();
     assert.equal(await rows.count(), 0);
-    assert.equal(await save.isDisabled(), true, 'deleting a rule requires Apply');
-    await applyRules();
+    await save.and(page.locator(':enabled')).waitFor();
 
     const saving = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname.startsWith(api + '/templates/'));
     await save.click();
@@ -219,7 +212,6 @@ test('Object groups round-trip explicit reference ID matching through visual rul
     assert.equal(await byId.isEnabled(), true);
     assert.equal(await byId.isChecked(), false);
     await byId.check();
-    await action(page, 'apply-object-group').click();
     await section(page, 'extraction').click();
     reply({ success: true, result: { tables: [{ ...table, rows: [{ Code: 'ASSET-1' }] }] } });
     await action(page, 'extract-template').click();
@@ -233,7 +225,6 @@ test('Object groups round-trip explicit reference ID matching through visual rul
     const operator = page.locator('[data-object-scope-field="op"]');
     await operator.selectOption('in');
     await page.locator('[data-object-scope-field="rightExpression"]').fill('17, 21');
-    await action(page, 'apply-object-group').click();
     await section(page, 'extraction').click();
     await action(page, 'extract-template').click();
     await assertVisible(page.getByRole('cell', { name: 'ASSET-1' }), viewport.width);
@@ -322,7 +313,6 @@ test('Object groups select Source rows and persist ID from source with reference
     await picker.getByRole('searchbox').fill('Owner');
     await option('Owner').click();
 
-    await action(page, 'apply-object-group').click();
     const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
       new URL(response.url()).pathname === api + '/templates/asset-report');
     await action(page, 'save-template').click();
@@ -373,74 +363,86 @@ test('Object groups select Source rows and persist ID from source with reference
   }, { catalog: { classes, limits: { includeAttributes: true } } });
 });
 
-test('Unapplied Object group blocks Save and Publish across sections and keeps downstream drafts', async () => {
+test('Manual edits rebuild the local draft across Designer sections without sending writes or previews', async () => {
+  const viewport = { width: 1280, height: 900 };
   const source = template({ id: 1, parameterized: false });
-  source.spec.steps.unshift({ type: 'selectCards', as: 'anchors', className: 'Asset', limit: 10 });
-  source.spec.result.tables.unshift({ name: 'anchors', title: 'Anchor rows', columns: ['Code'] });
+  source.spec.steps[0].filters = [{ path: 'Code', op: 'equals', valueExpression: 'OLD' }];
+  source.spec.steps.push({
+    type: 'expandRelations', purpose: 'objectMatching', from: 'assets', as: 'rooms',
+    domain: 'AssetRoom', targetClass: 'Room', direction: 'source'
+  });
+  const selections = [{ alias: 'assets', name: 'Assets', className: 'Asset',
+    scopeRules: [{ path: 'Code', op: 'equals', rightExpression: 'OLD' }] }];
+  source.spec.visualModels = [
+    { mode: 'objectGroup', selections },
+    { mode: 'objectMatching', selections, output: { alias: 'rooms' },
+      operations: [{ id: 'relation:rooms', type: 'relation', from: 'assets', as: 'rooms',
+        domain: 'AssetRoom', targetClass: 'Room', direction: 'source' }] }
+  ];
+  source.spec.result.tables = [{ name: 'rooms', title: 'Rooms report', columns: ['Code'] }];
   source.spec.publish = { mode: 'staticSnapshot', warningAccepted: true };
-  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed, calls }) => {
-    await seed(source, 'relations');
-    await action(page, 'add-matching-block').click();
-    const matchAlias = page.locator('[data-matching-block-field="as"]');
-    const matchName = page.locator('[data-flow-result-name]');
-    const originalMatchAlias = await matchAlias.inputValue();
-    await matchName.fill('Unsaved match title');
-    await page.locator('[data-matching-block-field="with"]').selectOption('assets');
-    await section(page, 'final-view').click();
-    await page.locator('#cmdp-view-source').selectOption('assets');
-    await page.locator('#cmdp-view-title').fill('Unsaved view title');
-    await section(page, 'object-group').click();
-    await page.locator('[data-action="object-selection-expand"][data-object-selection-id="selection:assets"]').click();
-    await page.locator('[data-object-selection-field="from"]').selectOption('anchors');
-    assert.equal(await action(page, 'save-template').isDisabled(), true);
-    const currentAlias = page.locator('[data-object-selection-field="alias"]');
-    const injectLegacyAlias = (value) => currentAlias.evaluate((input, alias) => {
-      input.value = alias;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    }, value);
-    await injectLegacyAlias('renamedAssets');
-    const expand = (alias) => page.locator(`[data-action="object-selection-expand"][data-object-selection-id="selection:${alias}"]`).click();
-    await expand('anchors');
-    const notice = page.locator('#cmdp-designer-current-notice');
-    await injectLegacyAlias('newAnchors');
-    await action(page, 'apply-object-group').click();
-    await notice.getByText(/earlier selection/).waitFor();
-    assert.equal(await action(page, 'save-template').isDisabled(), true);
-    await injectLegacyAlias('anchors');
+  const catalog = { limits: { includeAttributes: true },
+    classes: ['Asset', 'Room'].map((name) => ({ name, attributes: [{ name: 'Code', type: 'string' }] })),
+    domains: [{ name: 'AssetRoom', source: 'Asset', destination: 'Room' }] };
+  await withDesigner(viewport, 'en', async ({ page, seed, calls }) => {
+    const save = action(page, 'save-template');
+    const expression = page.locator('[data-object-scope-field="rightExpression"]');
+    const draftError = page.locator('#cmdp-manual-draft-error');
+    const unsaved = page.locator('[data-authoring-unsaved]');
+    const noApply = async (name) => assert.equal(await action(page, name).isVisible(), false);
+    const noAutomaticRequests = () => assert.deepEqual(calls.filter(({ method }) => method !== 'GET'), []);
+    await seed(source, 'object-group');
+    await noApply('apply-object-group');
+    await assertVisible(save, viewport.width);
+    assert.equal(await save.isEnabled(), true);
+
+    await expression.fill('');
+    await save.and(page.locator(':disabled')).waitFor();
+    await assertVisible(draftError.getByText(/requires a value or regular expression/i), viewport.width);
     await section(page, 'publication').click();
-    for (const name of ['save-template', 'publish-snapshot']) {
-      const button = action(page, name);
-      assert.equal(await button.isDisabled(), true);
-      assert.match(await button.getAttribute('title'), /Apply changes in Object group/);
-      await button.dispatchEvent('click');
-    }
-    assert.deepEqual(calls, []);
+    await save.and(page.locator(':disabled')).waitFor();
+    assert.equal(await action(page, 'publish-snapshot').isDisabled(), true);
     await section(page, 'object-group').click();
-    await action(page, 'apply-object-group').click();
-    await notice.getByText(/only a selection or an earlier operation alias/).waitFor();
-    assert.match(await notice.innerText(), /Final data requires a result source/);
-    await section(page, 'final-view').click();
-    assert.equal(await page.locator('#cmdp-view-title').inputValue(), 'Unsaved view title');
-    assert.equal(await page.locator('#cmdp-view-source').inputValue(), 'assets');
-    await action(page, 'apply-view-composer').click();
-    await notice.getByText(/Final data requires a result source/).waitFor();
+    assert.equal(await expression.inputValue(), '');
+    await expression.fill('INTERMEDIATE');
+    await save.and(page.locator(':enabled')).waitFor();
+    await draftError.waitFor({ state: 'hidden' });
+    await assertVisible(unsaved, viewport.width);
+    noAutomaticRequests();
+
+    await expression.fill('CURRENT');
     await section(page, 'relations').click();
-    assert.equal(await matchName.inputValue(), 'Unsaved match title');
-    assert.equal(await matchAlias.inputValue(), originalMatchAlias);
-    assert.equal(await page.locator('[data-matching-block-field="with"]').inputValue(), 'assets');
-    assert.match(await page.locator('[data-matching-block-field="with"] option:checked').innerText(), /Unavailable source/);
-    await action(page, 'apply-relation-expansion').click();
-    await notice.getByText(/only a selection or an earlier operation alias/).waitFor();
-    const save = page.waitForResponse((response) => response.request().method() === 'PUT');
-    await action(page, 'save-template').click();
-    await save;
-    const { spec } = calls.at(-1).body;
-    assert.deepEqual(spec.steps.map(({ as, from }) => [as, from]), [['anchors', undefined], ['renamedAssets', 'anchors']]);
-    assert.equal(spec.visualModels.some(({ mode }) => ['objectMatching', 'viewComposer'].includes(mode)), false);
-  }, { catalog: { classes: [{ name: 'Asset', attributes: [{ name: 'Code', type: 'string' }] }], limits: { includeAttributes: true } } });
+    await noApply('apply-relation-expansion');
+    const relationTitle = page.locator('[data-flow-operation="relation"] [data-flow-result-name]');
+    if (!await relationTitle.isVisible()) await action(page, 'relation-operation-expand').click();
+    await assertVisible(relationTitle, viewport.width);
+    await relationTitle.fill('Rooms from current assets');
+    await section(page, 'final-view').click();
+    await noApply('apply-view-composer');
+    const finalSource = page.locator('#cmdp-view-source');
+    await finalSource.selectOption({ label: 'Rooms from current assets' });
+    assert.equal(await finalSource.inputValue(), 'rooms');
+    await page.locator('#cmdp-view-title').fill('Current inventory');
+    noAutomaticRequests();
+
+    const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
+      new URL(response.url()).pathname === api + '/templates/' + source.code);
+    await save.click();
+    const response = await saving;
+    assert.equal(response.status(), 200);
+    const { template: saved } = await response.json();
+    const { spec } = saved;
+    assert.equal(spec.steps.find(({ as }) => as === 'assets').filters[0].valueExpression, 'CURRENT');
+    assert.equal(spec.steps.find(({ as }) => as === 'rooms').from, 'assets');
+    assert.equal(spec.visualModels.find(({ mode }) => mode === 'viewComposer').output.title, 'Current inventory');
+    assert.deepEqual(calls.filter(({ method }) => method !== 'GET').map(({ method, pathname }) => [method, pathname]),
+      [['PUT', api + '/templates/' + source.code]]);
+    await seed(saved, 'final-view');
+    assert.equal(await page.locator('#cmdp-view-title').inputValue(), 'Current inventory');
+  }, { catalog });
 });
 
-test('Object group Apply saves the changed Source rows while preserving applied Object matching', async () => {
+test('Object group saves the changed Source rows while preserving Object matching', async () => {
   const source = template({ id: 1 });
   source.spec.steps.unshift({ type: 'selectCards', as: 'anchors', className: 'Asset', limit: 10 });
   source.spec.steps.push({ type: 'matchRows', purpose: 'objectMatching', as: 'matched',
@@ -450,7 +452,6 @@ test('Object group Apply saves the changed Source rows while preserving applied 
     await seed(source, 'object-group');
     await page.locator('[data-action="object-selection-expand"][data-object-selection-id="selection:assets"]').click();
     await page.locator('[data-object-selection-field="from"]').selectOption('anchors');
-    await action(page, 'apply-object-group').click();
     const save = page.waitForResponse((response) => response.request().method() === 'PUT');
     await action(page, 'save-template').click();
     await save;
@@ -521,7 +522,6 @@ test('Object groups explain case-sensitive filters and round-trip them through e
     assert.equal(await checkbox.isChecked(), false);
     assert.match(await hint.innerText(), /Local only.*Match case.*_id/);
 
-    await action(page, 'apply-object-group').click();
     await section(page, 'extraction').click();
     reply({ success: false, code: 'report_source_restriction_required', message: 'UNLOCALIZED FAILURE',
       diagnostics: { sourceRead: { ...read('broad', 0, 0, 'case_insensitive_text'), stepAlias: alias,
@@ -542,7 +542,6 @@ test('Object groups explain case-sensitive filters and round-trip them through e
     assert.equal(await checkbox.isChecked(), true, 'case still applies to local text comparisons');
     assert.match(await hint.innerText(), /Local only/);
     await operator.selectOption('equals');
-    await action(page, 'apply-object-group').click();
     await section(page, 'extraction').click();
     reply({ success: true, result: { tables: [{ ...table, rows: [{ Code: 'ASSET-1' }] }] } });
     await action(page, 'extract-template').click();
@@ -551,6 +550,7 @@ test('Object groups explain case-sensitive filters and round-trip them through e
     assert.equal(spec.steps[0].filters[0].caseSensitive, true);
     assert.equal(spec.visualModels[0].selections[0].scopeRules[0].caseSensitive, true);
 
+    await section(page, 'object-group').click();
     const savedResponse = page.waitForResponse((response) => response.request().method() === 'PUT');
     await action(page, 'save-template').click();
     await savedResponse;
@@ -562,7 +562,6 @@ test('Object groups explain case-sensitive filters and round-trip them through e
     await operator.selectOption('in');
     await expression.fill('ASSET-1, ASSET-2');
     assert.match(await hint.innerText(), /Can be sent to CMDBuild/);
-    await action(page, 'apply-object-group').click();
     await section(page, 'extraction').click();
     await action(page, 'extract-template').click();
     await assertVisible(page.getByRole('cell', { name: 'ASSET-1' }), viewport.width);
@@ -601,7 +600,6 @@ test('Designer offers optional-parameter skipping per rule and preserves it on s
     await seed(source, 'params');
     const param = page.locator('[data-param-row]').filter({ has: page.locator('[data-param-field="name"][value="code"]') });
     await param.locator('[data-param-field="default"]').fill('');
-    await action(page, 'apply-params').click();
     await section(page, 'object-group').click();
     const skip = page.locator('[data-object-group-skip-missing]');
     const expression = page.locator('[data-object-scope-field="rightExpression"]');
@@ -617,7 +615,6 @@ test('Designer offers optional-parameter skipping per rule and preserves it on s
     await page.locator('[data-object-group-skip-missing-invalid]').waitFor({ state: 'visible' });
     assert.equal(await skip.isChecked(), true);
     await expression.fill('${param.code}');
-    await action(page, 'apply-object-group').click();
     const saving = page.waitForResponse((response) => response.request().method() === 'PUT');
     await action(page, 'save-template').click();
     const { template: saved } = await (await saving).json();
@@ -638,7 +635,7 @@ test('Designer offers optional-parameter skipping per rule and preserves it on s
   });
 });
 
-test('Manual match and relation result titles survive Apply, Preview and Save without changing aliases', async () => {
+test('Manual match and relation result titles reach extraction and Save without changing aliases', async () => {
   const viewport = { width: 1280, height: 900 };
   const relation = { id: 'relation:room_graph', type: 'relation', from: 'assets', as: 'room_graph',
     domain: 'AssetRoom', targetClass: 'Room', direction: 'source' };
@@ -696,9 +693,11 @@ test('Manual match and relation result titles survive Apply, Preview and Save wi
       }
     };
 
-    await seed({ ...source, spec: { ...source.spec, visualModels: source.spec.visualModels.slice(0, 1), steps: source.spec.steps.slice(0, 2) } }, 'relations');
+    const withoutOperations = { ...source, spec: { ...source.spec, visualModels: source.spec.visualModels.slice(0, 1), steps: source.spec.steps.slice(0, 2) } };
+    await seed(withoutOperations, 'relations');
     await action(page, 'add-relation-operation').click();
     assert.equal(await page.locator('[data-flow-result-name]').inputValue(), 'Related objects 1');
+    await seed(withoutOperations, 'relations');
     await action(page, 'add-matching-block').click();
     assert.equal(await page.locator('[data-flow-result-name]').inputValue(), 'Matching block 1');
 
@@ -708,10 +707,8 @@ test('Manual match and relation result titles survive Apply, Preview and Save wi
     for (const edit of edits) await (await openHeader(edit)).fill(edit.title);
     assert.equal(await page.locator('[data-flow-operation-summary] strong').innerText(), edits[0].title);
     assert.equal(await page.locator('[data-matching-block-field="from"] option:checked').innerText(), edits[0].title);
-    await action(page, 'apply-relation-expansion').click();
-    await assertVisible(page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }), viewport.width);
-    assert.deepEqual(calls, [], 'Apply only changes the local draft');
     await assertPreviewOptions();
+    assert.deepEqual(calls, [], 'editing and navigation only change the local draft');
     await section(page, 'final-view').click();
     assert.equal(await page.locator('#cmdp-view-source option:checked').innerText(), edits[1].title);
 
@@ -733,8 +730,10 @@ test('Manual match and relation result titles survive Apply, Preview and Save wi
     await assertPreviewOptions();
     await section(page, 'relations').click();
     await (await openHeader(edits[1])).fill('');
-    await action(page, 'apply-relation-expansion').click();
-    assert.equal(await (await openHeader(edits[1])).inputValue(), 'Matching block 1');
+    await section(page, 'extraction').click();
+    const preview = page.locator('#cmdp-extraction-source');
+    await preview.selectOption({ label: 'Matching block 1' });
+    assert.equal(await preview.inputValue(), edits[1].operation.as);
   }, { catalog });
 });
 
@@ -785,8 +784,6 @@ test('Designer materializes a preserved relation source path on the original car
     await assertVisible(sourcePath, 1280);
     await sourcePath.click();
     assert.equal(await rule.inputValue(), projection, 'the original card path remains distinct from the current card path');
-    await action(page, 'apply-relation-expansion').click();
-    await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
     const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
       new URL(response.url()).pathname === api + '/templates/relation-origin');
     await action(page, 'save-template').click();
@@ -972,8 +969,6 @@ test('Set keys wait for operand attributes and expose saved projection aliases w
       await assertVisible(left.filter({ hasText: /Loading/ }), viewport.width);
       assert.equal(await left.getAttribute('aria-invalid'), null);
       await assertVisible(right, viewport.width);
-      await action(page, 'apply-relation-expansion').click();
-      await page.getByRole('alert').getByText(/Apply again when loading finishes/i).waitFor();
       release();
       await assertVisible(left.filter({ hasText: /Checked code/ }), viewport.width);
       await left.click();
@@ -987,8 +982,6 @@ test('Set keys wait for operand attributes and expose saved projection aliases w
       await savedProjection.click();
       assert.equal(await card.locator('[data-set-operation-key-field="left"]').inputValue(), 'OwnerCode');
       assert.deepEqual(calls.map(({ pathname }) => pathname), [api + '/model/classes/Asset/attributes']);
-      await action(page, 'apply-relation-expansion').click();
-      await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
       await assertVisible(left.filter({ hasText: /OwnerCode/ }), viewport.width);
       const save = page.waitForRequest((request) =>
         request.method() === 'PUT' && new URL(request.url()).pathname === api + '/templates/' + source.code);
@@ -1001,6 +994,87 @@ test('Set keys wait for operand attributes and expose saved projection aliases w
     }
   }, { catalog, attributes: { Asset: () => attributes } });
 });
+
+for (const outcome of ['common', 'missing', 'away', 'switched']) {
+  test(`Saved union key waits for the other branch metadata: ${outcome}`, async () => {
+    const selections = ['left', 'right', 'other', 'unrelated'].map((alias) => ({
+      alias, name: alias, className: `Key_${alias}`
+    }));
+    const first = { id: 'set:merged', type: 'union', as: 'merged', from: 'left', with: 'right',
+      on: [{ left: 'Code', right: 'Code' }] };
+    const next = { id: 'set:remaining', type: 'difference', as: 'remaining', from: 'merged', with: 'other',
+      on: [{ left: 'NatKey', right: 'NatKey' }] };
+    const source = { id: 1, code: 'saved-union-key', active: true, spec: {
+      version: 1, execution: { requireSourceRestriction: false },
+      visualModels: [{ mode: 'objectGroup', selections }, { mode: 'objectMatching', selections, operations: [first, next] }],
+      steps: [
+        ...selections.map(({ alias: as, className }) => ({ type: 'selectCards', as, className })),
+        { ...first, type: 'unionRows', purpose: 'objectMatching' },
+        { ...next, type: 'differenceRows', purpose: 'objectMatching' }
+      ],
+      result: { tables: [{ name: next.as, columns: [] }] }
+    } };
+    const key = { name: 'NatKey', type: 'string', description: 'NAT key' };
+    const catalog = {
+      classes: selections.map(({ className }) => ({ name: className,
+        attributes: ['Key_right', 'Key_unrelated'].includes(className) ? [] : [key] })),
+      limits: { includeAttributes: true },
+      warnings: { attributeErrors: [{ className: 'Key_right' }, { className: 'Key_unrelated' }] }
+    };
+    let release;
+    const attributes = new Promise((resolve) => { release = () => resolve(outcome === 'missing' ? [] : [key]); });
+    await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed, calls }) => {
+      try {
+        await seed(source, 'relations');
+        assert.deepEqual(calls, [], 'opening the first operation needs no additional metadata for Code');
+        await page.locator('[data-action="relation-operation-expand"][data-relation-operation-id="set:remaining"]').click();
+        const card = page.locator('[data-set-operation-id="set:remaining"]');
+        const picker = card.getByRole('button', { name: /^Left column / });
+        await picker.filter({ hasText: 'Loading' }).waitFor();
+        assert.equal(await picker.getAttribute('aria-busy'), 'true');
+        assert.equal(await picker.getAttribute('aria-invalid'), null);
+        await card.locator('[data-flow-result-name]').fill('Updated union result');
+        const notice = page.locator('#cmdp-manual-draft-error');
+        await notice.filter({ hasText: /Loading key columns/ }).waitFor();
+        assert.equal(await action(page, 'save-template').isDisabled(), true);
+        const response = page.waitForResponse((value) => new URL(value.url()).pathname.endsWith('/Key_right/attributes'));
+        if (outcome === 'switched') {
+          const replacement = { id: 2, code: 'other-template', active: true,
+            spec: { version: 1, steps: source.spec.steps.slice(0, 1), result: { tables: [] } } };
+          await page.evaluate(([value, config, catalog]) => window.seedDesigner(value, 'template', false, config, catalog),
+            [replacement, defaultRuntimeConfig(), catalog]);
+        } else if (outcome === 'away') {
+          await section(page, 'template').click();
+        }
+        release();
+        await response;
+        await page.waitForFunction(() => window.hasDesignerAttributes('Key_right'));
+        if (outcome === 'switched') {
+          assert.equal(await page.locator('#cmdp-code').inputValue(), 'other-template');
+          assert.equal(await notice.isVisible(), false);
+          assert.equal(await page.locator('[data-authoring-unsaved]').isVisible(), false);
+        } else if (outcome === 'missing') {
+          await notice.filter({ hasText: /not supplied by every branch/ }).waitFor();
+          assert.equal(await action(page, 'save-template').isDisabled(), true);
+        } else {
+          if (outcome === 'away') {
+            assert.equal(await action(page, 'save-template').isDisabled(), true, 'do not recompile outside Relations');
+            await section(page, 'relations').click();
+          }
+          await notice.waitFor({ state: 'hidden' });
+          assert.equal(await action(page, 'save-template').isEnabled(), true);
+          assert.equal(await picker.getAttribute('aria-busy'), null);
+          assert.equal(await card.locator('[data-set-operation-key-field="left"]').inputValue(), 'NatKey');
+        }
+        assert.deepEqual(calls.map(({ method, pathname }) => [method, pathname]), [
+          ['GET', api + '/model/classes/Key_right/attributes']
+        ], 'only the missing operand is loaded; no write occurs');
+      } finally {
+        release();
+      }
+    }, { catalog, attributes: { Key_right: () => attributes } });
+  });
+}
 
 test('NAT union keys show the owning selection without changing execution aliases or loading the graph', async () => {
   const viewport = { width: 1280, height: 900 };
@@ -1077,8 +1151,6 @@ test('NAT union keys show the owning selection without changing execution aliase
       await choice.click();
       assert.equal(await keyField(side).inputValue(), key);
     };
-    const notice = page.locator('#cmdp-designer-current-notice');
-    const apply = action(page, 'apply-relation-expansion');
     await seed(source, 'relations');
     await openUnion();
     assert.equal(await sourceField('from').inputValue(), union.from);
@@ -1099,15 +1171,11 @@ test('NAT union keys show the owning selection without changing execution aliase
     assert.equal(await selectionAlias.inputValue(), branches[0].nat);
     await selection.locator('[data-object-selection-field="name"]').fill(renamed);
     assert.equal(await selectionAlias.inputValue(), branches[0].nat);
-    await action(page, 'apply-object-group').click();
-    await assertVisible(notice.getByText(/Object group spec applied/), viewport.width);
     await section(page, 'relations').click();
     await openUnion();
     await expectKey('left', renamed);
     await expectKey('right', branches[1].owner);
-    await apply.click();
-    await assertVisible(notice.getByText('Object matching spec applied.', { exact: true }), viewport.width);
-    assert.deepEqual(calls, [], 'key picker and Apply must not request the catalog graph');
+    assert.deepEqual(calls, [], 'key picker and local draft updates must not request the catalog graph');
 
     const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
       new URL(response.url()).pathname === api + '/templates/' + source.code);
@@ -1150,8 +1218,7 @@ test('NAT union keys show the owning selection without changing execution aliase
       assert.equal(await option(host, key).count(), 0, 'a raw group has no NAT projection');
       await search.press('Escape');
     }
-    await apply.click();
-    await assertVisible(notice.getByRole('alert').getByText(/select a key column available/i), viewport.width);
+    await action(page, 'save-template').and(page.locator(':disabled')).waitFor();
     assert.deepEqual(calls.map(({ method }) => method), ['PUT'], 'an incompatible key must not write or query the graph');
   }, { catalog, attributes: { AddressPool: [{ name: 'Address', type: 'ipAddress' }] } });
 });
@@ -1215,7 +1282,6 @@ test('Object matching searches named sources, pages readable fields and round-tr
     await titles.fill(leftName);
     await page.locator('[data-object-selection-id="selection:rooms"][data-action="object-selection-expand"]').click();
     await titles.fill(rightName);
-    await action(page, 'apply-object-group').click();
     await section(page, 'relations').click();
     const field = (side) => page.locator('[data-matching-rule-field="' + side + 'Column"]');
     const picker = (side) => page.locator('[data-catalog-field-picker-kind="flow"][data-catalog-field-picker-matching="true"]')
@@ -1312,10 +1378,8 @@ test('Object matching searches named sources, pages readable fields and round-tr
     await assertVisible(selectedDetail, viewport.width);
     assert.equal(await selectedDetail.innerText(), pathDetail);
 
-    await action(page, 'apply-relation-expansion').click();
-    await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
     await assertRule(leftValue, path, leftLabel, rightLabel);
-    assert.equal(calls.filter(({ method }) => method !== 'GET').length, 0, 'Apply only updates the draft');
+    assert.equal(calls.filter(({ method }) => method !== 'GET').length, 0, 'editing only updates the local draft');
 
     const save = page.waitForResponse((response) =>
       response.request().method() === 'PUT' && new URL(response.url()).pathname === api + '/templates/' + savedTemplate.code);
@@ -1419,23 +1483,26 @@ test('Designer saves a common union column and rejects a branch-only key in the 
   })), limits: { includeAttributes: true } };
   await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
     await seed(source, 'relations');
-    const apply = action(page, 'apply-relation-expansion');
     const forOperation = (operation) => page.locator(`[data-set-operation-id="${operation.id}"]`);
     const expand = async (operation) => {
       const button = page.locator(`[data-action="relation-operation-expand"][data-relation-operation-id="${operation.id}"]`);
       if (!await forOperation(operation).isVisible()) await button.click();
     };
-    await apply.click();
-    await page.getByRole('alert').getByText(/not supplied by every branch/).waitFor();
+    await expand(second);
+    await forOperation(second).locator('[data-flow-result-name]').fill('All NAT entries');
+    await action(page, 'save-template').and(page.locator(':disabled')).waitFor();
     await expand(first);
+    assert.equal(await forOperation(first).locator('[data-set-operation-field="as"]').inputValue(), first.as,
+      'an invalid downstream key must not restore draft fields over another operation');
     await forOperation(first).getByRole('textbox', { name: 'Common output column' }).fill('NatId');
     await expand(second);
     const card = forOperation(second);
+    assert.equal(await card.locator('[data-set-operation-field="as"]').inputValue(), second.as,
+      'editing the first operation must not overwrite the second operation');
     await card.getByRole('button', { name: /^Left column / }).click();
     await card.getByRole('searchbox').fill('NatId');
     await card.getByRole('option').and(card.locator('[data-catalog-field-picker-value="NatId"]')).click();
-    await apply.click();
-    await page.locator('#cmdp-designer-notice').getByText('Object matching spec applied.', { exact: true }).waitFor();
+    await action(page, 'save-template').and(page.locator(':enabled')).waitFor();
     const save = page.waitForRequest((request) =>
       request.method() === 'PUT' && new URL(request.url()).pathname === api + '/templates/' + source.code);
     await action(page, 'save-template').click();

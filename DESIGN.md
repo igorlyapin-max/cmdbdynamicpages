@@ -102,7 +102,7 @@ Project visual identity and design system.
 - Object-flow LLM requests expose only the sanitized flow stages needed for the selected operation and accept one typed `selection` or `block`; complete runtime Spec generation is outside this contract.
 - Diagram source controls list every object-flow selection and every intermediate match stage; the final flow result is not the only eligible source.
 - Exact non-negated equality matches are pushed into the right `selectCards` as a mandatory source-driven `valueColumn` filter before its result limit is applied; correlated right cards are deduplicated by class/card id, and the explicit `matchRows` stage is retained for deterministic validation and downstream mapping.
-- `Применить цепочку` и D2 Apply в «Ассистенте диаграмм» выполняют только локальную детерминированную компиляцию/валидацию и возвращают новый draft `spec`. Ручной «Редактор диаграмм» не применяет mapping: он меняет authoring-состояние, которое сохраняет только глобальный `Сохранить`.
+- Готовые цепочка и сопоставление D2 автоматически проходят детерминированную компиляцию и меняют только локальный `spec`. Ручные правки также меняют локальный черновик. Стойкая запись выполняется только действием `Сохранить шаблон`.
 - Единственная операция записи — глобальный `Сохранить`: обычный template `POST`/`PUT` сохраняет текущий `spec`, включая `spec.authoring`, и создаёт версию шаблона. Runtime cache и static snapshot инвалидируются только при изменении executable-части Spec.
 - Хранилище принимает незавершённый authoring и неполный D2 mapping. `Извлечение` выполняет только детерминированные таблицы и не зависит от D2 mapping. Draft D2 preview показывает только independently validated bindings; неподтверждённые роли и связи исключаются, а при отсутствии таких bindings показывается исходный D2 template без CMDBuild data. Runtime и publication используют строгую execution-валидацию и fail closed, пока D2 source/mapping не готовы.
 - Поля Diagram являются текущим authoring-состоянием template: глобальный `Сохранить` фиксирует их в `spec` независимо от готовности mapping. Неполный mapping сохраняется с `mappingValidation=needsValidation`; он блокирует runtime и publication, но не переход между меню, повторное открытие template или промежуточный diagram preview.
@@ -125,8 +125,8 @@ Project visual identity and design system.
 
 ## Authoring States
 
-- Keep `proposal`, `reviewed`, `applying`, `validation error`, and `preview required` visually distinct.
-- Disable Assistant Apply when its proposal references unresolved or stale stages/roles. The manual Diagram editor has no second Apply control.
-- Assistant Apply changes only the local draft. Manual editor changes persist through global `Сохранить`; its intermediate preview uses unsaved editor values and shows only independently valid bindings. Runtime and publication remain strict and separate explicit actions.
+- Keep generation, draft compilation, validation error and unsaved states visually distinct.
+- A current, complete Assistant proposal enters the draft automatically after deterministic validation. Unresolved or stale stages/roles never replace the valid draft.
+- Manual changes compose into the local draft immediately, without a separate Apply action. Only `Сохранить шаблон` persists the template. Preview reads unsaved valid bindings; executing a saved report and publishing a snapshot remain separate explicit actions.
 - Runtime, cache, and publication views expose no Assistant progress state because those paths never invoke LLM.
 - Execution aliases Object Flow являются внутренними ключами Spec/API/cache. Во всех пользовательских поверхностях, включая селекторы, редакторы Diagram, trace и диагностические представления, Assistant-управляемый результат показывается только через сохраненное имя блока или его понятное производное; raw alias не выводится.

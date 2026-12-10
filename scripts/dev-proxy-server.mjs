@@ -23,6 +23,7 @@ import {
 import { initializeCmdbModelView } from '../src/special-renderers/cmdb-model-view-client.mjs';
 import {
   compileObjectFlowToSpec,
+  isCommonUnionOutputAvailable,
   normalizeObjectFlow,
   objectFlowResultOutputs,
   objectFlowStageSummaries,
@@ -53,6 +54,7 @@ import { createTemplateTransferPackage, readTemplateTransferPackage, templateTra
   isTemplateTransferReferenceId, templateTransferReferenceEntries, templateTransferTargetRevision,
   templateTransferTableSelectorBindings } from './template-transfer.mjs';
 import { resolveTemplateParameters, staticSnapshotParamPairs } from './template-parameters.mjs';
+import { prepareReportClassAccess } from './report-class-access.mjs';
 import { runtimeRowIdentity, runtimeRowValue, runtimeSemanticKey, setRuntimeRowSemantics, setRuntimeRowValue,
   inheritRuntimeRowSemantics, mergeRuntimeRowSemantics, deriveRuntimeRowSemantics } from './runtime-row-semantics.mjs';
 import { areReportSourceVersionsCurrent, getReportSource, getReportSourceVersion, putReportSource, releaseReportSourceLease,
@@ -1237,6 +1239,7 @@ function attachHttpRequestLogging(req, res, requestUrl) {
     const statusCode = res.statusCode || 0;
     const fields = {
       ...common,
+      ...(res.cmdpReportRefresh?.refreshId ? { reportRefreshId: res.cmdpReportRefresh.refreshId } : {}),
       statusCode,
       durationMs: Date.now() - startedAt
     };
@@ -1275,6 +1278,7 @@ function attachHttpRequestLogging(req, res, requestUrl) {
     if (responseFinished) return;
     const fields = {
       ...common,
+      ...(res.cmdpReportRefresh?.refreshId ? { reportRefreshId: res.cmdpReportRefresh.refreshId } : {}),
       durationMs: Date.now() - startedAt
     };
     incMetric('cmdp_http_requests_aborted_total', {
@@ -7517,16 +7521,7 @@ function diagramImportCatalogPathCandidates(catalog, sourceClass, targetClass, m
   return results;
 }
 
-function applyDiagramImportProposal(currentSpec, proposal, roleOverrides = [], relationRules, structureTree, endpointProfiles) {
-  const sourceSpec = cloneJsonValueServer(currentSpec, {});
-  if (!proposal || proposal.version !== 3) {
-    const error = new Error('D2 import proposal version is no longer supported. Analyze the D2 source again.');
-    error.code = 'diagram_import_proposal_version';
-    error.statusCode = 409;
-    throw error;
-  }
-  assertDiagramImportProposalDeterministicSpec(proposal, sourceSpec, 'applying it');
-  const reviewed = diagramImportV3WithOverrides(proposal, roleOverrides, relationRules, structureTree, sourceSpec, endpointProfiles);
+function compileDiagramImportRuntime(sourceSpec, reviewed) {
   const appliedFlow = objectFlowFromSpecServer(sourceSpec);
   const stageById = new Map(assistantObjectFlowDiagramStages(sourceSpec, appliedFlow).map((stage) => [String(stage.id || ''), stage]));
   reviewed.unresolved = diagramImportV3Unresolved(reviewed.roles, reviewed.relationRules, reviewed.structureTree, sourceSpec, reviewed.structure, reviewed.endpointProfiles);
@@ -7566,11 +7561,6 @@ function applyDiagramImportProposal(currentSpec, proposal, roleOverrides = [], r
     distinctCompiledRules.push(compiled);
   }
   const managedSteps = compiledTree.steps.concat(distinctCompiledRules.flatMap((item) => item.steps));
-  sourceSpec.steps = (Array.isArray(sourceSpec.steps) ? sourceSpec.steps : []).filter((step) => step && step.managedBy !== 'd2ImportV3').concat(managedSteps);
-  sourceSpec.result = sourceSpec.result && typeof sourceSpec.result === 'object' && !Array.isArray(sourceSpec.result) ? sourceSpec.result : {};
-  const diagrams = Array.isArray(sourceSpec.result.diagrams) ? sourceSpec.result.diagrams.slice() : [];
-  const diagramIndex = diagrams.findIndex((item) => item && (item.id === reviewed.diagramId || (!item.id && item.name)));
-  const previous = diagramIndex >= 0 ? diagrams[diagramIndex] : {};
   const nodeMappings = [];
   const groupMappings = [];
   for (const item of compiledTree.runtimeMappings) {
@@ -7589,20 +7579,36 @@ function applyDiagramImportProposal(currentSpec, proposal, roleOverrides = [], r
     edgeMappings: compiledTree.staticEdgeMappings.concat(edgeMappings),
     hierarchyMappings
   }, reviewed.templateGrammar);
+  return { managedSteps, graph: {
+    nodeMappings, groupMappings, edgeMappings: compiledTree.staticEdgeMappings.concat(edgeMappings),
+    hierarchyMappings, classRelationRules, templateGrammar: reviewed.templateGrammar, structureTree: compiledTree.tree
+  } };
+}
+
+function applyDiagramImportProposal(currentSpec, proposal, roleOverrides = [], relationRules, structureTree, endpointProfiles) {
+  const sourceSpec = cloneJsonValueServer(currentSpec, {});
+  if (!proposal || proposal.version !== 3) {
+    const error = new Error('D2 import proposal version is no longer supported. Analyze the D2 source again.');
+    error.code = 'diagram_import_proposal_version';
+    error.statusCode = 409;
+    throw error;
+  }
+  assertDiagramImportProposalDeterministicSpec(proposal, sourceSpec, 'applying it');
+  const reviewed = diagramImportV3WithOverrides(proposal, roleOverrides, relationRules, structureTree, sourceSpec, endpointProfiles);
+  const { managedSteps, graph } = compileDiagramImportRuntime(sourceSpec, reviewed);
+  sourceSpec.steps = (Array.isArray(sourceSpec.steps) ? sourceSpec.steps : []).filter((step) => step && step.managedBy !== 'd2ImportV3').concat(managedSteps);
+  sourceSpec.result = sourceSpec.result && typeof sourceSpec.result === 'object' && !Array.isArray(sourceSpec.result) ? sourceSpec.result : {};
+  const diagrams = Array.isArray(sourceSpec.result.diagrams) ? sourceSpec.result.diagrams.slice() : [];
+  const diagramIndex = diagrams.findIndex((item) => item && (item.id === reviewed.diagramId || (!item.id && item.name)));
+  const previous = diagramIndex >= 0 ? diagrams[diagramIndex] : {};
   const diagram = {
     ...cloneJsonValueServer(previous, {}),
     id: reviewed.diagramId,
     name: String(previous.name || reviewed.template && (reviewed.template.name || reviewed.template.title) || 'topology').trim() || 'topology',
     title: String(reviewed.template && reviewed.template.title || previous.title || 'Topology').trim() || 'Topology',
     type: 'topology',
-    nodeMappings,
-    groupMappings,
-    edgeMappings: compiledTree.staticEdgeMappings.concat(edgeMappings),
-    hierarchyMappings,
-    classRelationRules,
-    templateGrammar: cloneJsonValueServer(reviewed.templateGrammar, {}),
-    structureTree: cloneJsonValueServer(compiledTree.tree, {}),
-    authoring: diagramImportAuthoringFromReviewed(previous, reviewed, compiledTree.tree)
+    ...cloneJsonValueServer(graph, {}),
+    authoring: diagramImportAuthoringFromReviewed(previous, reviewed, graph.structureTree)
   };
   if (diagramIndex >= 0) diagrams[diagramIndex] = diagram;
   else diagrams.push(diagram);
@@ -7946,9 +7952,14 @@ async function appliedDiagramImportProposalFromSpec(currentSpec, diagramId = '')
     throw appliedDiagramImportProposalError('The applied D2 source no longer matches its deterministic mapping. Analyze and apply the current source again.', 'diagram_import_source_changed');
   }
 
+  return diagramImportProposalFromStoredStructure(sourceSpec, diagram, identity.ir, sourceText);
+}
+
+function diagramImportProposalFromStoredStructure(sourceSpec, diagram, ir, sourceText) {
+  const imported = diagram.authoring.d2Import;
   const storedRoles = Array.isArray(imported.roles) ? imported.roles : [];
   const storedRoleById = new Map(storedRoles.map((role) => [String(role && role.id || ''), role]).filter(([id]) => id));
-  const canonicalRoles = diagramImportClassRoleDefinitions(identity.ir);
+  const canonicalRoles = diagramImportClassRoleDefinitions(ir);
   const canonicalRoleIds = new Set(canonicalRoles.map((role) => String(role && role.id || '')));
   const missingRoles = canonicalRoles.filter((role) => !storedRoleById.has(String(role && role.id || ''))).map((role) => String(role && (role.key || role.id) || '')).filter(Boolean);
   const removedRoles = storedRoles.filter((role) => !canonicalRoleIds.has(String(role && role.id || ''))).map((role) => String(role && (role.key || role.id) || '')).filter(Boolean);
@@ -7977,11 +7988,11 @@ async function appliedDiagramImportProposalFromSpec(currentSpec, diagramId = '')
     proposalId: String(imported.proposalId || ''),
     createdAt: Date.now(),
     deterministicSpecHash: diagramImportDeterministicSpecHash(sourceSpec),
-    source: cloneJsonValueServer(identity.ir.source, {}),
+    source: cloneJsonValueServer(ir.source, {}),
     sourceText,
-    template: cloneJsonValueServer(identity.ir.template, {}),
-    structure: cloneJsonValueServer(identity.ir.elements, {}),
-    classes: cloneJsonValueServer(identity.ir.classes, []),
+    template: cloneJsonValueServer(ir.template, {}),
+    structure: cloneJsonValueServer(ir.elements, {}),
+    classes: cloneJsonValueServer(ir.classes, []),
     roles,
     endpointProfiles: diagramImportEndpointProfiles(imported.endpointProfiles),
     relationRules: cloneJsonValueServer(imported.relationRules, []),
@@ -8004,6 +8015,37 @@ async function appliedDiagramImportProposalFromSpec(currentSpec, diagramId = '')
     sourceSpec,
     proposal.endpointProfiles
   );
+}
+
+// The stored HMAC covers the imported IR, not the outer graph or generated steps.
+async function runtimeD2ExecutableAttested(workflowSpec, diagram, executionSpec = workflowSpec) {
+  try {
+    if (!diagram?.id) return false;
+    const saved = (workflowSpec.result?.diagrams || []).filter((item) => item?.id === diagram.id);
+    if (saved.length !== 1 || hashJson(saved[0]) !== hashJson(diagram)) return false;
+    const scoped = { ...workflowSpec, result: { ...workflowSpec.result, tables: [], diagrams: saved } };
+    const status = await d2WorkflowStatusForSpec(scoped);
+    const imported = saved[0].authoring?.d2Import;
+    if (status.state !== 'applied' || status.diagramId !== diagram.id || typeof imported?.source !== 'string' ||
+        sha256Hex(imported.source) !== status.sourceHash) return false;
+    const reviewed = diagramImportProposalFromStoredStructure(scoped, saved[0], {
+      source: { hash: imported.sourceHash, structureHash: imported.structureHash,
+        mappingContractHash: imported.mappingContractHash, parser: imported.parser },
+      template: imported.template, elements: imported.structure, classes: imported.classes
+    }, imported.source);
+    const { graph, managedSteps } = compileDiagramImportRuntime(scoped, reviewed);
+    const expectedGraph = cloneJsonValueServer(graph, {});
+    if (diagram.type !== 'topology' || Object.keys(expectedGraph).some((key) =>
+      hashJson(diagram[key]) !== hashJson(expectedGraph[key]))) return false;
+    const expected = { ...scoped,
+      steps: (scoped.steps || []).filter((step) => step?.managedBy !== 'd2ImportV3').concat(managedSteps) };
+    const stepsFor = (spec) => diagramExecutionScope({ ...spec, result: scoped.result }).steps.map(({ step }) => step);
+    const expectedSteps = cloneJsonValueServer(stepsFor(expected), []);
+    return new Set(expectedSteps.map(({ as }) => as)).size === expectedSteps.length &&
+      hashJson(stepsFor(scoped)) === hashJson(expectedSteps) && hashJson(stepsFor(executionSpec)) === hashJson(expectedSteps);
+  } catch {
+    return false;
+  }
 }
 
 async function proposalWithCompatibleD2Source(proposal, source) {
@@ -9274,6 +9316,84 @@ async function registerRuntimeTemplateCacheKey(root, templateCode, key, ttlMs) {
   }
 }
 
+const templateCacheEpochs = new Map();
+
+function templateCacheEpochKey(root, code) {
+  return runtimeTemplateIndexId(root, code);
+}
+
+async function readTemplateCacheEpoch(root, code) {
+  const key = templateCacheEpochKey(root, code);
+  if (!REDIS_ENABLED) return templateCacheEpochs.get(key) || '';
+  try {
+    const redisKey = cacheKey('template-cache-epoch', key);
+    const value = await redisCommand(['GET', redisKey]);
+    return value === null ? '' : typeof value === 'string' && /^[0-9a-f-]{36}$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function clearTemplateRuntimeEpoch(root, code, expected, deadlineAt) {
+  const key = templateCacheEpochKey(root, code);
+  const epoch = crypto.randomUUID();
+  if (!REDIS_ENABLED && !REDIS_REQUIRED) {
+    if ((templateCacheEpochs.get(key) || '') !== expected) return false;
+    templateCacheEpochs.set(key, epoch);
+    return true;
+  }
+  try {
+    const updated = await redisCommand(['EVAL', `
+      local current = redis.call('GET', KEYS[1]) or ''
+      if current ~= ARGV[1] then return 0 end
+      redis.call('SET', KEYS[1], ARGV[2])
+      return 1`, 1, cacheKey('template-cache-epoch', key), expected, epoch],
+    { isolatedReportSource: true, deadlineAt });
+    if (updated === 0 || updated === 1) return updated === 1;
+  } catch {
+    throw runtimeRelationCacheUnavailable();
+  }
+  throw runtimeRelationCacheUnavailable();
+}
+
+async function withTemplateCacheMutationGuard(res, root, codes, operation, deadlineAt) {
+  if (!REDIS_ENABLED) return operation();
+  const namespace = 'template-cache-mutation';
+  const keys = [...new Set(codes.map((code) => templateCacheEpochKey(root, code)))].sort();
+  const held = [];
+  const token = crypto.randomUUID();
+  try {
+    for (const key of keys) {
+      let acquired;
+      try {
+        // Take the lease only for the final checks and write, not draft validation.
+        acquired = await redisCommand(['SET', cacheKey(namespace, key), token, 'NX', 'PX', 300000],
+          { isolatedReportSource: true, deadlineAt });
+      } catch {
+        acquired = undefined;
+      }
+      if (acquired !== 'OK') {
+        const busy = acquired === null;
+        const reason = busy ? 'template_cache_mutation_busy' : 'runtime_cache_unavailable';
+        sendJson(res, busy ? 409 : 503, { success: false, code: reason, reason,
+          message: busy ? 'Another request is updating this template or its cache.' :
+            'Could not confirm exclusive access to update this template or its cache.' });
+        return null;
+      }
+      held.push(key);
+    }
+    if (res.destroyed) return null;
+    return await operation();
+  } finally {
+    for (const key of held.reverse()) {
+      // A failed publication operation may have opened the general Redis circuit.
+      await redisCommand(['EVAL',
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+        1, cacheKey(namespace, key), token], { isolatedReportSource: true }).catch(() => {});
+    }
+  }
+}
+
 async function invalidateTemplateRuntimeCache(root, templateCode) {
   const indexId = runtimeTemplateIndexId(root, templateCode);
   const keys = new Set(runtimeCacheTemplateIndex.get(indexId) || []);
@@ -9800,6 +9920,7 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
     payload = inputCollectionLimitPayload({ details: Array.isArray(payload.errors) ? payload.errors[0] : payload.errors });
     statusCode = 413;
   }
+  finishReportRefreshCapture(res, statusCode, payload);
   const capture = assistantTraceContext.getStore();
   if (capture && payload && typeof payload === 'object' && !Array.isArray(payload)) {
     if (capture.captureEarlyResponse) initializeAssistantTrace(capture, undefined, false);
@@ -10002,6 +10123,7 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     .designer-menu{position:fixed;left:16px;top:64px;bottom:14px;width:246px;overflow:auto;border:1px solid var(--line);background:#fff;padding:10px;display:grid;gap:10px;z-index:10}.designer-main{margin-left:266px}.designer-actionbar{position:sticky;top:0;z-index:30;border:1px solid var(--line);background:rgba(255,255,255,.96);box-shadow:0 6px 16px rgba(15,23,42,.08);padding:8px 10px;margin:0 0 12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.designer-actionbar-title{font-weight:bold;color:#334e68;white-space:nowrap}.designer-actionbar-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;min-width:0;flex:1 1 auto}.designer-actionbar-context{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));align-items:start;gap:6px 12px;min-width:0;max-width:100%;flex:1 1 100%}.designer-actionbar-context .run-launch-url,.designer-actionbar-context .run-launch-params{grid-template-columns:1fr;min-width:0;flex:initial}.menu-groups{display:grid;grid-template-columns:1fr;gap:10px}.menu-group strong{display:block;font-size:12px;color:#334e68;margin-bottom:6px}.menu-links{display:grid;grid-template-columns:1fr;gap:5px}.menu-links a{border:1px solid var(--line);background:#f8fafc;color:var(--text);padding:5px 7px;border-radius:4px;text-decoration:none;font-size:12px}.menu-links a.active{background:#e6f4f1;border-color:#86b7b3;color:#07575b;font-weight:bold}.menu-links a.disabled{background:#f4f6f8;color:#9aa5b1;border-color:#e4e7eb;cursor:not-allowed}.template-context{border:1px solid #b7d8d4;background:#f2faf8;padding:8px 10px;margin-bottom:12px}.template-context strong{margin-right:6px}.template-context .code-inline{font-weight:bold}
     button,a.button{border:1px solid #9fb3c8;background:#fff;color:var(--text);padding:6px 10px;border-radius:4px;cursor:pointer;text-decoration:none;display:inline-block}
     button.primary,a.button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+    .designer-actionbar [data-action="publish-snapshot"][hidden]{display:none}
     button.danger,a.button.danger{border-color:#f0b8b0;color:var(--danger);background:#fff7f5}
     button.link{border:0;background:transparent;color:var(--accent);padding:0;text-align:left}
     .diagram-import-shell{min-width:0}.diagram-import-source{line-height:1.5}[data-diagram-import-source-errors]{overflow-wrap:anywhere}
@@ -10031,6 +10153,9 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     .pill{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:2px 7px;color:var(--muted);font-size:12px}.pill.ok{border-color:#82c995;color:var(--ok)}.pill.error{border-color:#f0b8b0;color:var(--danger)}
     .model{display:grid;gap:10px;max-height:520px;overflow:auto}.muted{color:var(--muted)}pre{white-space:pre-wrap;background:#f8fafc;border:1px solid var(--line);padding:8px;overflow:auto}
     .diagram-import-label-template{position:relative}.diagram-import-label-autocomplete{position:absolute;z-index:45;top:calc(100% + 3px);left:0;right:0;max-height:260px;overflow:auto;border:1px solid var(--line);background:#fff;box-shadow:0 8px 22px rgba(15,23,42,.18)}.diagram-import-label-autocomplete[hidden]{display:none}.diagram-import-label-autocomplete button{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;width:100%;border:0;border-bottom:1px solid #edf2f7;background:#fff;padding:7px 8px;text-align:left;color:var(--text);font:inherit}.diagram-import-label-autocomplete button:last-child{border-bottom:0}.diagram-import-label-autocomplete button:hover,.diagram-import-label-autocomplete button[aria-selected="true"]{background:#edf7f6}.diagram-import-label-token{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px;color:#07575b;overflow-wrap:anywhere}.diagram-import-label-description{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.diagram-import-label-error{margin:0;color:var(--danger);font-size:12px}.diagram-import-condition-picker,.catalog-field-picker{position:relative;min-width:0}.diagram-import-condition-picker-toggle,.catalog-field-picker-toggle{display:block;width:100%;min-height:32px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.diagram-import-condition-picker-menu,.catalog-field-picker-menu{position:absolute;z-index:45;top:calc(100% + 3px);left:0;min-width:min(520px,78vw);max-width:min(720px,88vw);border:1px solid var(--line);background:#fff;box-shadow:0 8px 22px rgba(15,23,42,.18);padding:6px}.diagram-import-condition-picker-menu[hidden],.catalog-field-picker-menu[hidden]{display:none}.diagram-import-condition-picker-menu input,.catalog-field-picker-menu input{width:100%;margin-bottom:5px}.diagram-import-condition-picker-menu [role="listbox"],.catalog-field-picker-menu [role="listbox"]{max-height:260px;overflow:auto}.diagram-import-condition-picker-menu button,.catalog-field-picker-menu button{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;width:100%;border:0;border-bottom:1px solid #edf2f7;background:#fff;padding:7px 8px;text-align:left;color:var(--text);font:inherit}.diagram-import-condition-picker-menu button:last-child,.catalog-field-picker-menu button:last-child{border-bottom:0}.diagram-import-condition-picker-menu button:hover,.diagram-import-condition-picker-menu button:focus-visible,.catalog-field-picker-menu button:hover,.catalog-field-picker-menu button:focus-visible,.catalog-field-picker-menu button[aria-selected="true"]{background:#edf7f6}.diagram-import-condition-picker-path,.diagram-import-condition-picker-empty,.catalog-field-picker-path,.catalog-field-picker-empty,.catalog-field-picker-summary{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;color:var(--muted);overflow-wrap:anywhere}.diagram-import-condition-picker-empty,.catalog-field-picker-empty,.catalog-field-picker-summary{padding:8px}.catalog-field-picker-summary{padding:5px 8px;border-bottom:1px solid #edf2f7}
+    [data-catalog-class-picker]>.catalog-field-picker-menu:not([hidden]){grid-template-rows:auto minmax(0,1fr) auto}
+    [data-catalog-class-picker] [role="option"]{overflow-wrap:anywhere}
+    @media(max-width:600px){[data-catalog-class-picker] .catalog-field-picker-toggle,[data-catalog-class-picker] .catalog-field-picker-menu button{min-height:44px}}
     .catalog-field-picker-selected-values{display:flex;gap:4px;flex-wrap:wrap;margin:0 0 5px}.catalog-field-picker-selected-values .diagram-token-pill{gap:4px;max-width:100%}.catalog-field-picker-selected-values .icon-button{width:18px;height:18px;min-height:18px;padding:0;border:0;background:transparent;color:var(--muted);font-size:15px;line-height:1}
     [data-catalog-field-picker-matching]>.catalog-field-picker-menu:not([hidden]){grid-template-rows:auto auto auto minmax(0,1fr) auto}.matching-picker-scopes{display:flex;gap:4px;margin:4px 0 6px}.matching-picker-scopes button{display:block;flex:1;min-width:0;min-height:32px;border:1px solid var(--line);border-radius:4px;text-align:center;overflow-wrap:anywhere}.matching-picker-scopes button:last-child{border-bottom:1px solid var(--line)}.matching-picker-scopes button[hidden]{display:none}.matching-picker-scopes button[aria-pressed="true"]{background:#edf7f6;border-color:var(--accent);font-weight:600}.matching-picker-detail{display:block;min-height:1.2em;margin-top:3px}@media(max-width:600px){.matching-picker-scopes button{min-height:44px}}
     .compact-multi-select{position:relative;min-width:0}.compact-multi-select-toggle{display:block;width:100%;min-height:32px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.compact-multi-select-menu{position:fixed;z-index:60;top:var(--field-picker-top,8px);left:var(--field-picker-left,8px);width:var(--field-picker-width,min(420px,calc(100vw - 16px)));min-width:0;max-width:calc(100vw - 16px);max-height:var(--field-picker-max-height,min(70vh,520px));box-sizing:border-box;display:grid;grid-template-rows:auto minmax(0,1fr);border:1px solid var(--line);background:#fff;box-shadow:0 8px 22px rgba(15,23,42,.18);padding:6px}.compact-multi-select-menu[hidden]{display:none}.compact-multi-select-search{width:100%;min-width:0;margin-bottom:5px}.compact-multi-select-options{display:grid;min-height:0;max-height:none;overflow:auto}.compact-multi-select-option{display:grid!important;grid-template-columns:18px minmax(0,1fr);align-items:start;gap:7px;padding:7px 8px;border-bottom:1px solid #edf2f7;color:var(--text)!important;font-size:13px!important;cursor:pointer}.compact-multi-select-option:last-child{border-bottom:0}.compact-multi-select-option:hover,.compact-multi-select-option:focus-within{background:#edf7f6}.compact-multi-select-option input{width:auto;margin:2px 0 0}.compact-multi-select-empty{padding:8px;color:var(--muted)}
@@ -10056,12 +10181,20 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     .runtime-large-view button:last-child{border-radius:0 4px 4px 0;border-left:0}
     .runtime-large-view button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
     .runtime-large-view button:focus-visible{z-index:1;outline:2px solid var(--accent);outline-offset:2px}
-    .runtime-large-table{min-width:0}.runtime-large-table [hidden]{display:none!important}.runtime-large-controls,.runtime-large-pager{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.runtime-large-controls{margin-bottom:8px}.runtime-large-controls input,.runtime-large-picker input{width:100%;min-width:0}.runtime-large-filter{flex:1 1 180px;max-width:320px}.runtime-large-selection{position:relative;flex:0 1 280px;min-width:0}.runtime-large-selection>button{width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.runtime-large-picker{position:absolute;z-index:5;inset:100% 0 auto;background:#fff;border:1px solid var(--line);border-radius:6px;padding:8px;box-shadow:0 4px 12px #11182722}.runtime-large-options{list-style:none;padding:0;margin:4px 0;max-height:220px;overflow:auto}.runtime-large-options button{display:block;width:100%;text-align:left;overflow-wrap:anywhere}.runtime-large-options button[aria-pressed="true"]{font-weight:700;border-color:var(--accent)}.runtime-large-scroll{max-width:100%;overflow:auto}.runtime-large-scroll table{margin:0}.runtime-large-scroll td,.runtime-large-scroll th{overflow-wrap:anywhere}.runtime-large-pager{margin:6px 0}.runtime-large-pager [role="status"]{overflow-wrap:anywhere;min-width:8ch}.runtime-large-message{min-height:1.4em;overflow-wrap:anywhere}.runtime-large-details{padding:8px 0}.runtime-large-table :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+    .runtime-large-table{min-width:0}.runtime-large-table [hidden]{display:none!important}.runtime-large-controls,.runtime-large-pager{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.runtime-large-controls{margin-bottom:8px}.runtime-large-controls input,.runtime-large-picker input{width:100%;min-width:0}.runtime-large-filter{flex:1 1 180px;max-width:320px}.runtime-large-selection{position:relative;flex:0 1 280px;min-width:0}.runtime-large-selection>button{width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.runtime-large-picker{position:absolute;z-index:5;inset:100% 0 auto;background:#fff;border:1px solid var(--line);border-radius:6px;padding:8px;box-shadow:0 4px 12px #11182722}.runtime-large-options{list-style:none;padding:0;margin:4px 0;max-height:220px;overflow:auto}.runtime-large-options button{display:block;width:100%;text-align:left;overflow-wrap:anywhere}.runtime-large-options button[aria-pressed="true"]{font-weight:700;border-color:var(--accent)}.runtime-large-scroll{max-width:100%;overflow:auto}.runtime-large-scroll table{margin:0}.runtime-large-scroll td,.runtime-large-scroll th{overflow-wrap:anywhere}.runtime-large-pager{margin:6px 0}.runtime-large-pager [role="status"]{overflow-wrap:anywhere;min-width:8ch}.runtime-large-message{min-height:1.4em;overflow-wrap:anywhere}.runtime-large-table :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
     .runtime-large-picker{position:fixed;inset:auto;display:flex;flex-direction:column;box-sizing:border-box}.runtime-large-picker>:not(.runtime-large-options){flex-shrink:0}.runtime-large-picker .runtime-large-options{min-height:0;overscroll-behavior:contain}.runtime-large-picker .runtime-large-pager{min-height:32px}
     @media(max-width:768px){.runtime-large-table button,.runtime-large-table input{min-height:44px}.runtime-large-pager button{min-width:44px}.runtime-large-picker .runtime-large-pager{min-height:44px}.runtime-large-filter,.runtime-large-selection{flex:1 1 100%;max-width:none}}
     @media(max-width:768px){.snapshot-toolbar button{min-width:44px;min-height:44px}}
     [data-cmdp-model-view] [hidden]{display:none!important}.cmdp-build-view,.cmdp-build-section,.cmdp-build-panel{min-width:0}.cmdp-build-summary a{color:var(--accent)}.cmdp-build-toolbar label:has([data-cmdp-model-inherited-toggle]){display:flex;align-items:center;gap:6px;min-height:32px}.cmdp-build-toolbar input[type=checkbox]{width:auto;margin:0}.cmdp-build-panel>summary::before{content:'';display:inline-block;flex:0 0 6px;height:6px;border-right:1px solid currentColor;border-bottom:1px solid currentColor;transform:rotate(-45deg);margin-inline-end:2px}.cmdp-build-panel[open]>summary::before{transform:rotate(45deg)}[data-cmdp-model-children]{margin-inline-start:10px;margin-block:4px;padding-inline-start:5px;border-inline-start:1px solid var(--line)}[data-cmdp-model-help]{max-inline-size:min(48ch,55vw);overflow-x:auto;overflow-wrap:anywhere}[data-cmdp-model-help] table{inline-size:max-content;min-inline-size:100%}[data-cmdp-model-help] th,[data-cmdp-model-help] td{border:1px solid var(--line);max-inline-size:35ch}[data-cmdp-model-view] :focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
     @media(max-width:600px){.cmdp-build-toolbar{flex-direction:column}.cmdp-build-search{flex:0 0 auto;width:100%;max-width:100%}.cmdp-build-toolbar label:has([data-cmdp-model-inherited-toggle]),.cmdp-build-panel>summary{min-height:44px}[data-cmdp-model-children]{margin-inline-start:3px;padding-inline-start:2px}}
+    #cmdp-template-list table{table-layout:fixed}#cmdp-template-list th,#cmdp-template-list td{overflow-wrap:anywhere}
+    #cmdp-template-list th:nth-child(1){width:32%}#cmdp-template-list th:nth-child(2){width:19%}#cmdp-template-list th:nth-child(3){width:12%}#cmdp-template-list th:nth-child(4){width:21%}
+    #cmdp-template-list button{max-width:100%;white-space:normal}#cmdp-template-list .table-sort::after{content:none}
+    #cmdp-template-list .table-sort:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.template-sort-indicator{display:inline-block;width:1ch;color:var(--muted)}
+    @media(max-width:700px){#cmdp-template-list th,#cmdp-template-list td{padding-inline:3px}#cmdp-template-list .table-sort{min-height:44px}}
+    .runtime-cache-tooltip{top:100%;min-width:0;width:min(320px,calc(100vw - 24px));max-width:none;box-sizing:border-box;overflow-wrap:anywhere}
+    .runtime-cache-tooltip span{white-space:normal}.runtime-cache-control[data-cache-tooltip-dismissed] .runtime-cache-tooltip{display:none}
+    @media(max-width:700px){.runtime-cache-tooltip{position:fixed;inset:auto 12px 12px;width:auto;max-height:60vh;overflow:auto}}
   </style>
 </head>
 <body${mode === 'runtime' ? ' class="runtime-page"' : ''}>
@@ -10120,6 +10253,11 @@ function dynamicPagesClientScript() {
       refresh: 'Refresh',
       newTemplate: 'New',
       save: 'Save',
+      saveTemplateAction: 'Save template',
+      retryDesignerLoad: 'Retry loading',
+      discardDraftQuestion: 'Discard unsaved template changes?',
+      draftFieldError: '{section}: {message}',
+      refreshSavedReportCache: 'Refresh saved report cache',
       validate: 'Validate',
       preview: 'Preview',
       session: 'Session',
@@ -10141,6 +10279,7 @@ function dynamicPagesClientScript() {
       schemaRootName: 'Technical root class',
       schemaRootDescription: 'Root description',
       schemaParent: 'Parent superclass',
+      schemaParentUseName: 'Use technical name: {name}',
       schemaParentHelp: 'Technical project classes will be created under this superclass. Existing classes are never moved automatically.',
       schemaRootHelp: 'Use a customer-specific prefix, for example Cst_QueryTool. The root defines names for all technical classes.',
       schemaPreview: 'Check schema',
@@ -10296,6 +10435,8 @@ function dynamicPagesClientScript() {
       code: 'Code',
       description: 'Description',
       active: 'Active',
+      templateUpdatedAt: 'Last modified',
+      templateListActions: 'Actions',
       templateActivationIncomplete: 'The template is not ready for activation. Correct the reported issues or clear Active and save.',
       transferActivationNotReady: 'The imported template is not ready to run and starts inactive. Correct the reported issues before activating it.',
       transferActivationReplacementHelp: 'Replacement preserves the saved Active status. Change it in a separate save after replacement.',
@@ -10444,7 +10585,7 @@ function dynamicPagesClientScript() {
       setKeyCardId: 'Card ID',
       setKeyRelatedId: 'Related card ID',
       setKeyUnavailable: 'Key unavailable for {source}',
-      setKeyMetadataLoading: 'Loading key columns for {source}. Apply again when loading finishes.',
+      setKeyMetadataLoading: 'Loading key columns for {source}. The draft will be checked when loading finishes.',
       setKeyMetadataUnavailable: 'Could not load key columns for {source}. Retry the column picker.',
       setKeyInvalid: 'Select a key column available in {source}.',
       unionKeyOutput: 'Common output column',
@@ -10453,6 +10594,9 @@ function dynamicPagesClientScript() {
       viewColumnMetadataIncomplete: 'Some field metadata is unavailable. Check the catalog and try again.',
       fieldPickerPrompt: 'Enter at least 1 character to search.',
       fieldPickerChoose: 'Choose field',
+      classPickerChoose: 'Choose class',
+      classPickerNone: 'No class selected',
+      classPickerSearch: 'Search classes',
       fieldPickerAdd: 'Add field',
       fieldPickerSearch: 'Search by name, description, or path',
       fieldPickerSearchAria: 'Search fields',
@@ -10643,7 +10787,7 @@ function dynamicPagesClientScript() {
       assistantDiagramIntentHelp: 'Describe what roles, containers, hierarchy, and connections mean in business terms. The Assistant runs semantics, placement, and connection checks as separate internal stages.',
       assistantDiagramMap: 'Suggest mapping',
       assistantDiagramAnalysisRequired: 'Analyze D2 deterministically first.',
-      assistantProposalOnly: 'Assistant output is a proposal. Review it and apply explicitly.',
+      assistantProposalOnly: 'Complete, valid Assistant results are applied to the draft. Preview and Save remain separate actions.',
       assistantSaveDraft: 'Save Assistant draft',
       diagramImportedStatus: 'Imported D2 status',
       diagramEditInAssistant: 'Edit D2 import in Assistant',
@@ -10656,6 +10800,7 @@ function dynamicPagesClientScript() {
       assistantStatusMissing: 'missing',
       assistantStatusInvalidFile: 'deployment secret file is invalid',
       assistantSettings: 'Assistant settings',
+      assistantSettingsUnavailable: 'Assistant settings for this root could not be loaded.',
       assistantLlmSettings: 'LLM',
       assistantLlmEnabled: 'Enable LLM draft generation for this root',
       assistantLlmBaseUrl: 'LiteLLM base URL',
@@ -10671,6 +10816,7 @@ function dynamicPagesClientScript() {
       assistantLlmResponseFormatHelp: 'JSON object sends response_format to the provider. Instruction only omits it for providers without this capability. Neither mode replaces deterministic validation; the server never switches modes automatically.',
       assistantLlmMaxTokensHelp: 'Generation budget sent as max_tokens. The model may have a smaller limit. This is not the input context size or a guarantee of valid JSON. Increasing it does not change the timeout.',
       assistantDebugDuration: 'Capture window, seconds',
+      assistantDebugPolicyUnavailable: 'Capture settings could not be loaded. Refresh Designer before saving or starting capture.',
       assistantDebugDurationHelp: 'Temporary capture for all users in the current scope. The window is not extended by restart, page refresh, or Save.',
       assistantDebugRetention: 'Retention, seconds',
       assistantDebugRetentionHelp: 'Redis record lifetime. Default 86400 seconds (24 hours). Stored prompts and schema remain sensitive after redaction.',
@@ -10715,6 +10861,13 @@ function dynamicPagesClientScript() {
       publicationHelp: 'Static snapshots are served from Redis without checking the viewer permissions for source CMDBuild objects.',
       publicationDynamicHint: 'Dynamic runtime is not a publication: the launch URL reads CMDBuild data using the viewer session and permissions.',
       publicationInactiveTemplate: 'The template is inactive. Turn on Active in Template and save.',
+      publicationClearCache: 'Clear template cache',
+      publicationCacheClearNeedsSave: 'Save the template before clearing its cache.',
+      publicationCacheClearForbidden: 'Clearing the cache requires permission to update this template.',
+      publicationCacheClearing: 'Updating the template cache…',
+      publicationCacheClearConfirm: 'Rebuild the static snapshot with these publication parameters? The new snapshot will replace the current one for all readers.',
+      publicationCacheCleared: 'The template cache was cleared.',
+      publicationCacheSnapshotRebuilt: 'The static snapshot was rebuilt for all readers.',
       publicationUnsavedDeactivation: 'Active was turned off in the draft. Turn it back on in Template to publish.',
       publicationMode: 'Runtime mode',
       publicationDynamic: 'Dynamic under viewer permissions',
@@ -10734,7 +10887,7 @@ function dynamicPagesClientScript() {
       publicationPublicD2Source: 'Allow public D2 source download',
       publicationPublicD2SourceHelp: 'Keep disabled unless viewers may download raw .d2 with embedded structured diagram metadata.',
       applyPublication: 'Apply publication settings',
-      publishSnapshot: 'Publish/update snapshot',
+      publishSnapshot: 'Publish static snapshot',
       publicationApplied: 'Publication settings applied to Spec JSON.',
       snapshotPublished: 'Snapshot written.',
       snapshotReadChecking: 'Checking the report link…',
@@ -10781,7 +10934,7 @@ function dynamicPagesClientScript() {
       cacheEnabled: 'Enable runtime cache',
       cacheScopeMode: 'Access mode',
       cachePermissionOnly: 'Permission only, endpoint shared',
-      cacheVisibilityHash: 'Visibility hash, endpoint shared',
+      cacheVisibilityHash: 'Check field visibility',
       cachePrivateUser: 'Private per user',
       cacheDisabled: 'Disabled',
       cacheTtlHours: 'Template cache TTL, hours',
@@ -10791,7 +10944,7 @@ function dynamicPagesClientScript() {
       cacheApplied: 'Cache settings applied to Spec JSON.',
       cachePermissionOnlyHelp: 'Fast default: a user can reuse the endpoint cache after a lightweight probe of the classes and attributes used by the template.',
       cachePermissionOnlyWarning: 'Use Permission only only when source cards have no record-level ACL. For record-level ACL choose Visibility hash or Private per user.',
-      cacheVisibilityHashHelp: 'Stricter: also hashes visible card ids before sharing a result.',
+      cacheVisibilityHashHelp: 'Share a cached result only when matching data and field visibility is confirmed.',
       cachePrivateUserHelp: 'Safest: result cache is isolated by CMDBuild user/session scope.',
       deleteTemplate: 'Delete',
       deleteTemplateConfirm: 'Delete template {code}?',
@@ -11661,8 +11814,13 @@ function dynamicPagesClientScript() {
       runtimeSessionInvalid: 'Your CMDBuild session has expired. Sign in and reopen the report.',
       runtimeTemplateAccessDenied: 'Your role cannot read the saved report template.',
       runtimeDataAccessDenied: 'CMDBuild denied access to data required by this report.',
+      runtimeReportAccessPartial: 'You do not have access to the full report. Some fields are hidden.',
+      runtimeReportAccessChanged: 'Report access changed. Reopen the report to see the data now available to you.',
+      runtimeReportBlockUnavailable: 'This report block is unavailable.',
+      runtimeReportBlocksUnavailable: 'Some report blocks are unavailable.',
       runtimeRequestId: 'Request ID',
-      runtimeCacheBuilt: 'Built now',
+      runtimeRefreshId: 'Refresh ID',
+      runtimeCacheBuilt: 'Recalculated',
       runtimeCacheHit: 'Cached result',
       runtimeCacheJoined: 'Waiting for the current build',
       runtimeSnapshotHit: 'Published snapshot',
@@ -11671,6 +11829,9 @@ function dynamicPagesClientScript() {
       runtimeCacheRefreshWait: 'Refresh is available in {time}',
       runtimeCacheRefreshReady: 'Refresh is available',
       runtimeCacheRefreshUnavailable: 'Could not confirm the refresh. The displayed data was not replaced.',
+      runtimeRefreshChildrenFailed: 'The refresh was confirmed, but refreshed results could not be loaded. The displayed data was not replaced.',
+      runtimeRefreshCancelled: 'Refresh cancelled. The refresh did not replace the displayed data.',
+      runtimeRefreshRenderFailed: 'Could not display the refreshed report.',
       snapshotReload: 'Reload snapshot',
       snapshotRefreshPersonal: 'Refresh for me',
       snapshotRefreshShared: 'Refresh shared snapshot',
@@ -11756,8 +11917,6 @@ function dynamicPagesClientScript() {
       largeTableView: 'Table view',
       largeTableSummaryView: 'Summary',
       largeTableRowsView: 'Rows',
-      largeTableDetails: 'Source rows',
-      largeTableDetailsForRow: 'Source rows for row {row}',
       largeTableIncomplete: 'The table is incomplete. Execution limits were reached.',
       largeTableError: 'Could not load the table data.',
       largeTableRetry: 'Retry',
@@ -11769,8 +11928,23 @@ function dynamicPagesClientScript() {
       runtimeAwaitingSelection: 'Select an object to load this result.',
       runtimeCacheGeneratedAt: 'Generated',
       runtimeCacheExpiresIn: 'Cache expires in {time}',
-      runtimeCacheBackend: 'Backend',
-      runtimeCacheScope: 'Scope',
+      runtimeCacheBackend: 'Storage',
+      runtimeCacheConfiguredMode: 'Template setting',
+      runtimeCacheResultMode: 'Report result cache',
+      runtimeCacheReason: 'Why',
+      runtimeCacheSharedResult: 'Shared cache',
+      runtimeCachePrivateResult: 'Personal cache',
+      runtimeCacheNoResult: 'Not used',
+      runtimeCacheReasonConfiguredPrivate: 'Personal cache is selected in the template.',
+      runtimeCacheReasonRelation: 'This report reads relations. Class access does not establish that users see the same relations.',
+      runtimeCacheReasonSharedSource: 'Source data may be shared, but the finished report is kept per user.',
+      runtimeCacheReasonVisibility: 'Matching data and field visibility could not be confirmed.',
+      runtimeCacheReasonVerifiedClassAccess: 'Current access rights to the report classes were also verified.',
+      runtimeCacheReasonRelationRecheck: 'Relations are read again with the current session; the complete report is not reused.',
+      runtimeCacheReasonSourceRestriction: 'The result cache cannot verify access without an unfiltered read, which this template forbids.',
+      runtimeCacheReasonAccess: 'Access to the cached result could not be confirmed.',
+      runtimeCachePermissionMode: 'Permission checks only',
+      runtimeCachePaged: 'Pages load separately.',
       runtimeCacheKey: 'Cache key',
       runtimeCacheManualDisabled: 'Manual refresh is disabled',
       d2DownloadSource: 'Download D2 source',
@@ -11834,6 +12008,11 @@ function dynamicPagesClientScript() {
       refresh: 'Обновить',
       newTemplate: 'Новый',
       save: 'Сохранить',
+      saveTemplateAction: 'Сохранить шаблон',
+      retryDesignerLoad: 'Повторить загрузку',
+      discardDraftQuestion: 'Отбросить несохранённые изменения шаблона?',
+      draftFieldError: '{section}: {message}',
+      refreshSavedReportCache: 'Обновить кэш сохранённого отчёта',
       validate: 'Проверить',
       preview: 'Предпросмотр',
       session: 'Сессия',
@@ -11855,6 +12034,7 @@ function dynamicPagesClientScript() {
       schemaRootName: 'Технический root-класс',
       schemaRootDescription: 'Описание root',
       schemaParent: 'Родительский суперкласс',
+      schemaParentUseName: 'Использовать техническое имя: {name}',
       schemaParentHelp: 'Под этим суперклассом будут созданы технические классы проекта. Существующие классы автоматически не переносятся.',
       schemaRootHelp: 'Используйте customer-specific префикс, например Cst_QueryTool. Root определяет имена всех технических классов.',
       schemaPreview: 'Проверить схему',
@@ -12010,6 +12190,8 @@ function dynamicPagesClientScript() {
       code: 'Код',
       description: 'Описание',
       active: 'Активен',
+      templateUpdatedAt: 'Дата последнего изменения',
+      templateListActions: 'Действия',
       templateActivationIncomplete: 'Шаблон не готов к активации. Исправьте указанные ошибки или снимите флажок «Активен» и сохраните.',
       transferActivationNotReady: 'Импортированный шаблон не готов к выполнению и по умолчанию неактивен. Исправьте указанные ошибки перед активацией.',
       transferActivationReplacementHelp: 'Замена сохраняет текущий статус активности. Измените его отдельным сохранением после замены.',
@@ -12158,7 +12340,7 @@ function dynamicPagesClientScript() {
       setKeyCardId: 'ID карточки',
       setKeyRelatedId: 'ID связанной карточки',
       setKeyUnavailable: 'Ключ недоступен для «{source}»',
-      setKeyMetadataLoading: 'Загружаются колонки для «{source}». Повторите применение после загрузки.',
+      setKeyMetadataLoading: 'Загружаются колонки для «{source}». Черновик будет проверен после загрузки.',
       setKeyMetadataUnavailable: 'Не удалось загрузить колонки для «{source}». Откройте список колонок повторно.',
       setKeyInvalid: 'Выберите колонку ключа, доступную в «{source}».',
       unionKeyOutput: 'Общая выходная колонка',
@@ -12167,6 +12349,9 @@ function dynamicPagesClientScript() {
       viewColumnMetadataIncomplete: 'Метаданные части полей недоступны. Проверьте каталог и повторите поиск.',
       fieldPickerPrompt: 'Введите минимум 1 символ для поиска.',
       fieldPickerChoose: 'Выберите поле',
+      classPickerChoose: 'Выберите класс',
+      classPickerNone: 'Класс не выбран',
+      classPickerSearch: 'Поиск по классам',
       fieldPickerAdd: 'Добавить поле',
       fieldPickerSearch: 'Поиск по имени, описанию или пути',
       fieldPickerSearchAria: 'Поиск полей',
@@ -12357,7 +12542,7 @@ function dynamicPagesClientScript() {
       assistantDiagramIntentHelp: 'Опишите предметный смысл ролей, контейнеров, иерархии и связей. Семантика, размещение и связи проверяются раздельными внутренними этапами Assistant.',
       assistantDiagramMap: 'Предложить сопоставление',
       assistantDiagramAnalysisRequired: 'Сначала выполните детерминированный анализ D2.',
-      assistantProposalOnly: 'Результат Assistant является предложением. Проверьте его и примените явно.',
+      assistantProposalOnly: 'Полный и валидный результат Assistant применяется к черновику. Предпросмотр и сохранение выполняются отдельно.',
       assistantSaveDraft: 'Сохранить черновик Assistant',
       diagramImportedStatus: 'Статус импортированного D2',
       diagramEditInAssistant: 'Редактировать импорт D2 в Ассистенте',
@@ -12369,7 +12554,8 @@ function dynamicPagesClientScript() {
       assistantStatusConfigured: 'настроен',
       assistantStatusMissing: 'нет',
       assistantStatusInvalidFile: 'файл секрета контура некорректен',
-      assistantSettings: 'Настройки Ассистента',
+      assistantSettings: 'Настройки помощника',
+      assistantSettingsUnavailable: 'Не удалось загрузить настройки Ассистента для этого корня.',
       assistantLlmSettings: 'LLM',
       assistantLlmEnabled: 'Включить генерацию черновиков LLM для этого технического корня',
       assistantLlmBaseUrl: 'Базовый URL LiteLLM',
@@ -12385,6 +12571,7 @@ function dynamicPagesClientScript() {
       assistantLlmResponseFormatHelp: 'Объект JSON передаёт провайдеру response_format. Только инструкция не передаёт его для провайдеров без этой возможности. Оба режима сохраняют детерминированную проверку; сервер не переключает режим автоматически.',
       assistantLlmMaxTokensHelp: 'Бюджет генерации, передаваемый как max_tokens. Модель может иметь меньший предел. Это не размер входного контекста и не гарантия корректного JSON. Увеличение не меняет тайм-аут.',
       assistantDebugDuration: 'Окно захвата, секунд',
+      assistantDebugPolicyUnavailable: 'Не удалось загрузить настройки захвата. Обновите Designer перед сохранением или включением захвата.',
       assistantDebugDurationHelp: 'Временный захват для всех пользователей текущего контура. Перезапуск, обновление страницы и сохранение настроек не продлевают окно.',
       assistantDebugRetention: 'Срок хранения, секунд',
       assistantDebugRetentionHelp: 'Время жизни записей в Redis. По умолчанию 86400 секунд (24 часа). Промты и схема остаются чувствительными после маскирования.',
@@ -12429,6 +12616,13 @@ function dynamicPagesClientScript() {
       publicationHelp: 'Статические снимки отдаются из Redis без проверки прав зрителя на исходные CMDBuild-объекты.',
       publicationDynamicHint: 'Динамический runtime не является публикацией: URL запуска читает данные CMDBuild в сессии и правах зрителя.',
       publicationInactiveTemplate: 'Шаблон неактивен. Включите «Активен» в разделе «Шаблон» и сохраните.',
+      publicationClearCache: 'Очистить кэш для шаблона',
+      publicationCacheClearNeedsSave: 'Сохраните шаблон перед очисткой кэша.',
+      publicationCacheClearForbidden: 'Для очистки кэша нужно право на изменение этого шаблона.',
+      publicationCacheClearing: 'Обновляем кэш шаблона…',
+      publicationCacheClearConfirm: 'Пересобрать статический снимок с этими параметрами публикации? Новый снимок заменит текущий для всех читателей.',
+      publicationCacheCleared: 'Кэш шаблона очищен.',
+      publicationCacheSnapshotRebuilt: 'Статический снимок пересобран для всех читателей.',
       publicationUnsavedDeactivation: 'В черновике снят флажок «Активен». Включите его в разделе «Шаблон», чтобы опубликовать отчёт.',
       publicationMode: 'Режим выполнения',
       publicationDynamic: 'Динамически в правах зрителя',
@@ -12448,7 +12642,7 @@ function dynamicPagesClientScript() {
       publicationPublicD2Source: 'Разрешить публичное скачивание D2 source',
       publicationPublicD2SourceHelp: 'Оставьте выключенным, если зрителям нельзя скачивать raw .d2 со встроенными structured diagram metadata.',
       applyPublication: 'Применить настройки публикации',
-      publishSnapshot: 'Опубликовать/обновить снимок',
+      publishSnapshot: 'Опубликовать статический снимок',
       publicationApplied: 'Настройки публикации применены к Spec JSON.',
       snapshotPublished: 'Снимок записан.',
       snapshotReadChecking: 'Проверяется ссылка отчёта…',
@@ -12495,7 +12689,7 @@ function dynamicPagesClientScript() {
       cacheEnabled: 'Включить runtime-кэш',
       cacheScopeMode: 'Режим доступа',
       cachePermissionOnly: 'Только проверка прав, общий endpoint',
-      cacheVisibilityHash: 'Visibility hash, общий endpoint',
+      cacheVisibilityHash: 'Проверка видимости полей',
       cachePrivateUser: 'Персонально на пользователя',
       cacheDisabled: 'Отключено',
       cacheTtlHours: 'Время кэша шаблона, часы',
@@ -12505,7 +12699,7 @@ function dynamicPagesClientScript() {
       cacheApplied: 'Настройки кэша применены к Spec JSON.',
       cachePermissionOnlyHelp: 'Быстрый режим по умолчанию: пользователь получает endpoint-cache после легкого probe по классам и атрибутам, которые реально использует шаблон.',
       cachePermissionOnlyWarning: 'Режим «Только проверка прав» используйте только без построчных ACL на карточках. При построчных ACL выберите Visibility hash или персональный кэш.',
-      cacheVisibilityHashHelp: 'Более строгий режим: перед шарингом дополнительно считается hash видимых id карточек.',
+      cacheVisibilityHashHelp: 'Кэш отчёта используется совместно, только если подтверждена одинаковая видимость данных и полей.',
       cachePrivateUserHelp: 'Самый безопасный режим: кэш результата изолирован по пользователю/сессии CMDBuild.',
       deleteTemplate: 'Удалить',
       deleteTemplateConfirm: 'Удалить шаблон {code}?',
@@ -13375,8 +13569,13 @@ function dynamicPagesClientScript() {
       runtimeSessionInvalid: 'Сессия CMDBuild истекла. Войдите снова и откройте отчёт.',
       runtimeTemplateAccessDenied: 'Текущая роль не может прочитать сохранённый шаблон отчёта.',
       runtimeDataAccessDenied: 'CMDBuild запретил чтение данных, необходимых для отчёта.',
+      runtimeReportAccessPartial: 'Недостаточно прав на полный отчёт. Часть полей скрыта.',
+      runtimeReportAccessChanged: 'Права на данные отчёта изменились. Откройте отчёт заново, чтобы увидеть доступные данные.',
+      runtimeReportBlockUnavailable: 'Этот блок отчёта недоступен.',
+      runtimeReportBlocksUnavailable: 'Часть блоков отчёта недоступна.',
       runtimeRequestId: 'Идентификатор запроса',
-      runtimeCacheBuilt: 'Построено сейчас',
+      runtimeRefreshId: 'ID обновления',
+      runtimeCacheBuilt: 'Рассчитан заново',
       runtimeCacheHit: 'Результат из кэша',
       runtimeCacheJoined: 'Ожидание текущего построения',
       runtimeSnapshotHit: 'Опубликованный снимок',
@@ -13385,6 +13584,9 @@ function dynamicPagesClientScript() {
       runtimeCacheRefreshWait: 'Обновление доступно через {time}',
       runtimeCacheRefreshReady: 'Обновление доступно',
       runtimeCacheRefreshUnavailable: 'Не удалось подтвердить обновление. Данные на экране не заменены.',
+      runtimeRefreshChildrenFailed: 'Обновление подтверждено, но не удалось загрузить новые результаты. Данные на экране не заменены.',
+      runtimeRefreshCancelled: 'Обновление отменено. Оно не заменило данные на экране.',
+      runtimeRefreshRenderFailed: 'Не удалось отобразить обновлённый отчёт.',
       snapshotReload: 'Перечитать снимок',
       snapshotRefreshPersonal: 'Обновить для себя',
       snapshotRefreshShared: 'Обновить общий снимок',
@@ -13470,8 +13672,6 @@ function dynamicPagesClientScript() {
       largeTableView: 'Вид таблицы',
       largeTableSummaryView: 'Сводка',
       largeTableRowsView: 'Строки',
-      largeTableDetails: 'Исходные строки',
-      largeTableDetailsForRow: 'Исходные строки для строки {row}',
       largeTableIncomplete: 'Таблица неполная: достигнуты лимиты выполнения.',
       largeTableError: 'Не удалось загрузить данные таблицы.',
       largeTableRetry: 'Повторить',
@@ -13483,8 +13683,23 @@ function dynamicPagesClientScript() {
       runtimeAwaitingSelection: 'Выберите объект, чтобы загрузить результат.',
       runtimeCacheGeneratedAt: 'Построено',
       runtimeCacheExpiresIn: 'Кэш истекает через {time}',
-      runtimeCacheBackend: 'Backend',
-      runtimeCacheScope: 'Scope',
+      runtimeCacheBackend: 'Хранилище',
+      runtimeCacheConfiguredMode: 'Настройка шаблона',
+      runtimeCacheResultMode: 'Кэш готового результата',
+      runtimeCacheReason: 'Почему',
+      runtimeCacheSharedResult: 'Общий кэш',
+      runtimeCachePrivateResult: 'Персональный кэш',
+      runtimeCacheNoResult: 'Не используется',
+      runtimeCacheReasonConfiguredPrivate: 'В шаблоне выбран персональный кэш.',
+      runtimeCacheReasonRelation: 'Отчёт читает связи. Доступ к классу не подтверждает, что разные пользователи видят одни и те же связи.',
+      runtimeCacheReasonSharedSource: 'Исходные данные могут быть общими, но готовый отчёт хранится отдельно для каждого пользователя.',
+      runtimeCacheReasonVisibility: 'Не удалось подтвердить одинаковую видимость данных и полей у разных пользователей.',
+      runtimeCacheReasonVerifiedClassAccess: 'Дополнительно подтверждены текущие права на классы отчёта.',
+      runtimeCacheReasonRelationRecheck: 'Связи перечитываются под текущей сессией; готовый отчёт не переиспользуется.',
+      runtimeCacheReasonSourceRestriction: 'Для проверки доступа к кэшу результата нужна выборка без фильтра, которую шаблон запрещает.',
+      runtimeCacheReasonAccess: 'Не удалось подтвердить доступ к данным из кэша результата.',
+      runtimeCachePermissionMode: 'Только проверка прав',
+      runtimeCachePaged: 'Страницы загружаются отдельно.',
       runtimeCacheKey: 'Ключ кэша',
       runtimeCacheManualDisabled: 'Ручное обновление отключено',
       d2DownloadSource: 'Скачать D2 source',
@@ -13590,6 +13805,7 @@ function dynamicPagesClientScript() {
     uiDiagnosticGeneration: 0,
     uiDiagnosticRevision: 0,
     templates: [],
+    templateListSort: null,
     templateVersions: [],
     selectedTemplate: null,
     selectedClass: '',
@@ -13717,9 +13933,9 @@ function dynamicPagesClientScript() {
     request: request,
     createRequestError: createRequestError,
     safeError: function (error) { return uiErrorMessage(error).text; },
-    capturePolicy: captureRuntimeSettings,
+    capturePolicy: captureAssistantDiagnosticsPolicy,
     savePolicy: function (root, snapshot) {
-      return persistRuntimeConfig(root, snapshot.runtimeConfig, snapshot).then(function (result) {
+      return persistRuntimeConfig(root, snapshot.runtimeConfig, snapshot, 'assistant-diagnostics').then(function (result) {
         return result.json.effectiveAssistantDiagnostics;
       });
     }
@@ -13771,16 +13987,22 @@ function dynamicPagesClientScript() {
     return state.runtimeSettingsDraft;
   }
 
+  var runtimeSettingsContainers = '#cmdp-runtime-settings, #cmdp-general-settings, #cmdp-assistant-settings, #cmdp-assistant-debug-policy';
+
+  function runtimeSettingsFields(selector) {
+    return document.querySelectorAll(':is(' + runtimeSettingsContainers + ') ' + selector);
+  }
+
   function captureRuntimeSettingsInput(event) {
     var field = event.target;
-    if (!field || !field.id || !field.closest || !field.closest('#cmdp-runtime-settings, #cmdp-general-settings')) return;
+    if (!field || !field.id || !field.closest || !field.closest(runtimeSettingsContainers)) return;
     if (field.runtimeSettingsOwner && !runtimeSettingsScopeIsCurrent(field.runtimeSettingsOwner)) return;
     var draft = runtimeSettingsDraft();
     draft.fields[field.id] = { value: field.value, checked: Boolean(field.checked), type: field.type };
   }
 
   function captureRuntimeSettingsFields() {
-    Array.prototype.forEach.call(document.querySelectorAll('#cmdp-runtime-settings input, #cmdp-runtime-settings textarea, #cmdp-runtime-settings select, #cmdp-general-settings input, #cmdp-general-settings textarea, #cmdp-general-settings select'), function (field) {
+    Array.prototype.forEach.call(runtimeSettingsFields(':is(input, textarea, select)'), function (field) {
       if (!field.id) return;
       var draft = runtimeSettingsDraft();
       var previous = draft.fields[field.id];
@@ -13790,8 +14012,8 @@ function dynamicPagesClientScript() {
 
   function restoreRuntimeSettingsFields() {
     var draft = runtimeSettingsDraft();
-    Array.prototype.forEach.call(document.querySelectorAll('#cmdp-runtime-settings input, #cmdp-runtime-settings textarea, #cmdp-runtime-settings select, #cmdp-general-settings input, #cmdp-general-settings textarea, #cmdp-general-settings select'), function (field) { field.runtimeSettingsOwner = draft.scope; });
-    Array.prototype.forEach.call(document.querySelectorAll('#cmdp-runtime-settings input[type="number"], #cmdp-general-settings input[type="number"]'), function (field) {
+    Array.prototype.forEach.call(runtimeSettingsFields(':is(input, textarea, select)'), function (field) { field.runtimeSettingsOwner = draft.scope; });
+    Array.prototype.forEach.call(runtimeSettingsFields('input[type="number"]'), function (field) {
       field.type = 'text'; field.inputMode = field.step === '0.001' ? 'decimal' : 'numeric';
     });
     Object.keys(draft.fields).forEach(function (id) {
@@ -13800,11 +14022,27 @@ function dynamicPagesClientScript() {
     });
   }
 
-  function captureRuntimeSettings(root) {
+  function captureAssistantSettings(root) {
     captureRuntimeSettingsFields();
     var draft = runtimeSettingsDraft();
     if (root !== draft.scope.root) throw new Error('Runtime settings scope changed');
-    return { runtimeConfig: applyAssistantRuntimeSettings(state.config?.runtimeConfig), fields: Object.assign({}, draft.fields), scope: draft.scope };
+    var source = applyAssistantRuntimeSettings(state.config.runtimeConfig).assistant;
+    var llm = source.llm;
+    var mcp = source.mcp;
+    var semanticPlan = source.semanticPlan;
+    var prompt = source.prompt;
+    var assistant = {
+      llm: { enabled: llm.enabled, baseUrl: llm.baseUrl, model: llm.model, responseFormat: llm.responseFormat,
+        maxRequestBytes: llm.maxRequestBytes, maxResponseBytes: llm.maxResponseBytes, maxTokens: llm.maxTokens },
+      mcp: { enabled: mcp.enabled, allowedTools: mcp.allowedTools, maxContextBytes: mcp.maxContextBytes,
+        timeoutMs: mcp.timeoutMs, maxClasses: mcp.maxClasses, maxDomains: mcp.maxDomains,
+        maxRelationDomains: mcp.maxRelationDomains, maxCandidateClasses: mcp.maxCandidateClasses },
+      semanticPlan: { checkpointTtlSec: semanticPlan.checkpointTtlSec, maxReferencePathDepth: semanticPlan.maxReferencePathDepth },
+      prompt: { version: prompt.version, system: prompt.system, objectFlowSemantic: prompt.objectFlowSemantic,
+        objectFlow: prompt.objectFlow, diagramSemantics: prompt.diagramSemantics, diagramBindingIntent: prompt.diagramBindingIntent,
+        diagramPlacement: prompt.diagramPlacement, diagramConnections: prompt.diagramConnections, diagramCritique: prompt.diagramCritique }
+    };
+    return { runtimeConfig: { assistant: assistant }, fields: Object.assign({}, draft.fields), scope: draft.scope };
   }
 
   function normalizeDesignerSection(value) {
@@ -13830,6 +14068,7 @@ function dynamicPagesClientScript() {
       'schema',
       'general-settings',
       'settings',
+      'assistant-settings',
       'diagnostics',
       'about'
     ];
@@ -13903,11 +14142,15 @@ function dynamicPagesClientScript() {
       if (replace) window.history.replaceState({ designerSection: normalized }, '', url);
       else window.history.pushState({ designerSection: normalized }, '', url);
     }
-    if (normalized === 'settings' && !state.config) loadDesigner();
+    if (designerSectionNeedsRuntimeConfig(normalized) && !state.config) loadDesigner();
     else renderDesigner();
     // A saved D2 source is rendered as saved authoring state. Analysis is an
     // explicit user action so opening the Assistant never changes a draft.
     state.diagramImportRestorePending = false;
+  }
+
+  function designerSectionNeedsRuntimeConfig(section) {
+    return ['general-settings', 'settings', 'assistant-settings'].includes(section);
   }
 
   function normalizeLanguage(value) {
@@ -14396,12 +14639,17 @@ function dynamicPagesClientScript() {
 
   function renderAccessDenied(text) {
     return '<section class="section"><div class="notice error">' + escapeHtml(text || DEFAULT_PERMISSION_DENIED_TEXT) + '</div>' +
-      '<div class="toolbar"><a class="button" href="/cmdbuild/ui/#management">' + escapeHtml(t('cmdbuild')) + '</a><button data-action="refresh">' + escapeHtml(t('refresh')) + '</button></div></section>';
+      '<div class="toolbar"><button data-action="refresh">' + escapeHtml(t('retryDesignerLoad')) + '</button></div></section>';
   }
 
   function clientRequestId() {
     if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
-    return 'cmdp-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+    var bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    bytes[6] = bytes[6] & 15 | 64;
+    bytes[8] = bytes[8] & 63 | 128;
+    var hex = Array.from(bytes, function (byte) { return byte.toString(16).padStart(2, '0'); }).join('');
+    return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
   }
 
   function diagramImportEndpointProfileId(prefix) {
@@ -14461,9 +14709,14 @@ function dynamicPagesClientScript() {
     var operation = Promise.resolve().then(function () {
       if (callerSignal && callerSignal.aborted) throw Object.assign(new Error('Request cancelled: ' + path), { name: 'AbortError', code: 'request_cancelled' });
       if (requestContext.requestSent === false && requestContext.method === 'POST') requestContext.requestSent = true;
+      if (requestContext.refreshPrimary) requestContext.refreshPrimary.sent = true;
       return fetch(path, options);
     }).then(function (response) {
-      if ((requestContext.phase === 'publish' || requestContext.phase === 'refresh-snapshot') && (!response.ok || requestContext.requestSent)) {
+      if (requestContext.refreshPrimary) {
+        requestContext.refreshPrimary.received = true;
+        requestContext.refreshPrimary.captured = response.headers.get('X-CMDP-Refresh-Captured') === '1';
+      }
+      if (['publish', 'refresh-snapshot', 'cache-clear'].includes(requestContext.phase) && (!response.ok || requestContext.requestSent)) {
         snapshotResponseHeaders = responseResult(response, requestContext, '');
       }
       return parseResponse(response, requestContext);
@@ -14482,13 +14735,14 @@ function dynamicPagesClientScript() {
 
   function getCsrfToken(deadlineAt, requestContext, signal) {
     if (csrfToken) return Promise.resolve(csrfToken);
-    var context = Object.assign({}, requestContext, { path: apiPrefix + '/csrf', method: 'GET', attempt: 1 });
+    var context = Object.assign({}, requestContext, { path: apiPrefix + '/csrf', method: 'GET', attempt: 1,
+      refreshPrimary: null, requestId: requestContext?.refreshId ? clientRequestId() : requestContext?.requestId });
     return Promise.resolve().then(function () {
       return fetchWithinDeadline(context.path, {
         method: 'GET',
         signal: signal,
         credentials: 'include',
-        headers: Object.assign({ Accept: 'application/json' }, requestContext && requestContext.requestId ? { 'X-Request-ID': requestContext.requestId } : {})
+        headers: Object.assign({ Accept: 'application/json' }, context.requestId ? { 'X-Request-ID': context.requestId } : {})
       }, deadlineAt, context);
     }).then(function (result) {
       if (!result.ok || !result.json || !result.json.token) {
@@ -14519,10 +14773,12 @@ function dynamicPagesClientScript() {
       owner: options.owner || uiRequestOwner(),
       action: options.action,
       phase: options.phase,
+      refreshId: options.refreshId,
+      refreshPrimary: options.refreshPrimary,
       blockName: options.blockName
     };
     requestContext.action = options.action || requestContext.owner.action || requestContext.owner.section;
-    if (options.phase === 'publish' || options.phase === 'refresh-snapshot' ||
+    if (['publish', 'refresh-snapshot', 'cache-clear'].includes(options.phase) ||
         ['assistant.semanticPlan', 'assistant.objectFlow', 'assistant.objectFlowApply', 'designer.extraction'].indexOf(requestContext.action) !== -1) {
       requestContext.requestSent = false;
     }
@@ -14533,6 +14789,7 @@ function dynamicPagesClientScript() {
       credentials: 'include',
       headers: { Accept: 'application/json', 'X-Request-ID': requestContext.requestId }
     };
+    if (options.refreshId) fetchOptions.headers['X-CMDP-Refresh-ID'] = options.refreshId;
     if (options.body !== undefined) {
       fetchOptions.headers['Content-Type'] = 'application/json';
       try { fetchOptions.body = JSON.stringify(options.body); }
@@ -14733,6 +14990,7 @@ function dynamicPagesClientScript() {
     var selector = diagram && (diagram.name || diagram.title || diagram.d2 && diagram.d2.sourceHash) || '';
     params.diagram = selector || String(Number.isFinite(diagramIndex) ? diagramIndex : 0);
     if (boot.publicRuntime || result && result.downloadMode === 'public') return publicSnapshotRunPath(templateCode, params);
+    if (typeof diagram?.diagramId === 'string' && diagram.diagramId) params.diagram = diagram.diagramId;
     if (Number.isInteger(diagram.viewerDiagramIndex)) {
       return runtimeRunPath(templateCode, params, false, false, true) + '&cmdpTable=' + encodeURIComponent(JSON.stringify({
         op: 'diagram', index: diagram.viewerDiagramIndex, selections: activeRuntimeSelections(diagram.viewerSelectors || [])
@@ -14846,8 +15104,10 @@ function dynamicPagesClientScript() {
   function captureVisibleDesignerState() {
     captureRuntimeSettingsFields();
     var selected = state.selectedTemplate || emptyTemplate();
+    var liveSection = currentManualDraftEditor();
+    flushManualDraft();
     try {
-      if (hasField('cmdp-code') || hasField('cmdp-description') || hasField('cmdp-active') || hasField('cmdp-template-kind') || hasField('cmdp-spec') || hasField('cmdp-params-schema') || hasField('cmdp-result-schema')) {
+      if (!liveSection && (hasField('cmdp-code') || hasField('cmdp-description') || hasField('cmdp-active') || hasField('cmdp-template-kind') || hasField('cmdp-spec') || hasField('cmdp-params-schema') || hasField('cmdp-result-schema'))) {
         var code = readTemplateCode(selected);
         var capturedSpec = assistantSpecWithPrompts(applyTemplateKindFromEditor(readCurrentSpec(selected.spec || defaultSpec())));
         capturedSpec = applySourceReadPolicy(capturedSpec, selected, false);
@@ -14860,18 +15120,18 @@ function dynamicPagesClientScript() {
           resultSchema: readCurrentResultSchema(selected.resultSchema || {})
         });
       }
-      if (document.querySelectorAll('[data-param-row]').length) {
+      if (!liveSection && document.querySelectorAll('[data-param-row]').length) {
         var specData = readSpecWithParamEditor();
         updateSelectedFromEditor(specData.spec);
         state.runParams = Object.assign({}, specData.examples || {}, state.runParams || {});
       }
-      if (document.querySelectorAll('[data-view-column-row]').length) {
+      if (!liveSection && document.querySelectorAll('[data-view-column-row]').length) {
         state.viewComposerDraft = captureViewComposerDraftFromDom();
       }
-      if (document.querySelectorAll('[data-object-selection]').length) {
+      if (!liveSection && document.querySelectorAll('[data-object-selection]').length) {
         state.objectGroupDraft = captureObjectGroupDraftFromDom();
       }
-      if (document.querySelectorAll('[data-flow-operation]').length) {
+      if (!liveSection && document.querySelectorAll('[data-flow-operation]').length) {
         state.relationDraft = captureRelationDraftFromDom();
       }
       if (document.getElementById('cmdp-assistant-object-flow')) {
@@ -14880,16 +15140,16 @@ function dynamicPagesClientScript() {
       if (hasField('cmdp-diagram-import-source') || document.querySelector('[data-diagram-import-binding-row], [data-diagram-import-placement-mapping]')) {
         captureDiagramImportProposalFromDom();
       }
-      if (document.querySelector('#cmdp-visualization-editor[data-visualization-edited], #cmdp-diagram-editor[data-diagram-fields-edited]')) {
+      if (!liveSection && document.querySelector('#cmdp-visualization-editor[data-visualization-edited], #cmdp-diagram-editor[data-diagram-fields-edited]')) {
         updateSelectedFromEditor(applyVisualizationToSpec(state.selectedTemplate.spec || defaultSpec(), false));
       }
-      if (hasField('cmdp-publish-mode')) {
+      if (!liveSection && hasField('cmdp-publish-mode')) {
         updateSelectedFromEditor(applyPublicationToSpec(state.selectedTemplate.spec || defaultSpec(), false));
       }
-      if (hasField('cmdp-cache-enabled')) {
+      if (!liveSection && hasField('cmdp-cache-enabled')) {
         updateSelectedFromEditor(applyCacheToSpec(state.selectedTemplate.spec || defaultSpec(), false));
       }
-      if (hasField('cmdp-cmdb-build-language')) {
+      if (!liveSection && hasField('cmdp-cmdb-build-language')) {
         updateSelectedFromEditor(applyCmdbBuildViewToSpec(state.selectedTemplate.spec || defaultCmdbBuildViewSpecClient(), false));
       }
       if (hasField('cmdp-assistant-intent')) {
@@ -15801,6 +16061,9 @@ function dynamicPagesClientScript() {
       state.assistantDiagramInterpretResult = null;
       state.assistantDiagramMappingResult = null;
       state.assistantDiagramMappingResume = null;
+      state.assistantDiagramGeneration = null;
+      state.assistantDiagramAutoApply = null;
+      state.assistantDiagramApplyOperation = null;
     }
     var diagram = firstDiagramSpec(spec);
     var authoringStatus = diagramAuthoringStatusForEditorSpec(spec);
@@ -15878,6 +16141,11 @@ function dynamicPagesClientScript() {
     if (event.target.closest?.('#cmdp-object-group-editor') && event.target.matches(
       '[data-object-selection-field], [data-object-scope-field], [data-object-scope-source-card], [data-reference-id-comparison], [data-object-group-case-sensitive], [data-object-group-skip-missing]'
     )) markObjectGroupUnapplied();
+    if (currentManualDraftEditor()?.contains(event.target) &&
+        event.target.matches('input, textarea, select') &&
+        !event.target.matches('#cmdp-run-params, [data-run-param-field]')) {
+      scheduleManualDraft(false);
+    }
   }
   document.addEventListener('input', invalidateUiDiagnosticRevision);
   document.addEventListener('change', invalidateUiDiagnosticRevision);
@@ -16432,7 +16700,7 @@ function dynamicPagesClientScript() {
   function catalogClassLabel(item) {
     var name = String(item && item.name || '').trim();
     var description = String(item && item.description || '').trim();
-    if (description && description !== name) return name + ' - ' + description;
+    if (description && description !== name) return description + ' (' + name + ')';
     return name;
   }
 
@@ -16440,19 +16708,13 @@ function dynamicPagesClientScript() {
     return (String(item && item.description || '') + ' ' + String(item && item.name || '')).toLowerCase();
   }
 
-  function catalogClassOptionRows(selectedName) {
-    var classes = catalogClasses().slice();
-    var byName = {};
+  function catalogClassOptionRows(source) {
+    var classes = (source || catalogClasses()).slice();
+    var byName = Object.create(null);
     classes.forEach(function (item) {
       if (item && item.name) byName[String(item.name).toLowerCase()] = item;
     });
-    if (selectedName && !byName[String(selectedName).toLowerCase()]) {
-      var missing = { name: selectedName, description: '' };
-      classes.unshift(missing);
-      byName[String(selectedName).toLowerCase()] = missing;
-    }
-
-    var childrenByParent = {};
+    var childrenByParent = Object.create(null);
     var roots = [];
     classes.forEach(function (item) {
       var parent = String(item && item.parent || '').toLowerCase();
@@ -16471,7 +16733,7 @@ function dynamicPagesClientScript() {
     }
 
     var rows = [];
-    var visited = {};
+    var visited = Object.create(null);
     function visit(item, depth) {
       if (!item || !item.name) return;
       var key = String(item.name).toLowerCase();
@@ -16479,7 +16741,8 @@ function dynamicPagesClientScript() {
       visited[key] = true;
       rows.push({
         name: item.name,
-        label: (depth ? new Array(depth + 1).join('--') + ' ' : '') + catalogClassLabel(item)
+        depth: depth,
+        label: catalogClassLabel(item)
       });
       sortItems(childrenByParent[key] || []).forEach(function (child) {
         visit(child, depth + 1);
@@ -16612,19 +16875,9 @@ function dynamicPagesClientScript() {
   }
 
   function renderCatalogClassSelector(className) {
-    var classes = catalogClassOptionRows(className);
-    if (!classes.length) return '';
-    return [
-      '<div class="row" style="margin-top:8px">',
-      '<label>' + t('selectFromCatalog') + '<select id="cmdp-catalog-class">',
-      '<option value=""></option>',
-      classes.map(function (item) {
-        var selected = item.name === className ? ' selected' : '';
-        return '<option value="' + escapeHtml(item.name || '') + '"' + selected + '>' + escapeHtml(item.label || item.name || '') + '</option>';
-      }).join(''),
-      '</select></label>',
-      '</div>'
-    ].join('');
+    if (!className && !catalogClasses().length) return '';
+    return '<div class="row" style="margin-top:8px">' +
+      renderCatalogClassPicker('id="cmdp-catalog-class"', className, 'selectFromCatalog', 'cmdp-catalog-class-label') + '</div>';
   }
 
   function renderCatalogPathHints(className) {
@@ -17052,25 +17305,22 @@ function dynamicPagesClientScript() {
     return diagramImportFieldDisplayLabel(stage && stage.className || '', fieldName);
   }
 
-  function renderDiagramImportClassOptions(selectedName) {
-    var classes = catalogClassOptionRows(selectedName);
-    return '<option value=""></option>' + classes.map(function (item) {
-      var name = String(item && item.name || '');
-      var catalogItem = catalogClassByName(name);
-      return '<option value="' + escapeHtml(name) + '"' + (name === selectedName ? ' selected' : '') + '>' +
-        escapeHtml(diagramImportCatalogDisplayLabel(name, catalogItem && catalogItem.description || '')) + '</option>';
-    }).join('');
+  function classPickerKinds(kind) {
+    return ['class', 'schemaParent', 'viewLargeClass'].includes(kind);
   }
 
-  function renderClassOptions(selectedName) {
-    var classes = catalogClassOptionRows(selectedName);
-    return '<option value=""></option>' + classes.map(function (item) {
-      return '<option value="' + escapeHtml(item.name || '') + '"' + (item.name === selectedName ? ' selected' : '') + '>' + escapeHtml(item.label || item.name || '') + '</option>';
-    }).join('');
+  function classPickerSelectedOptions(name, kind) {
+    if (!name) return [];
+    var item = kind === 'schemaParent' ? schemaParentClasses().find(function (parent) { return parent.name === name; }) : catalogClassByName(name);
+    return [{ value: name, label: item ? catalogClassLabel(item) : name }];
   }
 
-  function renderObjectGroupSourceClassOptions(selectedName) {
-    return renderClassOptions(selectedName);
+  function renderCatalogClassPicker(field, name, label, labelId, kind, help) {
+    kind = kind || 'class';
+    return '<div class="setting-field"><span id="' + labelId + '">' + escapeHtml(t(label)) + '</span>' +
+      renderCatalogFieldPicker(field, name, classPickerSelectedOptions(name, kind), {
+        kind: kind, labelledby: labelId, describedby: help ? labelId + '-help' : ''
+      }) + (help ? '<span id="' + labelId + '-help" class="muted">' + escapeHtml(t(help)) + '</span>' : '') + '</div>';
   }
 
   function renderDomainOptions(selectedName) {
@@ -18111,8 +18361,10 @@ function dynamicPagesClientScript() {
     var resultTables = spec && spec.result && Array.isArray(spec.result.tables) ? spec.result.tables : [];
     var cardSteps = steps.filter(isDataSelectionStep);
     if (cardSteps.length) {
+      var viewSources = getStoredVisualModel(spec, 'viewComposer')?.sources;
       var selections = cardSteps.map(function (selection, index) {
-        var table = resultTables.find(function (item) { return item && item.name === selection.as; }) || {};
+        var table = resultTables.find(function (item) { return item && item.name === selection.as; }) ||
+          (Array.isArray(viewSources) && viewSources.find(function (item) { return item?.alias === selection.as; })) || {};
         var filters = Array.isArray(selection.filters || selection.where) ? (selection.filters || selection.where) : [];
         return normalizeObjectSelection({
           name: table.title || table.label || defaultObjectSelectionName(index),
@@ -18381,18 +18633,22 @@ function dynamicPagesClientScript() {
     var selected = String(selectedName || '');
     var label = catalogFieldPickerSelectedLabel(initialOptions, selected);
     var disabled = Boolean(context.disabled);
-    var paged = context.matching || ['set-key', 'view', 'viewLargeResult', 'viewLargeMatch', 'viewLargeAttribute'].includes(context.kind);
+    var classPicker = classPickerKinds(context.kind);
+    var paged = classPicker || context.matching || ['set-key', 'view', 'viewLargeResult', 'viewLargeMatch', 'viewLargeAttribute'].includes(context.kind);
+    var listId = classPicker ? context.labelledby + '-options' : '';
     var contextAttributes = Object.keys(context).map(function (key) {
       if (key === 'disabled' || key === 'labelledby' || key === 'describedby') return '';
       return ' data-catalog-field-picker-' + escapeHtml(key) + '="' + escapeHtml(String(context[key] || '')) + '"';
     }).join('');
-    return '<div class="catalog-field-picker" data-catalog-field-picker' + (paged ? ' data-catalog-field-picker-paged' : '') + contextAttributes + '>' +
+    return '<div class="catalog-field-picker" data-catalog-field-picker' + (paged ? ' data-catalog-field-picker-paged' : '') + (classPicker ? ' data-catalog-class-picker' : '') + contextAttributes + '>' +
       '<input type="hidden" data-catalog-field-picker-value data-catalog-field-picker-selected-label="' + escapeHtml(label) + '" ' + fieldAttribute + ' value="' + escapeHtml(selected) + '"' + (disabled ? ' disabled' : '') + '>' +
-      '<button type="button" class="catalog-field-picker-toggle" data-action="catalog-field-picker-toggle" aria-expanded="false"' + (context.labelledby ? ' id="' + escapeHtml(context.labelledby + '-value') + '" aria-labelledby="' + escapeHtml(context.labelledby + ' ' + context.labelledby + '-value') + '"' : '') + (context.describedby ? ' aria-describedby="' + escapeHtml(context.describedby) + '"' : '') + (disabled ? ' disabled' : '') + '>' + escapeHtml(label || t('fieldPickerChoose')) + '</button>' +
+      '<button type="button" class="catalog-field-picker-toggle" data-action="catalog-field-picker-toggle" aria-expanded="false"' + (context.labelledby ? ' id="' + escapeHtml(context.labelledby + '-value') + '" aria-labelledby="' + escapeHtml(context.labelledby + ' ' + context.labelledby + '-value') + '"' : '') + (context.describedby ? ' aria-describedby="' + escapeHtml(context.describedby) + '"' : '') + (disabled ? ' disabled' : '') + '>' + escapeHtml(label || t(classPicker ? 'classPickerChoose' : 'fieldPickerChoose')) + '</button>' +
       (context.matching ? '<small class="catalog-field-picker-path matching-picker-detail" data-matching-picker-detail>' + escapeHtml(selected) + '</small>' : '') +
       '<div class="catalog-field-picker-menu" data-catalog-field-picker-menu hidden>' +
       (context.matching ? renderMatchingPickerScopes() : '') +
-      '<input type="search" data-catalog-field-picker-search placeholder="' + escapeHtml(t('fieldPickerSearch')) + '" autocomplete="off" aria-label="' + escapeHtml(t('fieldPickerSearchAria')) + '"><div role="listbox" data-catalog-field-picker-results>' +
+      '<input type="search" data-catalog-field-picker-search placeholder="' + escapeHtml(t(classPicker ? 'classPickerSearch' : 'fieldPickerSearch')) + '" autocomplete="off" aria-label="' + escapeHtml(t(classPicker ? 'classPickerSearch' : 'fieldPickerSearchAria')) + '"' +
+      (classPicker ? ' role="combobox" aria-expanded="true" aria-autocomplete="list" aria-controls="' + escapeHtml(listId) + '"' : '') +
+      '><div role="listbox" data-catalog-field-picker-results' + (classPicker ? ' id="' + escapeHtml(listId) + '" aria-labelledby="' + escapeHtml(context.labelledby) + '"' : '') + '>' +
       renderCatalogFieldPickerPrompt() + '</div>' + (paged ? '<div data-catalog-field-picker-pages></div>' : '') + '</div></div>';
   }
 
@@ -18591,9 +18847,6 @@ function dynamicPagesClientScript() {
   function catalogFieldPickerOptions(picker, query) {
     if (!picker) return [];
     var kind = String(picker.getAttribute('data-catalog-field-picker-kind') || '').trim();
-    if (kind === 'viewLargeClass') return catalogClassOptionRows('').map(function (item) {
-      return { value: item.name, label: item.label || item.name };
-    });
     if (kind === 'scope') {
       var rootClass = picker.getAttribute('data-catalog-field-picker-class') || '';
       var targetClass = picker.getAttribute('data-catalog-field-picker-card-class') || '';
@@ -18888,11 +19141,12 @@ function dynamicPagesClientScript() {
     var candidates = container.matches?.('[data-catalog-field-picker-paged]') ? [container]
       : Array.from(container.querySelectorAll('[data-catalog-field-picker-paged]'));
     var pickers = candidates.filter(function (picker) {
-      return Boolean(picker.querySelector('[data-catalog-field-picker-value]')?.value);
+      return !picker.hasAttribute('data-catalog-class-picker') && Boolean(picker.querySelector('[data-catalog-field-picker-value]')?.value);
     });
     if (!pickers.length) return;
     var spec = readCurrentSpec();
     var sessionInstance = state.sessionInstance;
+    var owner = uiRequestOwner();
     pickers.forEach(function (picker) {
       var field = picker.querySelector('[data-catalog-field-picker-value]');
       var toggle = fieldPickerToggle(picker);
@@ -18903,8 +19157,10 @@ function dynamicPagesClientScript() {
         var result = pagedCatalogPickerRows(picker, spec, '', selected);
         var option = result.rows.find(function (row) { return row.value === selected; });
         var setKey = result.query.scope === 'keys';
-        var load = setKey && option ? null : loadMatchingPickerFields(result.query.missing, attempts);
-        var label = load ? t('fieldPickerLoading') : option?.label || (setKey
+        if (setKey && !uiDiagnosticIsCurrent({ owner: owner }, false, true)) return;
+        var incomplete = setKey && result.query.missing.size && (!option || option.partial);
+        var load = setKey && !incomplete ? null : loadMatchingPickerFields(result.query.missing, attempts);
+        var label = load ? t('fieldPickerLoading') : (!incomplete && option?.label) || (setKey
           ? t(result.query.missing.size ? 'setKeyMetadataUnavailable' : 'setKeyUnavailable', {
             source: result.query.source
           })
@@ -18964,13 +19220,53 @@ function dynamicPagesClientScript() {
     visible.searchTruncated = query.searchTruncated;
     visible.searchCandidateLimit = query.searchCandidateLimit;
     results.innerHTML = renderCatalogFieldPickerRows(visible, selected, '');
+    renderCatalogPickerPagination(picker, page, last, first, visible.length, ordered.length);
+    picker.removeAttribute('data-catalog-field-picker-active-index');
+    picker._catalogFieldPickerOptions = visible;
+  }
+
+  function renderCatalogPickerPagination(picker, page, last, first, count, total) {
     var nav = picker.querySelector('[data-catalog-field-picker-pages]');
     nav.innerHTML = last ? '<div class="toolbar"><button type="button" data-action="catalog-field-picker-page" data-catalog-field-picker-page="previous"' +
       (page ? '' : ' disabled') + '>' + escapeHtml(t('fieldPickerPrevious')) + '</button><span role="status">' +
-      escapeHtml(t('fieldPickerPage', { first: first + 1, last: first + visible.length, total: ordered.length })) + '</span><button type="button" data-action="catalog-field-picker-page" data-catalog-field-picker-page="next"' +
+      escapeHtml(t('fieldPickerPage', { first: first + 1, last: first + count, total: total })) + '</span><button type="button" data-action="catalog-field-picker-page" data-catalog-field-picker-page="next"' +
       (page === last ? ' disabled' : '') + '>' + escapeHtml(t('fieldPickerNext')) + '</button></div>' : '';
+  }
+
+  function refreshClassPicker(picker, input, field, results, kind) {
+    var text = input.value.trim();
+    var needle = text.toLowerCase();
+    var search = picker._matchingFieldSearch;
+    if (!search || search.text !== text) {
+      var rows = catalogClassOptionRows(kind === 'schemaParent' ? schemaParentClasses() : null);
+      var matches = rows.filter(function (row) {
+        return !needle || row.label.toLowerCase().includes(needle);
+      });
+      var options = matches.map(function (row) {
+        return { value: row.name, label: row.label, depth: needle ? 0 : row.depth };
+      });
+      if (!needle && kind !== 'schemaParent') options.unshift({ value: '', label: t('classPickerNone') });
+      if (kind === 'schemaParent' && /^[a-zA-Z][a-zA-Z0-9_]*$/.test(text) && !rows.some(function (row) { return row.name.toLowerCase() === needle; })) {
+        options.push({ value: text, label: text, display: t('schemaParentUseName', { name: text }) });
+      }
+      search = picker._matchingFieldSearch = { text: text, page: 0, result: options };
+    }
+    var pageSize = 60;
+    var last = Math.max(0, Math.ceil(search.result.length / pageSize) - 1);
+    var page = search.page = Math.min(search.page, last);
+    var first = page * pageSize;
+    var visible = search.result.slice(first, first + pageSize);
+    results.innerHTML = visible.map(function (option, index) {
+      return '<button type="button" role="option" tabindex="-1" id="' + escapeHtml(results.id + '-' + index) +
+        '" aria-selected="' + String(field.value === option.value) + '" data-action="catalog-field-picker-select" data-catalog-field-picker-value="' +
+        escapeHtml(option.value) + '"' + (option.display ? ' data-catalog-class-manual' : '') + ' title="' + escapeHtml(option.display || option.label) +
+        '"><span style="padding-inline-start:' + Math.min(8, option.depth || 0) * 10 + 'px">' + escapeHtml(option.display || option.label) + '</span></button>';
+    }).join('') || '<div class="catalog-field-picker-empty" role="status">' + escapeHtml(t('fieldPickerNoMatches')) + '</div>';
+    renderCatalogPickerPagination(picker, page, last, first, visible.length, search.result.length);
     picker.removeAttribute('data-catalog-field-picker-active-index');
-    picker._catalogFieldPickerOptions = visible;
+    input.removeAttribute('aria-activedescendant');
+    results.scrollTop = 0;
+    scheduleFieldPickerMenuPosition(picker);
   }
 
   function refreshMatchingFieldPicker(picker, input, field, results, text) {
@@ -19038,6 +19334,11 @@ function dynamicPagesClientScript() {
     var results = picker.querySelector('[data-catalog-field-picker-results]');
     if (!hidden || !results) return;
     var query = String(input.value || '').trim();
+    var kind = picker.getAttribute('data-catalog-field-picker-kind');
+    if (classPickerKinds(kind)) {
+      refreshClassPicker(picker, input, hidden, results, kind);
+      return;
+    }
     if (picker.hasAttribute('data-catalog-field-picker-paged')) {
       refreshMatchingFieldPicker(picker, input, hidden, results, query);
       return;
@@ -19074,6 +19375,10 @@ function dynamicPagesClientScript() {
   function scheduleCatalogFieldPickerResults(input) {
     if (!input) return;
     var picker = input.closest('[data-catalog-field-picker-paged]');
+    if (classPickerKinds(picker?.getAttribute('data-catalog-field-picker-kind'))) {
+      refreshCatalogFieldPickerResults(input);
+      return;
+    }
     if (picker?._matchingFieldSearch && picker._matchingFieldSearch.text !== input.value.trim()) {
       picker._matchingFieldSearch = null;
       picker._catalogFieldPickerOptions = [];
@@ -19112,6 +19417,8 @@ function dynamicPagesClientScript() {
         refreshCatalogFieldPickerResults(input);
       } else if (picker.hasAttribute('data-catalog-field-picker-set-key')) {
         picker._matchingPickerScope = 'keys';
+        refreshCatalogFieldPickerResults(input);
+      } else if (classPickerKinds(picker.getAttribute('data-catalog-field-picker-kind'))) {
         refreshCatalogFieldPickerResults(input);
       }
       scheduleFieldPickerMenuPosition(picker);
@@ -19271,7 +19578,11 @@ function dynamicPagesClientScript() {
     var selectedPath = String(target.getAttribute('data-catalog-field-picker-path') || '');
     if (selectedPath) hidden.setAttribute('data-catalog-field-picker-selected-path', selectedPath);
     else hidden.removeAttribute('data-catalog-field-picker-selected-path');
-    var selectedLabel = String(target.querySelector('span') && target.querySelector('span').textContent || hidden.value || t('fieldPickerChoose')).trim();
+    var classKind = picker.getAttribute('data-catalog-field-picker-kind');
+    var isClass = classPickerKinds(classKind);
+    var selectedLabel = isClass
+      ? classPickerSelectedOptions(value, classKind)[0]?.label || t('classPickerChoose')
+      : String(target.querySelector('span') && target.querySelector('span').textContent || hidden.value || t('fieldPickerChoose')).trim();
     hidden.setAttribute('data-catalog-field-picker-selected-label', selectedLabel);
     toggle.textContent = selectedLabel;
     var selectedOption = (picker._catalogFieldPickerOptions || []).find(function (item) { return item.value === value; });
@@ -19285,8 +19596,13 @@ function dynamicPagesClientScript() {
       detail.textContent = matchingPickerFieldDetail(selectedOption, value);
     }
     closeCatalogFieldPickers();
-    clearDraftExecutionState({ clearExtractionSource: true });
+    if (!isClass || classKind === 'viewLargeClass' || hidden.matches('[data-relation-operation-field], [data-exists-related-field]')) {
+      clearDraftExecutionState({ clearExtractionSource: true });
+    }
     hidden.dispatchEvent(new Event('change', { bubbles: true }));
+    if (isClass && (document.activeElement === document.body || picker.contains(document.activeElement))) {
+      document.getElementById(toggle.id)?.focus();
+    }
   }
 
   function removeCatalogFieldPickerField(target) {
@@ -19887,7 +20203,7 @@ function dynamicPagesClientScript() {
     var ruleRows = rules.map(function (rule, ruleIndex) {
       return renderObjectGroupScopeRuleRow(rule, selection.className, selections, index, selection.from, spec, ruleIndex, hints[ruleIndex]);
     }).join('');
-    var classId = index === 0 ? ' id="cmdp-object-class"' : '';
+    var classId = index === 0 ? 'id="cmdp-object-class" ' : '';
     var rowsId = index === 0 ? ' id="cmdp-object-scope-rows"' : '';
     var limitFieldId = 'cmdp-object-row-limit-' + index;
     var sourceFieldId = 'cmdp-object-source-' + index;
@@ -19915,7 +20231,7 @@ function dynamicPagesClientScript() {
       '<div><button data-action="add-object-scope-row">' + t('addObjectGroupRule') + '</button><button data-action="remove-object-selection" data-object-selection-index="' + index + '"' + (dependencies.length ? ' disabled title="' + escapeHtml(t('objectSelectionDeleteDependencies', { items: dependencies.join(', ') })) + '"' : '') + '>' + escapeHtml(t('removeObjectSelection')) + '</button></div></div>',
       '<div class="settings-grid">',
       '<input type="hidden" data-object-selection-field="alias" value="' + escapeHtml(selection.alias || objectSelectionAlias(index)) + '">',
-      '<label>' + t('objectGroupSourceClass') + '<select' + classId + ' data-object-selection-field="className">' + renderObjectGroupSourceClassOptions(selection.className) + '</select></label>',
+      renderCatalogClassPicker(classId + 'data-object-selection-field="className"', selection.className, 'objectGroupSourceClass', 'cmdp-object-class-label-' + index),
       '<div class="setting-field"><div class="field-label-row"><label for="' + sourceFieldId + '">' + t('objectSelectionFrom') + '</label>' +
         renderFieldHelp(sourceFieldId, t('objectSelectionFrom'), t('objectSelectionFromHelp'), true) + '</div>' +
         (assistantManagedObjectFlow(spec)
@@ -19952,7 +20268,8 @@ function dynamicPagesClientScript() {
     var availableIds = selections.map(objectGroupSelectionId);
     if (availableIds.indexOf(state.objectGroupExpandedSelectionId) === -1) state.objectGroupExpandedSelectionId = availableIds[0] || '';
     return [
-      '<section class="section" id="cmdp-object-group-editor"><h2>' + t('objectGroupEditor') + '</h2>',
+      '<section class="section" id="cmdp-object-group-editor"><div class="section-title-row"><h2>' + t('objectGroupEditor') + '</h2>' +
+      renderActionButton('add-object-selection', t('addObjectSelection')) + '</div>',
       '<p class="muted">' + t('objectGroupHelp') + '</p>',
       selections.map(function (selection, index) { return renderObjectGroupSelection(selection, index, spec, objectGroupSelectionId(selection, index) === state.objectGroupExpandedSelectionId, selections); }).join(''),
       renderObjectGroupRegexExamples(),
@@ -20465,12 +20782,14 @@ function dynamicPagesClientScript() {
   function assertSetKeyMetadataReady(spec, model, operationIndex, alias, selectedKeys) {
     var rows = setOperationColumnRows(spec, model, operationIndex, alias);
     if (!rows.missingClasses.size || (selectedKeys || []).every(function (key) {
-      return !key || rows.some(function (row) { return row.value === key; });
+      return !key || rows.some(function (row) { return row.value === key && !row.partial; });
     })) return;
     var load = loadMatchingPickerFields(rows.missingClasses, new Set());
-    throw new Error(t(load ? 'setKeyMetadataLoading' : 'setKeyMetadataUnavailable', {
+    var error = new Error(t(load ? 'setKeyMetadataLoading' : 'setKeyMetadataUnavailable', {
       source: operationLabelForInput(model, operationIndex, alias, spec)
     }));
+    error.setKeyMetadataLoad = load;
+    throw error;
   }
 
   function renderSetOperationTypeOptions(selected) {
@@ -20547,7 +20866,7 @@ function dynamicPagesClientScript() {
       '<div class="settings-grid">',
       '<label>' + t('relationOperationFrom') + '<select data-relation-operation-field="from">' + renderPriorMaterializedAliasOptions(model, operationIndex, operation.from, spec) + '</select></label>',
       '<label>' + t('relationDomain') + '<select data-relation-operation-field="domain">' + renderDomainOptions(operation.domain) + '</select></label>',
-      '<label>' + t('relationTargetClass') + '<select data-relation-operation-field="targetClass">' + renderClassOptions(operation.targetClass) + '</select></label>',
+      renderCatalogClassPicker('data-relation-operation-field="targetClass"', operation.targetClass, 'relationTargetClass', 'cmdp-relation-class-label-' + operationIndex),
       '<label>' + t('relationDirection') + '<select data-relation-operation-field="direction">' + renderRelationDirectionOptions(operation.direction) + '</select></label>',
       '<input type="hidden" data-relation-operation-field="as" value="' + escapeHtml(operation.as) + '">',
       '</div>',
@@ -20583,7 +20902,7 @@ function dynamicPagesClientScript() {
       '<label>' + t('existsRelatedFrom') + '<select data-exists-related-field="from">' + renderPriorMaterializedAliasOptions(model, operationIndex, operation.from, spec) + '</select></label>',
       '<label>' + t('existsRelatedWith') + '<select data-exists-related-field="with">' + renderPriorMaterializedAliasOptions(model, operationIndex, operation.with, spec) + '</select></label>',
       '<label>' + t('relationDomain') + '<select data-exists-related-field="domain">' + renderDomainOptions(operation.domain) + '</select></label>',
-      '<label>' + t('relationTargetClass') + '<select data-exists-related-field="targetClass">' + renderClassOptions(operation.targetClass) + '</select></label>',
+      renderCatalogClassPicker('data-exists-related-field="targetClass"', operation.targetClass, 'relationTargetClass', 'cmdp-exists-class-label-' + operationIndex),
       '<label>' + t('relationDirection') + '<select data-exists-related-field="direction">' + renderRelationDirectionOptions(operation.direction) + '</select></label>',
       '<input type="hidden" data-exists-related-field="as" value="' + escapeHtml(operation.as) + '">',
       '</div>',
@@ -20695,7 +21014,8 @@ function dynamicPagesClientScript() {
       group(t('menuSettings'), [
         { section: 'schema', label: t('menuSchema') },
         { section: 'general-settings', label: t('menuGeneralSettings') },
-        { section: 'settings', label: t('menuRuntimeSettings') }
+        { section: 'settings', label: t('menuRuntimeSettings') },
+        { section: 'assistant-settings', label: t('assistantSettings') }
       ]),
       group(t('menuHelp'), [
         { section: 'diagnostics', label: t('menuDiagnostics') }
@@ -20953,17 +21273,14 @@ function dynamicPagesClientScript() {
     }
     if (state.assistantFlowInvalidated) return { disabled: true, text: t('flowApplyInvalidated') };
     if (!state.assistantFlowProposal) return { disabled: true, text: t('flowApplyNeedsDraft') };
-    if (!state.assistantFlowCanApply) return { disabled: true, text: state.assistantFlowErrors.length ? t('assistantFlowOwnershipIncomplete') : t('flowApplyNotAllowed') };
+    if (!state.assistantFlowCanApply || state.assistantFlowErrors.length) return { disabled: true, text: state.assistantFlowErrors.length ? t('assistantFlowOwnershipIncomplete') : t('flowApplyNotAllowed') };
     return { disabled: false, text: '' };
   }
 
   function refreshAssistantFlowApplyStatus() {
-    var button = document.querySelector('button[data-action="assistant-flow-apply"]');
     var status = document.getElementById('cmdp-assistant-flow-apply-status');
-    if (!button || !status) return;
-    var current = assistantFlowApplyStatus();
-    button.disabled = current.disabled;
-    status.textContent = current.text;
+    if (!status) return;
+    status.textContent = assistantFlowApplyStatus().text;
     if (state.message?.owner && !uiDiagnosticIsCurrent({ owner: state.message.owner })) {
       document.querySelector('[data-authoring-operation-message]')?.remove();
     }
@@ -21088,7 +21405,7 @@ function dynamicPagesClientScript() {
       '<div class="toolbar"><button type="button" data-action="assistant-flow-block-add"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantFlowAddBlock')) + '</button></div>',
       renderAssistantPromptAutosaveControl(),
       unresolvedNotice,
-      '<div class="toolbar"><button type="button" data-action="assistant-flow-prepare"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantPrepareSemanticPlan')) + '</button>' + (semanticPlanRetryAvailable ? '<button type="button" data-action="assistant-flow-prepare-retry"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantRetrySemanticPlan')) + '</button>' : '') + '<button type="button" data-action="assistant-flow-generate"' + (flowGenerationBlocked ? ' disabled' + (unresolvedBlocks.length ? ' aria-describedby="cmdp-assistant-flow-unresolved"' : '') : '') + '>' + escapeHtml(t('assistantGenerateFlow')) + '</button>' + (flowPlanRetryAvailable ? '<button type="button" data-action="assistant-flow-generate-retry"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantRetryFlowPlan')) + '</button>' : '') + '<button type="button" class="primary" data-action="assistant-flow-apply" aria-describedby="cmdp-assistant-flow-apply-status"' + (applyStatus.disabled ? ' disabled' : '') + '>' + escapeHtml(t('assistantApplyFlow')) + '</button></div>',
+      '<div class="toolbar"><button type="button" data-action="assistant-flow-prepare"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantPrepareSemanticPlan')) + '</button>' + (semanticPlanRetryAvailable ? '<button type="button" data-action="assistant-flow-prepare-retry"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantRetrySemanticPlan')) + '</button>' : '') + '<button type="button" data-action="assistant-flow-generate" aria-describedby="' + (unresolvedBlocks.length ? 'cmdp-assistant-flow-unresolved' : 'cmdp-assistant-flow-apply-status') + '"' + (flowGenerationBlocked ? ' disabled' : '') + '>' + escapeHtml(t('assistantGenerateFlow')) + '</button>' + (flowPlanRetryAvailable ? '<button type="button" data-action="assistant-flow-generate-retry"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantRetryFlowPlan')) + '</button>' : '') + '</div>',
       '<p class="muted" id="cmdp-assistant-flow-apply-status" data-assistant-flow-apply-status role="status">' + escapeHtml(applyStatus.text) + '</p>',
       semanticPreview,
       flowPreview,
@@ -21265,16 +21582,9 @@ function dynamicPagesClientScript() {
     });
   }
 
-  function parentOptionsHtml(selected) {
-    var parents = Array.isArray(state.schemaParents) ? state.schemaParents : [];
-    var names = ['Class'].concat(parents.map(function (item) { return item && item.name; }).filter(Boolean));
-    var unique = [];
-    names.forEach(function (name) {
-      if (unique.indexOf(name) === -1) unique.push(name);
-    });
-    return unique.map(function (name) {
-      return '<option value="' + escapeHtml(name) + '"' + (name === selected ? ' selected' : '') + '>' + escapeHtml(name) + '</option>';
-    }).join('');
+  function schemaParentClasses() {
+    var parents = Array.isArray(state.schemaParents) ? state.schemaParents.filter(function (item) { return item && item.name; }) : [];
+    return parents.some(function (item) { return item.name === 'Class'; }) ? parents : [{ name: 'Class' }].concat(parents);
   }
 
   function renderSchemaActionStatus(item) {
@@ -21355,7 +21665,7 @@ function dynamicPagesClientScript() {
       '<div class="visual-grid">',
       '<label>' + t('schemaRootName') + '<input id="cmdp-root" value="' + escapeHtml(root) + '"><span class="muted">' + t('schemaRootHelp') + '</span></label>',
       '<label>' + t('schemaRootDescription') + '<input id="cmdp-schema-description" value="' + escapeHtml(description) + '"></label>',
-      '<label>' + t('schemaParent') + '<input id="cmdp-schema-parent" list="cmdp-schema-parent-list" value="' + escapeHtml(parent) + '"><datalist id="cmdp-schema-parent-list">' + parentOptionsHtml(parent) + '</datalist><span class="muted">' + t('schemaParentHelp') + '</span></label>',
+      renderCatalogClassPicker('id="cmdp-schema-parent"', parent, 'schemaParent', 'cmdp-schema-parent-label', 'schemaParent', 'schemaParentHelp'),
       '</div>',
       state.schemaParents.length ? '' : '<p class="muted">' + t('schemaNoParents') + '</p>',
       needsBootstrap ? '<label class="checkbox checkbox-stacked"><input type="checkbox" id="cmdp-schema-confirm"><span><strong>' + t('schemaConfirmBootstrap') + '</strong><span class="muted">' + t('schemaConflictHelp') + '</span></span></label>' : '',
@@ -21376,14 +21686,16 @@ function dynamicPagesClientScript() {
     ].join('');
   }
 
+  var assistantDiagnosticsPolicyFields = [
+    ['duration', 'assistantDebugDuration', 'captureDurationSec'], ['retention', 'assistantDebugRetention', 'retentionSec'],
+    ['body', 'assistantDebugBody', 'maxBodyBytes'], ['trace', 'assistantDebugTrace', 'maxTraceBytes'], ['storage', 'assistantDebugStorage', 'maxStoredBytes']
+  ];
+
   function renderAssistantDiagnosticsPolicyFields(assistant) {
     if (!state.session || !state.session.rolePrivileges || !state.session.rolePrivileges.admin_classes_modify) return '';
-    var policy = assistant.diagnostics || defaultRuntimeConfig().assistant.diagnostics;
+    var policy = assistant?.diagnostics || defaultRuntimeConfig().assistant.diagnostics;
     var caps = boot.assistantDiagnosticsCaps || {};
-    return assistantDiagnosticsUi.render() + '<div class="visual-grid">' + [
-      ['duration', 'assistantDebugDuration', 'captureDurationSec'], ['retention', 'assistantDebugRetention', 'retentionSec'],
-      ['body', 'assistantDebugBody', 'maxBodyBytes'], ['trace', 'assistantDebugTrace', 'maxTraceBytes'], ['storage', 'assistantDebugStorage', 'maxStoredBytes']
-    ].map(function (field) {
+    return '<div class="visual-grid" id="cmdp-assistant-debug-policy">' + assistantDiagnosticsPolicyFields.map(function (field) {
       return renderNumberSetting('cmdp-assistant-debug-' + field[0], field[1], field[1] + 'Help', policy[field[2]], { min: 1, max: caps[field[2]] });
     }).join('') + '</div>';
   }
@@ -21415,7 +21727,6 @@ function dynamicPagesClientScript() {
       renderNumberSetting('cmdp-assistant-llm-max-request-bytes', 'assistantLlmMaxRequestBytes', 'assistantLlmMaxRequestBytesHelp', llm.maxRequestBytes || 524288, { min: 65536, max: boot.assistantLlmCaps && boot.assistantLlmCaps.maxRequestBytes || 2097152 }),
       renderNumberSetting('cmdp-assistant-llm-max-response-bytes', 'assistantLlmMaxResponseBytes', 'assistantLlmMaxResponseBytesHelp', llm.maxResponseBytes || 1048576, { min: 65536, max: boot.assistantLlmCaps && boot.assistantLlmCaps.maxResponseBytes || 4194304 }),
       '</div>',
-      renderAssistantDiagnosticsPolicyFields(assistant),
       '<h3>' + t('assistantPromptSettings') + '</h3>',
       '<label>' + t('assistantSystemPrompt') + '<textarea id="cmdp-assistant-system-prompt" rows="10" style="width:100%">' + escapeHtml(systemPrompt) + '</textarea><span class="muted">' + escapeHtml(t('assistantSystemPromptHelp')) + '</span></label>',
       '<label>' + t('assistantObjectFlowSemanticSystemPrompt') + '<textarea id="cmdp-assistant-object-flow-semantic-system-prompt" rows="8" style="width:100%">' + escapeHtml(objectFlowSemanticPrompt) + '</textarea></label>',
@@ -21446,25 +21757,26 @@ function dynamicPagesClientScript() {
   function renderRuntimeSettings(config) {
     config = config || { runtimeConfig: defaultRuntimeConfig(), exists: false };
     var runtimeConfig = normalizeRuntimeConfigForEditor(config.runtimeConfig || defaultRuntimeConfig());
-    var runtimeCache = runtimeConfig.runtimeCache || defaultRuntimeConfig().runtimeCache;
     var executionLimits = runtimeConfig.executionLimits || defaultRuntimeConfig().executionLimits;
-    var assistant = runtimeConfig.assistant || defaultRuntimeConfig().assistant;
     return [
       '<section class="section" id="cmdp-runtime-settings"><h2>' + t('runtimeSettings') + '</h2>',
       '<span class="pill ' + (config.exists ? 'ok' : '') + '">' + (config.exists ? t('configCard') : t('defaultConfig')) + '</span>',
       (state.runtimeConfigWarning ? '<p class="notice warning" role="status">' + escapeHtml(state.runtimeConfigWarning) + '</p>' : ''),
       '<div class="form">',
-      '<h3>' + t('runtimeCacheSettings') + '</h3>',
-      renderRuntimeCacheFields(runtimeCache),
-      '<div class="toolbar">' + renderActionButton('save-general-settings', t('saveRuntimeCache')) + '</div>',
       '<h3>' + t('runtimeExecutionLimits') + '</h3>',
       state.config ? renderExecutionLimitFields(executionLimits, !canBootstrapSchema()) :
         '<p class="notice warning" role="status">' + escapeHtml(t('runtimeExecutionSettingsUnavailable')) + '</p>',
-      '<h3>' + t('assistantSettings') + '</h3>',
-      renderAssistantSettingsFields(assistant),
       '</div>',
       '</section>'
     ].join('');
+  }
+
+  function renderAssistantSettings(config) {
+    return '<section class="section" id="cmdp-assistant-settings"><h2>' + t('assistantSettings') + '</h2>' +
+      (state.runtimeConfigWarning ? '<p class="notice warning" role="status">' + escapeHtml(state.runtimeConfigWarning) + '</p>' : '') +
+      (state.config?.runtimeConfig ? '<div class="form">' + renderAssistantSettingsFields(normalizeRuntimeConfigForEditor(config.runtimeConfig).assistant) + '</div>'
+        : '<p class="notice warning" role="status">' + escapeHtml(t('assistantSettingsUnavailable')) + '</p>') +
+      '</section>';
   }
 
   function renderSavedMaximumWarning(executionLimits) {
@@ -21497,14 +21809,48 @@ function dynamicPagesClientScript() {
     ].join('');
   }
 
+  var templateListColumns = [
+    { key: 'description', title: 'description', initialDirection: 'asc' },
+    { key: 'code', title: 'code', initialDirection: 'asc' },
+    { key: 'active', title: 'active', initialDirection: 'desc' },
+    { key: 'updatedAt', title: 'templateUpdatedAt', initialDirection: 'desc' }
+  ];
+
+  function renderTemplateListHead() {
+    var sort = state.templateListSort;
+    return '<tr>' + templateListColumns.map(function (column) {
+      var direction = sort?.key === column.key ? sort.direction : '';
+      var ariaSort = direction ? ' aria-sort="' + (direction === 'asc' ? 'ascending' : 'descending') + '"' : '';
+      return '<th scope="col"' + ariaSort + '><button type="button" class="table-sort" data-action="sort-templates" data-column="' + column.key + '">' +
+        escapeHtml(t(column.title)) + ' <span class="template-sort-indicator" aria-hidden="true">' +
+        (direction === 'asc' ? '&#8593;' : direction === 'desc' ? '&#8595;' : '&#8597;') + '</span></button></th>';
+    }).join('') + '<th scope="col">' + escapeHtml(t('templateListActions')) + '</th></tr>';
+  }
+
+  function renderTemplateListBody(templateRows) {
+    return templateRows || '<tr><td colspan="5">' + escapeHtml(t('noTemplates')) + '</td></tr>';
+  }
+
   function renderTemplateList(templateRows) {
     return [
       '<section class="section" id="cmdp-template-list"><h2>' + t('templates') + '</h2>',
-      '<table class="compact"><thead><tr><th>' + t('code') + '</th><th>' + t('description') + '</th><th>' + t('active') + '</th><th></th></tr></thead><tbody>',
-      templateRows || '<tr><td colspan="4">' + t('noTemplates') + '</td></tr>',
+      '<table class="compact"><thead>' + renderTemplateListHead() + '</thead><tbody>',
+      renderTemplateListBody(templateRows),
       '</tbody></table>',
       '</section>'
     ].join('');
+  }
+
+  function sortTemplateList(key) {
+    var column = templateListColumns.find(function (item) { return item.key === key; });
+    var table = document.querySelector('#cmdp-template-list table');
+    if (!column || !table) return;
+    var previous = state.templateListSort;
+    var direction = previous?.key === key ? (previous.direction === 'asc' ? 'desc' : 'asc') : column.initialDirection;
+    state.templateListSort = { key: key, direction: direction };
+    table.tHead.innerHTML = renderTemplateListHead();
+    table.tBodies[0].innerHTML = renderTemplateListBody(renderTemplateRows());
+    table.tHead.querySelector('[data-column="' + key + '"]')?.focus({ preventScroll: true });
   }
 
   function renderTemplateCopySelector(selected) {
@@ -22102,9 +22448,11 @@ function dynamicPagesClientScript() {
       renderRunParamsEditor(selected),
       '<section class="section" id="cmdp-publication-editor"><h2>' + t('publicationEditor') + '</h2>',
       '<p class="muted">' + t('publicationHelp') + '</p>',
+      '<p class="muted" id="cmdp-publication-cache-clear-blocked" role="status" hidden></p>',
       '<div id="cmdp-publication-inactive" class="notice warning" role="status"' + (inactiveReason ? '' : ' hidden') + '>' +
         escapeHtml(inactiveReason) + '</div>',
-      (publish.mode === 'dynamicUser' ? '<div class="notice">' + escapeHtml(t('publicationDynamicHint')) + '</div>' : ''),
+      '<div class="notice" id="cmdp-publication-dynamic-hint"' + (publish.mode === 'dynamicUser' ? '' : ' hidden') + '>' +
+        escapeHtml(t('publicationDynamicHint')) + '</div>',
       '<div class="notice error">' + escapeHtml(t('publicationWarning')) + '</div>',
       d2Warning,
       '<div class="form">',
@@ -22165,10 +22513,18 @@ function dynamicPagesClientScript() {
     ].join('');
   }
 
-  function renderDiagnostics() {
+  function renderDiagnostics(config) {
     return [
       '<section class="section" id="cmdp-diagnostics"><h2>' + t('menuDiagnostics') + '</h2>',
       '<p class="muted">' + t('diagnosticsHelp') + '</p>',
+      '<div class="toolbar">' +
+      renderActionLink('/cmdbuild/custom-api/client-log', t('clientLog'), { blank: true }) +
+      renderActionLink('/cmdbuild/custom-api/proxy-log', t('proxyLog'), { blank: true }) +
+      renderActionLink('/cmdbuild/custom-api/cache/status', 'Redis/cache', { blank: true }) +
+      renderActionLink('/cmdbuild/custom-api/logging/status', 'Logging', { blank: true }) +
+      renderActionLink('/health/ready', 'Readiness', { blank: true }) +
+      renderActionLink('/health/redis', 'Redis health', { blank: true }) + '</div>',
+      assistantDiagnosticsUi.render(renderAssistantDiagnosticsPolicyFields(config.runtimeConfig?.assistant)),
       '</section>'
     ].join('');
   }
@@ -22219,7 +22575,8 @@ function dynamicPagesClientScript() {
     if (section === 'result') return renderResultSection();
     if (section === 'general-settings') return renderGeneralSettings();
     if (section === 'settings') return renderRuntimeSettings(config);
-    if (section === 'diagnostics') return renderDiagnostics();
+    if (section === 'assistant-settings') return renderAssistantSettings(config);
+    if (section === 'diagnostics') return renderDiagnostics(config);
     if (section === 'about') return renderAbout();
     return renderTemplateList(templateRows) + renderTemplateTransfer();
   }
@@ -22245,6 +22602,7 @@ function dynamicPagesClientScript() {
     if (section === 'visualization') return t('visualizationEditor');
     if (section === 'general-settings') return t('menuGeneralSettings');
     if (section === 'settings') return t('menuRuntimeSettings');
+    if (section === 'assistant-settings') return t('assistantSettings');
     if (section === 'diagnostics') return t('menuDiagnostics');
     if (section === 'about') return t('menuAbout');
     return t('menuTemplateList');
@@ -22260,7 +22618,8 @@ function dynamicPagesClientScript() {
     var disabledAttr = options.disabled ? ' disabled aria-disabled="true"' : '';
     var busyAttr = options.busy ? ' aria-busy="true"' : '';
     var titleAttr = options.title ? ' title="' + escapeHtml(options.title) + '"' : '';
-    return '<button' + classAttr + typeAttr + disabledAttr + busyAttr + titleAttr + ' data-action="' + escapeHtml(action) + '">' + escapeHtml(label) + '</button>';
+    return '<button' + classAttr + typeAttr + disabledAttr + busyAttr + titleAttr + (options.hidden ? ' hidden' : '') +
+      ' data-action="' + escapeHtml(action) + '">' + escapeHtml(label) + '</button>';
   }
 
   function renderActionLink(href, label, options) {
@@ -22288,21 +22647,15 @@ function dynamicPagesClientScript() {
 
   function renderDesignerActionBar(selected) {
     var section = normalizeDesignerSection(state.designerSection);
-    var actions = [
-      renderActionLink('/cmdbuild/ui/#management', t('cmdbuild')),
-      renderActionButton('refresh', t('refresh'))
-    ];
+    var actions = [];
     var context = '';
     var templateSelected = Boolean(state.selectedTemplate);
-    var recoverySaveRequired = false;
-    var recoveryBlocksStrictActions = false;
     var saveTitle = templateSaveBlockTitle(selected.code, selected.spec || null);
     var saveDisabled = Boolean(saveTitle);
 
-    // This is the single persistence action for every template-bound section.
-    // Local Apply actions validate and update only the in-browser draft.
-    if (section !== 'templates') {
-      actions.push(renderActionButton('save-template', t('save'), {
+    // The only template persistence action; changes are composed in the browser.
+    if (templateSelected && (sectionPersistsTemplate(section) || section === 'assistant' || section === 'diagram-assistant')) {
+      actions.push(renderActionButton('save-template', t('saveTemplateAction'), {
         primary: true,
         disabled: saveDisabled,
         title: saveTitle
@@ -22312,24 +22665,6 @@ function dynamicPagesClientScript() {
     if (section === 'templates') {
       actions.push(renderActionButton('new-template', t('newTemplate'), { primary: true }));
       actions.push(renderActionButton('new-cmdb-build-view', t('templateKindCmdbBuildView')));
-      actions.push(renderActionButton('save-template', t('save'), { disabled: saveDisabled, title: saveTitle }));
-    } else if (section === 'assistant') {
-      actions.push(renderActionButton('draft-validate', t('validate')));
-      actions.push(renderActionButton('draft-preview', t('preview')));
-    } else if (section === 'diagram-assistant') {
-      actions.push(renderActionButton('draft-validate', t('validate')));
-    } else if (section === 'params') {
-      actions.push(renderActionButton('add-param-row', t('addParam')));
-      actions.push(renderActionButton('apply-params', t('applyParams'), { primary: true }));
-      actions.push(renderActionButton('fill-param-examples', t('fillExamples')));
-    } else if (section === 'object-group') {
-      actions.push(renderActionButton('add-object-selection', t('addObjectSelection')));
-      actions.push(renderActionButton('apply-object-group', t('applyObjectGroup'), { primary: true }));
-    } else if (section === 'relations') {
-      actions.push(renderActionButton('apply-relation-expansion', t('applyRelation'), { primary: true }));
-    } else if (section === 'final-view') {
-      actions.push(renderActionButton('add-view-column-row', t('addViewColumn')));
-      actions.push(renderActionButton('apply-view-composer', t('applyViewComposer'), { primary: true }));
     } else if (section === 'diagram') {
       var diagramSource = String(state.diagramImportSource || templateAuthoringClient(selected && selected.spec || defaultSpec()).d2.source || '').trim();
       actions.push(renderActionButton('diagram-import-preview-current', t('diagramImportCurrentPreview'), {
@@ -22337,8 +22672,6 @@ function dynamicPagesClientScript() {
         disabled: !diagramSource,
         title: diagramSource ? t('diagramImportCurrentPreviewHelp') : t('diagramImportNoProposal')
       }));
-    } else if (section === 'cmdb-build-view') {
-      actions.push(renderActionButton('apply-cmdb-build-view', t('apply'), { primary: true }));
     } else if (section === 'extraction') {
       var applyPending = assistantFlowApplyPending();
       var extractionPending = extractionIsRunning();
@@ -22349,74 +22682,39 @@ function dynamicPagesClientScript() {
         busy: applyPending || extractionPending,
         title: applyPending ? t('flowApplyInProgress') : !extractionSource ? t('extractionNoSource') : ''
       }));
-    } else if (section === 'visualization') {
-      actions.push(renderActionButton('apply-visualization', t('applyVisualization'), { primary: true }));
-    } else if (section === 'cache') {
-      actions.push(renderActionButton('apply-cache', t('cacheApply'), { primary: true }));
-      if (readTemplateCode(selected)) context = renderTemplateLaunchUrl(selected, {
-        disabled: false
-      });
     } else if (section === 'publication') {
-      var consentMissing = publicationRefreshConsentMissing(selected.spec || null);
-      actions.push(renderActionButton('apply-publication', t('applyPublication'), {
-        disabled: consentMissing,
-        title: consentMissing ? t('publicationSharedRefreshRequired') : ''
-      }));
       var snapshotPublicationEnabled = publishModelForSpec(selected && selected.spec || defaultSpec()).mode === 'staticSnapshot';
       var publishTitle = templatePublishBlockTitle(saveTitle, snapshotPublicationEnabled, selected);
       actions.push(renderActionButton('publish-snapshot', t('publishSnapshot'), {
         primary: true,
+        hidden: !snapshotPublicationEnabled,
         disabled: Boolean(publishTitle),
         title: publishTitle
       }));
-      if (readTemplateCode(selected)) context = renderTemplateLaunchUrl(selected, {
-        disabled: false
-      });
+      var cacheClearTitle = publicationCacheClearBlockTitle(selected);
+      actions.push(renderActionButton('clear-template-cache', t('publicationClearCache'), {
+        disabled: Boolean(cacheClearTitle),
+        title: cacheClearTitle
+      }));
     } else if (section === 'run') {
+      actions.push(renderActionButton('draft-validate', t('validateDraft')));
       actions.push(renderActionButton('visualize-editor', t('visualizeInEditor'), { primary: true }));
-      actions.push(renderActionButton('force-refresh-editor', t('forceRefreshInEditor'), {
-        disabled: false
-      }));
-      actions.push(renderActionButton('visualize-external', t('visualizeExternal'), {
-        disabled: false
-      }));
+      actions.push(renderActionButton('force-refresh-editor', t('refreshSavedReportCache')));
       if (readTemplateCode(selected)) context = renderTemplateLaunchUrl(selected, {
         disabled: false
       });
-    } else if (section === 'selection') {
-      actions.push(renderActionButton('add-selection-filter-row', t('addFilter')));
-      actions.push(renderActionButton('apply-selection', t('applySelection'), { primary: true }));
     } else if (section === 'schema') {
       var schemaReady = Boolean((state.schemaPlan || state.schema || {}).ready);
       actions.push(renderActionButton('schema-preview', t('schemaPreview')));
       if (!schemaReady) actions.push(renderActionButton('bootstrap-schema', t('schemaCreateMissing'), { primary: true }));
     } else if (section === 'general-settings') {
-      actions.push(renderActionButton('save-general-settings', t('saveConfig'), { primary: true }));
+      actions.push(renderActionButton('save-general-settings', t('saveRuntimeCache'), { primary: true, disabled: !state.config }));
     } else if (section === 'settings') {
       actions.push(renderActionButton('save-config', t('saveExecutionLimits'), { primary: true, disabled: !canBootstrapSchema() || !state.config,
         title: !state.config ? t('runtimeExecutionSettingsUnavailable') : canBootstrapSchema() ? '' : t('runtimeExecutionLimitsForbidden') }));
-      actions.push(renderActionButton('save-assistant-settings', t('saveAssistantSettings')));
-    } else if (section === 'diagnostics') {
-      actions.push(renderActionLink('/cmdbuild/custom-api/client-log', t('clientLog'), { blank: true }));
-      actions.push(renderActionLink('/cmdbuild/custom-api/proxy-log', t('proxyLog'), { blank: true }));
-      actions.push(renderActionLink('/cmdbuild/custom-api/cache/status', 'Redis/cache', { blank: true }));
-      actions.push(renderActionLink('/cmdbuild/custom-api/logging/status', 'Logging', { blank: true }));
-      actions.push(renderActionLink('/health/ready', 'Readiness', { blank: true }));
-      actions.push(renderActionLink('/health/redis', 'Redis health', { blank: true }));
-      actions.push(renderActionLink('/cmdbuild/ui/?cmdpMode=designer#custompages/CmdbDynamicPages', t('customPageLauncher')));
-    }
-
-    if (sectionPersistsTemplate(section) && section !== 'template') {
-      var draftPreviewBusy = Boolean(state.diagramImportRuntimePreviewBusy);
-      var draftPreviewBusyTitle = draftPreviewBusy ? t('diagramImportPreviewing') : '';
-      actions.push(renderActionButton('validate-template', t('validate'), {
-        disabled: draftPreviewBusy,
-        title: draftPreviewBusyTitle
-      }));
-      actions.push(renderActionButton('preview-template', t('preview'), {
-        disabled: draftPreviewBusy,
-        title: draftPreviewBusyTitle
-      }));
+    } else if (section === 'assistant-settings') {
+      actions.push(renderActionButton('save-assistant-settings', t('saveAssistantSettings'), { primary: true, disabled: !state.config,
+        title: !state.config ? t('assistantSettingsUnavailable') : '' }));
     }
 
     return [
@@ -22424,28 +22722,58 @@ function dynamicPagesClientScript() {
       '<div class="designer-actionbar-title">' + escapeHtml(designerSectionTitle(section)) + '</div>',
       '<div class="designer-actionbar-actions">',
       actions.join(''),
-      templateSelected && state.templateDirty && (section === 'assistant' || section === 'extraction' || sectionPersistsTemplate(section))
-        ? '<span class="muted" data-authoring-unsaved role="status">' + escapeHtml(t('draftUnsaved')) + '</span>' : '',
+      templateSelected && (section === 'assistant' || section === 'diagram-assistant' || section === 'extraction' || sectionPersistsTemplate(section))
+        ? '<span class="muted" data-authoring-unsaved role="status"' + (state.templateDirty ? '' : ' hidden') + '>' + escapeHtml(t('draftUnsaved')) + '</span>' : '',
       context ? '<div class="designer-actionbar-context">' + context + '</div>' : '',
       '</div>',
       '</div>'
     ].join('');
   }
 
+  function templateListTimestamp(template) {
+    return typeof template.updatedAt === 'string' && template.updatedAt ? Date.parse(template.updatedAt) : NaN;
+  }
+
   function renderTemplateRows() {
-    return state.templates.map(function (template) {
+    var locale = state.language === 'ru' ? 'ru-RU' : 'en';
+    var dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: 'short', timeStyle: 'short' });
+    var sort = state.templateListSort;
+    var templates = state.templates;
+    if (sort) {
+      var collator = new Intl.Collator(locale, { numeric: true, sensitivity: 'base' });
+      var sign = sort.direction === 'desc' ? -1 : 1;
+      templates = templates.slice().sort(function (left, right) {
+        var order;
+        if (sort.key === 'updatedAt') {
+          var a = templateListTimestamp(left);
+          var b = templateListTimestamp(right);
+          if (Number.isFinite(a) !== Number.isFinite(b)) return Number.isFinite(a) ? -1 : 1;
+          order = Number.isFinite(a) ? a - b : 0;
+        } else if (sort.key === 'active') {
+          order = Number(Boolean(left.active)) - Number(Boolean(right.active));
+        } else {
+          order = collator.compare(left[sort.key] || '', right[sort.key] || '');
+        }
+        return order * sign || collator.compare(left.code, right.code) || (left.code < right.code ? -1 : left.code > right.code ? 1 : 0);
+      });
+    }
+    return templates.map(function (template) {
       var selectedRow = state.selectedTemplate && state.selectedTemplate.code === template.code ? ' class="selected"' : '';
       var description = escapeHtml(template.description || '') + (template.protected ? ' <span class="pill">' + escapeHtml(t('protectedTemplate')) + '</span>' : '');
+      var timestamp = templateListTimestamp(template);
+      var updated = Number.isFinite(timestamp) ? '<time datetime="' + new Date(timestamp).toISOString() + '">' +
+        escapeHtml(dateFormat.format(timestamp)) + '</time>' : '&#8212;';
       var deleteAction = template.protected
         ? '<span class="muted">' + escapeHtml(t('protectedTemplate')) + '</span>'
         : '<button class="danger" data-action="delete-template" data-code="' + escapeHtml(template.code) + '">' + t('deleteTemplate') + '</button>';
-      return '<tr' + selectedRow + '><td><button class="link" data-action="select-template" data-code="' + escapeHtml(template.code) + '">' + escapeHtml(template.code) + '</button></td>' +
-        '<td>' + description + '</td><td>' + escapeHtml(template.active ? t('yes') : t('no')) + '</td>' +
-        '<td>' + deleteAction + '</td></tr>';
+      return '<tr' + selectedRow + '><td>' + description + '</td><td><button class="link" data-action="select-template" data-code="' +
+        escapeHtml(template.code) + '">' + escapeHtml(template.code) + '</button></td><td>' + escapeHtml(template.active ? t('yes') : t('no')) + '</td>' +
+        '<td>' + updated + '</td><td>' + deleteAction + '</td></tr>';
     }).join('');
   }
 
   function renderDesigner(skipRuntimeCapture) {
+    flushManualDraft();
     clearViewComposerColumnDrag();
     if (skipRuntimeCapture !== true) captureRuntimeSettingsFields();
     updateChrome();
@@ -22472,10 +22800,13 @@ function dynamicPagesClientScript() {
       renderDesignerActionBar(selected),
       '<div id="cmdp-designer-notice"><div id="cmdp-designer-current-notice">' + renderNotice(state.message) + '</div>' +
         '<div id="cmdp-designer-publication-notice">' + renderTemplatePublicationNotice() + '</div></div>',
+      '<p id="cmdp-manual-draft-error" class="notice error" role="status" hidden></p>',
       renderTemplateContext(selected),
-      renderDesignerSection(selected, config, renderTemplateRows()),
+      renderDesignerSection(selected, config, state.designerSection === 'templates' ? renderTemplateRows() : ''),
       '</div>'
     ].join('');
+    restoreManualDraftFields();
+    updateManualDraftStatus();
     app.querySelectorAll('[data-cmdp-model-view]').forEach(function (view) { initializeCmdbModelView(view); });
     restoreRuntimeSettingsFields();
     syncViewComposerColumnOrderControls();
@@ -22487,6 +22818,7 @@ function dynamicPagesClientScript() {
     bindDiagramImportStructureViewport(structureViewportSnapshot);
     ensureCatalogAttributesForDesignerSection();
     hydrateMatchingFieldLabels(app);
+    if (state.designerSection === 'relations') resumeSetKeyDraftValidation(manualDraftState());
   }
 
   function hydrateVisualizationRowGroupOptions(container) {
@@ -22599,7 +22931,8 @@ function dynamicPagesClientScript() {
   function renderParamsEditor(selected) {
     var rows = getParamRowsForEditor(selected).map(renderParamEditorRow).join('');
     return [
-      '<section class="section" id="cmdp-params-editor"><h2>' + t('paramsEditor') + '</h2>',
+      '<section class="section" id="cmdp-params-editor"><div class="section-title-row"><h2>' + t('paramsEditor') + '</h2><div>' +
+      renderActionButton('add-param-row', t('addParam')) + renderActionButton('fill-param-examples', t('fillExamples')) + '</div></div>',
       '<p class="muted">' + t('paramsEditorHelp') + '</p>',
       '<table class="compact"><thead><tr>',
       '<th>' + t('paramName') + '</th>',
@@ -22655,13 +22988,15 @@ function dynamicPagesClientScript() {
     var assistantManifest = assistantObjectFlowOutputManifest(spec || {});
     var assistantOutput = assistantManifest.outputs.find(function (output) { return output.alias === name; });
     if (assistantOutput && assistantOutput.label) return assistantOutput.label;
+    var viewSources = getStoredVisualModel(spec, 'viewComposer')?.sources;
+    var viewSource = Array.isArray(viewSources) && viewSources.find(function (item) { return item?.alias === name; });
     var namedSteps = (spec?.steps || []).filter(namedFlowStepKind);
     var namedStep = namedSteps.find(function (step) { return step.as === name; });
     if (namedStep) {
       var kind = namedFlowStepKind(namedStep);
       var index = namedSteps.filter(function (step) { return namedFlowStepKind(step) === kind; }).indexOf(namedStep);
       var namedTable = findResultTableByName(spec, name);
-      return flowResultLabel(kind, namedStep, index, '', namedTable?.title || namedTable?.label);
+      return flowResultLabel(kind, namedStep, index, '', namedTable?.title || namedTable?.label || viewSource?.title);
     }
     var visual = getStoredVisualModel(spec || {}, 'objectGroup');
     var selections = visual && Array.isArray(visual.selections) ? visual.selections : [];
@@ -22669,6 +23004,7 @@ function dynamicPagesClientScript() {
       return item && (item.alias === name || item.as === name || item.output && item.output.alias === name);
     });
     if (selection) return objectSelectionLabel(selection, selections.indexOf(selection));
+    if (viewSource?.title) return viewSource.title;
     var selectionIndex = objectSelectionIndexFromAlias(name);
     if (selectionIndex >= 0) return defaultObjectSelectionName(selectionIndex);
     var outputAlias = visual && visual.output && visual.output.alias;
@@ -23243,6 +23579,10 @@ function dynamicPagesClientScript() {
       var namedStep = (spec?.steps || []).some(function (step) { return step?.as === table.name && namedFlowStepKind(step); });
       add(table.name, isFinalRelation || isFinalMatching || namedStep ? userFacingResultLabel(table.name, spec) : (table.title || table.label || userFacingResultLabel(table.name, spec)));
     });
+    var viewModel = getStoredVisualModel(spec, 'viewComposer');
+    [viewModel?.source].concat(Array.isArray(viewModel?.sources) ? viewModel.sources : []).forEach(function (source) {
+      if (source?.alias && executableAliases[source.alias]) add(source.alias, userFacingResultLabel(source.alias, spec));
+    });
     if (objectMatching && objectMatching.output && objectMatching.output.alias) {
       add(objectMatching.output.alias, userFacingResultLabel(objectMatching.output.alias, spec));
     }
@@ -23506,7 +23846,7 @@ function dynamicPagesClientScript() {
       '<label>' + t('dataSelectionClassColumn') + '<input id="cmdp-select-class-column" value="' + escapeHtml(step.classColumn || '') + '"></label>',
       '<label>' + t('dataSelectionLimit') + '<input id="cmdp-select-limit" value="' + escapeHtml(step.limit == null ? '' : String(step.limit)) + '"></label>',
       '</div>',
-      '<h3>' + t('dataSelectionFilters') + '</h3>',
+      '<div class="section-title-row"><h3>' + t('dataSelectionFilters') + '</h3>' + renderActionButton('add-selection-filter-row', t('addFilter')) + '</div>',
       '<table class="compact"><thead><tr>',
       '<th>' + t('filterAttribute') + '</th>',
       '<th>' + t('filterOperator') + '</th>',
@@ -23941,7 +24281,10 @@ function dynamicPagesClientScript() {
     storeDiagramImportEditorModel(proposal);
     state.diagramImportAuthoringOverrides = diagramImportAuthoringOverrides(proposal);
     if (diagramImportEditorIsApplied(proposal)) markAppliedDiagramImportEditorDirty(proposal);
-    else markAssistantAuthoringChanged();
+    else {
+      markAssistantAuthoringChanged();
+      if (state.assistantDiagramAutoApply?.proposal === proposal) queueMicrotask(applyDiagramImport);
+    }
     return proposal;
   }
 
@@ -24958,7 +25301,9 @@ function dynamicPagesClientScript() {
     if (fragment.indexOf('}') >= 0 || fragment.indexOf(String.fromCharCode(10)) >= 0 || fragment.indexOf(String.fromCharCode(13)) >= 0) return null;
     var closing = value.indexOf('}', caret);
     var remainder = closing >= 0 ? value.slice(caret, closing) : '';
-    var end = closing >= 0 && remainder.indexOf('$' + '{') < 0 && remainder.indexOf(String.fromCharCode(10)) < 0 && remainder.indexOf(String.fromCharCode(13)) < 0
+    var paramsOnly = input.matches && input.matches('[data-diagram-template-expression="params"]');
+    var end = closing >= 0 && (paramsOnly ? /^[A-Za-z0-9_.]*$/.test(remainder)
+      : remainder.indexOf('$' + '{') < 0 && remainder.indexOf(String.fromCharCode(10)) < 0 && remainder.indexOf(String.fromCharCode(13)) < 0)
       ? closing + 1 : caret;
     return { start: start, end: end, fragment: fragment };
   }
@@ -27058,9 +27403,7 @@ function dynamicPagesClientScript() {
     var warnings = Array.isArray(proposal.warnings) ? proposal.warnings.filter(Boolean) : [];
     var mappingResult = state.assistantDiagramMappingResult || {};
     var mapping = mappingResult && mappingResult.mapping || null;
-    var busy = state.diagramImportBusy || state.diagramImportAssistantBusy || state.assistantDiagramInterpretBusy || state.assistantDiagramMappingBusy;
-    var blocked = !readiness.canApply;
-    var partial = Boolean((proposal.unresolved || []).length);
+    var blocked = !readiness.canApply || readiness.partial;
     var objectCoverage = mapping && mapping.objectCoverage || { mapped: mapping && mapping.mappedRoles || 0, required: mapping && mapping.requiredRoles || 0 };
     var containerCoverage = mapping && mapping.containerCoverage || { mapped: mapping && mapping.mappedContainers || 0, required: mapping && mapping.requiredContainers || 0 };
     var connectionCoverage = mapping && mapping.connectionCoverage || { mapped: mapping && mapping.mappedConnections || 0, required: mapping && mapping.requiredConnections || 0 };
@@ -27093,8 +27436,7 @@ function dynamicPagesClientScript() {
       renderKpi(t('diagramImportUnresolved'), String((proposal.unresolved || []).length)),
       '</div>',
       renderDiagramImportUnresolvedDetails(proposal),
-      '<div class="toolbar"><button type="button" class="primary" data-action="diagram-import-apply"' + (busy || blocked ? ' disabled' : '') + '>' + escapeHtml(t(partial ? 'diagramImportApplyPartial' : 'diagramImportApplyAndPreview')) + '</button>',
-      '<button type="button" data-action="open-diagram-editor">' + escapeHtml(t('openDiagramEditor')) + '</button></div>',
+      '<div class="toolbar"><button type="button" data-action="open-diagram-editor">' + escapeHtml(t('openDiagramEditor')) + '</button></div>',
       blocked ? '<div class="notice warning" role="status"><ul class="steps">' + readinessMessages.map(function (message) { return '<li>' + escapeHtml(message) + '</li>'; }).join('') + '</ul></div>' : ''
     ].join('');
   }
@@ -28153,7 +28495,10 @@ function dynamicPagesClientScript() {
   function viewLargeDeclaredColumns(spec, alias) {
     var visual = getStoredVisualModel(spec, 'viewComposer');
     var source = visual && visual.source || {};
-    return uniqueList(tableColumnsForAlias(spec, alias).concat(source.alias === alias && Array.isArray(source.columns) ? source.columns : []));
+    var sources = visual?.sources;
+    var declarations = Array.isArray(sources) && sources.find(function (item) { return item?.alias === alias; });
+    return uniqueList(tableColumnsForAlias(spec, alias).concat(source.alias === alias && Array.isArray(source.columns) ? source.columns : [],
+      Array.isArray(declarations?.columns) ? declarations.columns : []));
   }
 
   function viewLargeSelectionClassNames(spec, step) {
@@ -28630,7 +28975,7 @@ function dynamicPagesClientScript() {
     }
     return [
       isResult ? renderViewLargeSelect('cmdp-view-large-result-source', 'viewLargeSource', 'data-view-large-field="source"', renderColumnSelectOptions(viewLargeResultOptions(spec), source))
-        : renderViewLargePicker('source', 'viewLargeSource', source, source ? [{ value: source, label: (catalogClassByName(source) || {}).description || source }] : [], { kind: 'viewLargeClass' }),
+        : renderViewLargePicker('source', 'viewLargeSource', source, classPickerSelectedOptions(source, 'viewLargeClass'), { kind: 'viewLargeClass' }),
       renderViewLargePicker('idField', 'viewLargeId', selector.idField || '', fieldOptions(selector.idField), pickerContext),
       renderViewLargePicker('labelField', 'viewLargeLabel', selector.labelField || '', fieldOptions(selector.labelField), pickerContext),
       renderViewLargePicker('matchField', 'viewLargeMatch', selector.matchField || '', columns, {
@@ -28756,7 +29101,7 @@ function dynamicPagesClientScript() {
     var spec = (selected && selected.spec) || defaultSpec();
     var model = inferViewComposerModel(spec);
     model.sourceAlias = model.sourceAlias || finalBaseResultAlias(spec) || '';
-    var columns = model.columns && model.columns.length ? model.columns : tableColumnsForAlias(spec, model.sourceAlias).slice(0, 6).map(function (field) {
+    var columns = model.columns && model.columns.length ? model.columns : viewLargeDeclaredColumns(spec, model.sourceAlias).slice(0, 6).map(function (field) {
       return { field: field, title: field };
     });
     if (!columns.length) columns = [{ field: 'Code', title: 'Code' }, { field: 'Description', title: 'Description' }];
@@ -28771,10 +29116,12 @@ function dynamicPagesClientScript() {
       '<label>' + t('viewComposerSource') + '<select id="cmdp-view-source">' +
       unavailableSourceOption(model.sourceAlias, sourceOptions.some(function (option) { return option.name === model.sourceAlias; })) +
       renderExtractionResultOptions(model.sourceAlias, spec, null, sourceOptions) + '</select><span class="muted">' + escapeHtml(t('viewComposerSourceHelp')) + '</span></label>',
-      '<label>' + t('viewComposerTitle') + '<input id="cmdp-view-title" value="' + escapeHtml(model.title || '') + '"></label>',
+      '<div class="diagram-import-label-template" data-diagram-import-label-template-field>' +
+      '<label>' + t('viewComposerTitle') + '<input id="cmdp-view-title" data-diagram-template-expression="params" data-diagram-template-expression-id="view-title" value="' + escapeHtml(model.title || '') + '" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="cmdp-view-title-options"></label>' +
+      '<div id="cmdp-view-title-options" class="diagram-import-label-autocomplete" data-diagram-import-label-autocomplete role="listbox" aria-label="' + escapeHtml(t('viewComposerTitle')) + '" hidden></div></div>',
       '<label>' + t('viewComposerMode') + '<select id="cmdp-view-mode">' + renderVisualizationModeOptions(model.mode || 'table') + '</select></label>',
       '</div>',
-      '<h3>' + t('viewComposerColumns') + '</h3>',
+      '<div class="section-title-row"><h3>' + t('viewComposerColumns') + '</h3>' + renderActionButton('add-view-column-row', t('addViewColumn')) + '</div>',
       '<div class="view-column-table-wrap"><table class="compact"><thead><tr><th></th><th>' + t('viewComposerColumnField') + '</th><th>' + t('viewComposerColumnTitle') + '</th><th>' + t('viewComposerMultiMode') + '</th><th>' + t('viewComposerSeparator') + '</th><th>' + t('viewComposerEmptyRow') + '</th><th></th></tr></thead>',
       '<tbody id="cmdp-view-column-rows">',
       rows,
@@ -29024,20 +29371,38 @@ function dynamicPagesClientScript() {
     if (cache.status === 'snapshot-hit') return t('runtimeSnapshotHit');
     if (cache.status === 'snapshot-miss') return t('runtimeSnapshotMiss');
     if (cache.status === 'snapshot-published') return t('runtimeSnapshotPublished');
-    return t('runtimeCacheBuilt');
+    if (['miss', 'bypass', 'refresh', 'force-refresh'].includes(cache.status)) return t('runtimeCacheBuilt');
+    return '';
   }
 
   function runtimeCacheTooltipHtml(cache, refreshText, expiresText) {
     var generated = cache.generatedAt || cache.publishedAt;
     var html = [];
-    if (cache.status !== 'ready') html.push('<span>' + escapeHtml(runtimeCacheStatusLabel(cache)) + '</span>');
+    var configured = { permissionOnly: 'runtimeCachePermissionMode', privateUser: 'cachePrivateUser',
+      visibilityHash: 'cacheVisibilityHash', disabled: 'cacheDisabled' }[cache.configuredScopeMode];
+    var paged = cache.resultScopeReason === 'paged_viewer';
+    var resultMode = paged || cache.scope === 'disabled' || cache.scopeMode === 'disabled' || cache.status === 'bypass'
+      ? 'runtimeCacheNoResult'
+      : cache.scopeMode === 'privateUser' || cache.scope === 'per-user' ? 'runtimeCachePrivateResult'
+        : cache.scope === 'endpoint' ? 'runtimeCacheSharedResult' : '';
+    var reason = { configured_private: 'runtimeCacheReasonConfiguredPrivate', relation_visibility: 'runtimeCacheReasonRelation',
+      shared_source_scope: 'runtimeCacheReasonSharedSource', visibility_unconfirmed: 'runtimeCacheReasonVisibility',
+      verified_class_access: 'runtimeCacheReasonVerifiedClassAccess',
+      relation_visibility_recheck: 'runtimeCacheReasonRelationRecheck', source_restriction_policy: 'runtimeCacheReasonSourceRestriction',
+      access_probe_unconfirmed: 'runtimeCacheReasonAccess', paged_viewer: 'runtimeCachePaged' }[cache.resultScopeReason || cache.reason];
+    var status = paged ? '' : runtimeCacheStatusLabel(cache);
+    function line(label, value) {
+      html.push('<span>' + escapeHtml(t(label)) + ': ' + escapeHtml(value) + '</span>');
+    }
+    if (typeof configured === 'string') line('runtimeCacheConfiguredMode', t(configured));
+    if (resultMode) line('runtimeCacheResultMode', t(resultMode));
+    if (typeof reason === 'string') line('runtimeCacheReason', t(reason));
+    if (status) html.push('<span>' + escapeHtml(status) + '</span>');
     if (generated) html.push('<span>' + escapeHtml(t('runtimeCacheGeneratedAt')) + ': ' + escapeHtml(generated) + '</span>');
     if (expiresText) html.push('<span data-runtime-cache-live-expires>' + escapeHtml(expiresText) + '</span>');
     if (refreshText) html.push('<span data-runtime-cache-live-wait>' + escapeHtml(refreshText) + '</span>');
     if (cache.backend) html.push('<span>' + escapeHtml(t('runtimeCacheBackend')) + ': ' + escapeHtml(cache.backend) + '</span>');
-    if (cache.scope || cache.scopeMode) html.push('<span>' + escapeHtml(t('runtimeCacheScope')) + ': ' + escapeHtml([cache.scope, cache.scopeMode].filter(Boolean).join(' / ')) + '</span>');
     if (cache.key) html.push('<span>' + escapeHtml(t('runtimeCacheKey')) + ': ' + escapeHtml(cache.key) + '</span>');
-    if (cache.message) html.push('<span>' + escapeHtml(cache.message) + '</span>');
     if (cache.allowManualRefresh === false) html.push('<span>' + escapeHtml(t('runtimeCacheManualDisabled')) + '</span>');
     return html.join('');
   }
@@ -29061,8 +29426,8 @@ function dynamicPagesClientScript() {
       '<span class="runtime-cache-control" data-runtime-cache',
       ' data-next-refresh="' + escapeHtml(cache.nextRefreshAllowedAt || '') + '"',
       ' data-expires="' + escapeHtml(cache.expiresAt || '') + '">',
-      '<button class="runtime-cache-button' + (state.runtimeRefreshInProgress ? ' refreshing' : '') + '" data-action="runtime-refresh" data-manual-disabled="' + (cache.allowManualRefresh === false ? 'true' : 'false') + '" data-disabled="' + (disabled ? 'true' : 'false') + '" aria-disabled="' + (disabled ? 'true' : 'false') + '" aria-label="' + escapeHtml(buttonLabel) + '">&#8635;</button>',
-      '<span class="runtime-cache-tooltip" role="tooltip" data-runtime-cache-tooltip>',
+      '<button type="button" class="runtime-cache-button' + (state.runtimeRefreshInProgress ? ' refreshing' : '') + '" data-action="runtime-refresh" data-manual-disabled="' + (cache.allowManualRefresh === false ? 'true' : 'false') + '" data-disabled="' + (disabled ? 'true' : 'false') + '" aria-disabled="' + (disabled ? 'true' : 'false') + '" aria-label="' + escapeHtml(buttonLabel) + '" aria-describedby="cmdp-runtime-cache-tooltip">&#8635;</button>',
+      '<span class="runtime-cache-tooltip" id="cmdp-runtime-cache-tooltip" role="tooltip" data-runtime-cache-tooltip>',
       runtimeCacheTooltipHtml(cache, refreshText, expiresText),
       '</span>',
       '</span>'
@@ -29453,10 +29818,11 @@ function dynamicPagesClientScript() {
       '</div>' + d2Notice + renderDiagramViewport(fallbackSvg, title) + svgContract + warnings + aggregationDetails + '</div>';
   }
 
-  function renderRuntimeNotice(text, cacheHtml, type) {
+  function renderRuntimeNotice(text, cacheHtml, type, refreshId) {
     var noticeClass = type === 'error' ? 'notice error' : 'notice';
     return '<div class="runtime-notice-shell">' +
-      '<div class="' + noticeClass + '"' + (type === 'error' ? ' role="alert"' : '') + '>' + escapeHtml(text || DEFAULT_EMPTY_RESULT_TEXT) + '</div>' +
+      '<div class="' + noticeClass + '"' + (type === 'error' ? ' role="alert"' : '') + '>' + escapeHtml(text || DEFAULT_EMPTY_RESULT_TEXT) +
+      runtimeRefreshReference(refreshId) + '</div>' +
       (cacheHtml ? '<div class="runtime-notice-actions">' + cacheHtml + '</div>' : '') +
       '</div>';
   }
@@ -29469,7 +29835,8 @@ function dynamicPagesClientScript() {
 
   function renderRuntimeViewerBlock(data, diagram, toolbar, result, index) {
     var title = data.title || data.name || (diagram ? t('visualizationDiagramDefaultTitle') : '');
-    var content = data.awaitingSelection ? runtimeViewerBlockNotice(title, t('runtimeAwaitingSelection')) : diagram ?
+    var content = data.accessUnavailable ? runtimeViewerBlockNotice(title, t('runtimeReportBlockUnavailable')) :
+      data.awaitingSelection ? runtimeViewerBlockNotice(title, t('runtimeAwaitingSelection')) : diagram ?
       renderResultDiagram(data, toolbar, runtimeD2DownloadPath(result, data, index)) : renderResultTable(data, toolbar);
     return data.viewerBlock ? '<div data-viewer-block="' + escapeHtml(data.viewerBlock) + '">' + content + '</div>' : content;
   }
@@ -29486,16 +29853,17 @@ function dynamicPagesClientScript() {
     var diagrams = outputMode === 'tables' ? [] : visibleResultDiagrams(resultBody ? (resultBody.diagrams || []) : []);
     var cacheHtml = renderRuntimeCacheControl(result);
     if (!result.ok) {
-      var reason = result.json && result.json.reason;
+      var reason = result.json && (result.json.reason || result.json.code);
       var message = errorText(result);
       if (reason === 'cmdbuild_session_invalid' || result.status === 401) message = t('runtimeSessionInvalid');
       else if (reason === 'technical_schema_access_denied') message = t('runtimeTemplateAccessDenied');
+      else if (reason === 'report_class_access_changed') message = t('runtimeReportAccessChanged');
       else if (reason === 'data_access_denied') {
         var customText = result.json.permissionDeniedText;
         message = customText && customText !== DEFAULT_PERMISSION_DENIED_TEXT ? customText : t('runtimeDataAccessDenied');
       }
-      if (result.requestId) message += ' ' + t('runtimeRequestId') + ': ' + result.requestId + '.';
-      return renderRuntimeNotice(message, cacheHtml, 'error');
+      if (result.requestId && !result.refreshId) message += ' ' + t('runtimeRequestId') + ': ' + result.requestId + '.';
+      return renderRuntimeNotice(message, cacheHtml, 'error', result.refreshId);
     }
     if (resultBody && resultBody.kind === 'html' && resultBody.htmlTrusted && resultBody.html) {
       return '<div class="result-table-wrap" data-result-table>' +
@@ -29900,7 +30268,8 @@ function dynamicPagesClientScript() {
     }).catch(function (error) {
       if (!isCurrentRoot()) return;
       clientLog('load-designer-error', error && error.message ? error.message : String(error));
-      app.innerHTML = '<div class="notice error">' + escapeHtml(error.message || String(error)) + '</div>';
+      app.innerHTML = '<section class="section"><div class="notice error" role="alert">' + escapeHtml(error.message || String(error)) + '</div>' +
+        '<div class="toolbar"><button type="button" data-action="refresh">' + escapeHtml(t('retryDesignerLoad')) + '</button></div></section>';
     });
   }
 
@@ -29932,6 +30301,7 @@ function dynamicPagesClientScript() {
   }
 
   function readEditorPayload(options) {
+    requireManualDraftReady();
     var selected = state.selectedTemplate || {};
     var code = readTemplateCode(selected);
     if (!code) throw new Error(t('templateCodeRequired'));
@@ -29995,8 +30365,12 @@ function dynamicPagesClientScript() {
     state.paramRowsDraft = rows;
     rows.forEach(function (row) {
       var name = String(row.name || '').trim();
-      if (!name) return;
+      if (!name) {
+        if (row.defaultValue || row.example || row.description || row.required) throw new Error(t('fieldRequired', { label: t('paramName') }));
+        return;
+      }
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(t('invalidParamName'));
+      if (Object.hasOwn(params, name)) throw new Error(t('invalidParamName') + ': ' + name);
       if (name === 'json') throw new Error(t('reservedParamName', { name: name }));
       var type = String(row.type || 'string').trim() || 'string';
       var defaultValue = row.defaultValue === undefined || row.defaultValue === null ? '' : String(row.defaultValue);
@@ -30299,6 +30673,14 @@ function dynamicPagesClientScript() {
 
     var previousVisual = getStoredVisualModel(spec, 'viewComposer');
     var previousOutputAlias = previousVisual && previousVisual.output && previousVisual.output.alias;
+    var declaredSources = new Map();
+    if (Array.isArray(previousVisual?.sources)) previousVisual.sources.forEach(function (item) {
+      if (item?.alias) declaredSources.set(item.alias, item);
+    });
+    spec.result.tables.forEach(function (item) {
+      if (!item?.name || item.name === previousOutputAlias || !spec.steps.some(function (step) { return step?.as === item.name; })) return;
+      declaredSources.set(item.name, { alias: item.name, title: item.title || item.label || '', columns: uniqueList(tableColumnsForAlias(spec, item.name)) });
+    });
     var outputAlias = model.sourceAlias + 'View';
     if (outputAlias === model.sourceAlias) outputAlias = model.sourceAlias + '_view';
     spec.steps = spec.steps.filter(function (step) {
@@ -30377,6 +30759,7 @@ function dynamicPagesClientScript() {
       version: 1,
       mode: 'viewComposer',
       source: visualSource,
+      ...(declaredSources.size ? { sources: Array.from(declaredSources.values()) } : {}),
       output: {
         alias: outputAlias,
         title: model.title,
@@ -31890,6 +32273,229 @@ function dynamicPagesClientScript() {
     syncImportedDiagramSaveGate();
   }
 
+  var manualDraftEditors = {
+    template: 'cmdp-template-editor', params: 'cmdp-params-editor', 'object-group': 'cmdp-object-group-editor',
+    relations: 'cmdp-relation-expansion-editor', 'final-view': 'cmdp-view-composer-editor',
+    visualization: 'cmdp-visualization-editor', diagram: 'cmdp-diagram-editor',
+    'cmdb-build-view': 'cmdp-cmdb-build-view-editor', selection: 'cmdp-data-selection-editor',
+    cache: 'cmdp-cache-editor', publication: 'cmdp-publication-editor'
+  };
+  var manualDraftTimer;
+  var pendingManualDraft;
+
+  function currentManualDraftEditor() {
+    return document.getElementById(manualDraftEditors && manualDraftEditors[state.designerSection] || '');
+  }
+
+  function manualDraftState() {
+    var owner = uiRequestOwner();
+    var key = JSON.stringify([owner.root, owner.rootSelectionGeneration, owner.sessionInstance, owner.editorInstance]);
+    if (!state.manualDraft || state.manualDraft.key !== key) {
+      state.manualDraft = { key: key, errors: {}, fields: {} };
+    }
+    return state.manualDraft;
+  }
+
+  function manualDraftError() {
+    var errors = manualDraftState().errors;
+    var section = Object.hasOwn(errors, state.designerSection) ? state.designerSection : Object.keys(errors)[0];
+    return section ? t('draftFieldError', { section: designerSectionTitle(section), message: errors[section] }) : '';
+  }
+
+  function updateManualDraftStatus() {
+    var error = manualDraftError();
+    var notice = document.getElementById('cmdp-manual-draft-error');
+    if (notice) {
+      notice.hidden = !error;
+      notice.textContent = error;
+    }
+    var unsaved = document.querySelector('[data-authoring-unsaved]');
+    if (unsaved) unsaved.hidden = !state.templateDirty;
+    syncImportedDiagramSaveGate();
+  }
+
+  function manualDraftFields(editor) {
+    return Array.from(editor.querySelectorAll('input, select, textarea')).filter(function (field) {
+      return !field.matches('[data-catalog-field-picker-search], [data-diagram-import-condition-picker-search], [data-compact-multi-select-search]');
+    });
+  }
+
+  function preserveManualDraftFields(editor) {
+    var slots = new Map();
+    return manualDraftFields(editor).map(function (field) {
+      // Only one operation/selection is expanded at a time; identical field
+      // names in a different block must never inherit this block's input.
+      var block = field.closest('[data-object-selection-id], [data-flow-operation-index]');
+      var blockKey = block && (block.dataset.objectSelectionId || block.dataset.matchingBlockId ||
+        block.dataset.relationOperationId || block.dataset.existsRelatedOperationId || block.dataset.setOperationId || block.dataset.flowOperationIndex) || '';
+      var fieldKey = field.id || Array.from(field.attributes).filter(function (attr) {
+        return attr.name.startsWith('data-') && !attr.name.includes('selected');
+      }).map(function (attr) { return attr.name + '=' + attr.value; }).join('|') || field.name || field.tagName;
+      var key = blockKey + ':' + fieldKey;
+      var index = slots.get(key) || 0;
+      slots.set(key, index + 1);
+      return { key: key + ':' + index, field: field, value: field.value, checked: field.checked };
+    });
+  }
+
+  function restoreManualDraftFields() {
+    var editor = currentManualDraftEditor();
+    var saved = editor && manualDraftState().fields[state.designerSection];
+    if (!saved) return;
+    if (state.designerSection === 'params') {
+      var paramRows = editor.querySelectorAll('[data-param-row]').length;
+      for (var i = paramRows; i < saved.paramRows; i++) addParamRow();
+    }
+    preserveManualDraftFields(editor).forEach(function (entry) {
+      if (!Object.hasOwn(saved.values, entry.key)) return;
+      var value = saved.values[entry.key];
+      entry.field.value = value.value;
+      if (typeof value.checked === 'boolean') entry.field.checked = value.checked;
+      if (entry.field.matches('[data-catalog-field-picker-value]')) {
+        var toggle = entry.field.closest('[data-catalog-field-picker]')?.querySelector('[data-action="catalog-field-picker-toggle"]');
+        if (toggle && value.label) toggle.textContent = value.label;
+      }
+    });
+  }
+
+  function compileManualDownstream(spec, matching, view, errors) {
+    if (matching) {
+      state.relationDraft = Object.assign({}, matching, { selections: matchingSelectionsForSpec(spec) });
+      try {
+        validateRelationOperationTopology(state.relationDraft);
+        spec = buildRelationExpansionSpec(state.relationDraft, spec);
+      } catch (error) {
+        errors.relations = String(error.message || error);
+        return spec;
+      }
+    }
+    if (view) {
+      state.viewComposerDraft = view;
+      try {
+        spec = buildViewComposerSpec(validateViewComposerDraft(view, spec), spec);
+      } catch (error) {
+        errors['final-view'] = String(error.message || error);
+      }
+    }
+    return spec;
+  }
+
+  function compileManualDraftSection(section) {
+    var spec = readCurrentSpec();
+    var draft = manualDraftState();
+    var errors = {};
+    if (section === 'template') {
+      if (!readTemplateCode()) throw new Error(t('templateCodeRequired'));
+      spec = applySourceReadPolicy(applyTemplateKindFromEditor(spec), state.selectedTemplate, true);
+    } else if (section === 'object-group') {
+      state.objectGroupDraft = captureObjectGroupDraftFromDom();
+      var model = readObjectGroupFields();
+      model.unapplied = false;
+      state.objectGroupDraft = model;
+      state.selectedClass = model.className;
+      var matching = state.relationDraft || (hasObjectMatchingConfig(spec) ? inferRelationExpansionModel(spec, true) : null);
+      var view = state.viewComposerDraft || (hasViewComposerConfig(spec) ? inferViewComposerModel(spec, true) : null);
+      spec = compileManualDownstream(buildObjectGroupSpec(model, spec), matching, view, errors);
+      if (!draft.fields.relations) delete draft.errors.relations;
+      if (!draft.fields['final-view']) delete draft.errors['final-view'];
+    } else if (section === 'relations') {
+      state.relationDraft = captureRelationDraftFromDom();
+      var relation = readRelationExpansionFields();
+      var previousView = state.viewComposerDraft || (hasViewComposerConfig(spec) ? inferViewComposerModel(spec, true) : null);
+      spec = compileManualDownstream(buildRelationExpansionSpec(relation, spec), null, previousView, errors);
+      state.relationDraft = relation;
+      if (!draft.fields['final-view']) delete draft.errors['final-view'];
+    } else if (section === 'final-view') {
+      state.viewComposerDraft = captureViewComposerDraftFromDom();
+      var viewModel = readViewComposerFields();
+      spec = buildViewComposerSpec(viewModel, spec);
+      state.viewComposerDraft = viewModel;
+      state.viewComposerDraft.largeTableEdited = false;
+    } else if (section === 'params') {
+      var paramDraft = readSpecWithParamEditor();
+      spec = paramDraft.spec;
+      var values = Object.assign({}, paramDraft.examples, state.runParams || {});
+      state.runParams = Object.fromEntries(Object.keys(spec.params || {}).filter(function (key) { return Object.hasOwn(values, key); })
+        .map(function (key) { return [key, values[key]]; }));
+    } else if (section === 'selection') {
+      spec = upsertDataSelectionStep(spec, readDataSelectionStepFields(true));
+    } else if (section === 'cache') {
+      spec = applyCacheToSpec(spec, true);
+    } else if (section === 'publication') {
+      spec = applyPublicationToSpec(spec, true);
+    } else if (section === 'cmdb-build-view') {
+      spec = applyCmdbBuildViewToSpec(spec, true);
+    } else {
+      spec = applyVisualizationToSpec(spec, false);
+      if (section === 'diagram' && state.diagramImportAppliedEditorDirty && state.diagramImportAppliedEditor?.editorMode === 'applied') {
+        var diagram = captureDiagramImportProposalFromDom();
+        if (diagram?.version === 3) spec = diagramImportSpecWithSavedEditor(spec, diagram);
+      }
+    }
+    updateSelectedFromEditor(spec);
+    Object.assign(draft.errors, errors);
+    clearDraftExecutionState();
+  }
+
+  function scheduleManualDraft(immediate) {
+    var editor = currentManualDraftEditor();
+    if (!editor || !state.selectedTemplate) return;
+    var draft = manualDraftState();
+    pendingManualDraft = { draft: draft, editor: editor, section: state.designerSection };
+    window.clearTimeout(manualDraftTimer);
+    if (immediate) flushManualDraft();
+    else manualDraftTimer = window.setTimeout(flushManualDraft, 250);
+  }
+
+  function flushManualDraft() {
+    var pending = pendingManualDraft;
+    if (!pending) return;
+    pendingManualDraft = null;
+    window.clearTimeout(manualDraftTimer);
+    if (pending.draft !== manualDraftState() || !pending.editor.isConnected || pending.editor !== currentManualDraftEditor()) return;
+    var draft = pending.draft;
+    if (pending.section === 'relations') delete draft.setKeyValidation;
+    try {
+      compileManualDraftSection(pending.section);
+      delete draft.errors[pending.section];
+      delete draft.fields[pending.section];
+    } catch (error) {
+      draft.errors[pending.section] = String(error.message || error);
+      var previousFields = draft.fields[pending.section]?.values;
+      draft.fields[pending.section] = {
+        paramRows: pending.editor.querySelectorAll('[data-param-row]').length,
+        values: Object.assign({}, previousFields, Object.fromEntries(preserveManualDraftFields(pending.editor).map(function (entry) {
+          return [entry.key, { value: entry.value, checked: entry.checked,
+            label: entry.field.getAttribute('data-catalog-field-picker-selected-label') }];
+        })))
+      };
+      if (pending.section === 'relations' && error.setKeyMetadataLoad) {
+        var validation = { owner: uiRequestOwner(), ready: false };
+        draft.setKeyValidation = validation;
+        error.setKeyMetadataLoad.then(function () {
+          if (draft.setKeyValidation !== validation || !uiDiagnosticIsCurrent({ owner: validation.owner }, true)) return;
+          validation.ready = true;
+          resumeSetKeyDraftValidation(draft);
+        });
+      }
+    }
+    state.templateDirty = true;
+    updateManualDraftStatus();
+  }
+
+  function resumeSetKeyDraftValidation(draft) {
+    var validation = draft.setKeyValidation;
+    if (!validation?.ready || state.designerSection !== 'relations' ||
+        !uiDiagnosticIsCurrent({ owner: validation.owner }, true) || draft !== manualDraftState()) return;
+    scheduleManualDraft(true);
+  }
+
+  function requireManualDraftReady() {
+    flushManualDraft();
+    var error = manualDraftError();
+    if (error) throw new Error(error);
+  }
+
   function applyParamsEditor() {
     try {
       var specData = readSpecWithParamEditor();
@@ -32668,6 +33274,7 @@ function dynamicPagesClientScript() {
     runUiMutation(function () {
       body.insertBefore(row, after ? target.nextElementSibling : target);
       state.viewComposerDraft = captureViewComposerDraftFromDom();
+      scheduleManualDraft(true);
       syncViewComposerColumnOrderControls();
       var status = document.getElementById('cmdp-view-column-order-status');
       if (status) status.textContent = t('viewComposerColumnMoved', { position: to + 1, total: populated.length });
@@ -33894,10 +34501,6 @@ function dynamicPagesClientScript() {
     renderDesigner();
   }
 
-  function diagramImportProposalHasReviewBlocker(proposal) {
-    return !diagramImportProposalReadiness(proposal).canApply;
-  }
-
   function diagramImportProposalHasPartialCandidate(proposal) {
     if (!proposal || proposal.version !== 3) return false;
     var spec = state.selectedTemplate && state.selectedTemplate.spec || defaultSpec();
@@ -34136,7 +34739,7 @@ function dynamicPagesClientScript() {
       check.pending = false;
       var revision = publicSnapshotRevision(result, check.code);
       if (revision !== undefined) {
-        var changed = revision && revision !== check.snapshotRevision;
+        var changed = revision && check.snapshotRevision !== undefined && revision !== check.snapshotRevision;
         check.confirmed = true;
         check.currentRevision = revision;
         check.publishedAt = revision ? result.json.cache.publishedAt : '';
@@ -34149,7 +34752,8 @@ function dynamicPagesClientScript() {
           }
           snapshotStatus('');
         }
-        updateCheckStatus(!revision ? 'snapshotCurrentMissing' : changed ? 'snapshotCurrentChanged' : 'snapshotCurrentUnchanged');
+        updateCheckStatus(!revision ? 'snapshotCurrentMissing' : check.snapshotRevision === undefined ? 'snapshotReadAvailable' :
+          changed ? 'snapshotCurrentChanged' : 'snapshotCurrentUnchanged');
       } else {
         check.diagnostic = result.diagnostic;
         updateCheckStatus(result.status === 401 ? 'runtimeSessionInvalid' :
@@ -34163,8 +34767,9 @@ function dynamicPagesClientScript() {
 
   function templateSaveBlockTitle(code, spec) {
     if (!state.selectedTemplate) return t('templateSelectionRequired');
+    if (state.pendingTemplateWrites.get(templateWriteKey(code, runtimeSettingsScope().root))?.cacheClear) return t('publicationCacheClearing');
     if (templateWritePending(code)) return t('savingTemplate');
-    if (state.objectGroupDraft?.unapplied) return t('objectGroupUnapplied');
+    if (manualDraftError()) return manualDraftError();
     if (publicationRefreshConsentMissing(spec)) return t('publicationSharedRefreshRequired');
     return state.diagramImportBusy || state.diagramImportAssistantBusy || state.assistantDiagramInterpretBusy || state.assistantDiagramMappingBusy
       ? t('diagramImportSaveBusy') : '';
@@ -34196,18 +34801,36 @@ function dynamicPagesClientScript() {
         templatePublicationActivityBlockTitle(selected) || (publishEnabled ? '' : t('publicationDynamicHint')));
   }
 
+  function publicationCacheClearBlockTitle(selected) {
+    selected = selected || state.selectedTemplate;
+    if (!selected?.id || !selected.code || !isSnapshotHash(selected.specHash) || stagedTemplateTransfer()) {
+      return t('publicationCacheClearNeedsSave');
+    }
+    var saved = state.templates.find(function (item) { return String(item.id) === String(selected.id) && item.code === selected.code; });
+    if (!saved || saved.specHash !== selected.specHash || state.templateDirty || state.assistantAuthoringDirty ||
+        state.diagramImportAppliedEditorDirty || pendingManualDraft) return t('publicationCacheClearNeedsSave');
+    if ((saved.canUpdate ?? saved._can_update) !== true || saved.protected) return t('publicationCacheClearForbidden');
+    var check = templatePublicationNotice()?.snapshotCheck;
+    if (check && !check.confirmed) return t('snapshotCheckRequired');
+    return templateSaveBlockTitle(selected.code);
+  }
+
   function syncImportedDiagramSaveGate() {
-    function syncAction(action, disabled, title) {
+    function syncAction(action, disabled, title, hidden) {
       document.querySelectorAll('[data-action="' + action + '"]').forEach(function (button) {
         button.disabled = disabled;
         button.setAttribute('aria-disabled', disabled ? 'true' : 'false');
         if (title !== undefined) button.title = title;
+        if (hidden !== undefined) button.hidden = hidden;
       });
     }
     var code = readTemplateCode();
     var saveTitle = templateSaveBlockTitle(code);
     var publishMode = hasField('cmdp-publish-mode') ? readValue('cmdp-publish-mode') : publishModelForSpec(state.selectedTemplate && state.selectedTemplate.spec).mode;
-    var publishTitle = templatePublishBlockTitle(saveTitle, publishMode === 'staticSnapshot');
+    var publishEnabled = publishMode === 'staticSnapshot';
+    var publishTitle = templatePublishBlockTitle(saveTitle, publishEnabled);
+    var dynamicHint = document.getElementById('cmdp-publication-dynamic-hint');
+    if (dynamicHint) dynamicHint.hidden = publishEnabled;
     var inactiveNotice = document.getElementById('cmdp-publication-inactive');
     if (inactiveNotice) {
       var inactiveReason = templatePublicationActivityBlockTitle();
@@ -34215,7 +34838,14 @@ function dynamicPagesClientScript() {
       if (inactiveNotice.textContent !== inactiveReason) inactiveNotice.textContent = inactiveReason;
     }
     syncAction('save-template', Boolean(saveTitle), saveTitle);
-    syncAction('publish-snapshot', Boolean(publishTitle), publishTitle);
+    syncAction('publish-snapshot', Boolean(publishTitle), publishTitle, !publishEnabled);
+    var clearNotice = document.getElementById('cmdp-publication-cache-clear-blocked');
+    if (clearNotice) {
+      var cacheClearTitle = publicationCacheClearBlockTitle();
+      clearNotice.hidden = !cacheClearTitle;
+      if (clearNotice.textContent !== cacheClearTitle) clearNotice.textContent = cacheClearTitle;
+      syncAction('clear-template-cache', Boolean(cacheClearTitle), cacheClearTitle);
+    }
     var consentMissing = publicationRefreshConsentMissing();
     syncAction('apply-publication', consentMissing, consentMissing ? t('publicationSharedRefreshRequired') : '');
     if (document.getElementById('cmdp-template-transfer')) {
@@ -34242,7 +34872,7 @@ function dynamicPagesClientScript() {
       setUiError(error, message);
       clientLog('diagram-import-render-error', String(error && error.name || 'Error').slice(0, 80));
       try {
-        app.innerHTML = '<section class="section"><div class="notice error" role="alert" aria-live="assertive">' + escapeHtml(message) + '</div><div class="toolbar"><button type="button" data-action="refresh">' + escapeHtml(t('refresh')) + '</button></div></section>';
+        app.innerHTML = '<section class="section"><div class="notice error" role="alert" aria-live="assertive">' + escapeHtml(message) + '</div><div class="toolbar"><button type="button" data-action="refresh">' + escapeHtml(t('retryDesignerLoad')) + '</button></div></section>';
       } catch (fallbackError) {
         clientLog('diagram-import-render-fallback-error', String(fallbackError && fallbackError.name || 'Error').slice(0, 80));
       }
@@ -34259,6 +34889,7 @@ function dynamicPagesClientScript() {
     }
     if (state.diagramImportBusy || state.diagramImportAssistantBusy) return rejectedAnalysis(new Error(t('diagramImportAnalyzing')));
     if (!captureVisibleDesignerState()) return rejectedAnalysis(new Error(t('requestFailed')));
+    var applyScope = options.autoApply ? assistantDiagramScope() : null;
     var source = document.getElementById('cmdp-diagram-import-source');
     state.diagramImportSource = String(source && source.value || state.diagramImportSource || '');
     if (!state.diagramImportSource.trim()) {
@@ -34305,6 +34936,7 @@ function dynamicPagesClientScript() {
         d2Source: requestSource
       }
     }).then(function (result) {
+      if (applyScope && !assistantDiagramScopeIsCurrent(applyScope)) return;
       var revisionError = diagramImportRequestRevisionError(requestRevision, null);
       if (revisionError) throw revisionError;
       recordDiagramImportSourceDiagnostics(result, requestRevision, diagnosticsOwner);
@@ -34346,16 +34978,22 @@ function dynamicPagesClientScript() {
       state.message = { type: state.diagramImportStale ? 'error' : 'ok', text: state.diagramImportStale ? t('diagramImportStale') : t('diagramImportReady') };
       if (state.diagramImportStale) throw new Error(t('diagramImportStale'));
       state.diagramImportRestoreRequiresAnalysis = false;
+      if (applyScope && !result.json.preview?.renderError && !result.json.preview?.sourceErrors?.length) {
+        armAssistantDiagramApply(applyScope, state.diagramImportProposal);
+      }
       return state.diagramImportSignedProposal;
     }).catch(function (error) {
+      if (applyScope && !assistantDiagramScopeIsCurrent(applyScope)) return;
       var message = String(error && error.message || error || t('requestFailed')).slice(0, 500);
       state.diagramImportPreviewError = message;
       setUiError(error, message);
       if (options.propagateErrors) throw error;
     }).finally(function () {
+      if (applyScope && !uiDiagnosticIsCurrent({ owner: applyScope.owner }, false, true)) return;
       state.diagramImportBusy = false;
       var resultRenderError = renderDiagramImportSafely();
       if (resultRenderError) throw resultRenderError;
+      if (applyScope && state.assistantDiagramAutoApply?.scope === applyScope) return applyDiagramImport();
     });
     if (!options.propagateErrors) analysis.catch(function () {});
     return analysis;
@@ -34679,6 +35317,11 @@ function dynamicPagesClientScript() {
   }
 
   function previewCurrentDiagramImport() {
+    flushManualDraft();
+    if (manualDraftError()) {
+      updateManualDraftStatus();
+      return;
+    }
     if (!captureVisibleDesignerState()) return Promise.resolve();
     openDiagramImportPreviewWorkspace();
     return runDiagramImportRuntimePreview({ mode: 'intermediate', template: diagramImportPreviewTemplate() });
@@ -34706,61 +35349,81 @@ function dynamicPagesClientScript() {
     return previewAppliedDiagramImport();
   }
 
+  function assistantDiagramScope() {
+    return { owner: uiRequestOwner(), templateId: state.selectedTemplate?.id, baseSpecHash: state.selectedTemplate?.specHash,
+      prompt: state.assistantDiagramIntentPrompt };
+  }
+
+  function assistantDiagramScopeIsCurrent(scope) {
+    return uiDiagnosticIsCurrent({ owner: scope.owner }, false, true) && state.selectedTemplate?.id === scope.templateId &&
+      state.selectedTemplate?.specHash === scope.baseSpecHash && state.assistantDiagramIntentPrompt === scope.prompt;
+  }
+
+  function armAssistantDiagramApply(scope, proposal, needsEdit) {
+    if (!assistantDiagramScopeIsCurrent(scope) || !diagramImportProposalMatchesCurrentRevision()) return;
+    state.assistantDiagramAutoApply = { scope: scope, proposal: proposal, signed: state.diagramImportSignedProposal,
+      revision: diagramImportRequestRevisionSnapshot(state.diagramImportSignedProposal, state.diagramImportSource),
+      attempted: new Set(needsEdit ? [stableClientJsonStringify(diagramImportAuthoringOverrides(proposal))] : []) };
+  }
+
+  function assistantDiagramCandidateIsCurrent(candidate) {
+    return candidate && state.assistantDiagramAutoApply === candidate && state.diagramImportProposal === candidate.proposal &&
+      state.diagramImportSignedProposal === candidate.signed && assistantDiagramScopeIsCurrent(candidate.scope) &&
+      !diagramImportRequestRevisionError(candidate.revision, candidate.signed) && diagramImportProposalMatchesCurrentRevision();
+  }
+
   function applyDiagramImport() {
-    if (state.diagramImportBusy || state.diagramImportAssistantBusy) return;
-    if (!captureVisibleDesignerState()) return;
-    var sourceElement = document.getElementById('cmdp-diagram-import-source');
-    state.diagramImportSource = String(sourceElement && sourceElement.value || state.diagramImportSource || '');
-    if (!state.diagramImportSource.trim()) {
-      state.message = { type: 'error', text: t('fieldRequired', { label: t('diagramImportSource') }) };
-      renderDesigner();
-      return;
-    }
-    // The Assistant applies its own reviewed proposal. The Diagram editor
-    // deliberately exposes only an already applied mapping, so using the
-    // generic editor capture here would discard a valid Assistant proposal.
-    var proposal = state.diagramImportProposal;
-    if (!proposal) {
-      state.message = { type: 'error', text: t('diagramImportNoProposal') };
-      renderDesigner();
-      return;
-    }
-    if (!diagramImportProposalMatchesCurrentRevision() || diagramImportProposalHasReviewBlocker(proposal)) {
-      state.message = { type: 'error', text: diagramImportReadinessMessages(diagramImportProposalReadiness(proposal))[0] || t('diagramImportReviewBlocked') };
-      renderDesigner();
-      return;
-    }
-    var requestSignedProposal = state.diagramImportSignedProposal;
-    var requestRevision = diagramImportRequestRevisionSnapshot(requestSignedProposal, state.diagramImportSource);
-    var requestSpec = assistantSpecWithPrompts(state.selectedTemplate && state.selectedTemplate.spec || defaultSpec());
+    var candidate = state.assistantDiagramAutoApply;
+    if (state.diagramImportBusy || state.diagramImportAssistantBusy || state.assistantDiagramInterpretBusy || state.assistantDiagramMappingBusy ||
+        !assistantDiagramCandidateIsCurrent(candidate) || !captureVisibleDesignerState() || !assistantDiagramCandidateIsCurrent(candidate)) return;
+    var overrides = diagramImportAuthoringOverrides(candidate.proposal);
+    var readiness = diagramImportProposalReadiness(candidate.proposal);
+    if (!readiness.canApply || readiness.partial) return;
+    var fingerprint = stableClientJsonStringify(overrides);
+    if (candidate.attempted.has(fingerprint)) return;
+    candidate.attempted.add(fingerprint);
+    var requestSpec = assistantSpecWithPrompts(state.selectedTemplate.spec || defaultSpec());
     var requestOutputMode = requestSpec.result?.presentation?.outputMode;
+    var currentDiagrams = stableClientJsonStringify(requestSpec.result?.diagrams);
+    var operation = {};
+    state.assistantDiagramApplyOperation = operation;
+    function isCurrent() {
+      return state.assistantDiagramApplyOperation === operation && assistantDiagramCandidateIsCurrent(candidate) &&
+        stableClientJsonStringify(diagramImportAuthoringOverrides(candidate.proposal)) === fingerprint &&
+        stableClientJsonStringify(state.selectedTemplate.spec?.result?.diagrams) === currentDiagrams;
+    }
     state.diagramImportBusy = true;
-    state.message = { type: 'ok', text: t('diagramImportApplying') };
+    var applyingMessage = { type: 'ok', text: t('diagramImportApplying') };
+    state.message = applyingMessage;
     renderDesigner();
-    request(apiPrefix + '/draft/diagram-import/apply', {
+    return request(apiPrefix + '/draft/diagram-import/apply', {
       method: 'POST',
       timeoutMs: 30000,
+      action: 'assistant.diagramMapping', phase: 'apply', owner: candidate.scope.owner,
       body: {
-        root: state.root,
-        templateCode: state.selectedTemplate && state.selectedTemplate.code || '',
-        baseSpecHash: state.selectedTemplate && state.selectedTemplate.specHash || '',
+        root: candidate.scope.owner.root,
+        templateCode: candidate.scope.owner.templateCode,
+        baseSpecHash: candidate.scope.baseSpecHash || '',
         currentSpec: requestSpec,
-        d2Source: state.diagramImportSource,
-        proposal: state.diagramImportSignedProposal,
-        roles: diagramImportBindingOverrides(proposal),
-        endpointProfiles: cloneJsonValue(proposal.endpointProfiles || [], []),
-        relationRules: cloneJsonValue(proposal.relationRules || [], []),
-        structureTree: cloneJsonValue(diagramImportStructureTreeClient(proposal), { version: D2_IMPORT_STRUCTURE_TREE_VERSION, items: [] })
+        d2Source: candidate.revision.source,
+        proposal: candidate.signed,
+        roles: overrides.roles,
+        endpointProfiles: overrides.endpointProfiles,
+        relationRules: overrides.relationRules,
+        structureTree: overrides.structureTree
       }
     }).then(function (result) {
-      var revisionError = diagramImportRequestRevisionError(requestRevision, state.diagramImportSignedProposal);
-      if (revisionError) throw revisionError;
-      if (!result.ok || !result.json || !result.json.spec) throw createRequestError(result);
+      if (!isCurrent()) return;
+      if (!captureVisibleDesignerState() || !isCurrent() || diagramImportProposalReadiness(candidate.proposal).blockers.length) return;
+      validateUiResponse(result, 'object-flow-apply');
+      if (!result.ok || result.json.partial || result.json.status === 'partial' || result.json.unresolved?.length) throw createRequestError(result, result.ok);
       var currentOutputMode = state.selectedTemplate?.spec?.result?.presentation?.outputMode;
       var appliedSpec = result.json.spec;
       if (currentOutputMode !== requestOutputMode) {
+        appliedSpec.result = appliedSpec.result || {};
         appliedSpec.result.presentation = Object.assign({}, appliedSpec.result.presentation, { outputMode: currentOutputMode });
       }
+      state.assistantDiagramAutoApply = null;
       state.diagramImportProposal = null;
       state.diagramImportSignedProposal = null;
       state.diagramImportAnalysisCheckpoint = null;
@@ -34778,14 +35441,20 @@ function dynamicPagesClientScript() {
       state.diagramImportAppliedPendingPreview = true;
       state.diagramImportStale = false;
       state.diagramImportPromptStale = '';
-      state.message = { type: 'ok', text: result.json.partial ? t('diagramImportPartialApplied') : t('changesReadyToSave') };
-      state.diagramImportBusy = false;
-      renderDesigner();
+      state.templateDirty = true;
+      state.message = { type: 'ok', text: t('diagramImportApplied'), diagnostic: result.diagnostic };
     }).catch(function (error) {
-      setUiError(error);
+      if (isCurrent()) setUiError(error);
     }).finally(function () {
+      if (state.assistantDiagramApplyOperation !== operation) return;
+      state.assistantDiagramApplyOperation = null;
+      if (!uiDiagnosticIsCurrent({ owner: candidate.scope.owner }, false, true)) return;
       state.diagramImportBusy = false;
+      if (state.message === applyingMessage) state.message = { type: 'error', text: t('assistantResponseStale') };
       renderDesigner();
+      if (assistantDiagramCandidateIsCurrent(candidate) && stableClientJsonStringify(diagramImportAuthoringOverrides(candidate.proposal)) !== fingerprint) {
+        return applyDiagramImport();
+      }
     });
   }
 
@@ -34927,7 +35596,7 @@ function dynamicPagesClientScript() {
     var snapshot;
     var publication;
     try {
-      if (state.objectGroupDraft?.unapplied) throw new Error(t('objectGroupUnapplied'));
+      requireManualDraftReady();
       if (options.publish) {
         var publishSpec = state.selectedTemplate?.spec;
         var publishMode = hasField('cmdp-publish-mode') ? readValue('cmdp-publish-mode') : publishModelForSpec(publishSpec).mode;
@@ -35608,6 +36277,7 @@ function dynamicPagesClientScript() {
     state.assistantFlowInvalidated = false;
     state.assistantFlowBusyText = t('flowPlanInProgress');
     state.message = { type: 'ok', text: state.assistantFlowBusyText, owner: operationOwner };
+    var generated = false;
     renderDesigner();
     request(apiPrefix + '/assistant/object-flow/plan?root=' + encodeURIComponent(state.root || 'Cst_QueryTool'), {
       method: 'POST', timeoutMs: assistantRequestTimeoutMs(1),
@@ -35642,7 +36312,9 @@ function dynamicPagesClientScript() {
         state.message = { type: 'error', text: state.assistantFlowFeedback && state.assistantFlowFeedback.summary || t('assistantFlowRejected'), diagnostic: result.diagnostic, diagnosticOwner: 'assistantFlow' };
         return;
       }
-      if (!result.ok || !result.json || !result.json.flow) throw createRequestError(result);
+      if (!result.ok || result.json?.success !== true || !Array.isArray(result.json.flow?.selections) || !result.json.flow.selections.length) {
+        throw createRequestError(result, result.ok);
+      }
       var staleError = assistantTemplateRevisionError(requestRevision);
       if (staleError) throw staleError;
       state.assistantFlowProposal = cloneJsonValue(result.json.flow, { version: 1, selections: [], blocks: [] });
@@ -35655,6 +36327,7 @@ function dynamicPagesClientScript() {
         }).filter(function (binding) { return binding.blockId && binding.alias; })
         : [];
       state.assistantFlowErrors = Array.isArray(result.json.ownershipErrors) ? result.json.ownershipErrors : [];
+      state.assistantFlowCanApply = state.assistantFlowCanApply && !state.assistantFlowErrors.length;
       if (result.diagnostic) state.assistantFlowRequestDiagnostic = Object.assign({}, result.diagnostic, {
         errors: state.assistantFlowErrors,
         diagnostics: Object.assign({}, result.diagnostic.diagnostics, { canApply: state.assistantFlowCanApply })
@@ -35664,6 +36337,7 @@ function dynamicPagesClientScript() {
         : null;
       state.assistantFlowErrorStage = state.assistantFlowErrors.length ? 'ownership' : '';
       state.assistantFlowResume = Object.assign({}, resume, { retryable: false, retryStage: '' });
+      generated = state.assistantFlowCanApply;
       state.message = !state.assistantFlowCanApply
         ? { type: 'error', text: state.assistantFlowErrors.length ? t('assistantFlowOwnershipIncomplete') : t('flowApplyNotAllowed'), owner: operationOwner, diagnosticOwner: 'assistantFlow' }
         : { type: 'ok', text: assistantCompletionText(result.json, t('assistantFlowReady')), owner: operationOwner, diagnosticOwner: 'assistantFlow' };
@@ -35676,6 +36350,9 @@ function dynamicPagesClientScript() {
       setUiError(error);
     }).finally(function () {
       finishAssistantFlowOperation(requestGeneration, operationOwner);
+      if (generated && uiDiagnosticIsCurrent({ owner: operationOwner }) && !assistantTemplateRevisionMismatch(requestRevision)) {
+        return runUiOperation('assistant-flow-apply', applyAssistantObjectFlow);
+      }
     });
   }
 
@@ -35710,7 +36387,6 @@ function dynamicPagesClientScript() {
     try {
       captureAssistantPromptsFromDom();
       flow = captureAssistantObjectFlow();
-      updateSelectedFromEditor(assistantSpecWithPrompts(state.selectedTemplate.spec || defaultSpec()));
     } catch (error) {
       setUiError(error);
       renderDesigner();
@@ -35719,7 +36395,7 @@ function dynamicPagesClientScript() {
     var requestGeneration = Number(state.assistantFlowRequestGeneration || 0) + 1;
     state.assistantFlowRequestGeneration = requestGeneration;
     var selected = state.selectedTemplate;
-    var requestSpec = selected.spec || defaultSpec();
+    var requestSpec = assistantSpecWithPrompts(selected.spec || defaultSpec());
     var operation = {
       owner: operationOwner, templateId: selected.id, baseSpecHash: selected.specHash,
       revision: assistantTemplateRevisionSnapshot(selected, requestSpec, requestGeneration),
@@ -35783,7 +36459,7 @@ function dynamicPagesClientScript() {
 
   function assistantDiagramRequest(kind) {
     var operationOwner = uiRequestOwner();
-    if (state.assistantDiagramInterpretBusy || state.assistantDiagramMappingBusy) return;
+    if (state.diagramImportBusy || state.assistantDiagramInterpretBusy || state.assistantDiagramMappingBusy) return;
     if (!captureVisibleDesignerState()) return;
     captureAssistantPromptsFromDom();
     var prompt = String(state.assistantDiagramIntentPrompt || '').trim();
@@ -35791,6 +36467,12 @@ function dynamicPagesClientScript() {
       state.message = { type: 'error', text: t('fieldRequired', { label: t('assistantDiagramIntentPrompt') }) };
       renderDesigner();
       return;
+    }
+    var applyScope = assistantDiagramScope();
+    state.assistantDiagramGeneration = applyScope;
+    state.assistantDiagramAutoApply = null;
+    function generationIsCurrent() {
+      return state.assistantDiagramGeneration === applyScope && assistantDiagramScopeIsCurrent(applyScope);
     }
     if (kind === 'interpret') state.assistantDiagramInterpretBusy = true;
     else state.assistantDiagramMappingBusy = true;
@@ -35802,10 +36484,11 @@ function dynamicPagesClientScript() {
         : 'Интерпретация структуры выполняется. Возможны до ' + String(attemptCount) + ' попыток проверки.'
     };
     renderDesigner();
-    Promise.resolve().then(function () {
+    return Promise.resolve().then(function () {
       updateSelectedFromEditor(assistantSpecWithPrompts(state.selectedTemplate && state.selectedTemplate.spec || defaultSpec()));
       return ensureDiagramImportProposalForCurrentRevision();
     }).then(function () {
+      if (!generationIsCurrent()) return;
       var proposal = state.diagramImportProposal;
       var requestProposal = state.diagramImportProposal;
       if (!proposal || !diagramImportProposalMatchesCurrentRevision()) throw new Error(t('assistantResponseStale'));
@@ -35845,6 +36528,7 @@ function dynamicPagesClientScript() {
             owner: operationOwner,
             body: Object.assign({}, body, { stage: stage, resumeId: mappingResumeId })
           }).then(function (result) {
+            if (!generationIsCurrent()) throw new Error(t('assistantResponseStale'));
             var revisionError = diagramImportRequestRevisionError(requestRevision, state.diagramImportProposal);
             if (revisionError) throw revisionError;
             if (!result.ok || !result.json) {
@@ -35898,9 +36582,10 @@ function dynamicPagesClientScript() {
         });
       }
       return assistantRequest.then(function (result) {
+      if (!generationIsCurrent()) return;
       var revisionError = diagramImportRequestRevisionError(requestRevision, state.diagramImportProposal);
       if (revisionError) throw revisionError;
-      if (!result.ok || !result.json) throw createRequestError(result);
+      if (!result.ok || result.json?.success !== true) throw createRequestError(result, result.ok);
       if (kind === 'interpret') {
         state.assistantDiagramInterpretResult = result.json;
         if (Array.isArray(result.json.warnings) && result.json.warnings.length) {
@@ -35985,11 +36670,13 @@ function dynamicPagesClientScript() {
       state.diagramImportAssistantCheckpoint = diagramImportAssistantCheckpointFromState(state.selectedTemplate && state.selectedTemplate.spec || defaultSpec());
       markAssistantAuthoringChanged();
       var mappingPartial = kind === 'map' && result.json.mapping && result.json.mapping.status === 'partial';
+      armAssistantDiagramApply(applyScope, proposal, mappingPartial || result.json.partial === true);
       state.message = { type: mappingPartial ? 'error' : 'ok', text: mappingPartial
         ? 'Сопоставление выполнено частично. Объекты: ' + String(result.json.mapping.mappedRoles || 0) + '/' + String(result.json.mapping.requiredRoles || 0) + '; связи: ' + String(result.json.mapping.mappedConnections || 0) + '/' + String(result.json.mapping.requiredConnections || 0) + '. Откройте «Редактор диаграмм» для незавершенных элементов или повторите сопоставление после корректировки данных.'
         : assistantCompletionText(result.json, t('assistantDraftGenerated')) };
       });
     }).catch(function (error) {
+      if (!generationIsCurrent()) return;
       if (kind === 'map' && error && error.mappingResume && error.mappingResume.resumeId) {
         state.assistantDiagramMappingResume = {
           resumeId: String(error.mappingResume.resumeId),
@@ -35999,9 +36686,13 @@ function dynamicPagesClientScript() {
       }
       setUiError(error);
     }).finally(function () {
+      if (state.assistantDiagramGeneration !== applyScope) return;
+      state.assistantDiagramGeneration = null;
+      if (!uiDiagnosticIsCurrent({ owner: applyScope.owner }, false, true)) return;
       state.assistantDiagramInterpretBusy = false;
       state.assistantDiagramMappingBusy = false;
       renderDesigner();
+      if (state.assistantDiagramAutoApply?.scope === applyScope) return applyDiagramImport();
     });
   }
 
@@ -36409,12 +37100,6 @@ function dynamicPagesClientScript() {
       next.assistant.llm.maxResponseBytes = readPositiveIntField('cmdp-assistant-llm-max-response-bytes', t('assistantLlmMaxResponseBytes'), next.assistant.llm.maxResponseBytes);
       next.assistant.llm.maxTokens = readPositiveIntField('cmdp-assistant-llm-max-tokens', t('assistantLlmMaxTokens'), next.assistant.llm.maxTokens);
     }
-    if (hasField('cmdp-assistant-debug-duration')) {
-      next.assistant.diagnostics = next.assistant.diagnostics || defaultRuntimeConfig().assistant.diagnostics;
-      [['duration', 'captureDurationSec', 'assistantDebugDuration'], ['retention', 'retentionSec', 'assistantDebugRetention'], ['body', 'maxBodyBytes', 'assistantDebugBody'], ['trace', 'maxTraceBytes', 'assistantDebugTrace'], ['storage', 'maxStoredBytes', 'assistantDebugStorage']].forEach(function (field) {
-        next.assistant.diagnostics[field[1]] = readPositiveIntField('cmdp-assistant-debug-' + field[0], t(field[2]), next.assistant.diagnostics[field[1]]);
-      });
-    }
     if (hasField('cmdp-assistant-system-prompt')) {
       next.assistant.prompt = next.assistant.prompt || {};
       next.assistant.prompt.system = String(readValue('cmdp-assistant-system-prompt') || '').trim() || defaultRuntimeConfig().assistant.prompt.system;
@@ -36456,6 +37141,22 @@ function dynamicPagesClientScript() {
     } finally { runtimeSettingsReadDraft = null; }
   }
 
+  function captureAssistantDiagnosticsPolicy(root) {
+    if (!state.config?.runtimeConfig) throw new Error(t('assistantDebugPolicyUnavailable'));
+    captureRuntimeSettingsFields();
+    var draft = runtimeSettingsDraft();
+    if (root !== draft.scope.root) throw new Error('Runtime settings scope changed');
+    var previous = normalizeRuntimeConfigForEditor(state.config.runtimeConfig).assistant.diagnostics;
+    var diagnostics = {};
+    var fields = {};
+    assistantDiagnosticsPolicyFields.forEach(function ([suffix, label, name]) {
+      var id = 'cmdp-assistant-debug-' + suffix;
+      diagnostics[name] = readPositiveIntField(id, t(label), previous[name]);
+      if (draft.fields[id]) fields[id] = draft.fields[id];
+    });
+    return { runtimeConfig: { assistant: { diagnostics: diagnostics } }, fields: fields, scope: draft.scope };
+  }
+
   function runtimeConfigWarnings(json) {
     var limits = json && json.diagnostics && Array.isArray(json.diagnostics.limits) ? json.diagnostics.limits : [];
     return (json && Array.isArray(json.warnings) ? json.warnings.map(String) : []).concat(limits.filter(function (limit) { return limit.clamped; }).map(function (limit) {
@@ -36466,11 +37167,9 @@ function dynamicPagesClientScript() {
   function persistRuntimeConfig(root, runtimeConfig, snapshot, configScope) {
     snapshot = snapshot || { scope: runtimeSettingsScope(), fields: Object.assign({}, runtimeSettingsDraft().fields) };
     var owner = uiRequestOwner();
-    var payload = Object.assign({}, runtimeConfig);
-    if (!configScope) delete payload.executionLimits;
-    return request(apiPrefix + '/config?root=' + encodeURIComponent(root) + (configScope ? '&scope=' + configScope : ''), {
+    return request(apiPrefix + '/config?root=' + encodeURIComponent(root) + '&scope=' + configScope, {
       method: 'PUT',
-      body: configScope ? { runtimeConfig: payload } : { active: state.config?.active ?? true, runtimeConfig: payload }, owner: owner
+      body: { runtimeConfig: runtimeConfig }, owner: owner
     }).then(function (result) {
       if (!result.ok || result.json?.success !== true || !result.json.config?.runtimeConfig) throw createRequestError(result, result.ok);
       if (!runtimeSettingsScopeIsCurrent(snapshot.scope)) return result;
@@ -36480,7 +37179,10 @@ function dynamicPagesClientScript() {
       var draft = runtimeSettingsDraft();
       var fields = configScope === 'execution' ? Object.keys(runtimeConfig.executionLimits).map(executionLimitFieldId)
         : configScope === 'general' ? ['cmdp-runtime-refresh-cooldown-sec']
-          : Object.keys(snapshot.fields).filter(function (id) { return id.startsWith('cmdp-assistant-'); });
+          : Object.keys(snapshot.fields).filter(function (id) {
+            return id.startsWith('cmdp-assistant-') &&
+              id.startsWith('cmdp-assistant-debug-') === (configScope === 'assistant-diagnostics');
+          });
       if (!warning) fields.forEach(function (id) {
         if (draft.fields[id] === snapshot.fields[id]) delete draft.fields[id];
       });
@@ -36507,8 +37209,9 @@ function dynamicPagesClientScript() {
 
   function saveAssistantSettings() {
     try {
-      var snapshot = captureRuntimeSettings(state.root);
-      return persistRuntimeConfig(state.root, snapshot.runtimeConfig, snapshot).catch(function () {});
+      if (!state.config?.runtimeConfig) throw new Error(t('assistantSettingsUnavailable'));
+      var snapshot = captureAssistantSettings(state.root);
+      return persistRuntimeConfig(state.root, snapshot.runtimeConfig, snapshot, 'assistant').catch(function () {});
     } catch (error) {
       setUiError(error);
       renderDesigner();
@@ -36574,13 +37277,32 @@ function dynamicPagesClientScript() {
     renderDesigner();
   }
 
-  function selectTemplate(code) {
-    if (state.selectedTemplate && state.selectedTemplate.code === code) return;
+  function selectTemplate(code, fresh) {
+    if (!fresh) {
+      if (!captureVisibleDesignerState()) return;
+      var current = state.selectedTemplate;
+      var changed = Boolean(current && (state.templateDirty || !current.id));
+      if (changed && !window.confirm(t('discardDraftQuestion'))) return;
+      if (current?.code === code) {
+        var owner = uiRequestOwner();
+        return request(apiPrefix + '/templates/' + encodeURIComponent(code) + '?root=' + encodeURIComponent(owner.root), { owner: owner })
+          .then(function (result) {
+            if (!uiDiagnosticIsCurrent({ owner: owner })) return;
+            if (!result.ok || !result.json?.template) throw createRequestError(result, result.ok);
+            return selectTemplate(code, result.json.template);
+          }).catch(function (error) {
+            if (!uiDiagnosticIsCurrent({ owner: owner })) return;
+            setUiError(error);
+            renderDesigner();
+          });
+      }
+    }
     var pending = state.selectedTemplate && state.pendingTemplateWrites.get(templateWriteKey(state.selectedTemplate.code, runtimeSettingsScope().root));
     if (pending && state.message === pending.notice) state.message = null;
     var editorMutationRevision = Number(state.diagramImportEditorMutationRevision || 0);
     var revision = Number(state.uiDiagnosticRevision || 0);
-    state.selectedTemplate = cloneJsonValue(state.templates.find(function (item) { return item.code === code; }), null);
+    if (fresh) state.templates = state.templates.map(function (item) { return item.code === code ? fresh : item; });
+    state.selectedTemplate = cloneJsonValue(fresh || state.templates.find(function (item) { return item.code === code; }), null);
     state.objectGroupDraft = null;
     state.relationDraft = null;
     state.objectGroupExpandedSelectionId = '';
@@ -37058,6 +37780,76 @@ function dynamicPagesClientScript() {
     return saveTemplate({ publish: true });
   }
 
+  function clearTemplateCache() {
+    flushManualDraft();
+    if (state.designerSection !== 'publication' || publicationCacheClearBlockTitle()) return;
+    var selected = state.selectedTemplate;
+    var saved = state.templates.find(function (item) { return String(item.id) === String(selected.id) && item.code === selected.code; });
+    var publish = publishModelForSpec(saved.spec);
+    var mode = publish.mode;
+    var params;
+    var snapshotQuery;
+    try {
+      params = readRunParams();
+      if (mode === 'staticSnapshot') snapshotQuery = publish.paramsMode === 'ignore' ? {} : exactReportLaunchQuery(params);
+    } catch (error) {
+      setUiError(error);
+      renderDesigner();
+      return;
+    }
+    if (mode === 'staticSnapshot' && !window.confirm(t('publicationCacheClearConfirm'))) return;
+    var owner = uiRequestOwner();
+    var scope = runtimeSettingsScope();
+    var key = templateWriteKey(selected.code, scope.root);
+    var progress = { type: 'ok', text: t('publicationCacheClearing') };
+    var pending = { cacheClear: true, notice: progress };
+    var sessionInstance = Number(state.sessionInstance || 0);
+    var response;
+    state.pendingTemplateWrites.set(key, pending);
+    state.message = progress;
+    function isCurrentPublication() {
+      return uiDiagnosticIsCurrent({ owner: owner }, false, true) && state.designerSection === 'publication' &&
+        state.selectedTemplate?.specHash === selected.specHash;
+    }
+    function refreshNotice() {
+      var notice = document.getElementById('cmdp-designer-current-notice');
+      if (notice) notice.innerHTML = renderNotice(state.message);
+      var publicationNotice = document.getElementById('cmdp-designer-publication-notice');
+      if (publicationNotice) publicationNotice.innerHTML = renderTemplatePublicationNotice();
+      syncImportedDiagramSaveGate();
+    }
+    refreshNotice();
+    return request(apiPrefix + '/templates/' + encodeURIComponent(selected.code) + '/cache/clear?' + runtimeQuery({}, scope.root), {
+      method: 'POST', action: 'clear-template-cache', phase: 'cache-clear', owner: owner,
+      timeoutMs: reportRequestTimeoutMs(mode === 'staticSnapshot'),
+      body: { expectedSpecHash: saved.specHash, params: params }
+    }).then(function (result) {
+      response = result;
+      if (!result.ok) throw createRequestError(result);
+      if (result.json?.success !== true || result.json.action !== 'clear-template-cache' || result.json.mode !== mode) {
+        throw createRequestError(result, true);
+      }
+      if (mode === 'staticSnapshot' && runtimeSettingsScopeIsCurrent(scope)) state.templatePublicationNotices.delete(key);
+      if (!isCurrentPublication() || state.message !== progress) return;
+      state.message = { type: 'ok', text: t(mode === 'staticSnapshot' ? 'publicationCacheSnapshotRebuilt' : 'publicationCacheCleared') };
+    }).catch(function (error) {
+      if (mode === 'staticSnapshot' && sessionInstance === Number(state.sessionInstance || 0) &&
+          (error.code === 'snapshot_commit_outcome_unknown' || snapshotMutationOutcomeUnknown(response, error.diagnostic, 'publish'))) {
+        state.templatePublicationNotices.set(key, {
+          type: 'error', text: t('snapshotPublishOutcomeUnknown'), diagnostic: error.diagnostic,
+          cardId: String(selected.id), sessionInstance: sessionInstance,
+          snapshotCheck: { code: selected.code, root: scope.root, query: snapshotQuery }
+        });
+        return;
+      }
+      if (isCurrentPublication() && state.message === progress) setUiError(error, undefined, true);
+    }).finally(function () {
+      if (state.pendingTemplateWrites.get(key) === pending) state.pendingTemplateWrites.delete(key);
+      if (state.message === progress) state.message = null;
+      refreshNotice();
+    });
+  }
+
   function refreshTemplateLaunchUrl() {
     var link = document.getElementById('cmdp-run-launch-url');
     var jsonLink = document.getElementById('cmdp-run-launch-json-url');
@@ -37113,10 +37905,21 @@ function dynamicPagesClientScript() {
       });
   }
 
-  function clearDeniedRuntimeViewer(result) {
+  function runtimeViewerAccessInvalidated(result) {
+    return runtimeViewerAccessDenied(result) || result.status === 409 &&
+      (result.json?.reason === 'report_class_access_changed' || result.json?.code === 'report_class_access_changed');
+  }
+
+  function clearDeniedRuntimeViewer(result, refreshId, reloadPublic) {
     state.runtimeRefreshInProgress = false;
-    renderRuntimeIntoApp(Object.assign({}, result, { ok: false, downloadMode: 'template',
+    renderRuntimeIntoApp(Object.assign({}, result, { ok: false, downloadMode: 'template', refreshId: refreshId,
       json: Object.assign({}, result.json, { result: null, cache: null, tableView: null }) }));
+    if (reloadPublic) {
+      state.snapshotAccessGeneration = (state.snapshotAccessGeneration || 0) + 1;
+      app.insertAdjacentHTML('beforeend', '<div class="toolbar"><button type="button" data-action="snapshot-reload">' +
+        escapeHtml(t('snapshotReload')) + '</button></div>');
+      app.querySelector('[data-action="snapshot-reload"]').focus();
+    }
     startRuntimeCountdown();
   }
 
@@ -37200,23 +38003,32 @@ function dynamicPagesClientScript() {
     var path = runtimeDependentsPath(changed, activeRuntimeSelections(Array.from(selectors)));
     request(path, { signal: controller.signal, maxRetries: 0, timeoutMs: reportRequestTimeoutMs(false) }).then(function (result) {
       if (runtimeDependentsRequest !== controller) return;
-      if (runtimeViewerAccessDenied(result)) return clearDeniedRuntimeViewer(result);
+      if (runtimeViewerAccessInvalidated(result)) return clearDeniedRuntimeViewer(result);
       if (recoverRuntimeSelector(result)) return;
       if (!result.ok || !result.json?.result) throw createRequestError(result);
       var body = result.json.result;
+      var accessNotice = app.querySelector('[data-viewer-dependent-access]');
       result.downloadMode = 'template';
       runtimeSelectorDirty.clear();
       blocks.forEach(function (block) {
         var data = (block.diagram ? body.diagrams : body.tables)?.find(function (entry) { return entry.viewerBlock === block.data.viewerBlock; });
         if (!data || !block.node.isConnected) return;
         block.data = data;
+        block.reportAccess = body.reportAccess;
         block.node.outerHTML = renderRuntimeViewerBlock(data, block.diagram, '', result, block.index);
         block.node = app.querySelector('[data-viewer-block="' + CSS.escape(data.viewerBlock) + '"]');
         if (block.diagram && block.node) initializeDiagramViewports(block.node);
       });
+      if (accessNotice) accessNotice.innerHTML = renderViewerReportAccess({
+        partial: runtimeViewerBlocks.some(function (block) { return block.reportAccess?.partial === true; }),
+        unavailableBlocks: runtimeViewerBlocks.some(function (block) { return block.data.accessUnavailable === true; }) ? 1 : 0
+      });
       paged.forEach(function (other) {
         var table = body.tables?.find(function (entry) { return entry.viewerBlock === other.table.viewerBlock; });
         if (!table || !other.node.isConnected) return;
+        other.table.title = table.title;
+        var heading = other.node.querySelector('.result-table-title h3');
+        if (heading) heading.textContent = displayTitleForResult(table.name, table.title || table.label || '');
         other.awaitingSelection = table.awaitingSelection;
         if (other.awaitingSelection || other.keyed && !other.selection) showLargeTableAwaiting(other);
         else largeTableRequest(other, 'rows', 0);
@@ -37297,6 +38109,7 @@ function dynamicPagesClientScript() {
       '<div class="result-table-header"><div class="result-table-title"' + titleAlignStyle(item.presentation, true) +
       '><h3 id="' + id + '">' + escapeHtml(displayTitleForResult(table.name, table.title || table.label || '')) + '</h3></div>' +
       (toolbar ? '<div class="result-table-actions">' + toolbar + '</div>' : '') + '</div>' +
+      '<div class="notice warning" role="status" data-large-report-access hidden></div>' +
       '<div class="runtime-large-controls">' + (item.keyed ? '<div class="runtime-large-selection" data-large-selection>' +
         '<button type="button" data-large-action="picker" aria-expanded="false" aria-controls="' + id + '-picker">' +
         escapeHtml(item.selection ? item.selection.label : t('largeTableChoose')) + '</button>' +
@@ -37313,33 +38126,25 @@ function dynamicPagesClientScript() {
       '<div class="runtime-large-scroll" id="' + id + '-rows" data-large-rows></div><div class="runtime-large-pager" data-large-pager></div></section>';
   }
 
-  function largeTableGrid(item, page, detail) {
+  function largeTableGrid(item, page) {
     var table = page.table;
     var columns = table.columns || [];
     var labels = table.columnLabels || {};
     var presentation = table.presentation || {};
-    var drilldown = !detail && Array.isArray(page.groupIds) && page.groupIds.some(function (group) { return typeof group === 'string' && group; });
     var head = columns.map(function (column, index) {
       var label = escapeHtml(labels[column] || column);
-      if (detail || item.presentation.sortable === false) return '<th scope="col">' + label + '</th>';
+      if (item.presentation.sortable === false) return '<th scope="col">' + label + '</th>';
       var sorted = item.sort === column;
       return '<th scope="col"' + (sorted ? ' aria-sort="' + (item.direction === 'desc' ? 'descending' : 'ascending') + '"' : '') +
         '><button type="button" class="table-sort" data-large-action="sort" data-large-index="' + index + '">' + label +
         (sorted ? ' <span aria-hidden="true">' + (item.direction === 'desc' ? '&#8595;' : '&#8593;') + '</span>' : '') + '</button></th>';
-    }).join('') + (drilldown ? '<th scope="col">' + escapeHtml(t('largeTableDetails')) + '</th>' : '');
+    }).join('');
     var rows = table.rows.map(function (row, index) {
       var indexed = Object.assign({}, row || {}, { __cmdpRowIndex: index });
-      var group = drilldown ? page.groupIds[index] : '';
-      var detailsId = item.node.getAttribute('aria-labelledby') + '-detail-' + index;
       var cells = columns.map(function (column) {
         return '<td>' + renderResultCell(indexed, column, table, [], true).html + '</td>';
       }).join('');
-      var action = typeof group === 'string' && group ? '<button type="button" data-large-action="details" data-large-index="' + index +
-        '" aria-expanded="false" aria-controls="' + detailsId + '" aria-label="' + escapeHtml(t('largeTableDetailsForRow', { row: page.offset + index + 1 })) +
-        '">' + escapeHtml(t('largeTableDetails')) + '</button>' : '';
-      return '<tr data-result-row>' + cells + (drilldown ? '<td>' + action + '</td>' : '') + '</tr>' +
-        (action ? '<tr hidden data-large-detail-row><td colspan="' + (columns.length + 1) + '"><div id="' + detailsId +
-          '" class="runtime-large-details" data-large-detail></div></td></tr>' : '');
+      return '<tr data-result-row>' + cells + '</tr>';
     }).join('');
     return rows ? '<table class="' + presentationClassNames(presentation, (table.mode || table.view) === 'compact') +
       '"><thead><tr>' + head + '</tr></thead><tbody>' + rows + '</tbody></table>' : '';
@@ -37365,6 +38170,14 @@ function dynamicPagesClientScript() {
       Number.isInteger(page.limit) && page.limit >= 1;
   }
 
+  function showLargeTableReportAccess(item, access) {
+    var notice = item.node.querySelector('[data-large-report-access]');
+    var partial = access?.partial === true;
+    notice.hidden = !partial;
+    var message = partial ? t('runtimeReportAccessPartial') : '';
+    if (notice.textContent !== message) notice.textContent = message;
+  }
+
   function renderLargeTableRows(item, page) {
     if (item.view.kind === 'dynamic' && typeof page.viewId === 'string' && page.viewId) item.viewId = page.viewId;
     if (item.view.kind === 'dynamic' && item.selection && page.selectedOption?.key === item.selection.key &&
@@ -37374,8 +38187,9 @@ function dynamicPagesClientScript() {
     }
     syncLargeTableViewControl(item);
     item.page = page;
+    showLargeTableReportAccess(item, page.reportAccess);
     item.node.querySelector('[data-large-status]').textContent = page.incomplete ? t('largeTableIncomplete') : !page.table.rows.length ? t('largeTableNoRows') : '';
-    item.node.querySelector('[data-large-rows]').innerHTML = largeTableGrid(item, page, false);
+    item.node.querySelector('[data-large-rows]').innerHTML = largeTableGrid(item, page);
     item.node.querySelector('[data-large-pager]').innerHTML = largeTablePager(page, 'rows', item.grouped
       ? (item.rowView === 'summary' ? 'largeTableGroupRange' : 'largeTableRowRange') : undefined);
   }
@@ -37407,25 +38221,17 @@ function dynamicPagesClientScript() {
     if (item.awaitingSelection && op !== 'options') return;
     largeTableStop(item, op);
     var picker = op === 'options';
-    var detail = op === 'details';
-    var detailView = detail ? item.detail : null;
-    if (detail && !detailView) return;
-    var destination = detail ? detailView.node : item.node;
+    var destination = item.node;
     var status = picker ? '[data-large-option-status]' : '[data-large-status]';
     var focused = document.activeElement;
     var focusedAction = focused && focused.getAttribute('data-large-action');
     var focusIndex = focused && focused.getAttribute('data-large-index');
     var restoreFocus = focused && destination.contains(focused) &&
       (focusedAction === 'sort' || focusedAction && focusedAction.indexOf(op + '-') === 0);
-    var params = { offset: offset };
-    if (picker) {
-      params.search = item.optionSearch;
-      params.limit = 10;
-    } else if (detail) params.group = detailView.group;
-    else params = largeTableRowParams(item, offset, item.rowView);
+    var params = picker ? { offset: offset, search: item.optionSearch, limit: 10 }
+      : largeTableRowParams(item, offset, item.rowView);
     var controller = new AbortController();
     item.pending[op] = controller;
-    if (detail) destination.innerHTML = '<div role="status" data-large-status></div><div data-large-message-action></div><div data-large-detail-content></div>';
     var statusNode = destination.querySelector(status);
     statusNode.textContent = t('largeTableLoading');
     statusNode.setAttribute('role', 'status');
@@ -37435,10 +38241,10 @@ function dynamicPagesClientScript() {
       item.node.querySelector('[data-large-option-pager]').innerHTML = '';
     } else {
       destination.querySelector('[data-large-message-action]').innerHTML = '';
-      if (!detail) item.node.querySelector('[data-large-rows]').setAttribute('aria-busy', 'true');
+      item.node.querySelector('[data-large-rows]').setAttribute('aria-busy', 'true');
     }
     var active = function () {
-      return item.node.isConnected && item.pending[op] === controller && (!detail || item.detail === detailView);
+      return item.node.isConnected && item.pending[op] === controller;
     };
     function failed(result) {
       if (recoverRuntimeSelector(result, item, focused)) return;
@@ -37467,7 +38273,8 @@ function dynamicPagesClientScript() {
     }
     return request(largeTablePagePath(item, op, params), { signal: controller.signal, maxRetries: 0 }).then(function (response) {
       if (!active()) return;
-      if (item.view.kind === 'dynamic' && runtimeViewerAccessDenied(response)) return clearDeniedRuntimeViewer(response);
+      if (item.view.kind === 'dynamic' && runtimeViewerAccessInvalidated(response)) return clearDeniedRuntimeViewer(response);
+      if (item.view.kind === 'personal' && runtimeViewerAccessInvalidated(response)) return clearDeniedRuntimeViewer(response, undefined, true);
       var page = response.json;
       if (!validLargeTablePage(response, picker)) {
         failed(response);
@@ -37481,11 +38288,6 @@ function dynamicPagesClientScript() {
         }).join('');
         item.node.querySelector('[data-large-option-pager]').innerHTML = largeTablePager(page, 'options');
         statusNode.textContent = page.incomplete ? t('largeTableIncomplete') : !page.items.length ? t('largeTableNoOptions') : '';
-      } else if (detail) {
-        statusNode.textContent = page.incomplete ? t('largeTableIncomplete') : !page.table.rows.length ? t('largeTableNoRows') : '';
-        detailView.page = page;
-        destination.querySelector('[data-large-detail-content]').innerHTML = largeTableGrid(item, page, true) +
-          '<div class="runtime-large-pager">' + largeTablePager(page, 'details') + '</div>';
       } else renderLargeTableRows(item, page);
       return true;
     }).catch(function () {
@@ -37501,7 +38303,7 @@ function dynamicPagesClientScript() {
           return !button.disabled && button.getAttribute('data-large-action') === focusedAction && button.getAttribute('data-large-index') === focusIndex;
         }) || candidates.find(function (button) {
           return !button.disabled && [op + '-prev', op + '-next', op + '-retry', 'reopen', 'reload'].indexOf(button.getAttribute('data-large-action')) !== -1;
-        }) || (picker ? destination.querySelector('[data-large-option-search]') : detail ? detailView.trigger : destination.querySelector('[data-large-row-search]'));
+        }) || destination.querySelector(picker ? '[data-large-option-search]' : '[data-large-row-search]');
         if (next) next.focus();
       }
     });
@@ -37556,18 +38358,10 @@ function dynamicPagesClientScript() {
     if (focus) trigger.focus({ preventScroll: true });
   }
 
-  function closeLargeTableDetails(item) {
-    largeTableStop(item, 'details');
-    if (!item.detail) return;
-    item.detail.node.closest('tr').hidden = true;
-    item.detail.trigger.setAttribute('aria-expanded', 'false');
-    item.detail = null;
-  }
-
   function resetLargeTableRows(item) {
     largeTableStop(item, 'rows');
-    closeLargeTableDetails(item);
     item.page = null;
+    showLargeTableReportAccess(item);
     var rows = item.node.querySelector('[data-large-rows]');
     rows.innerHTML = '';
     rows.removeAttribute('aria-busy');
@@ -37613,7 +38407,7 @@ function dynamicPagesClientScript() {
       signal: controller.signal, maxRetries: 0, timeoutMs: reportRequestTimeoutMs(false)
     }).then(function (result) {
       if (!active()) return;
-      if (runtimeViewerAccessDenied(result)) return clearDeniedRuntimeViewer(result);
+      if (runtimeViewerAccessInvalidated(result)) return clearDeniedRuntimeViewer(result);
       if (runtimeDynamicRefresh) {
         status.setAttribute('role', 'alert');
         status.textContent = previousMessage;
@@ -37680,19 +38474,9 @@ function dynamicPagesClientScript() {
       } else if (action === 'sort') {
         var column = item.page && item.page.table.columns[index];
         if (!column) return;
-        closeLargeTableDetails(item);
         item.direction = item.sort === column && item.direction === 'asc' ? 'desc' : 'asc';
         item.sort = column;
         largeTableRequest(item, 'rows', 0);
-      } else if (action === 'details') {
-        var alreadyOpen = item.detail && item.detail.trigger === button;
-        closeLargeTableDetails(item);
-        if (alreadyOpen || item.pending.rows || !item.page || !item.page.groupIds || !item.page.groupIds[index]) return;
-        var detail = document.getElementById(button.getAttribute('aria-controls'));
-        item.detail = { trigger: button, node: detail, group: item.page.groupIds[index] };
-        detail.closest('tr').hidden = false;
-        button.setAttribute('aria-expanded', 'true');
-        largeTableRequest(item, 'details', 0);
       } else if (action === 'reload') {
         refreshOpenSnapshot(true);
       } else if (action === 'choose') {
@@ -37706,11 +38490,11 @@ function dynamicPagesClientScript() {
       } else {
         var parts = action.split('-');
         var op = parts[0];
-        var current = op === 'rows' ? item.page : op === 'options' ? item.options : item.detail && item.detail.page;
+        if (op !== 'rows' && op !== 'options') return;
+        var current = op === 'rows' ? item.page : item.options;
         if (item.pending[op]) return;
         if (parts[1] === 'retry' && item.retry[op] !== undefined) largeTableRequest(item, op, item.retry[op]);
         else if (current && (parts[1] === 'prev' || parts[1] === 'next')) {
-          if (op === 'rows') closeLargeTableDetails(item);
           largeTableRequest(item, op, Math.max(0, current.offset + (parts[1] === 'next' ? current.limit : -current.limit)));
         }
       }
@@ -37803,7 +38587,7 @@ function dynamicPagesClientScript() {
       runtimeTableReopen = null;
     }
     runtimeLargeTables.forEach(function (item) {
-      ['options', 'rows', 'details'].forEach(function (op) { largeTableStop(item, op); });
+      ['options', 'rows'].forEach(function (op) { largeTableStop(item, op); });
     });
   }
 
@@ -37836,6 +38620,15 @@ function dynamicPagesClientScript() {
     });
   }
 
+  function renderViewerReportAccess(access) {
+    return [
+      access?.partial === true ? t('runtimeReportAccessPartial') : '',
+      access?.unavailableBlocks > 0 ? t('runtimeReportBlocksUnavailable') : ''
+    ].filter(Boolean).map(function (message) {
+      return '<div class="notice warning" role="status">' + escapeHtml(message) + '</div>';
+    }).join('');
+  }
+
   function renderRuntimeIntoApp(result, restoringDynamic, preparedTables) {
     stopRuntimeLargeTables();
     var cache = result.json && result.json.cache;
@@ -37849,7 +38642,9 @@ function dynamicPagesClientScript() {
     if (soleTable && soleTable.grouped) {
       soleTable.viewInSnapshotToolbar = visibleResultTables(result.json.result.tables).every(function (table) { return table === soleTable.table; });
     }
-    app.innerHTML = (snapshot ? '<div class="snapshot-toolbar">' +
+    var accessNotice = renderViewerReportAccess(result.ok && result.json?.result?.reportAccess);
+    app.innerHTML = accessNotice + (result.ok && result.json?.tableView?.kind === 'dynamic' ? '<div data-viewer-dependent-access></div>' : '') +
+      (snapshot ? '<div class="snapshot-toolbar"' + (result.downloadMode === 'personal' ? ' data-personal-snapshot' : '') + '>' +
       '<button type="button" class="runtime-cache-button" data-action="snapshot-reload" title="' + escapeHtml(t('snapshotReload')) +
       '" aria-label="' + escapeHtml(t('snapshotReload')) + '">&#8635;</button>' +
       '<button type="button" data-action="snapshot-refresh" hidden></button>' +
@@ -37875,31 +38670,93 @@ function dynamicPagesClientScript() {
     initializeDiagramViewports(app);
   }
 
-  function dynamicRefreshControls() {
+  function viewerRefreshControls() {
     return JSON.stringify(runtimeLargeTables.map(function (item) {
       return [item.selection?.key, item.selectionOrder, item.search, item.sort, item.direction, item.rowView];
     }));
   }
 
-  async function prepareDynamicRefresh(result, controller) {
-    var controls = dynamicRefreshControls();
+  function runtimeRefreshReference(id) {
+    return id ? ' ' + escapeHtml(t('runtimeRefreshId')) + ': <code data-runtime-refresh-id style="user-select:all;overflow-wrap:anywhere">' +
+      escapeHtml(id) + '</code>.' : '';
+  }
+
+  function showViewerRefreshNotice(message, failed, id) {
+    var notice = document.createElement('div');
+    notice.className = 'notice' + (failed ? ' error' : '');
+    notice.setAttribute('role', failed ? 'alert' : 'status');
+    notice.setAttribute('data-runtime-refresh-notice', failed ? 'failed' : 'wait');
+    notice.textContent = message;
+    if (id) notice.insertAdjacentHTML('beforeend', runtimeRefreshReference(id));
+    app.prepend(notice);
+  }
+
+  function beginViewerRefresh(code, root, phase) {
+    return { id: clientRequestId(), code: code, root: root, phase: phase };
+  }
+
+  function viewerRefreshRequest(refresh, phase, path, options, primary) {
+    var id = primary ? refresh.id : clientRequestId();
+    refresh.phase = phase;
+    refresh.httpRequestId = id;
+    return request(path, Object.assign({}, options, { requestId: id, refreshId: refresh.id, refreshPrimary: primary ? refresh : null }));
+  }
+
+  function reportViewerRefresh(refresh, outcome, reason) {
+    if (!refresh || refresh.reported) return;
+    refresh.reported = true;
+    if (!refresh.captured && !(refresh.sent && !refresh.received && reason === 'network_error')) return;
+    var body = { outcome: outcome, phase: refresh.phase, reason: reason };
+    if (refresh.httpRequestId) body.httpRequestId = refresh.httpRequestId;
+    var query = new URLSearchParams({ root: refresh.root });
+    request(apiPrefix + '/templates/' + encodeURIComponent(refresh.code) + '/refresh-diagnostics?' + query.toString(),
+      { method: 'POST', refreshId: refresh.id, body: body, timeoutMs: 5000 }).catch(function () {});
+  }
+
+  function viewerRefreshFailureReason(response, error) {
+    if (response) return response.ok ? 'unexpected_response' : 'http_error';
+    return ['request_timeout', 'network_error'].includes(error?.diagnostic?.code) ? 'network_error' : 'unexpected_response';
+  }
+
+  function viewerRefreshCancelled() {
+    return Object.assign(new Error(t('diagnosticCancelled')), { code: 'request_cancelled' });
+  }
+
+  async function readViewerRefresh(refresh, phase, path, options, validate) {
+    var response = await viewerRefreshRequest(refresh, phase, path, Object.assign({ maxRetries: 0 }, options));
+    if (!response.ok || runtimeViewerAccessInvalidated(response) || !validate(response)) {
+      var error = createRequestError(response, response.ok);
+      error.refreshResponse = response;
+      throw error;
+    }
+    return response.json;
+  }
+
+  function readViewerRefreshPage(refresh, item, op, params, tables, signal) {
+    return readViewerRefresh(refresh, op, largeTablePagePath(item, op, params, tables), { signal: signal }, function (response) {
+      return validLargeTablePage(response, op === 'options') && !response.json.incomplete;
+    });
+  }
+
+  async function prepareDynamicRefresh(result, controller, refresh, controls) {
     var unavailable = new Set();
     var warmed = new Set();
     // Restart preparation from the untouched shell so no page or dependent block uses a retired selection.
     while (true) {
       try {
-        var tables = await prepareDynamicRefreshAttempt(result, controller, unavailable, warmed);
-        if (controls !== dynamicRefreshControls()) throw new Error(t('diagnosticCancelled'));
+        var tables = await prepareDynamicRefreshAttempt(result, controller, refresh, controls, unavailable, warmed);
+        if (controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
         return tables;
       } catch (error) {
-        if (!error.unavailableSelector || unavailable.has(error.unavailableSelector) ||
-            runtimeDynamicRefresh !== controller || controls !== dynamicRefreshControls()) throw error;
+        if (error.refreshResponse && runtimeViewerAccessInvalidated(error.refreshResponse)) throw error;
+        if (runtimeDynamicRefresh !== controller || controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+        if (!error.unavailableSelector || unavailable.has(error.unavailableSelector)) throw error;
         unavailable.add(error.unavailableSelector);
       }
     }
   }
 
-  async function prepareDynamicRefreshAttempt(result, controller, unavailable, warmed) {
+  async function prepareDynamicRefreshAttempt(result, controller, refresh, controls, unavailable, warmed) {
     var tables = prepareRuntimeLargeTables(result, false, true);
     tables.forEach(function (item) {
       if (!unavailable.has(item.table.name)) return;
@@ -37908,25 +38765,20 @@ function dynamicPagesClientScript() {
       item.refreshKeyUnavailable = true;
     });
     var body = result.json.result;
-    async function read(path, options, validate) {
-      var response = await request(path, Object.assign({ signal: controller.signal, maxRetries: 0 }, options));
-      if (runtimeDynamicRefresh !== controller) throw new Error(t('diagnosticCancelled'));
-      if (runtimeViewerAccessDenied(response)) {
-        clearDeniedRuntimeViewer(response);
-        throw createRequestError(response);
-      }
-      if (!response.ok || !validate(response)) {
-        var error = createRequestError(response, response.ok);
-        var owner = !response.ok && unavailableRuntimeSelector(response, tables);
-        if (owner) error.unavailableSelector = owner.table.name;
+    async function read(operation) {
+      try {
+        var data = await operation;
+        if (runtimeDynamicRefresh !== controller || controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+        return data;
+      } catch (error) {
+        if (error.refreshResponse && !runtimeViewerAccessInvalidated(error.refreshResponse)) {
+          error.unavailableSelector = unavailableRuntimeSelector(error.refreshResponse, tables)?.table.name;
+        }
         throw error;
       }
-      return response.json;
     }
     function readPage(item, op, params) {
-      return read(largeTablePagePath(item, op, params, tables), {}, function (response) {
-        return validLargeTablePage(response, op === 'options') && !response.json.incomplete;
-      });
+      return read(readViewerRefreshPage(refresh, item, op, params, tables, controller.signal));
     }
     var selected = activeRuntimeSelections(tables.map(function (item) { return item.table.name; }), null, tables);
     // Build fresh indexes serially: table-page execution shares the server's per-scope limit.
@@ -37945,8 +38797,8 @@ function dynamicPagesClientScript() {
     var affectedTables = outputMode === 'diagrams' ? [] : visibleResultTables(body.tables).concat(tables.map(function (item) { return item.table; })).filter(affected);
     var affectedDiagrams = outputMode === 'tables' ? [] : visibleResultDiagrams(body.diagrams).filter(affected);
     if (affectedTables.length || affectedDiagrams.length) {
-      var update = await read(runtimeDependentsPath(changed, selected), { timeoutMs: reportRequestTimeoutMs(false) },
-        function (response) { return Boolean(response.json?.result); });
+      var update = await read(readViewerRefresh(refresh, 'dependents', runtimeDependentsPath(changed, selected),
+        { signal: controller.signal, timeoutMs: reportRequestTimeoutMs(false) }, function (response) { return Boolean(response.json?.result); }));
       function applyBlocks(original, active, updates) {
         return original?.map(function (block) {
           if (!active.includes(block)) return block;
@@ -37962,7 +38814,11 @@ function dynamicPagesClientScript() {
       }
       body = Object.assign({}, body, {
         tables: applyBlocks(body.tables, affectedTables, update.result.tables),
-        diagrams: applyBlocks(body.diagrams, affectedDiagrams, update.result.diagrams)
+        diagrams: applyBlocks(body.diagrams, affectedDiagrams, update.result.diagrams),
+        reportAccess: {
+          partial: body.reportAccess?.partial === true || update.result.reportAccess?.partial === true,
+          unavailableBlocks: (body.reportAccess?.unavailableBlocks || 0) + (update.result.reportAccess?.unavailableBlocks || 0)
+        }
       });
     }
 
@@ -37980,6 +38836,19 @@ function dynamicPagesClientScript() {
     return tables;
   }
 
+  async function prepareSnapshotRefresh(result, refresh, controls) {
+    var tables = prepareRuntimeLargeTables(result);
+    for (var item of tables) {
+      if (controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+      if (item.awaitingSelection || item.keyed && !item.selection) continue;
+      if (item.keyed) await readViewerRefreshPage(refresh, item, 'options', { offset: 0, limit: 10 }, tables);
+      if (controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+      item.refreshPage = await readViewerRefreshPage(refresh, item, 'rows', largeTableRowParams(item, 0, item.rowView), tables);
+    }
+    if (controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+    return tables;
+  }
+
   function updateSnapshotActions() {
     var refresh = app.querySelector('[data-action="snapshot-refresh"]');
     if (!refresh) return;
@@ -37989,18 +38858,20 @@ function dynamicPagesClientScript() {
     app.querySelector('[data-action="snapshot-reload"]').disabled = state.runtimeRefreshInProgress;
   }
 
-  function snapshotStatus(message, failed, diagnostic) {
+  function snapshotStatus(message, failed, diagnostic, refreshId) {
     var status = app.querySelector('[data-snapshot-status]');
-    if (!status) return;
+    if (!status) return false;
     var requestId = diagnostic && (diagnostic.serverRequestId || diagnostic.clientRequestId);
     status.classList.toggle('snapshot-error', Boolean(failed));
-    status.textContent = message + (requestId ? ' ' + t('runtimeRequestId') + ': ' + requestId + '.' : '');
+    status.textContent = message + (requestId && !refreshId ? ' ' + t('runtimeRequestId') + ': ' + requestId + '.' : '');
+    if (refreshId) status.insertAdjacentHTML('beforeend', runtimeRefreshReference(refreshId));
     var details = app.querySelector('[data-snapshot-diagnostics]');
     details.hidden = !diagnostic;
     details.innerHTML = diagnostic ? renderTechnicalRequestDiagnostics(diagnostic) : '';
+    return true;
   }
 
-  function probeSnapshotCapability(revision) {
+  function probeSnapshotCapability(revision, refreshId) {
     state.snapshotRefreshMode = '';
     updateSnapshotActions();
     var attempt = {};
@@ -38012,19 +38883,19 @@ function dynamicPagesClientScript() {
       state.snapshotRefreshMode = capability.ok && !mismatch && (mode === 'personal' || mode === 'shared') ? mode : '';
       updateSnapshotActions();
       if (mismatch || capability.status === 409) {
-        snapshotStatus(t('snapshotRefreshConflict'), true, capability.diagnostic);
+        snapshotStatus(t('snapshotRefreshConflict'), true, capability.diagnostic, refreshId);
       } else if (capability.json?.reason === 'template_permission_check_failed') {
-        snapshotStatus(t('snapshotRefreshPublishCheckFailed'), true, capability.diagnostic);
+        snapshotStatus(t('snapshotRefreshPublishCheckFailed'), true, capability.diagnostic, refreshId);
       }
     }).catch(function () {});
   }
 
-  function updateSnapshotCapability(result) {
+  function updateSnapshotCapability(result, refreshId) {
     state.snapshotCapabilityRequest = null;
     state.snapshotRefreshMode = '';
     updateSnapshotActions();
     if (currentSnapshotViewer || !boot.snapshotRefreshSessionPresent || !state.snapshotRevision || !result.ok || !result.json?.snapshotFound) return;
-    return probeSnapshotCapability(state.snapshotRevision);
+    return probeSnapshotCapability(state.snapshotRevision, refreshId);
   }
 
   function snapshotRefreshError(result, fallback) {
@@ -38058,6 +38929,10 @@ function dynamicPagesClientScript() {
     snapshotStatus(t('runtimeRefreshing'));
     var target = { code: boot.templateCode, query: Object.assign({}, state.runParams), mode: mode, root: runtimeRoot(),
       snapshotRevision: state.snapshotRevision, cache: state.snapshotCache };
+    var refresh = reload ? null : beginViewerRefresh(target.code, target.root, 'snapshot');
+    var accessGeneration = state.snapshotAccessGeneration;
+    function accessIsCurrent() { return state.snapshotAccessGeneration === accessGeneration; }
+    var controls = refresh && viewerRefreshControls();
     var path = reload ? publicSnapshotRunPath(target.code, target.query, true) : snapshotRefreshPath(target.code, true);
     var fallback = reload ? 'snapshotReloadFailed' : 'snapshotRefreshFailed';
     function renderCheck(check) {
@@ -38065,41 +38940,68 @@ function dynamicPagesClientScript() {
       var container = app.querySelector('[data-snapshot-current-check]');
       if (container) container.innerHTML = renderSnapshotCheck(check);
     }
-    function handleFailure(result, diagnostic) {
-      var unknown = shared && snapshotMutationOutcomeUnknown(result, diagnostic, 'refresh-snapshot');
+    function handleFailure(result, diagnostic, error) {
+      var cancelled = error?.code === 'request_cancelled' || error?.name === 'AbortError';
+      var primary = !refresh || refresh.phase === 'snapshot';
+      var denied = result && runtimeViewerAccessInvalidated(result);
+      if (denied && app.querySelector('[data-personal-snapshot]') &&
+          (result.json?.code || result.json?.reason) !== 'template_update_forbidden') {
+        clearDeniedRuntimeViewer(result, refresh?.id, true);
+        return reportViewerRefresh(refresh, 'access_denied', viewerRefreshFailureReason(result, error));
+      }
+      var unknown = shared && primary && !cancelled && snapshotMutationOutcomeUnknown(result, diagnostic, 'refresh-snapshot');
       if (unknown) renderCheck(target);
-      snapshotStatus(unknown ? t('snapshotRefreshOutcomeUnknown') : snapshotRefreshError(result || {
-        status: diagnostic && diagnostic.status, diagnostic: diagnostic
-      }, fallback), true, diagnostic);
+      var rendering = refresh?.phase === 'render';
+      var message = cancelled ? t('runtimeRefreshCancelled') : unknown ? t('snapshotRefreshOutcomeUnknown') :
+        rendering ? t('runtimeRefreshRenderFailed') : !primary && !denied ? t('runtimeRefreshChildrenFailed') :
+          snapshotRefreshError(result || { status: diagnostic && diagnostic.status, diagnostic: diagnostic }, fallback);
+      var unconfirmed = rendering && displayBefore !== app.firstElementChild;
+      if (!snapshotStatus(message, true, diagnostic, refresh?.id) && refresh) showViewerRefreshNotice(message, true, refresh.id);
+      reportViewerRefresh(refresh, cancelled ? 'cancelled' : denied ? 'access_denied' : unconfirmed ? 'display_unconfirmed' : 'display_preserved',
+        cancelled ? 'none' : viewerRefreshFailureReason(result, error));
       if (shared && result?.status === 403 && (result.json?.code || result.json?.reason) === 'template_update_forbidden' &&
           state.snapshotRevision === target.snapshotRevision) {
-        return probeSnapshotCapability(target.snapshotRevision);
+        return probeSnapshotCapability(target.snapshotRevision, refresh.id);
       }
     }
     var response;
+    var displayBefore;
     renderCheck(null);
-    return request(path, reload ? { maxRetries: 0 } : {
+    var pending = reload ? request(path, { maxRetries: 0 }) : viewerRefreshRequest(refresh, 'snapshot', path, {
       method: 'POST',
       phase: 'refresh-snapshot',
       body: { expectedMode: target.mode, expectedSnapshotRevision: target.snapshotRevision },
       timeoutMs: reportRequestTimeoutMs(true)
-    }).then(function (result) {
+    }, true);
+    return pending.then(async function (result) {
+      if (!accessIsCurrent()) return reportViewerRefresh(refresh, 'access_denied', 'none');
       response = result;
       if (!result.ok || reload && !result.json) {
         return handleFailure(result, result.diagnostic);
       }
-      if (!reload) validateSnapshotMutationResponse(result, 'refresh-snapshot', target);
+      var prepared;
+      if (refresh) {
+        validateSnapshotMutationResponse(result, 'refresh-snapshot', target);
+        prepared = await prepareSnapshotRefresh(result, refresh, controls);
+        if (!accessIsCurrent()) return reportViewerRefresh(refresh, 'access_denied', 'none');
+        refresh.phase = 'render';
+        refresh.httpRequestId = '';
+        displayBefore = app.firstElementChild;
+      }
       result.downloadMode = !reload && mode === 'personal' ? 'personal' : 'public';
-      renderRuntimeIntoApp(result);
-      if (reload || shared) updateSnapshotCapability(result);
+      renderRuntimeIntoApp(result, false, prepared);
+      reportViewerRefresh(refresh, 'display_replaced', 'none');
+      if (reload || shared) updateSnapshotCapability(result, refresh?.id);
       if (!reload) snapshotStatus(t(result.downloadMode === 'personal' ? 'snapshotRefreshedPersonal' : 'snapshotRefreshedShared'));
       var button = app.querySelector('[data-action="' + (reload ? 'snapshot-reload' : 'snapshot-refresh') + '"]');
       state.runtimeRefreshInProgress = false;
       updateSnapshotActions();
       if (button && !button.hidden) button.focus();
     }).catch(function (error) {
-      handleFailure(response, error.diagnostic);
+      if (!accessIsCurrent()) return reportViewerRefresh(refresh, 'access_denied', 'none');
+      return handleFailure(error.refreshResponse || (!refresh || refresh.phase === 'snapshot' ? response : null), error.diagnostic, error);
     }).finally(function () {
+      if (!accessIsCurrent()) return;
       state.runtimeRefreshInProgress = false;
       updateSnapshotActions();
     });
@@ -38118,13 +39020,8 @@ function dynamicPagesClientScript() {
       app.querySelector('[data-runtime-refresh-notice]')?.remove();
       refreshRuntimeCountdown();
     }
-    function keepDisplayedResult(message, failed) {
-      var notice = document.createElement('div');
-      notice.className = 'notice' + (failed ? ' error' : '');
-      notice.setAttribute('role', failed ? 'alert' : 'status');
-      notice.setAttribute('data-runtime-refresh-notice', failed ? 'failed' : 'wait');
-      notice.textContent = message;
-      app.prepend(notice);
+    function keepDisplayedResult(message, failed, id) {
+      showViewerRefreshNotice(message, failed, id);
       refreshRuntimeCountdown();
     }
     var templateCode = boot.templateCode || '';
@@ -38146,6 +39043,9 @@ function dynamicPagesClientScript() {
       return;
     }
     var controller = refresh ? new AbortController() : null;
+    var attempt = refresh ? beginViewerRefresh(templateCode, runtimeRoot(), 'run') : null;
+    var controls = refresh && viewerRefreshControls();
+    var displayBefore;
     if (controller) runtimeDynamicRefresh = controller;
     function finishRefresh() {
       if (controller && runtimeDynamicRefresh !== controller) return false;
@@ -38153,19 +39053,25 @@ function dynamicPagesClientScript() {
       state.runtimeRefreshInProgress = false;
       return true;
     }
-    return request(runtimeRunPath(templateCode, params, Boolean(refresh), false, true), {
-      timeoutMs: reportRequestTimeoutMs(false), ...(controller ? { maxRetries: 0, signal: controller.signal } : {})
-    }).then(async function (result) {
-      if (controller && runtimeDynamicRefresh !== controller) return;
+    var path = runtimeRunPath(templateCode, params, Boolean(refresh), false, true);
+    var options = { timeoutMs: reportRequestTimeoutMs(false) };
+    var pending = controller ? viewerRefreshRequest(attempt, 'run', path,
+      Object.assign(options, { maxRetries: 0, signal: controller.signal }), true) : request(path, options);
+    return pending.then(async function (result) {
+      if (controller && runtimeDynamicRefresh !== controller) return reportViewerRefresh(attempt, 'cancelled', 'none');
       result.downloadMode = 'template';
       var cache = result.json?.cache;
-      if (runtimeViewerAccessDenied(result)) return clearDeniedRuntimeViewer(result);
+      if (runtimeViewerAccessInvalidated(result)) {
+        finishRefresh();
+        clearDeniedRuntimeViewer(result, attempt?.id);
+        return reportViewerRefresh(attempt, 'access_denied', viewerRefreshFailureReason(result));
+      }
       if (refresh && result.ok && result.json?.success === true && cache?.status === 'refresh-wait' &&
           Date.parse(cache.nextRefreshAllowedAt) > Date.now()) {
         finishRefresh();
         app.querySelector('[data-runtime-cache]')?.setAttribute('data-next-refresh', cache.nextRefreshAllowedAt || '');
         keepDisplayedResult(t('runtimeCacheRefreshWait', { time: formatRuntimeDuration(Date.parse(cache.nextRefreshAllowedAt) - Date.now()) }));
-        return;
+        return reportViewerRefresh(attempt, 'refresh_wait', 'none');
       }
       var body = result.json?.result;
       var hasResult = body && (Array.isArray(body.tables) || Array.isArray(body.diagrams) ||
@@ -38173,14 +39079,25 @@ function dynamicPagesClientScript() {
       if (refresh && ![404, 410].includes(result.status) &&
           (!result.ok || result.json?.success !== true || cache?.status !== 'refresh' || !hasResult)) {
         finishRefresh();
-        keepDisplayedResult(t('runtimeCacheRefreshUnavailable') + (result.requestId ? ' ' + t('runtimeRequestId') + ': ' + result.requestId : ''), true);
-        return;
+        keepDisplayedResult(t('runtimeCacheRefreshUnavailable'), true, attempt.id);
+        return reportViewerRefresh(attempt, 'display_preserved', viewerRefreshFailureReason(result));
       }
       var prepared;
-      if (controller && result.ok && result.json?.tableView?.kind === 'dynamic') prepared = await prepareDynamicRefresh(result, controller);
-      if (!finishRefresh()) return;
+      if (attempt && result.ok && controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+      if (controller && result.ok && result.json?.tableView?.kind === 'dynamic') {
+        prepared = await prepareDynamicRefresh(result, controller, attempt, controls);
+      }
+      if (!finishRefresh()) return reportViewerRefresh(attempt, 'cancelled', 'none');
       var focusedRefresh = document.activeElement === app.querySelector('[data-action="runtime-refresh"]');
+      if (attempt) {
+        displayBefore = app.firstElementChild;
+        if (result.ok) {
+          attempt.phase = 'render';
+          attempt.httpRequestId = '';
+        } else result.refreshId = attempt.id;
+      }
       renderRuntimeIntoApp(result, Boolean(refresh && result.ok), prepared);
+      reportViewerRefresh(attempt, result.ok ? 'display_replaced' : 'display_cleared', result.ok ? 'none' : 'http_error');
       if (focusedRefresh && prepared) {
         var unavailable = prepared.find(function (item) { return item.refreshKeyUnavailable; });
         var focus = unavailable?.node.querySelector('[data-large-action="choose"]') || app.querySelector('[data-action="runtime-refresh"]');
@@ -38188,11 +39105,25 @@ function dynamicPagesClientScript() {
       }
       startRuntimeCountdown();
     }).catch(function (error) {
-      if (!finishRefresh()) return;
-      if (refresh) {
-        var requestId = error.diagnostic?.serverRequestId || error.diagnostic?.clientRequestId;
-        return keepDisplayedResult(t('runtimeCacheRefreshUnavailable') + (requestId ? ' ' + t('runtimeRequestId') + ': ' + requestId : ''), true);
+      if (attempt) {
+        var rendering = attempt.phase === 'render';
+        if (!rendering && !finishRefresh()) return reportViewerRefresh(attempt, 'cancelled', 'none');
+        if (attempt.reported) return;
+        var response = error.refreshResponse;
+        var reason = viewerRefreshFailureReason(response, error);
+        if (response && runtimeViewerAccessInvalidated(response)) {
+          clearDeniedRuntimeViewer(response, attempt.id);
+          return reportViewerRefresh(attempt, 'access_denied', reason);
+        }
+        var cancelled = error.code === 'request_cancelled' || error.name === 'AbortError';
+        var message = cancelled ? 'runtimeRefreshCancelled' : rendering ? 'runtimeRefreshRenderFailed' :
+          attempt.phase === 'run' ? 'runtimeCacheRefreshUnavailable' : 'runtimeRefreshChildrenFailed';
+        var unconfirmed = rendering && displayBefore !== app.firstElementChild;
+        keepDisplayedResult(t(message), true, attempt.id);
+        reportViewerRefresh(attempt, cancelled ? 'cancelled' : unconfirmed ? 'display_unconfirmed' : 'display_preserved', cancelled ? 'none' : reason);
+        return;
       }
+      finishRefresh();
       app.innerHTML = '<div class="notice error">' + escapeHtml(error.message || String(error)) + '</div>';
     });
   }
@@ -38394,7 +39325,6 @@ function dynamicPagesClientScript() {
     if (action === 'assistant-flow-prepare-retry' && !state.assistantFlowBusy) runUiOperation(action, function () { prepareAssistantObjectFlowSemanticPlan(true); });
     if (action === 'assistant-flow-generate' && !state.assistantFlowBusy) runUiOperation(action, function () { generateAssistantObjectFlow(); });
     if (action === 'assistant-flow-generate-retry' && !state.assistantFlowBusy) runUiOperation(action, function () { generateAssistantObjectFlow(true); });
-    if (action === 'assistant-flow-apply' && !state.assistantFlowBusy) runUiOperation(action, function () { applyAssistantObjectFlow(); });
     if (action === 'assistant-flow-block-add') runUiMutation(function () { addAssistantObjectFlowBlock(); });
     if (action === 'assistant-flow-block-remove') runUiMutation(function () { removeAssistantObjectFlowBlock(target.getAttribute('data-block-index')); });
     if (action === 'assistant-template-prompt-override') {
@@ -38413,17 +39343,19 @@ function dynamicPagesClientScript() {
     if (action === 'visualize-editor') runUiOperation(action, function () { visualizeInEditor(); });
     if (action === 'force-refresh-editor') runUiOperation(action, function () { forceRefreshInEditor(); });
     if (action === 'visualize-external') visualizeExternal();
-    if (action === 'select-template' && (!state.selectedTemplate || state.selectedTemplate.code !== target.getAttribute('data-code'))) {
+    if (action === 'sort-templates') {
+      sortTemplateList(target.getAttribute('data-column'));
+      return;
+    }
+    if (action === 'select-template') {
       runUiOperation(action, function () { selectTemplate(target.getAttribute('data-code')); });
     }
     if (action === 'delete-template') runUiOperation(action, function () { deleteTemplate(target.getAttribute('data-code')); });
     if (action === 'object-selection-expand') expandObjectGroupSelection(target.getAttribute('data-object-selection-id'));
-    if (action === 'apply-object-group') runUiMutation(function () { applyObjectGroupEditor(); });
     if (action === 'add-object-scope-row') runUiMutation(function () { addObjectGroupScopeRuleRow(target); });
     if (action === 'add-object-selection') runUiMutation(function () { addObjectSelection(); });
     if (action === 'remove-object-selection') runUiMutation(function () { removeObjectSelection(target.getAttribute('data-object-selection-index')); });
     if (action === 'clear-object-scope-row') runUiMutation(function () { clearObjectGroupScopeRuleRow(target); });
-    if (action === 'apply-relation-expansion') runUiMutation(function () { applyRelationExpansionEditor(); });
     if (action === 'relation-operation-expand') expandRelationOperation(target.getAttribute('data-relation-operation-id'));
     if (action === 'add-matching-block') runUiMutation(function () { addMatchingBlock(); });
     if (action === 'add-relation-operation') runUiMutation(function () { addRelationOperation(); });
@@ -38439,9 +39371,7 @@ function dynamicPagesClientScript() {
     if (action === 'clear-set-operation') runUiMutation(function () { clearSetOperation(target); });
     if (action === 'add-set-operation-key') runUiMutation(function () { addSetOperationKey(target); });
     if (action === 'clear-set-operation-key') runUiMutation(function () { clearSetOperationKey(target); });
-    if (action === 'apply-cmdb-build-view') runUiMutation(function () { applyCmdbBuildViewEditor(); });
     if (action === 'add-param-row') runUiMutation(function () { addParamRow(); });
-    if (action === 'apply-params') runUiMutation(function () { applyParamsEditor(); });
     if (action === 'fill-param-examples') runUiMutation(function () { fillParamExamples(); });
     if (action === 'clear-param-row') runUiMutation(function () { clearParamRow(target); });
     if (action === 'extract-template' && !assistantFlowApplyPending() && !extractionIsRunning()) runUiOperation(action, function () { extractByTemplate(); });
@@ -38449,7 +39379,6 @@ function dynamicPagesClientScript() {
     if (action === 'preview-extraction') runUiMutation(function () { previewExtraction(); });
     if (action === 'add-selection-filter-row') runUiMutation(function () { addSelectionFilterRow(); });
     if (action === 'clear-selection-filter-row') runUiMutation(function () { clearSelectionFilterRow(target); });
-    if (action === 'apply-selection') runUiMutation(function () { applyDataSelectionEditor(); });
     if (action === 'add-view-column-row') runUiMutation(function () { addViewComposerColumnRow(); });
     if (action === 'clear-view-column-row') runUiMutation(function () { clearViewComposerColumnRow(target); });
     if (action === 'move-view-column-up' || action === 'move-view-column-down') {
@@ -38458,7 +39387,7 @@ function dynamicPagesClientScript() {
     if (action === 'add-diagram-mapping-row') runUiMutation(function () { addDiagramMappingRow(target); });
     if (action === 'clear-diagram-mapping-row') runUiMutation(function () { clearDiagramMappingRow(target); });
     if (action === 'insert-diagram-template-token') insertDiagramTemplateToken(target);
-    if (action === 'diagram-import-analyze') runUiOperation(action, function () { analyzeDiagramImport(); });
+    if (action === 'diagram-import-analyze') runUiOperation(action, function () { analyzeDiagramImport({ autoApply: state.designerSection === 'diagram-assistant' }); });
     if (action === 'diagram-import-source-error') {
       var sourceDiagnostics = currentDiagramImportSourceDiagnostics();
       var sourceError = sourceDiagnostics?.errors[Number(target.getAttribute('data-source-error-index'))];
@@ -38466,7 +39395,6 @@ function dynamicPagesClientScript() {
     }
     if (action === 'diagram-import-reset-unsupported') runUiMutation(function () { clearUnsupportedDiagramAuthoring(); });
     if (action === 'diagram-import-select-element') selectDiagramImportElement(target.getAttribute('data-diagram-element-key') || '');
-    if (action === 'diagram-import-apply') runUiOperation(action, function () { applyDiagramImport(); });
     if (action === 'diagram-import-refresh-source') runUiOperation(action, function () { refreshAppliedDiagramImportSource(); });
     if (action === 'diagram-import-preview-current') runUiOperation(action, function () { previewCurrentDiagramImport(); });
     if (action === 'diagram-import-preview-retry') runUiOperation(action, function () { retryDiagramImportRuntimePreview(); });
@@ -38486,13 +39414,11 @@ function dynamicPagesClientScript() {
     }
     if (['diagram-import-add-related-data', 'diagram-import-remove-related-data', 'diagram-import-add-related-condition', 'diagram-import-remove-related-condition', 'diagram-import-add-data-field', 'diagram-import-remove-data-field', 'diagram-import-add-condition', 'diagram-import-add-parent-correlation', 'diagram-import-remove-condition', 'diagram-import-enable-rule', 'diagram-import-disable-rule', 'diagram-import-confirm-rule-contract', 'diagram-import-add-endpoint-profile', 'diagram-import-remove-endpoint-profile', 'diagram-structure-add-role', 'diagram-structure-duplicate', 'diagram-structure-remove'].indexOf(action) >= 0) runUiMutation(function () { mutateDiagramImportV3(action, target); });
     if (['diagram-structure-add-root', 'diagram-structure-add-child', 'diagram-structure-cancel-add'].indexOf(action) >= 0) mutateDiagramImportV3(action, target);
-    if (action === 'apply-view-composer') runUiMutation(function () { applyViewComposerEditor(); });
     if (action === 'add-visual-row-group') runUiMutation(function () { addVisualizationRowGroup(target); });
     if (action === 'clear-visual-row-group') runUiMutation(function () { clearVisualizationRowGroup(target); });
-    if (action === 'apply-visualization') runUiMutation(function () { applyVisualizationEditor(); });
     if (action === 'apply-publication') runUiMutation(function () { applyPublicationEditor(); });
-    if (action === 'apply-cache') runUiMutation(function () { applyCacheEditor(); });
     if (action === 'publish-snapshot') runUiOperation(action, function () { publishSnapshot(); });
+    if (action === 'clear-template-cache') runUiOperation(action, clearTemplateCache);
     if (action === 'draft-validate') runUiOperation(action, function () { runDraftAction('validate'); });
     if (action === 'draft-preview') runUiOperation(action, function () { runDraftAction('preview'); });
     if (action === 'save-after-test') runUiOperation(action, function () { saveAfterTest(); });
@@ -38710,6 +39636,7 @@ function dynamicPagesClientScript() {
 
   document.addEventListener('focusin', function (event) {
     var input = event.target;
+    input.closest?.('[data-runtime-cache]')?.removeAttribute('data-cache-tooltip-dismissed');
     var fieldHelp = input.closest && input.closest('[data-positioned-field-help]');
     if (fieldHelp) positionFieldHelp(fieldHelp);
     if (input && input.matches && input.matches('[data-diagram-import-label-template], [data-diagram-template-expression]')) renderDiagramImportLabelAutocomplete(input);
@@ -38746,6 +39673,8 @@ function dynamicPagesClientScript() {
   }
 
   document.addEventListener('pointerover', function (event) {
+    var cacheControl = event.target.closest?.('[data-runtime-cache]');
+    if (cacheControl && !cacheControl.contains(event.relatedTarget)) cacheControl.removeAttribute('data-cache-tooltip-dismissed');
     var help = event.target.closest && event.target.closest('[data-positioned-field-help]');
     if (help) positionFieldHelp(help);
   });
@@ -38808,6 +39737,22 @@ function dynamicPagesClientScript() {
 
   document.addEventListener('keydown', function (event) {
     var target = event.target;
+    if (event.key === 'Escape') {
+      var cacheControl = target.closest?.('[data-runtime-cache]') || document.querySelector('[data-runtime-cache]:hover');
+      if (cacheControl && !cacheControl.hasAttribute('data-cache-tooltip-dismissed')) {
+        cacheControl.setAttribute('data-cache-tooltip-dismissed', '');
+        event.preventDefault();
+        return;
+      }
+    }
+    var classPickerMenu = target.closest?.('[data-catalog-class-picker] [data-catalog-field-picker-menu]');
+    if (classPickerMenu && event.key === 'Escape') {
+      event.preventDefault();
+      var classToggle = fieldPickerToggle(classPickerMenu.closest('[data-catalog-class-picker]'));
+      closeCatalogFieldPickers();
+      classToggle?.focus();
+      return;
+    }
     if (target && target.matches && target.matches('.field-help-button') && event.key === 'Escape') {
       event.preventDefault();
       var fieldHelp = target.closest('.field-help');
@@ -38914,7 +39859,9 @@ function dynamicPagesClientScript() {
         return;
       }
       if (buttons.length) {
-        var activeIndex = Number(picker && picker.getAttribute('data-catalog-field-picker-active-index') || 0);
+        var classSearch = classPickerKinds(picker?.getAttribute('data-catalog-field-picker-kind'));
+        var priorIndex = picker?.getAttribute('data-catalog-field-picker-active-index');
+        var activeIndex = Number(priorIndex || 0);
         if (!Number.isFinite(activeIndex) || activeIndex < 0 || activeIndex >= buttons.length) activeIndex = 0;
         if (event.key === 'Enter') {
           event.preventDefault();
@@ -38922,8 +39869,10 @@ function dynamicPagesClientScript() {
           return;
         }
         event.preventDefault();
-        activeIndex = (activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+        activeIndex = classSearch && priorIndex === null ? (event.key === 'ArrowDown' ? 0 : buttons.length - 1)
+          : (activeIndex + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
         picker.setAttribute('data-catalog-field-picker-active-index', String(activeIndex));
+        if (classSearch) pickerSearch.setAttribute('aria-activedescendant', buttons[activeIndex].id);
         buttons.forEach(function (button, index) { button.setAttribute('aria-selected', index === activeIndex ? 'true' : 'false'); });
         buttons[activeIndex].scrollIntoView({ block: 'nearest' });
       }
@@ -38932,7 +39881,13 @@ function dynamicPagesClientScript() {
     var input = target;
     if (!input || !input.matches || !input.matches('[data-diagram-import-label-template], [data-diagram-template-expression]')) return;
     var active = state.diagramImportLabelAutocomplete;
-    if (!active || active.input !== input || !active.matchIndexes || !active.matchIndexes.length) return;
+    if (!active || active.input !== input) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeDiagramImportLabelAutocomplete();
+      return;
+    }
+    if (!active.matchIndexes || !active.matchIndexes.length) return;
     if (event.key === 'ArrowDown') {
       event.preventDefault();
       moveDiagramImportLabelAutocomplete(input, 1);
@@ -38946,11 +39901,6 @@ function dynamicPagesClientScript() {
     if (event.key === 'Enter' || event.key === 'Tab') {
       event.preventDefault();
       selectDiagramImportLabelAutocompleteCandidate(input, active.activeIndex);
-      return;
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      closeDiagramImportLabelAutocomplete();
     }
   });
 
@@ -39073,8 +40023,6 @@ function dynamicPagesClientScript() {
       var mappingButton = document.querySelector('[data-action="assistant-diagram-map"]');
       if (interpretButton) interpretButton.disabled = state.diagramImportStale || !state.diagramImportProposal;
       if (mappingButton) mappingButton.disabled = state.diagramImportStale || !state.diagramImportProposal;
-      var applyButton = document.querySelector('[data-action="diagram-import-apply"]');
-      if (applyButton) applyButton.disabled = !state.diagramImportProposal || diagramImportProposalHasReviewBlocker(state.diagramImportProposal);
     }
   });
 
@@ -39180,7 +40128,7 @@ function dynamicPagesClientScript() {
       target._diagramImportPickerCommitted = false;
       return;
     }
-    if (target.matches('#cmdp-view-large-mode, [data-view-large-field], [data-view-large-reduction-kind], [data-view-large-tuple-field], [data-view-large-separator]')) {
+    if (target.matches('#cmdp-view-large-mode, #cmdp-view-large-selector-mode, [data-view-large-field], [data-view-large-reduction-kind], [data-view-large-tuple-field], [data-view-large-separator]')) {
       handleViewLargeTableChange(target);
       return;
     }
@@ -39310,6 +40258,10 @@ function dynamicPagesClientScript() {
       return;
     }
     if (target.id === 'cmdp-view-source') {
+      // The table controls still belong to the previous source until the rerender.
+      pendingManualDraft = null;
+      window.clearTimeout(manualDraftTimer);
+      delete manualDraftState().fields['final-view'];
       var largeTableHost = document.getElementById('cmdp-view-large-table');
       var viewDraft = captureViewComposerDraftFromDom();
       viewDraft.columns = [];
@@ -39317,6 +40269,8 @@ function dynamicPagesClientScript() {
       state.viewComposerDraft = viewDraft;
       clearDraftExecutionState({ clearExtractionSource: true });
       renderDesigner();
+      scheduleManualDraft(true);
+      return;
     }
     if (target.matches && target.matches('select[data-object-selection-field="from"]')) {
       var sourceFieldId = target.id;
@@ -39375,12 +40329,30 @@ function dynamicPagesClientScript() {
     }
   });
 
+  var manualDraftStructureActions = new Set([
+    'add-object-selection', 'remove-object-selection', 'add-object-scope-row', 'clear-object-scope-row',
+    'add-matching-block', 'add-relation-operation', 'append-relation-path', 'add-exists-related-operation',
+    'add-matching-rule-row', 'add-exists-related-rule-row', 'clear-matching-rule-row', 'clear-matching-block',
+    'clear-relation-operation', 'clear-exists-related-operation', 'add-set-operation', 'clear-set-operation',
+    'add-set-operation-key', 'clear-set-operation-key', 'add-param-row', 'clear-param-row', 'add-view-column-row',
+    'clear-view-column-row', 'add-selection-filter-row', 'clear-selection-filter-row', 'add-diagram-mapping-row', 'clear-diagram-mapping-row'
+  ]);
+  document.addEventListener('click', function (event) {
+    if (manualDraftStructureActions.has(event.target.closest?.('[data-action]')?.dataset.action)) flushManualDraft();
+  }, true);
+  document.addEventListener('click', function (event) {
+    if (manualDraftStructureActions.has(event.target.closest?.('[data-action]')?.dataset.action)) scheduleManualDraft(true);
+  });
+  document.addEventListener('change', function (event) {
+    if (pendingManualDraft?.editor.contains(event.target)) flushManualDraft();
+  });
+
   window.addEventListener('popstate', function () {
     if (boot.mode === 'runtime') return;
     if (!captureVisibleDesignerState()) return;
     state.designerSection = normalizeDesignerSection(readDesignerSectionFromLocation());
     ensureTemplateListOnNewDesignerSession();
-    if (state.designerSection === 'settings' && !state.config) loadDesigner();
+    if (designerSectionNeedsRuntimeConfig(state.designerSection) && !state.config) loadDesigner();
     else renderDesigner();
   });
 
@@ -41108,7 +42080,10 @@ function cmdbuildSessionFailureHttpStatus(upstreamStatus) {
 
 async function requireValidBackendSession(authToken, res, runtimeContext) {
   const session = await getSessionData(authToken);
-  if (session.response.ok && session.data) return session;
+  if (session.response.ok && session.data) {
+    admitReportRefreshCapture(res);
+    return session;
+  }
   const upstreamStatus = Number(session.response.statusCode || 0);
   const responseStatus = cmdbuildSessionFailureHttpStatus(upstreamStatus);
   if (runtimeContext) {
@@ -41798,6 +42773,7 @@ function sanitizeTemplateCard(card) {
     resultSchema: safeJsonValue(card.ResultSchemaJson, null),
     owner: card.Owner || '',
     updatedAt: card.UpdatedAt || null,
+    ...(typeof card._can_update === 'boolean' ? { canUpdate: card._can_update } : {}),
     protected: templateIsProtected({ code, spec })
   };
 }
@@ -42377,11 +43353,62 @@ function validateAssistantConfigurationNumbers(runtimeConfig = {}) {
       message: 'The setting must be a positive safe integer.' }));
 }
 
+function validateAssistantDiagnosticsPolicyPatch(diagnostics) {
+  const path = '$.runtimeConfig.assistant.diagnostics';
+  if (!isRuntimeConfigObject(diagnostics)) return [{ path, message: 'Assistant diagnostics policy must be an object.' }];
+  const keys = Object.keys(DEFAULT_ASSISTANT_DIAGNOSTICS);
+  const unknownSetting = Object.keys(diagnostics).some((key) => !Object.hasOwn(DEFAULT_ASSISTANT_DIAGNOSTICS, key));
+  return [
+    ...keys.filter((key) => !Object.hasOwn(diagnostics, key))
+      .map((key) => ({ path: `${path}.${key}`, message: 'The setting is required.' })),
+    ...(unknownSetting ? [{ path, message: 'Unknown assistant diagnostics setting.' }] : []),
+    ...validateAssistantConfigurationNumbers({ assistant: { diagnostics } })
+  ];
+}
+
 function validateAssistantResponseFormat(runtimeConfig = {}) {
   const value = runtimeConfig?.assistant?.llm?.responseFormat;
   if (value === undefined || ['json_object', 'prompt'].includes(value)) return [];
   return [{ path: '$.runtimeConfig.assistant.llm.responseFormat', settingPath: 'assistant.llm.responseFormat',
     reason: 'unsupportedResponseFormat', message: 'Response format must be json_object or prompt.' }];
+}
+
+const ASSISTANT_CONFIG_EDITABLE_FIELDS = {
+  llm: ['enabled', 'baseUrl', 'model', 'responseFormat', 'maxRequestBytes', 'maxResponseBytes', 'maxTokens'],
+  mcp: ['enabled', 'allowedTools', 'maxContextBytes', 'timeoutMs', 'maxClasses', 'maxDomains', 'maxRelationDomains', 'maxCandidateClasses'],
+  semanticPlan: ['checkpointTtlSec', 'maxReferencePathDepth'],
+  prompt: ['version', 'system', 'objectFlowSemantic', 'objectFlow', 'diagramSemantics', 'diagramBindingIntent',
+    'diagramPlacement', 'diagramConnections', 'diagramCritique']
+};
+
+function readAssistantConfigPatch(value) {
+  const path = '$.runtimeConfig.assistant';
+  const patch = {};
+  const errors = [];
+  if (isRuntimeConfigObject(value)) {
+    for (const [section, fields] of Object.entries(ASSISTANT_CONFIG_EDITABLE_FIELDS)) {
+      if (!Object.hasOwn(value, section)) continue;
+      const input = value[section];
+      if (!isRuntimeConfigObject(input)) {
+        errors.push({ path: `${path}.${section}`, message: 'The section must be an object.' });
+        continue;
+      }
+      const entries = fields.filter((key) => Object.hasOwn(input, key)).map((key) => [key, input[key]]);
+      if (entries.length) patch[section] = Object.fromEntries(entries);
+    }
+  }
+  if (!Object.keys(patch).length && !errors.length) {
+    errors.push({ path, message: 'At least one editable Assistant setting is required.' });
+  }
+  errors.push(...validateAssistantConfigurationNumbers({ assistant: patch }), ...validateAssistantResponseFormat({ assistant: patch }));
+  for (const [section, fields] of Object.entries(patch)) {
+    for (const [key, value] of Object.entries(fields)) {
+      if (key === 'maxTokens' || !/^(?:max|timeoutMs$|checkpointTtlSec$|version$)/.test(key)) continue;
+      if (Number.isSafeInteger(value) && value >= 1) continue;
+      errors.push({ path: `${path}.${section}.${key}`, message: 'The setting must be a positive safe integer.' });
+    }
+  }
+  return { patch, errors };
 }
 
 function assistantConfigResponseDiagnostics(runtimeConfig) {
@@ -42437,9 +43464,10 @@ function sanitizeConfigCard(card, root) {
   };
 }
 
-function normalizeConfigPayload(body, root) {
+function normalizeConfigPayload(body, root, { preservedAssistantDiagnostics } = {}) {
   const runtimeConfig = body.runtimeConfig ?? safeJsonValue(body.RuntimeConfigJson, {});
   const normalizedRuntimeConfig = mergeRuntimeConfigDefaults(runtimeConfig);
+  if (preservedAssistantDiagnostics !== undefined) normalizedRuntimeConfig.assistant.diagnostics = preservedAssistantDiagnostics;
   return {
     Code: root,
     Description: body.description || body.Description || `CMDB Dynamic Pages config for ${root}`,
@@ -42517,6 +43545,17 @@ function runtimeCooldownPatch({ card, schema }, cooldown) {
   };
 }
 
+function readConfigForScopedMutation({ card, response, schema }, section) {
+  const matching = response.json.data.filter((item) => item.RootCode === schema.root || item.Code === schema.root);
+  const stored = card ? safeJsonValue(card.RuntimeConfigJson, null) : {};
+  if (!completeVisibilityPage(response) || matching.length > 1 ||
+    (card && !((typeof card._id === 'string' && card._id) || Number.isSafeInteger(card._id))) ||
+    !isRuntimeConfigObject(stored) || (stored[section] !== undefined && !isRuntimeConfigObject(stored[section]))) {
+    throw reportRuntimeConfigUnavailable();
+  }
+  return stored;
+}
+
 function truncateText(value, maxLength) {
   const text = value === undefined || value === null ? '' : String(value);
   if (text.length <= maxLength) return text;
@@ -42544,6 +43583,21 @@ function runtimeUserCacheScope(sessionData) {
 
 const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 2;
+const REPORT_CLASS_ACCESS_CACHE = process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE === '1';
+const REPORT_CLASS_ACCESS_POLICY = 3;
+const REPORT_RUNTIME_RESULT_VERSION = 2;
+
+function reportCacheTenantConfirmed(sessionData) {
+  const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
+  return (typeof tenant === 'string' && Boolean(tenant.trim())) ||
+    (Array.isArray(availableTenants) && availableTenants.length === 0 && !tenant);
+}
+
+function reportClassAccessContext(sessionData) {
+  const session = sanitizeSession(sessionData) || {};
+  return [REPORT_CLASS_ACCESS_POLICY, CMDBUILD_ORIGIN, session.tenant || '',
+    session.language || '', session.locale || '', session.availableTenants || []];
+}
 const sharedReportSourceNames = (value) => new Set(String(value || '').split(',')
   .map((name) => name.trim()).filter((name) => /^[a-zA-Z][a-zA-Z0-9_]*$/.test(name)).map((name) => name.toLowerCase()));
 const SHARED_REPORT_SOURCE_CLASSES = sharedReportSourceNames(process.env.CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES);
@@ -42577,17 +43631,18 @@ return {current, status, status == 'refresh' and cooldown or 0}`;
 
 function createReportSourceCache(authToken, root, template, sessionData, cacheConfig, options = {}) {
   const session = sanitizeSession(sessionData);
-  if (!cacheConfig.enabled || cacheConfig.scopeMode === 'visibilityHash' ||
+  if (options.templateEpoch === null || !cacheConfig.enabled || cacheConfig.scopeMode === 'visibilityHash' ||
     !authToken || !session || !(session.userId || session.username)) return null;
   const ttlMs = cacheConfig.ttlSeconds * 1000;
   const scope = hashJson(['source-epoch-v2', CMDBUILD_ORIGIN, root, template.id, template.code,
     template.specHash || hashJson(template.spec), template.updatedAt, ttlMs, sha256Hex(authToken),
-    runtimeUserCacheScope(sessionData), session.locale, session.language, session.multigroup, sessionData.rolePrivileges || {}]);
+    runtimeUserCacheScope(sessionData), session.locale, session.language, session.multigroup, sessionData.rolePrivileges || {},
+    ...(options.templateEpoch ? [options.templateEpoch] : [])]);
   const state = {
     ttlMs, scope, expiresAt: Infinity, unavailable: !REDIS_ENABLED, namespace: REDIS_KEY_PREFIX, sharedOnly: options.sharedOnly,
     command: (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt: options.deadlineAt })
   };
-  const shared = SHARED_REPORT_SOURCE_CLASSES.size &&
+  const shared = !options.templateEpoch && SHARED_REPORT_SOURCE_CLASSES.size &&
     cacheConfig.scopeMode === 'permissionOnly' && !session.multigroup &&
     typeof session.role === 'string' && session.role.trim() && typeof session.tenant === 'string' &&
     (session.tenant || session.availableTenants.length === 0);
@@ -42616,8 +43671,9 @@ function createReportSourceCache(authToken, root, template, sessionData, cacheCo
       state.refreshStatus = status;
       if (waitMs > 0) state.nextRefreshAllowedAt = new Date(Date.now() + waitMs).toISOString();
       return epoch;
-    } catch {
+    } catch (error) {
       state.unavailable = true;
+      state.refreshFailure = error.redisFailure;
       return null;
     }
   })();
@@ -43195,6 +44251,7 @@ function runtimeCacheKeyParts(root, template, params, sessionData, executionOpti
   const cacheScope = templateCacheConfig && templateCacheConfig.shareMode === 'endpoint' ? 'endpoint' : 'per-user';
   const cachePolicyHash = hashJson({ runtimeCacheConfig: runtimeCacheConfig || {}, templateCacheConfig: templateCacheConfig || {} });
   const keyPayload = {
+    reportRuntimeResultVersion: REPORT_RUNTIME_RESULT_VERSION,
     root,
     templateCode: template.code,
     active: template.active !== false,
@@ -43265,12 +44322,13 @@ function runtimeCacheMeta(entry, status, now = Date.now(), extra = {}) {
 
 function runtimeRelationCacheUnavailable() {
   return Object.assign(new Error('The runtime cache is temporarily unavailable.'), {
-    statusCode: 503, reason: 'runtime_cache_unavailable', redisRequired: true
+    statusCode: 503, reason: 'runtime_cache_unavailable', redisRequired: true, reportRefreshStage: 'result_cache'
   });
 }
 
 function runtimeRefreshScopeUnavailable() {
-  return snapshotStoreError('runtime_cache_unavailable', 'Could not confirm the runtime result cache scope for refresh.', 503);
+  return Object.assign(snapshotStoreError('runtime_cache_unavailable', 'Could not confirm the runtime result cache scope for refresh.', 503),
+    { reportRefreshStage: 'cache_access' });
 }
 
 async function runtimeResultGeneration(indexId, key, ttlMs, rotate = false) {
@@ -43631,7 +44689,8 @@ async function probeTemplateAccess(authToken, spec, params, executionOptions, de
 async function acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh) {
   if (!refresh || !reportSourceCache || !REDIS_ENABLED) return null;
   if (!await reportSourceCache.epoch() || !['refresh', 'refresh-wait'].includes(reportSourceCache.refreshStatus)) {
-    throw snapshotStoreError('runtime_cache_unavailable', 'Could not confirm the report source refresh.', 503);
+    throw Object.assign(snapshotStoreError('runtime_cache_unavailable', 'Could not confirm the report source refresh.', 503),
+      { reportRefreshStage: 'source_cache', reportRefreshStorage: reportSourceCache.refreshFailure });
   }
   return {
     status: reportSourceCache.refreshStatus,
@@ -43639,11 +44698,110 @@ async function acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh) {
   };
 }
 
+async function getReportClassAccess(authToken, spec, inputParams, executionOptions = {}) {
+  const config = normalizeTemplateCacheConfig(spec);
+  if (!reportClassAccessEnabled(config) || normalizePublishConfig(spec).mode === 'staticSnapshot') return null;
+  const request = createExecutionRequest(authToken, {
+    maxRestCalls: executionOptions.maxRestCalls || 250
+  }, {
+    deadlineAt: executionOptions.executionDeadlineAt,
+    deadlineTimeoutMs: executionOptions.executionDeadlineTimeoutMs,
+    restBudget: executionOptions.restBudget
+  });
+  const tables = spec.result?.tables || [];
+  const diagrams = spec.result?.diagrams || [];
+  const workflowSpec = executionOptions.viewerDiagramWorkflowSpec || spec;
+  const verifiedDiagrams = new Set();
+  for (const diagram of diagrams) {
+    if (await runtimeD2ExecutableAttested(workflowSpec, diagram, spec)) verifiedDiagrams.add(diagram);
+  }
+  const metadata = new Map();
+  const prove = (scoped) => prepareReportClassAccess({
+    spec: scoped, params: applyTemplateParamDefaults(scoped, inputParams), mode: config.scopeMode,
+    verifiedD2: (scoped.result?.diagrams || []).every((item) => verifiedDiagrams.has(item)),
+    request(path) {
+      if (!metadata.has(path)) metadata.set(path, request(path, { advisory: true }));
+      return metadata.get(path);
+    }
+  });
+  let proof = await prove(spec);
+  if (!proof.ok && !executionOptions.disallowPartialReport && config.scopeMode === 'visibilityHash' && tables.length + diagrams.length > 1) {
+    const canOmit = (candidate) => candidate.denied || [
+      'unsupported_plan', 'structural_field_unconfirmed', 'display_fields_unconfirmed', 'diagram_access_unconfirmed'
+    ].includes(candidate.reason);
+    if (canOmit(proof)) {
+      const result = { ...spec.result, tables: [], diagrams: [] };
+      const steps = new Map();
+      const allowedDiagrams = [];
+      const hashes = [];
+      let compatible = true;
+      let partial = false;
+      for (const [kind, blocks] of [['tables', tables], ['diagrams', diagrams]]) {
+        for (const [index, block] of blocks.entries()) {
+          const presentation = spec.result.presentation;
+          const scoped = { ...spec, result: {
+            ...spec.result, tables: kind === 'tables' ? [block] : [], diagrams: kind === 'diagrams' ? [block] : [],
+            ...(Array.isArray(presentation?.tables) ? { presentation: { ...presentation,
+              tables: kind === 'tables' ? presentation.tables.filter(({ name }) => name === block.name) : [] } } : {})
+          } };
+          const scope = kind === 'tables' ? tableExecutionScope(scoped, { includeSelectors: true }) : diagramExecutionScope(scoped);
+          scoped.steps = scope.steps.map(({ step }) => step);
+          const candidate = await prove(scoped);
+          if (!candidate.ok) {
+            if (!canOmit(candidate)) compatible = false;
+            continue;
+          }
+          result[kind].push(candidate.executionSpec.result[kind][0]);
+          partial ||= candidate.partial;
+          hashes.push([kind, index, candidate.shapeHash]);
+          if (kind === 'diagrams') allowedDiagrams.push(index);
+          for (const step of candidate.executionSpec.steps) {
+            if (steps.has(step.as) && hashJson(steps.get(step.as)) !== hashJson(step)) compatible = false;
+            steps.set(step.as, step);
+          }
+        }
+      }
+      if (compatible && hashes.length && hashes.length < tables.length + diagrams.length) {
+        if (Array.isArray(result.presentation?.tables)) {
+          const names = new Set(result.tables.map(({ name }) => name));
+          result.presentation = { ...result.presentation, tables: result.presentation.tables.filter(({ name }) => names.has(name)) };
+        }
+        proof = { ok: true, shapeHash: hashJson(hashes), partial,
+          unavailableBlocks: tables.length + diagrams.length - hashes.length, allowedDiagrams,
+          executionSpec: { ...spec, result, steps: spec.steps.map(({ as }) => steps.get(as)).filter(Boolean) } };
+      }
+    }
+  }
+  if (!proof.ok) {
+    logInfo('runtime.class_access_unconfirmed', { requestId: currentRequestId(), reason: proof.reason, denied: Boolean(proof.denied) });
+    if (proof.denied) throw Object.assign(new Error('CMDBuild report dependency access denied.'), { cmdbuildStatus: 403 });
+  }
+  return proof.ok ? { ...proof, partial: Boolean(proof.partial || Object.keys(proof.hiddenColumnsByTable || {}).length) } : proof;
+}
+
+function reportClassAccessNotice(proof) {
+  return {
+    ...(proof.partial ? { partial: true } : {}),
+    ...(proof.unavailableBlocks ? { unavailableBlocks: proof.unavailableBlocks } : {})
+  };
+}
+
+async function assertSameReportClassAccess(authToken, spec, params, options, proof) {
+  const current = await getReportClassAccess(authToken, spec, params, options);
+  if (!current?.ok || current.shapeHash !== proof.shapeHash) {
+    throw snapshotStoreError('report_class_access_changed', 'Report dependency permissions changed during execution. Run the report again.', 409);
+  }
+}
+
 async function executeTemplateRunWithCache(authToken, root, template, params, sessionData, executionOptions, options = {}) {
   const assertDeadline = () => assertExecutionDeadline(executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
   assertDeadline();
   const runtimeCacheConfig = normalizeRuntimeCacheConfig(options.runtimeCacheConfig || defaultRuntimeConfig());
   const configuredCache = normalizeTemplateCacheConfig(template.spec, runtimeCacheConfig);
+  if (reportClassAccessEnabled(configuredCache) && normalizePublishConfig(template.spec).mode !== 'staticSnapshot') {
+    executionOptions = { ...executionOptions, restBudget: executionOptions.restBudget || { calls: 0 },
+      viewerDiagramWorkflowSpec: template.spec };
+  }
   const executionSpec = executionOptions.includeDiagrams === false
     ? templateSpecForTableExecution(template.spec)
     : executionOptions.executionScope === 'diagrams' ? tableShellSpec({
@@ -43660,27 +44818,59 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   const forceRefreshRequested = Boolean(options.forceRefreshRequested);
   const refresh = forceRefreshRequested || refreshRequested && configuredCache.allowManualRefresh;
   const refreshCooldownMs = runtimeCacheConfig.refreshCooldownSec * 1000;
-  const reportSourceCache = createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
-    refresh, forceRefresh: forceRefreshRequested, cooldownMs: refreshCooldownMs, deadlineAt: executionOptions.executionDeadlineAt
+  const templateEpoch = await readTemplateCacheEpoch(root, template.code);
+  const classAccess = await getReportClassAccess(authToken, executionSpec, effectiveParams, executionOptions);
+  if (classAccess && !classAccess.ok) {
+    throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
+  }
+  const assertCurrentEpoch = async () => {
+    if (templateEpoch !== null && templateEpoch !== await readTemplateCacheEpoch(root, template.code)) {
+      throw snapshotStoreError('runtime_cache_generation_changed', 'The template cache changed during execution. Run the report again.', 409);
+    }
+  };
+  const tenantUnconfirmed = configuredCache.enabled && configuredCache.shareMode === 'endpoint' && !reportCacheTenantConfirmed(sessionData);
+  if (options.cacheDisabled || templateEpoch === null || tenantUnconfirmed) {
+    const result = await executeTemplateSpec(authToken, classAccess?.executionSpec || template.spec, params, {
+      ...executionOptions, selectionPlan, ...(classAccess ? { strictDataReads: true } : {})
+    });
+    if (classAccess) {
+      await assertSameReportClassAccess(authToken, executionSpec, effectiveParams, executionOptions, classAccess);
+      if (classAccess.partial || classAccess.unavailableBlocks) result.reportAccess = reportClassAccessNotice(classAccess);
+    }
+    await assertCurrentEpoch();
+    return { result, cache: tenantUnconfirmed && !options.cacheDisabled ? {
+      enabled: false, configuredScopeMode: configuredCache.scopeMode, status: refresh ? 'refresh' : 'bypass',
+      reason: 'active_tenant_unconfirmed'
+    } : null };
+  }
+  const reportSourceCache = !classAccess && createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
+    refresh, forceRefresh: forceRefreshRequested, cooldownMs: refreshCooldownMs, deadlineAt: executionOptions.executionDeadlineAt,
+    templateEpoch
   });
-  const waitResult = (ack) => ({ result: null, cache: { enabled: true, allowManualRefresh: true, ...ack } });
+  const configuredScopeMode = configuredCache.scopeMode;
+  const waitResult = (ack, scopeMeta = {}) => ({
+    result: null, cache: { enabled: true, allowManualRefresh: true, configuredScopeMode, ...scopeMeta, ...ack }
+  });
   const refreshStatus = forceRefreshRequested ? 'force-refresh' : 'refresh';
   const restricted = template.spec.execution?.requireSourceRestriction === true;
   // The result cache currently verifies access by reading an unfiltered sample.
   const dependencyMap = dependencyMapWithHash(executionSpec, selectionPlan);
   const { relationSensitive } = dependencyMap;
   const sharedRelationRebuild = Boolean(relationSensitive && reportSourceCache?.shared);
-  if (!configuredCache.enabled || restricted || sharedRelationRebuild) {
+  if (!configuredCache.enabled || !classAccess && (restricted || sharedRelationRebuild)) {
     const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh);
     if (ack?.status === 'refresh-wait') return waitResult(ack);
+    const result = await executeTemplateSpec(authToken, template.spec, params, {
+      ...executionOptions, reportSourceCache, selectionPlan
+    });
+    await assertCurrentEpoch();
     return {
-      result: await executeTemplateSpec(authToken, template.spec, params, {
-        ...executionOptions, reportSourceCache, selectionPlan
-      }),
+      result,
       cache: {
         enabled: configuredCache.enabled,
         scope: 'disabled',
         scopeMode: 'disabled',
+        configuredScopeMode,
         status: configuredCache.enabled ? (refresh ? refreshStatus : 'bypass') : 'disabled',
         allowManualRefresh: configuredCache.allowManualRefresh,
         ...(ack?.nextRefreshAllowedAt ? { nextRefreshAllowedAt: ack.nextRefreshAllowedAt } : {}),
@@ -43690,12 +44880,16 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     };
   }
   // Class/field and visible card probes do not establish relation visibility.
-  let templateCacheConfig = relationSensitive || reportSourceCache?.shared
+  let templateCacheConfig = !classAccess && (relationSensitive || reportSourceCache?.shared)
     ? { ...configuredCache, scopeMode: 'privateUser', shareMode: 'user' }
     : configuredCache;
-  let accessProbe;
+  let resultScopeReason = classAccess ? 'verified_class_access' : configuredScopeMode === 'privateUser' ? 'configured_private'
+    : relationSensitive ? 'relation_visibility'
+      : reportSourceCache?.shared ? 'shared_source_scope' : undefined;
+  const resultScopeMeta = () => ({ configuredScopeMode, ...(resultScopeReason ? { resultScopeReason } : {}) });
+  let accessProbe = classAccess ? { ok: true, visibilityHash: classAccess.shapeHash } : null;
   try {
-    accessProbe = await probeTemplateAccess(authToken, executionSpec, params, executionOptions, dependencyMap,
+    accessProbe ||= await probeTemplateAccess(authToken, executionSpec, params, executionOptions, dependencyMap,
       reportSourceCache?.shared ? configuredCache : templateCacheConfig, reportSourceCache?.shared ? reportSourceCache : null);
   } catch {
     assertDeadline();
@@ -43715,6 +44909,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   if (templateCacheConfig.scopeMode === 'visibilityHash' && accessProbe.ok && !accessProbe.incomplete && !accessProbe.visibilityHash) {
     if (refresh) throw runtimeRefreshScopeUnavailable();
     templateCacheConfig = { ...templateCacheConfig, scopeMode: 'privateUser', shareMode: 'user' };
+    resultScopeReason = 'visibility_unconfirmed';
     accessProbe = { ok: true, visibilityIncomplete: true, reason: 'visibility_unconfirmed' };
   }
   if (templateCacheConfig.scopeMode === 'privateUser' && accessProbe.ok) {
@@ -43733,15 +44928,19 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     if (!relationSensitive && refresh && accessProbe.reason !== 'empty_card_probe') throw runtimeRefreshScopeUnavailable();
     const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh);
     if (ack?.status === 'refresh-wait') return waitResult(ack);
+    const result = await executeTemplateSpec(authToken, template.spec, params, { ...executionOptions, selectionPlan });
+    await assertCurrentEpoch();
     return {
-      result: await executeTemplateSpec(authToken, template.spec, params, { ...executionOptions, selectionPlan }),
-      cache: { enabled: false, status: refresh ? refreshStatus : 'bypass', reason: 'access_probe_unconfirmed',
+      result,
+      cache: { enabled: false, configuredScopeMode, status: refresh ? refreshStatus : 'bypass', reason: 'access_probe_unconfirmed',
         ...(ack?.nextRefreshAllowedAt ? { nextRefreshAllowedAt: ack.nextRefreshAllowedAt } : {}) }
     };
   }
   const resultTtlMs = templateCacheConfig.ttlSeconds * 1000;
   const keyParts = runtimeCacheKeyParts(root, template, params, sessionData, executionOptions, runtimeCacheConfig, templateCacheConfig, dependencyMap, accessProbe,
-    { ...options.cacheContext, ...(reportSourceCache?.shared ? {
+    { ...options.cacheContext, ...(templateEpoch ? { templateEpoch } : {}), ...(classAccess ? {
+      classAccess: reportClassAccessContext(sessionData)
+    } : {}), ...(reportSourceCache?.shared ? {
       sharedSourceScope: reportSourceCache.shared.scope, sharedResultAuthorization: 2
     } : {}) });
   const indexId = runtimeTemplateIndexId(root, template.code);
@@ -43750,7 +44949,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   const ordinarySourceRefresh = !relationSensitive && sourceOwnsCooldown && refresh;
   let ack = ordinarySourceRefresh ? await acknowledgeRuntimeSourceRefresh(reportSourceCache, true) : null;
   assertDeadline();
-  if (ack?.status === 'refresh-wait') return waitResult(ack);
+  if (ack?.status === 'refresh-wait') return waitResult(ack, resultScopeMeta());
   let resultGeneration = relationSensitive || ordinarySourceRefresh ? null
     : await runtimeResultGeneration(indexId, keyParts.key, generationTtlMs);
   let storageKey = relationSensitive ? keyParts.key : resultGeneration && hashJson([keyParts.key, resultGeneration]);
@@ -43769,6 +44968,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const next = entry.sourceRefresh?.scope === reportSourceCache?.scope ? entry.sourceRefresh?.nextRefreshAllowedAt : null;
     return runtimeCacheMeta(entry, status, at, {
       backend,
+      ...resultScopeMeta(),
       ...(sourceOwnsCooldown ? { nextRefreshAllowedAt: next || null, refreshAllowed: !(Date.parse(next) > at) } : {})
     });
   };
@@ -43780,6 +44980,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       const remainingTtlMs = Math.max(1, entry.expiresAt - Date.now());
       await storeRuntimeResultGeneration(indexId, keyParts.key, resultGeneration, storageKey, entry, remainingTtlMs, true);
     }
+    await assertCurrentEpoch();
   };
 
   if (entry && refreshRequested && !forceRefreshRequested && templateCacheConfig.allowManualRefresh === false) {
@@ -43798,6 +44999,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       result: null,
       cache: runtimeCacheMeta(entry, 'refresh-wait', now, {
         backend: cached.backend,
+        ...resultScopeMeta(),
         message: 'Refresh is not allowed yet for this user cache key.'
       })
     };
@@ -43813,6 +45015,8 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
 
   if (!relationSensitive && !refresh && storageKey && runtimeResultInFlight.has(storageKey)) {
     entry = await runtimeResultInFlight.get(storageKey);
+    if (classAccess) await assertSameReportClassAccess(authToken, executionSpec, effectiveParams, executionOptions, classAccess);
+    await assertCurrentEpoch();
     entry.lastServedAt = Date.now();
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
@@ -43822,7 +45026,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
 
   if (relationSensitive && sourceOwnsCooldown && refresh) ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, true);
   assertDeadline();
-  if (ack?.status === 'refresh-wait') return waitResult(ack);
+  if (ack?.status === 'refresh-wait') return waitResult(ack, resultScopeMeta());
   if (!relationSensitive && refresh) {
     // Only an accepted refresh switches the result address, before reading report data.
     resultGeneration = await runtimeResultGeneration(indexId, keyParts.key, generationTtlMs, true);
@@ -43837,7 +45041,15 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const buildStartedAt = Date.now();
     let result;
     try {
-      result = await executeTemplateSpec(authToken, template.spec, params, { ...executionOptions, dependencyMap, reportSourceCache, selectionPlan });
+      result = await executeTemplateSpec(authToken, classAccess?.executionSpec || template.spec, params, {
+        ...executionOptions, dependencyMap, reportSourceCache, selectionPlan,
+        ...(classAccess ? { strictDataReads: true } : {})
+      });
+      if (classAccess) {
+        await assertSameReportClassAccess(authToken, executionSpec, effectiveParams, executionOptions, classAccess);
+        if (classAccess.partial || classAccess.unavailableBlocks) result.reportAccess = reportClassAccessNotice(classAccess);
+      }
+      await assertCurrentEpoch();
     } catch (error) {
       if (relationSensitive && errorLooksPermissionDenied(error)) await revokeRuntimeRelationCache(keyParts.key);
       throw error;
@@ -43861,8 +45073,9 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       scopeMode: keyParts.scopeMode,
       dependencyMapHash: keyParts.dependencyMapHash,
       visibilityHash: keyParts.visibilityHash,
-      userScopeHash: keyParts.userScopeHash,
-      userScope: keyParts.userScope,
+      ...(!classAccess || keyParts.cacheScope !== 'endpoint' ? {
+        userScopeHash: keyParts.userScopeHash, userScope: keyParts.userScope
+      } : {}),
       accessProbe: {
         checkedClasses: accessProbe.checkedClasses || [],
         incomplete: Boolean(accessProbe.incomplete || accessProbe.visibilityIncomplete),
@@ -43880,7 +45093,8 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       allowManualRefresh: templateCacheConfig.allowManualRefresh
     };
     const storageTtlMs = expiresAt - Date.now();
-    if (storageTtlMs <= 0 || reportSourceCache?.skipResultCache === true) {
+    const incomplete = classAccess && snapshotExecutionIncomplete(result);
+    if (storageTtlMs <= 0 || incomplete || reportSourceCache?.skipResultCache === true) {
       newEntry.cacheBackend = cached.backend;
       if (relationSensitive) {
         const current = REDIS_ENABLED ? await runtimeRelationCacheCommand('read', "return redis.call('GET', KEYS[1])",
@@ -43904,6 +45118,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   if (!relationSensitive && storageKey) runtimeResultInFlight.set(storageKey, promise);
   try {
     entry = await promise;
+    await assertCurrentEpoch();
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
       cache: cacheMeta(entry, refresh ? refreshStatus : 'miss', Date.now(), entry.cacheBackend || 'memory')
@@ -44204,6 +45419,35 @@ function safeAttachmentName(value, fallback = 'diagram') {
 
 function runtimeD2DiagramSelector(requestUrl) {
   return String(requestUrl && requestUrl.searchParams ? requestUrl.searchParams.get('diagram') || '' : '').trim();
+}
+
+function scopeRuntimeD2Download(spec, selector, viewerIndex) {
+  const diagrams = Array.isArray(spec?.result?.diagrams) ? spec.result.diagrams : [];
+  const unavailable = () => snapshotStoreError('diagram_not_available', 'No D2 source is available for the selected diagram.', 404);
+  if (!templateOutputIncludesDiagrams(spec)) throw unavailable();
+  let index = viewerIndex ?? 0;
+  if (selector) {
+    const entries = diagrams.map((diagram, position) => ({ diagram, position }));
+    const exact = entries.filter(({ diagram }) => diagram?.id === selector);
+    const matched = exact.length ? exact : entries.filter(({ diagram }) => diagram &&
+      [diagram.name, diagram.title].some((value) => typeof value === 'string' && value.trim() === selector));
+    if (matched.length > 1) throw unavailable();
+    if (matched.length) index = matched[0].position;
+    else if (/^(?:0|[1-9]\d*)$/.test(selector) && Number.isSafeInteger(Number(selector))) {
+      const numeric = Number(selector);
+      // Runtime links use stable IDs. Old links without a Viewer index
+      // matched the first diagram with either index alias.
+      index = viewerIndex === undefined ? Math.max(0, numeric - 1) : numeric;
+    }
+    else throw unavailable();
+    if (viewerIndex !== undefined && index !== viewerIndex) throw unavailable();
+  }
+  const diagram = diagrams[index];
+  if (typeof diagram?.id !== 'string' || !diagram.id.trim() || diagrams.filter((item) => item?.id === diagram.id).length !== 1) throw unavailable();
+  const presentation = resultPresentationFromSpec(spec);
+  const scoped = { ...spec, result: { ...spec.result, tables: [], diagrams: [diagram],
+    presentation: { ...presentation, outputMode: 'diagrams', ...(Array.isArray(presentation.tables) ? { tables: [] } : {}) } } };
+  return { diagram, index, spec: { ...scoped, steps: diagramExecutionScope(scoped).steps.map(({ step }) => step) } };
 }
 
 function runtimeD2DiagramHasSource(diagram) {
@@ -44760,6 +46004,7 @@ function runtimeJsonResponsePayload(payload, options = {}) {
     }),
     emptyText: result.emptyText || DEFAULT_EMPTY_RESULT_TEXT,
     warnings: Array.isArray(result.warnings) ? result.warnings.map((item) => String(item || '')).filter(Boolean) : [],
+    ...(result.reportAccess ? { reportAccess: result.reportAccess } : {}),
     ...(sourceCache.length ? { sourceCache } : {}),
     cache: payload.cache || null,
     html: result.kind === 'html' && result.htmlTrusted ? result.html : undefined
@@ -59005,7 +60250,7 @@ function viewerParameterUsed(value, name) {
     Object.values(value).some((item) => viewerParameterUsed(item, name)));
 }
 
-function dynamicViewerBlocks(spec, includeDiagrams, baseParams) {
+function dynamicViewerBlocks(spec, includeDiagrams, baseParams, diagramIndex) {
   const paged = reportPagedTables(spec);
   const missing = missingViewerParameters(spec, baseParams);
   const usesParam = (steps, name) => steps.some(({ step }) => viewerParameterUsed(step, name));
@@ -59028,8 +60273,9 @@ function dynamicViewerBlocks(spec, includeDiagrams, baseParams) {
     const selectors = owners.filter(({ parameter }) => uses(parameter));
     return { id: `${kind}-${index}`, kind, index, item, scope, selectors };
   });
-  const tables = describe('table', outputMode === 'diagrams' ? [] : spec.result?.tables || []);
-  const diagrams = describe('diagram', includeDiagrams ? spec.result?.diagrams || [] : []);
+  const tables = describe('table', outputMode === 'diagrams' || diagramIndex !== undefined ? [] : spec.result?.tables || []);
+  const diagrams = describe('diagram', includeDiagrams ? spec.result?.diagrams || [] : [])
+    .filter(({ index }) => diagramIndex === undefined || index === diagramIndex);
   const blocks = [...tables, ...diagrams];
   // A missing parameter with no usable selector must still fail before any result reads.
   const selectable = Object.fromEntries(owners.map(({ parameter }) => [parameter, true]));
@@ -59042,8 +60288,129 @@ function viewerBlockWaiting(block, missing) {
   return block.selectors.some(({ parameter }) => missing.includes(parameter));
 }
 
+function pagedViewerExecutionSpec(spec, options, { includeSelectors = false } = {}) {
+  const result = spec.result;
+  const presentation = result?.presentation;
+  const names = new Set((result?.tables || []).map(({ name }) => name));
+  return {
+    ...spec, steps: (includeSelectors ? tableExecutionScope(spec, { includeSelectors: true }).steps : reportExecutableSteps(spec, options))
+      .map(({ step }) => step),
+    ...(Array.isArray(presentation?.tables) ? { result: {
+      ...result, presentation: { ...presentation, tables: presentation.tables.filter((table) => names.has(table?.name)) }
+    } } : {})
+  };
+}
+
+function reportClassAccessEnabled(cacheConfig) {
+  return REPORT_CLASS_ACCESS_CACHE && cacheConfig.enabled && ['permissionOnly', 'visibilityHash'].includes(cacheConfig.scopeMode);
+}
+
+function pagedViewerFenceKey({ root, template, cacheConfig, session }) {
+  return hashJson(['paged-viewer-generation', REPORT_RUNTIME_RESULT_VERSION, root, template.id, template.code, template.specHash,
+    reportClassAccessContext(session), cacheConfig.shareMode === 'endpoint' && reportCacheTenantConfirmed(session) ? null : runtimeUserCacheScope(session)]);
+}
+
+async function acknowledgePagedViewerRefresh(viewer, options, force, cooldownMs) {
+  const { root, template, cacheConfig } = viewer;
+  const fenceKey = pagedViewerFenceKey(viewer);
+  const ttlMs = cacheConfig.ttlSeconds * 1000;
+  const key = hashJson(['paged-viewer-refresh-v1', fenceKey]);
+  let waitMs = 0;
+  let status = 'refresh';
+  if (REDIS_ENABLED) {
+    try {
+      const reply = await redisCommand(['EVAL', REPORT_SOURCE_CACHE_EPOCH, 1, cacheKey('runtime-viewer-refresh', key),
+        force ? 2 : 1, cooldownMs, crypto.randomUUID(), ttlMs], { isolatedReportSource: true, deadlineAt: options.executionDeadlineAt });
+      const [generation, result, wait] = Array.isArray(reply) ? reply : [];
+      if (typeof generation !== 'string' || !/^\d+:[0-9a-f-]{36}$/.test(generation) ||
+        !['refresh', 'refresh-wait'].includes(result) || !Number.isSafeInteger(wait) || wait < 0) throw new Error();
+      status = result;
+      waitMs = wait;
+    } catch {
+      assertExecutionDeadline(options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
+      throw runtimeRelationCacheUnavailable();
+    }
+  } else {
+    const until = memoryGet(runtimeResultCacheGenerations, key)?.until || 0;
+    if (!force && until > Date.now()) {
+      status = 'refresh-wait';
+      waitMs = until - Date.now();
+    } else {
+      waitMs = cooldownMs;
+      memorySet(runtimeResultCacheGenerations, key, { until: Date.now() + waitMs }, Math.max(ttlMs, waitMs, 1));
+    }
+  }
+  if (status === 'refresh') {
+    await runtimeResultGeneration(runtimeTemplateIndexId(root, template.code), fenceKey, Math.max(ttlMs, 5 * 60_000), true);
+  }
+  assertExecutionDeadline(options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
+  return { status, ...(waitMs ? { nextRefreshAllowedAt: new Date(Date.now() + waitMs).toISOString() } : {}) };
+}
+
+async function assertPagedViewerGeneration(evidence, options) {
+  if (!evidence?.generation) return;
+  assertExecutionDeadline(options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
+  const current = await waitForExecutionDeadline(runtimeResultGeneration(evidence.indexId, evidence.fenceKey, evidence.generationTtlMs),
+    options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
+  assertExecutionDeadline(options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
+  if (current !== evidence.generation) {
+    throw snapshotStoreError('table_view_expired', 'The report changed during execution. Run the report again.', 409);
+  }
+}
+
+async function executePagedViewerPart(authToken, scope, inputParams, options, viewer, part, execute, complete) {
+  const params = applyTemplateParamDefaults(scope, inputParams);
+  const proof = viewer && await getReportClassAccess(authToken, scope, params, options);
+  if (!proof) return { value: await execute(scope, options) };
+  if (!proof.ok) {
+    throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
+  }
+  const checkedOptions = { ...options, reportSourceCache: null, strictDataReads: true };
+  const { root, template, session, cacheConfig, runtimeConfig } = viewer;
+  const ttlMs = cacheConfig.ttlSeconds * 1000;
+  const generationTtlMs = Math.max(ttlMs, 5 * 60_000);
+  const indexId = runtimeTemplateIndexId(root, template.code);
+  const fenceKey = pagedViewerFenceKey(viewer);
+  const generation = !viewer.noCache && await runtimeResultGeneration(indexId, fenceKey, generationTtlMs);
+  const access = { shapeHash: proof.shapeHash, partial: proof.partial, params, generation, fenceKey, generationTtlMs, indexId };
+  const tenantUnconfirmed = cacheConfig.shareMode === 'endpoint' && !reportCacheTenantConfirmed(session);
+  const key = generation && !viewer.bypassResult && !tenantUnconfirmed && runtimeCacheKeyParts(root, { ...template, spec: scope }, params, session,
+    options, normalizeRuntimeCacheConfig(runtimeConfig), cacheConfig, null, { visibilityHash: proof.shapeHash }, {
+      part, pagedViewerVersion: 1, generation, templateEpoch: viewer.templateEpoch, classAccess: reportClassAccessContext(session),
+      templateId: template.id, templateSpecHash: template.specHash,
+      maxPagedRows: options.maxPagedRows,
+      ...(part[0] === 'shell' ? d2CacheContext() : {})
+    }).key;
+  const recheck = async () => {
+    await assertSameReportClassAccess(authToken, scope, params, checkedOptions, proof);
+    await assertPagedViewerGeneration(access, options);
+  };
+  if (key && !viewer.refresh) {
+    const cached = await waitForExecutionDeadline(cacheGetJson('runtime', key, runtimeResultCache),
+      options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
+    if (cached.value?.expiresAt > Date.now()) {
+      await recheck();
+      if (cached.value.expiresAt > Date.now()) return {
+        value: cached.value.value, access, expiresAt: cached.value.expiresAt, proof, status: 'hit'
+      };
+    }
+  }
+  const value = await execute(proof.executionSpec || scope, checkedOptions);
+  await recheck();
+  const expiresAt = Date.now() + ttlMs;
+  if (key && complete(value)) {
+    const entry = { value, expiresAt };
+    if (Buffer.byteLength(JSON.stringify(entry)) <= REPORT_TABLE_VIEW_MAX_BYTES / 2) {
+      const stored = await storeRuntimeResultGeneration(indexId, fenceKey, generation, key, entry, ttlMs);
+      if (!stored) await assertPagedViewerGeneration(access, options);
+    }
+  }
+  return { value, access, expiresAt, proof, status: viewer.noCache || viewer.bypassResult || tenantUnconfirmed ? 'bypass' : 'miss' };
+}
+
 async function executeDynamicViewerShell(authToken, spec, plan, params, options, changed = []) {
   const missing = missingViewerParameters(spec, params);
+  const effectiveParams = applyTemplateParamDefaults(spec, params);
   const affected = (block) => !changed.length || block.selectors.some(({ table }) => changed.includes(table));
   const ready = (block) => affected(block) && !viewerBlockWaiting(block, missing);
   const tables = plan.tables.filter((block) => !block.item.presentation?.largeTable);
@@ -59053,19 +60420,39 @@ async function executeDynamicViewerShell(authToken, spec, plan, params, options,
   const reduced = { ...spec, steps: spec.steps.filter((step) => aliases.has(step.as)), result: {
     ...spec.result, tables: selectedTables.map(({ item }) => item), diagrams: selectedDiagrams.map(({ item }) => item)
   } };
-  const result = await executeTemplateSpec(authToken, reduced, params, {
+  const shellOptions = {
     ...options, includeDiagrams: selectedDiagrams.length > 0, viewerDiagramWorkflowSpec: spec
-  });
+  };
+  const outcome = await executePagedViewerPart(authToken, pagedViewerExecutionSpec(reduced, shellOptions), params, shellOptions,
+    selectedTables.length || selectedDiagrams.length ? options.viewerCache : null,
+    ['shell', Boolean(options.skipD2Render), selectedTables.map(({ id }) => id), selectedDiagrams.map(({ index }) => index)],
+    (checkedSpec, checkedOptions) => executeTemplateSpec(authToken, checkedSpec, params, checkedOptions),
+    (value) => !value.limitDiagnostics?.some(({ limitHit }) => limitHit) && !snapshotExecutionIncomplete(options.skipD2Render ? {
+      ...value, diagrams: value.diagrams.map(({ d2: _sourceOnly, ...diagram }) => diagram)
+    } : value));
+  if (outcome.status) options.viewerCache.status = outcome.status;
+  const notice = outcome.proof && reportClassAccessNotice(outcome.proof);
+  const result = notice && Object.keys(notice).length ? { ...outcome.value, reportAccess: notice } : outcome.value;
   const renderedTables = new Map(result.tables.map((table) => [table.name, table]));
-  const renderedDiagrams = new Map(selectedDiagrams.map((block, index) => [block, result.diagrams[index]]));
-  const scoped = attachPagedTableResults(spec, result);
+  const diagramPositions = outcome.proof?.allowedDiagrams || selectedDiagrams.map((_, index) => index);
+  const renderedDiagrams = new Map(diagramPositions.map((position, index) => [selectedDiagrams[position], result.diagrams[index]]));
+  const scoped = attachPagedTableResults(spec, result, effectiveParams);
   const pagedTables = new Map(scoped.tables.filter((table) => table.presentation?.largeTable).map((table) => [table.name, table]));
   const decorate = (block, rendered) => {
     const ownParam = plan.owners.find(({ table }) => block.kind === 'table' && table === block.item.name)?.parameter;
     const awaitingSelection = viewerBlockWaiting(block, ownParam ? missing.filter((name) => name !== ownParam) : missing);
     if (!rendered && awaitingSelection) {
       const { name, published, title, label } = block.item;
-      rendered = { name, published, title: title || label || name, ...(block.kind === 'diagram' ? { nodes: [] } : { rows: [] }) };
+      rendered = { name, published, ...(block.kind === 'diagram' ? { title: title || label || name, nodes: [] } : {
+        title: runtimeTableTitle(block.item, runtimeTablePresentation(resultPresentationFromSpec(spec), block.item).named, effectiveParams),
+        rows: []
+      }) };
+    }
+    if (!rendered && outcome.proof?.unavailableBlocks &&
+        (selectedTables.includes(block) || selectedDiagrams.includes(block))) {
+      const { name, published, title, label } = block.item;
+      rendered = { name, published, title: title || label || name, accessUnavailable: true,
+        ...(block.kind === 'diagram' ? { nodes: [], edges: [] } : { columns: [], rows: [] }) };
     }
     if (rendered && block.kind === 'diagram') rendered = { ...rendered, viewerDiagramIndex: block.index };
     if (!rendered || !block.selectors.length) return rendered;
@@ -59106,7 +60493,7 @@ function viewerSelectionUpdate(requestUrl, d2Output) {
   }
 }
 
-function attachPagedTableResults(spec, result, materialized = new Map()) {
+function attachPagedTableResults(spec, result, effectiveParams, materialized = new Map()) {
   const resultTables = new Map((result.tables || []).map((table) => [table.name, table]));
   const global = resultPresentationFromSpec(spec);
   return { ...result, tables: (spec.result?.tables || []).map((table) => {
@@ -59114,7 +60501,7 @@ function attachPagedTableResults(spec, result, materialized = new Map()) {
     const { named, presentation, mode } = runtimeTablePresentation(global, table);
     return materialized.get(table.name) || {
       name: table.name,
-      title: named.title || table.title || table.label || table.name,
+      title: runtimeTableTitle(table, named, effectiveParams),
       published: table.published === true,
       mode,
       columns: table.columns || [],
@@ -59126,13 +60513,59 @@ function attachPagedTableResults(spec, result, materialized = new Map()) {
 }
 
 function reportTableOwner(authToken, session, root, template, params) {
-  return hashJson([sha256Hex(authToken), runtimeUserCacheScope(session), root, template.id, template.code, template.specHash, params]);
+  const parts = [sha256Hex(authToken), runtimeUserCacheScope(session), root, template.id, template.code, template.specHash, params];
+  if (normalizePublishConfig(template.spec).mode !== 'staticSnapshot') {
+    parts.push(REPORT_RUNTIME_RESULT_VERSION);
+    if (reportClassAccessEnabled(normalizeTemplateCacheConfig(template.spec))) parts.push(reportClassAccessContext(session));
+  }
+  return hashJson(parts);
 }
 
-function putReportTableView(owner, indexes, key = '', expiresAt = Infinity, sharedSourceRefs) {
+function putReportTableView(owner, indexes, { key = '', expiresAt, sharedSourceRefs, classAccess, optionEvidence, templateEpoch }) {
   const id = crypto.randomUUID();
-  storeReportTableView(id, { owner, indexes, key, sharedSourceRefs }, undefined, expiresAt);
+  const fence = ({ fenceKey, generation } = {}) => generation ? { fenceKey, generation } : undefined;
+  const selectors = optionEvidence.map(({ owner, expiresAt, classAccess }) => ({ owner, expiresAt, fence: fence(classAccess) }));
+  storeReportTableView(id, { owner, indexes, key, sharedSourceRefs, templateEpoch,
+    partial: classAccess?.partial === true, fence: fence(classAccess), selectors }, undefined, expiresAt);
   return id;
+}
+
+async function requireReportTableEpoch(root, templateCode, deadlineAt, timeoutMs) {
+  const epoch = await waitForExecutionDeadline(readTemplateCacheEpoch(root, templateCode), deadlineAt, timeoutMs);
+  assertExecutionDeadline(deadlineAt, timeoutMs);
+  if (epoch === null) throw runtimeRelationCacheUnavailable();
+  return epoch;
+}
+
+async function assertReportTableEpoch(root, templateCode, epoch, deadlineAt, timeoutMs) {
+  if (epoch !== await requireReportTableEpoch(root, templateCode, deadlineAt, timeoutMs)) {
+    throw snapshotStoreError('table_view_expired', 'The report cache was cleared. Run the report again.', 409);
+  }
+}
+
+async function assertPreparedTableViewCurrent(view, root, templateCode, deadlineAt, timeoutMs) {
+  const fences = [view.fence, ...(view.selectors || []).map(({ fence }) => fence)].filter(Boolean);
+  const unique = new Map(fences.map(({ fenceKey, generation }) => [fenceKey, generation]));
+  if (fences.some(({ fenceKey, generation }) => unique.get(fenceKey) !== generation)) {
+    throw snapshotStoreError('table_view_expired', 'The report changed. Run the report again.', 409);
+  }
+  for (const [key, expected] of unique) {
+    let current;
+    try {
+      current = REDIS_ENABLED
+        ? await redisCommand(['GET', cacheKey('runtime-result-generation', key)], { isolatedReportSource: true, deadlineAt })
+        : memoryGet(runtimeResultCacheGenerations, key)?.generation;
+    } catch {
+      assertExecutionDeadline(deadlineAt, timeoutMs);
+      throw runtimeRelationCacheUnavailable();
+    }
+    if (current !== expected) throw snapshotStoreError('table_view_expired', 'The report changed. Run the report again.', 409);
+  }
+  const expired = view.selectors?.find(({ expiresAt }) => expiresAt <= Date.now());
+  if (expired) throw createSelectorKeyExpiredError(expired.owner);
+  await assertPinnedReportSources(view.sharedSourceRefs, deadlineAt, timeoutMs, view.expiresAt);
+  if (view.templateEpoch !== undefined) await assertReportTableEpoch(root, templateCode, view.templateEpoch, deadlineAt, timeoutMs);
+  if (view.expiresAt <= Date.now()) throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
 }
 
 function reportTableOptionsViewId(owner, tableName, limits) {
@@ -59479,18 +60912,22 @@ async function executeReportTableSource(authToken, spec, table, params, options,
   return { rendered, records, evidence: reportLimitContext };
 }
 
-async function reportTableOptions(authToken, spec, settings, params, options, tableName) {
-  if (settings.mode !== 'key') return { rows: [], incomplete: false };
-  const selector = settings.selector;
+function reportTableOptionsSpec(spec, selector) {
   const fields = [selector.idField, selector.labelField];
   const alias = selector.kind === 'result' ? selector.source : 'ReportTableOptions';
   const optionSpec = selector.kind === 'result' ? spec : {
     ...spec, steps: [{ type: 'selectCards', as: alias, className: selector.source, columns: fields }],
     result: {}
   };
-  const { rendered, records, evidence } = await executeReportTableSource(authToken, optionSpec, {
-    name: alias, columns: fields
-  }, params, { ...options, explicitSelectorSource: selector.kind === 'class' }, { phase: 'selector', publishedTable: tableName });
+  return reportTableSourceSpec(optionSpec, { name: alias, columns: fields });
+}
+
+async function reportTableOptions(authToken, spec, settings, params, options, tableName, checkedSpec) {
+  if (settings.mode !== 'key') return { rows: [], incomplete: false };
+  const selector = settings.selector;
+  const optionSpec = checkedSpec || reportTableOptionsSpec(spec, selector);
+  const { rendered, records, evidence } = await executeReportTableSource(authToken, optionSpec, optionSpec.result.tables[0],
+    params, { ...options, explicitSelectorSource: selector.kind === 'class' }, { phase: 'selector', publishedTable: tableName });
   if (options.requireCompleteReport && rendered.truncated) throw incompleteReportTable(evidence);
   return {
     rows: rendered.rows.map((row, index) => ({
@@ -59514,12 +60951,13 @@ function createSelectorKeyExpiredError({ table, parameter }) {
   });
 }
 
-function lookupReportTableOption(owner, table, selector, key, limits) {
+function lookupReportTableOption(owner, table, selector, key, limits, templateEpoch) {
   const view = reportTableViews.get(reportTableOptionsViewId(owner, table, limits));
-  const items = view?.expiresAt > Date.now()
+  const items = view?.expiresAt > Date.now() && view.templateEpoch === templateEpoch
     ? view.available.rows.filter((row) => encodeLargeTableKey(row[selector.idField]) === key) : [];
   if (!items.length) throw createSelectorKeyExpiredError({ table, parameter: selector.parameter });
-  return { rows: items, incomplete: view.available.incomplete, expiresAt: view.expiresAt, sharedSourceRefs: view.sharedSourceRefs };
+  return { rows: items, incomplete: view.available.incomplete, expiresAt: view.expiresAt, sharedSourceRefs: view.sharedSourceRefs,
+    classAccess: view.classAccess };
 }
 
 function reportTableParameterValue(spec, parameter, value) {
@@ -59538,13 +60976,13 @@ function reportTableParameterValue(spec, parameter, value) {
   throw snapshotStoreError('report_source_filter_invalid', 'The selected item is not valid for the parameter type.', 422);
 }
 
-function resolveViewerSelections(spec, owner, params, selections, limits, optionEvidence) {
+function resolveViewerSelections(spec, owner, params, selections, limits, optionEvidence, templateEpoch) {
   const paged = reportPagedTables(spec);
   const values = selections.map(([name, key]) => {
     const table = paged.find((item) => item.name === name);
     const selector = table && normalizeLargeTable(table.presentation.largeTable)?.selector;
     if (!selector?.parameter) throw snapshotStoreError('table_page_invalid', 'Unknown report selector.', 400);
-    const option = lookupReportTableOption(owner, name, selector, key, limits);
+    const option = lookupReportTableOption(owner, name, selector, key, limits, templateEpoch);
     includeReportOptionExpiry(optionEvidence, option, name, selector);
     return [selector.parameter, reportTableParameterValue(spec, selector.parameter, option.rows[0][selector.idField])];
   });
@@ -59553,7 +60991,24 @@ function resolveViewerSelections(spec, owner, params, selections, limits, option
 
 function includeReportOptionExpiry(evidence, option, table, selector) {
   evidence.push({ owner: { table, parameter: selector.parameter }, expiresAt: option.expiresAt,
-    refs: option.sharedSourceRefs || [] });
+    refs: option.sharedSourceRefs || [], classAccess: option.classAccess });
+}
+
+async function assertReportViewerOptionAccess(authToken, spec, evidence, options) {
+  for (const { owner, classAccess } of evidence) {
+    if (!classAccess) continue;
+    const table = reportPagedTables(spec).find(({ name }) => name === owner.table);
+    const selector = table && normalizeLargeTable(table.presentation.largeTable).selector;
+    if (!selector) throw createSelectorKeyExpiredError(owner);
+    const scoped = pagedViewerExecutionSpec(reportTableOptionsSpec(spec, selector), options);
+    try {
+      await assertSameReportClassAccess(authToken, scoped, classAccess.params, options, classAccess);
+      await assertPagedViewerGeneration(classAccess, options);
+    } catch (error) {
+      if (['report_class_access_changed', 'table_view_expired'].includes(error.reason)) throw createSelectorKeyExpiredError(owner);
+      throw error;
+    }
+  }
 }
 
 async function assertReportOptionFresh(evidence, deadlineAt, timeoutMs) {
@@ -59595,14 +61050,15 @@ function reportTableRestriction(spec, table, settings, token, value) {
   };
 }
 
-async function buildReportTableIndex(authToken, spec, table, params, options, available, selectedToken, selectedValue) {
+async function buildReportTableIndex(authToken, spec, table, params, options, available, selectedToken, selectedValue, checkedSpec) {
   const config = normalizeLargeTable(table.presentation.largeTable);
   const parameterName = selectedToken && config.selector.parameter;
   const scopedParams = parameterName ? { ...params, [parameterName]: reportTableParameterValue(spec, parameterName, selectedValue) } : params;
   const restriction = reportTableRestriction(spec, table, config, selectedToken, selectedValue);
   let prepared;
   try {
-    prepared = await executeReportTableSource(authToken, spec, table, scopedParams, options, { restriction });
+    prepared = await executeReportTableSource(authToken, checkedSpec || spec, checkedSpec ? checkedSpec.result.tables[0] : table,
+      scopedParams, options, { restriction });
   } catch (error) {
     throw attachReportLimits(error, { limits: error.reportLimits, omittedCount: error.reportLimitsOmitted }, available.evidence);
   }
@@ -59716,7 +61172,7 @@ async function materializePublishedReport(authToken, spec, params, options, runt
           ...reportLimitEvidence('maxIndexStorageBytes', REPORT_TABLE_VIEW_MAX_BYTES / 2, indexBytes, 'bytes') }]
       });
     }
-    const prepared = attachPagedTableResults(spec, result, tables);
+    const prepared = attachPagedTableResults(spec, result, applyTemplateParamDefaults(spec, params), tables);
     if (prepared.limits) prepared.limits = { ...prepared.limits, restCalls: restBudget.calls };
     assertSnapshotDeadline(remainingMs);
     return { result: prepared, indexes, sharedSourceRefs: await checkSources() };
@@ -59774,14 +61230,17 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     const selections = parseViewerSelections(query.selections);
     const owner = selections.length ? hashJson([baseOwner, selections]) : baseOwner;
     if (query.viewId) {
+      // Session and saved revision identify the bounded view; paging never reprobes its data dependencies.
       const view = reportTableViews.get(query.viewId);
       if (!view?.indexes || view.expiresAt <= Date.now() || view.owner !== owner ||
-        !Object.hasOwn(view.indexes, query.table) || view.key && view.key !== query.key ||
-        !await sharedReportSourcesCurrent(view.sharedSourceRefs, Date.now() + REPORT_EXECUTION_CAPS.executionTimeoutMs) ||
-        view.expiresAt <= Date.now()) {
+        !Object.hasOwn(view.indexes, query.table) || view.key && view.key !== query.key) {
         throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
       }
-      sendJson(res, 200, { ...tablePageResult(view.indexes[query.table], query), viewId: query.viewId });
+      const timeoutMs = REPORT_EXECUTION_CAPS.executionTimeoutMs;
+      deadlineAt = Date.now() + timeoutMs;
+      await assertPreparedTableViewCurrent(view, root, templateCode, deadlineAt, timeoutMs);
+      sendJson(res, 200, { ...tablePageResult(view.indexes[query.table], query), viewId: query.viewId,
+        ...(view.partial ? { reportAccess: { partial: true } } : {}) });
       return;
     }
     if (query.op === 'details' || query.view === 'rows' || normalizePublishConfig(template.spec).mode === 'staticSnapshot') {
@@ -59796,26 +61255,44 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     }), configDeadline, REPORT_EXECUTION_CAPS.executionTimeoutMs);
     limits = normalizeExecutionLimitConfig(runtimeConfig);
     deadlineAt = startedAt + limits.executionTimeoutMs;
-    const reportSourceCache = requestUrl.searchParams.get('noCache') !== '1'
-      ? createReportSourceCache(authToken, root, template, session.data, normalizeTemplateCacheConfig(template.spec, runtimeConfig), { deadlineAt })
-      : null;
+    const templateEpoch = await requireReportTableEpoch(root, templateCode, deadlineAt, limits.executionTimeoutMs);
+    const noCache = requestUrl.searchParams.get('noCache') === '1';
+    const cacheConfig = normalizeTemplateCacheConfig(template.spec, runtimeConfig);
+    const viewer = { root, template, session: session.data, cacheConfig, runtimeConfig, noCache, templateEpoch };
+    const reportSourceCache = !noCache && !reportClassAccessEnabled(cacheConfig)
+      ? createReportSourceCache(authToken, root, template, session.data, cacheConfig, { deadlineAt, templateEpoch }) : null;
     const options = { ...reportTableExecutionOptions(limits, deadlineAt, runtimeConfig?.executionLimits),
+      ...(reportClassAccessEnabled(cacheConfig) ? { restBudget: { calls: 0 } } : {}),
       matchBudget: { checked: 0 }, isDisconnected: () => res.destroyed, reportSourceCache };
     const config = normalizeLargeTable(table.presentation.largeTable);
     const optionViewId = reportTableOptionsViewId(baseOwner, table.name, limits);
+    const scoped = pagedViewerExecutionSpec(reportTableSourceSpec(template.spec, table), options, { includeSelectors: true });
     if (query.op === 'options' || config.mode === 'key' && !query.key) {
-      const available = await reportTableOptions(authToken, template.spec, config, params, options, table.name);
+      const prepared = config.mode === 'key' ? await executePagedViewerPart(authToken,
+        pagedViewerExecutionSpec(reportTableOptionsSpec(template.spec, config.selector), options), params, options, viewer,
+        ['options', table.name], (checkedSpec, checkedOptions) => {
+          const columns = checkedSpec.result.tables[0]?.columns || [];
+          if (![config.selector.idField, config.selector.labelField].every((field) => columns.includes(field))) {
+            throw snapshotStoreError('report_class_access_unconfirmed', 'Selector fields could not be verified under the class access policy.', 422);
+          }
+          return reportTableOptions(authToken, template.spec, config, params, checkedOptions, table.name, checkedSpec);
+        },
+        (value) => !value.incomplete) : { value: await reportTableOptions(authToken, template.spec, config, params, options, table.name) };
+      const available = prepared.value;
       const emptyTable = { ...table, rows: [], truncated: available.incomplete };
       const index = buildLargeTableIndex(emptyTable, available.rows, { maxRows: limits.maxPagedRows });
       assertExecutionDeadline(options.executionDeadlineAt, limits.executionTimeoutMs);
       const result = tablePageResult(index, query);
       if (config.mode === 'key') {
-        const expiresAt = reportSourceCache?.expiresAt ?? Infinity;
+        const expiresAt = Math.min(reportSourceCache?.expiresAt ?? Infinity, prepared.expiresAt ?? Infinity);
         const sharedSourceRefs = [...(reportSourceCache?.shared?.refs || [])];
         const optionEvidence = [];
         includeReportOptionExpiry(optionEvidence, { expiresAt, sharedSourceRefs }, table.name, config.selector);
         await assertReportOptionFresh(optionEvidence, deadlineAt, limits.executionTimeoutMs);
-        storeReportTableView(optionViewId, { available, sharedSourceRefs }, undefined, expiresAt);
+        await assertReportTableEpoch(root, templateCode, templateEpoch, deadlineAt, limits.executionTimeoutMs);
+        storeReportTableView(optionViewId, { available, sharedSourceRefs, classAccess: prepared.access, templateEpoch }, undefined, expiresAt);
+      } else {
+        await assertReportTableEpoch(root, templateCode, templateEpoch, deadlineAt, limits.executionTimeoutMs);
       }
       logInfo('report.table_options_prepared', { ...context, table: table.name, sourceReads: available.evidence.sourceReads });
       sendJson(res, 200, result);
@@ -59825,25 +61302,42 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     let selectedValue;
     const optionEvidence = [];
     if (config.mode === 'key') {
-      available = lookupReportTableOption(baseOwner, table.name, config.selector, query.key, limits);
+      available = lookupReportTableOption(baseOwner, table.name, config.selector, query.key, limits, templateEpoch);
       selectedValue = available.rows[0][config.selector.idField];
       includeReportOptionExpiry(optionEvidence, available, table.name, config.selector);
     }
-    const scopedParams = resolveViewerSelections(template.spec, baseOwner, params, selections, limits, optionEvidence);
+    const scopedParams = resolveViewerSelections(template.spec, baseOwner, params, selections, limits, optionEvidence, templateEpoch);
+    viewer.bypassResult = optionEvidence.some(({ classAccess }) => !classAccess);
+    await assertReportViewerOptionAccess(authToken, template.spec, optionEvidence, options);
     await assertReportOptionFresh(optionEvidence, deadlineAt, limits.executionTimeoutMs);
     const optionRefs = optionEvidence.flatMap(({ refs }) => refs);
     if (reportSourceCache?.shared) {
       for (const [key, version] of optionRefs) reportSourceCache.shared.refs.set(key, version);
     }
-    const prepared = await buildReportTableIndex(authToken, template.spec, table, scopedParams, options, available, query.key, selectedValue);
+    const selectedParam = query.key && config.selector?.parameter;
+    const executionParams = selectedParam
+      ? { ...scopedParams, [selectedParam]: reportTableParameterValue(template.spec, selectedParam, selectedValue) } : scopedParams;
+    const outcome = await executePagedViewerPart(authToken, scoped, executionParams, options, viewer,
+      ['rows', table.name, query.key || '', hashJson(available.rows)],
+      (checkedSpec, checkedOptions) => buildReportTableIndex(authToken, template.spec, table, scopedParams, checkedOptions,
+        available, query.key, selectedValue, pagedViewerExecutionSpec(checkedSpec, checkedOptions)),
+      (value) => !value.rendered.truncated);
+    const prepared = outcome.value;
+    await assertReportViewerOptionAccess(authToken, template.spec, optionEvidence, options);
     await assertReportOptionFresh(optionEvidence, deadlineAt, limits.executionTimeoutMs);
-    const expiresAt = Math.min(reportSourceCache?.expiresAt ?? Infinity, ...optionEvidence.map((option) => option.expiresAt));
+    const expiresAt = Math.min(outcome.expiresAt ?? Infinity, reportSourceCache?.expiresAt ?? Infinity, ...optionEvidence.map((option) => option.expiresAt));
     const sharedSourceRefs = [...(reportSourceCache?.shared?.refs || optionRefs)];
     await assertPinnedReportSources(sharedSourceRefs, deadlineAt, limits.executionTimeoutMs, expiresAt);
     if (res.destroyed) return;
-    const viewId = putReportTableView(owner, { [table.name]: prepared.index }, query.key, expiresAt, sharedSourceRefs);
+    await assertPagedViewerGeneration(outcome.access, options);
+    await assertReportTableEpoch(root, templateCode, templateEpoch, deadlineAt, limits.executionTimeoutMs);
+    if (expiresAt <= Date.now()) throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
+    const viewId = putReportTableView(owner, { [table.name]: prepared.index }, {
+      key: query.key, expiresAt, sharedSourceRefs, classAccess: outcome.access, optionEvidence, templateEpoch
+    });
     const selection = config.mode === 'key' ? prepared.index.options.find(({ key }) => key === query.key) : null;
     sendJson(res, 200, { ...tablePageResult(prepared.index, query), viewId,
+      ...(outcome.proof?.partial ? { reportAccess: { partial: true } } : {}),
       ...(selection ? { selectedOption: { key: selection.key, label: selection.label } } : {}) });
     logInfo('report.table_prepared', { ...context, table: table.name, incomplete: prepared.rendered.truncated,
       sourceReads: prepared.evidence.sourceReads });
@@ -60029,6 +61523,7 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
       if (!['personal', 'shared'].includes(expectedMode)) {
         fail('snapshot_refresh_mode_required', 'Specify the expected refresh mode: personal or shared.', 400);
       }
+      if (res.cmdpReportRefresh) res.cmdpReportRefresh.snapshotMode = expectedMode;
       expectedSnapshotRevision = body.expectedSnapshotRevision;
       if (typeof expectedSnapshotRevision !== 'string' || !/^[a-f0-9]{64}$/.test(expectedSnapshotRevision)) {
         fail('snapshot_refresh_revision_required', 'Specify the expected published snapshot revision.', 400);
@@ -60070,6 +61565,7 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
     slot = acquireExecutionSlot(req, res, { action, templateCode });
     if (!slot) return;
     stage = 'data';
+    if (res.cmdpReportRefresh) res.cmdpReportRefresh.serverPhase = stage;
     const startedAt = Date.now();
     const configDeadline = startedAt + REPORT_EXECUTION_CAPS.executionTimeoutMs;
     const runtimeConfig = await waitForExecutionDeadline(getReportRuntimeConfig(authToken, root, {
@@ -60110,6 +61606,7 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
       executionDeadlineTimeoutMs: timeoutMs
     }, runtimeConfig, limits, mode === 'shared');
     stage = 'commit';
+    if (res.cmdpReportRefresh) res.cmdpReportRefresh.serverPhase = stage;
     const saved = await withTemplateMutationLock(root, [templateCode], async () => {
       if (res.destroyed) return null;
       if (observation.state.generation !== observedGeneration) conflict();
@@ -60124,6 +61621,7 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
         }
         const replacement = await writeStaticSnapshot(root, current, params, result, session.data, publish, snapshot.generation, lookup, indexes,
           { remainingMs, response: res, pageSize: limits.reportPageSize, sharedSourceRefs });
+        if (replacement && res.cmdpReportRefresh) res.cmdpReportRefresh.snapshotReplaced = true;
         if (!replacement && !res.destroyed) conflict();
         return replacement;
       }
@@ -60691,7 +62189,7 @@ function validateTemplateSpec(spec, parameterSpec = spec) {
           errors.push({ path: `${path}.with`, message: `${step.type} requires a right source alias in "with".` });
         }
         try {
-          normalizeRowOperationKeys(step);
+          normalizeRowOperationKeys(step, isCommonUnionOutputAvailable);
         } catch (error) {
           errors.push({ path: `${path}.on`, message: error && error.message ? error.message : String(error) });
         }
@@ -63861,7 +65359,10 @@ function buildTopologyDiagram(diagram, context, params, limits, options = {}) {
 
 function buildResultDiagrams(spec, context, params, limits, options = {}) {
   const diagrams = Array.isArray(spec && spec.result && spec.result.diagrams) ? spec.result.diagrams : [];
-  return diagrams.map((diagram) => buildTopologyDiagram(diagram || {}, context, params, limits, options));
+  return diagrams.map((diagram) => ({
+    ...buildTopologyDiagram(diagram || {}, context, params, limits, options),
+    ...(typeof diagram?.id === 'string' && diagram.id ? { diagramId: diagram.id } : {})
+  }));
 }
 
 function draftDiagramPreviewValidationOmissionMessage(errors, stages) {
@@ -66605,10 +68106,18 @@ async function buildRelationResultRow(cmdbuildExecRequest, pathCache, driverRow,
 
   const includeSource = step.includeSource !== false;
   const sourcePrefix = step.sourcePrefix === undefined ? 'Source_' : String(step.sourcePrefix);
+  const relationFields = new Set(Object.keys(row));
+  const assertNotRelationField = (column) => {
+    if (relationFields.has(column)) {
+      throw snapshotStoreError('report_relation_field_conflict',
+        `Field ${column} conflicts with reserved related-object metadata.`, 422);
+    }
+  };
   if (includeSource) {
     for (const [key, value] of Object.entries(driverRow || {})) {
       if (key.startsWith('__') || ['Class', '_id', 'Code', 'Description'].includes(key)) continue;
       const column = `${sourcePrefix}${key}`;
+      assertNotRelationField(column);
       row[column] = displayCardValue(value);
       addColumnOnce(columns, column);
     }
@@ -66619,6 +68128,7 @@ async function buildRelationResultRow(cmdbuildExecRequest, pathCache, driverRow,
   // reference/domain paths are a derived technical projection.
   for (const [key, value] of Object.entries(relatedCard || {})) {
     if (key.startsWith('_') || key === 'Code' || key === 'Description') continue;
+    assertNotRelationField(key);
     row[key] = cardAttributeDisplayValue(relatedCard, key);
     addColumnOnce(columns, key);
   }
@@ -66748,6 +68258,13 @@ async function executeEnrichRows(cmdbuildExecRequest, step, params, context, lim
   const sourceRows = Array.isArray(source.rows) ? source.rows.slice(0, limits.maxRows) : [];
   const columns = inferColumns(source).slice();
   const enrichColumns = normalizePathColumnSpecs(step.columns || step.fields);
+  const sparseInput = source[SPARSE_UNION_COLUMNS];
+  const sparse = new Set(sparseInput);
+  for (const { path, as, sourceCandidates } of enrichColumns) {
+    if (sparseInput?.size && (sourceCandidates?.length ||
+      [...sparseInput].some((field) => path === field || path.startsWith(field + '.')))) sparse.add(as);
+  }
+  const result = (value) => withSparseUnionColumns(value, sparse);
   const classColumn = step.classColumn || 'Class';
   const idColumn = step.idColumn || '_id';
   const pathCache = {
@@ -66845,25 +68362,25 @@ async function executeEnrichRows(cmdbuildExecRequest, step, params, context, lim
       if (rows.length >= limits.maxRows) {
         cmdbuildExecRequest.recordReportLimit?.(reportLimitEvidence('maxRows', limits.maxRows, rows.length + 1, 'rows',
           reportRowBudget(limits)));
-        return {
+        return result({
           columns,
           rows,
           truncated: true, rowLimitReached: true,
           relationLimitReached: Boolean(pathCache.relationLimitReached),
           sourceResolution
-        };
+        });
       }
       rows.push(variant);
     }
   }
 
-  return {
+  return result({
     columns,
     rows,
     truncated: truncated || Boolean(pathCache.relationLimitReached),
     relationLimitReached: Boolean(pathCache.relationLimitReached),
     sourceResolution
-  };
+  });
 }
 
 function inferColumns(source) {
@@ -66879,7 +68396,7 @@ function inferColumns(source) {
   return columns;
 }
 
-function normalizeRowOperationKeys(step) {
+function normalizeRowOperationKeys(step, checkOutput) {
   const pairs = [];
   const outputs = new Set();
   const source = step.on !== undefined
@@ -66895,9 +68412,12 @@ function normalizeRowOperationKeys(step) {
       const right = item.right || item.rightColumn || item.with || item.column;
       const { output } = item;
       if (output !== undefined) {
-        if (step.type !== 'unionRows' || typeof output !== 'string' || !/^(?!__)[A-Za-z_][A-Za-z0-9_]*$/.test(output) ||
-            Object.hasOwn(Object.prototype, output) || outputs.has(output) ||
-            typeof left !== 'string' || !left.trim() || typeof right !== 'string' || !right.trim()) {
+        const validInputs = typeof left === 'string' && left.trim() && typeof right === 'string' && right.trim();
+        // The default is also used by the standalone serializer for closed output fields.
+        const validOutput = checkOutput ? checkOutput({ left, right, output }, step.type === 'unionRows', outputs)
+          : step.type === 'unionRows' && typeof output === 'string' && /^(?!__)[A-Za-z_][A-Za-z0-9_]*$/.test(output) &&
+            !Object.hasOwn(Object.prototype, output) && !outputs.has(output);
+        if (!validInputs || !validOutput) {
           throw new Error('A common union key requires a unique column identifier and both input keys.');
         }
         outputs.add(output);
@@ -66995,6 +68515,7 @@ function executeJoinRows(step, context, limits) {
 
   const mode = step.mode || 'inner';
   const keyPairs = normalizeRowOperationKeys(step);
+  assertCompleteUnionKeys(step, left, right, keyPairs);
   const leftKeyColumns = keyPairs.map((pair) => pair.left);
   const rightKeyColumns = keyPairs.map((pair) => pair.right);
   const caseSensitive = step.caseSensitive !== false;
@@ -67004,8 +68525,14 @@ function executeJoinRows(step, context, limits) {
   const rightColumns = inferColumns(right);
   const rightIndex = buildRowIndex(rightRows, rightKeyColumns, caseSensitive);
   const { columns, mapping } = buildRightColumnMapping(leftColumns, rightColumns, keyPairs, step);
+  const partial = new Set(left[SPARSE_UNION_COLUMNS]);
+  for (const { source, target } of mapping) {
+    if (right[SPARSE_UNION_COLUMNS]?.has(source)) partial.add(target);
+    else partial.delete(target);
+  }
   const rows = [];
   const matchedRightRows = new Set();
+  const result = (truncated) => withSparseUnionColumns({ columns, rows, truncated }, partial);
 
   for (const leftRow of leftRows) {
     const key = buildRowOperationKey(leftRow, leftKeyColumns, caseSensitive);
@@ -67014,11 +68541,11 @@ function executeJoinRows(step, context, limits) {
       for (const rightRow of matches) {
         matchedRightRows.add(rightRow);
         rows.push(mergeJoinRows(leftRow, rightRow, leftColumns, keyPairs, mapping));
-        if (rows.length >= limits.maxRows) return { columns, rows, truncated: true };
+        if (rows.length >= limits.maxRows) return result(true);
       }
     } else if (mode === 'left' || mode === 'full') {
       rows.push(mergeJoinRows(leftRow, null, leftColumns, keyPairs, mapping));
-      if (rows.length >= limits.maxRows) return { columns, rows, truncated: true };
+      if (rows.length >= limits.maxRows) return result(true);
     }
   }
 
@@ -67026,15 +68553,11 @@ function executeJoinRows(step, context, limits) {
     for (const rightRow of rightRows) {
       if (matchedRightRows.has(rightRow)) continue;
       rows.push(mergeJoinRows(null, rightRow, leftColumns, keyPairs, mapping));
-      if (rows.length >= limits.maxRows) return { columns, rows, truncated: true };
+      if (rows.length >= limits.maxRows) return result(true);
     }
   }
 
-  return {
-    columns,
-    rows,
-    truncated: Boolean(left.truncated || right.truncated)
-  };
+  return result(Boolean(left.truncated || right.truncated));
 }
 
 function executeIntersectRows(step, context, limits) {
@@ -67092,7 +68615,7 @@ function executeUnionRows(step, context, limits) {
   if (!left) throw new Error(`unionRows source not found: ${step.from}`);
   if (!right) throw new Error(`unionRows source not found: ${step.with}`);
 
-  const keyPairs = normalizeRowOperationKeys({ ...step, type: 'unionRows' });
+  const keyPairs = normalizeRowOperationKeys({ ...step, type: 'unionRows' }, isCommonUnionOutputAvailable);
   assertCompleteUnionKeys(step, left, right, keyPairs);
   const commonKeys = keyPairs.filter((key) => key.output);
   const columns = setOperationColumns(left, right);
@@ -67571,6 +69094,13 @@ function renderRuntimeParamTemplate(template, params, warnings, path) {
     .replace(/\$\{contractparam\.([A-Za-z_][A-Za-z0-9_]*)\}/g, (match, name) => displayCardValue(params && (Object.prototype.hasOwnProperty.call(params, `contractparam.${name}`) ? params[`contractparam.${name}`] : params[name])));
 }
 
+function runtimeTableTitle(table, namedPresentation, effectiveParams) {
+  const titleTemplate = namedPresentation.title || table.title || table.label || '';
+  const titleParam = table.titleParam && Object.hasOwn(effectiveParams, table.titleParam)
+    ? displayCardValue(effectiveParams[table.titleParam]) : '';
+  return renderRuntimeParamTemplate(titleTemplate, effectiveParams) || titleParam || table.name;
+}
+
 function getComposeColumnValue(column, leftRow, rightRow, params) {
   if (column.valueParam) return displayCardValue(params[column.valueParam]);
   if (column.hasValue) return displayCardValue(column.value);
@@ -67604,6 +69134,20 @@ function executeComposeRows(step, params, context, limits) {
 
   const columns = normalizeComposeColumns(step);
   const outputColumns = columns.map((column) => column.name);
+  const leftSparse = left[SPARSE_UNION_COLUMNS] || new Set();
+  const rightSparse = right?.[SPARSE_UNION_COLUMNS] || new Set();
+  const sparse = new Set(columns.filter((column) => {
+    if (column.valueParam || column.hasValue) return false;
+    if (!column.template) return (column.source === 'right' ? rightSparse : leftSparse).has(column.column);
+    return [...String(column.template).matchAll(/\{([^{}]+)\}/g)].some(([, value]) => {
+      const token = value.trim();
+      if (token.startsWith('params.') || token.startsWith('contractparam.')) return false;
+      if (token.startsWith('left.')) return leftSparse.has(token.slice(5));
+      if (token.startsWith('right.')) return rightSparse.has(token.slice(6));
+      return leftSparse.has(token) || rightSparse.has(token);
+    });
+  }).map(({ name }) => name));
+  const result = (truncated) => withSparseUnionColumns({ columns: outputColumns, rows, truncated }, sparse);
   const rows = [];
   const pushRow = (leftRow, rightRow) => {
     rows.push(buildComposeRow(columns, leftRow, rightRow, params));
@@ -67613,18 +69157,15 @@ function executeComposeRows(step, params, context, limits) {
   if (!rightName) {
     for (const leftRow of Array.isArray(left.rows) ? left.rows : []) {
       if (pushRow(leftRow, null)) {
-        return { columns: outputColumns, rows, truncated: true };
+        return result(true);
       }
     }
-    return {
-      columns: outputColumns,
-      rows,
-      truncated: Boolean(left.truncated)
-    };
+    return result(Boolean(left.truncated));
   }
 
   const mode = step.mode || 'inner';
   const keyPairs = normalizeRowOperationKeys(step);
+  assertCompleteUnionKeys({ from: step.from, with: rightName }, left, right, keyPairs);
   const leftKeyColumns = keyPairs.map((pair) => pair.left);
   const rightKeyColumns = keyPairs.map((pair) => pair.right);
   const caseSensitive = step.caseSensitive !== false;
@@ -67640,12 +69181,12 @@ function executeComposeRows(step, params, context, limits) {
       for (const rightRow of matches) {
         matchedRightRows.add(rightRow);
         if (pushRow(leftRow, rightRow)) {
-          return { columns: outputColumns, rows, truncated: true };
+          return result(true);
         }
       }
     } else if (mode === 'left' || mode === 'full') {
       if (pushRow(leftRow, null)) {
-        return { columns: outputColumns, rows, truncated: true };
+        return result(true);
       }
     }
   }
@@ -67654,16 +69195,12 @@ function executeComposeRows(step, params, context, limits) {
     for (const rightRow of rightRows) {
       if (matchedRightRows.has(rightRow)) continue;
       if (pushRow(null, rightRow)) {
-        return { columns: outputColumns, rows, truncated: true };
+        return result(true);
       }
     }
   }
 
-  return {
-    columns: outputColumns,
-    rows,
-    truncated: Boolean(left.truncated || right.truncated)
-  };
+  return result(Boolean(left.truncated || right.truncated));
 }
 
 function executionRestOperation(path) {
@@ -68291,6 +69828,19 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
       const output = context[step.as] || {};
       if (['filterRows', 'semiJoinRows', 'existsRelatedRows'].includes(step.type)) {
         withSparseUnionColumns(output, context[step.from]?.[SPARSE_UNION_COLUMNS]);
+      } else if (step.type === 'expandRelations') {
+        const driverSparse = context[step.from]?.[SPARSE_UNION_COLUMNS];
+        if (driverSparse?.size) {
+          const prefix = step.sourcePrefix === undefined ? 'Source_' : String(step.sourcePrefix);
+          const sparse = new Set();
+          for (const [field, projected] of [['Code', 'SourceCode'], ['Description', 'SourceDescription']]) {
+            if (driverSparse.has(field)) sparse.add(projected);
+          }
+          if (step.includeSource !== false) for (const field of driverSparse) {
+            if (!field.startsWith('__') && !['Class', '_id', 'Code', 'Description'].includes(field)) sparse.add(prefix + field);
+          }
+          withSparseUnionColumns(output, sparse);
+        }
       }
       const selectionScan = output.selectionScan && typeof output.selectionScan === 'object' ? output.selectionScan : null;
       const sourceResults = operationInputAliases(step)
@@ -68431,15 +69981,10 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     const normalized = await normalizeFinalTableRows(cmdbuildExecRequest, spec, table, rows, columns, finalTableNormalizationCache);
     rows = normalized.rows;
     const { named: namedPresentation, presentation, mode } = runtimeTablePresentation(globalPresentation, table);
-    const titleParam = table.titleParam && effectiveParams[table.titleParam] !== undefined && effectiveParams[table.titleParam] !== null
-      ? displayCardValue(effectiveParams[table.titleParam])
-      : '';
-    const titleTemplate = namedPresentation.title || table.title || table.label || '';
-    const renderedTitle = renderRuntimeParamTemplate(titleTemplate, effectiveParams);
     tables.push({
       name: table.name,
       published: table.published === true,
-      title: renderedTitle || titleParam || table.name,
+      title: runtimeTableTitle(table, namedPresentation, effectiveParams),
       titleParam: table.titleParam || '',
       mode,
       emptyText: table.emptyText || defaultEmptyText,
@@ -68740,18 +70285,30 @@ function assistantTraceMetadata(trace) {
   return { ...metadata, spans: (spans || []).map(({ request: _request, response: _response, ...summary }) => summary) };
 }
 
+async function requireAssistantDiagnosticsAdmin(authToken, res) {
+  const session = await requireValidBackendSession(authToken, res);
+  if (!session) return false;
+  if (session.data.rolePrivileges?.admin_classes_modify) return true;
+  sendJson(res, 403, { success: false, message: 'Assistant diagnostics access denied.' });
+  return false;
+}
+
+async function requireAssistantDiagnosticsConfigRead(authToken, res, schema) {
+  const classAccess = await cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(schema.classNames.config)}`, authToken);
+  if (classAccess.ok && classAccess.json?.data?._can_read === true) return true;
+  sendJson(res, [401, 403, 404].includes(classAccess.statusCode) || classAccess.ok ? 403 : 502,
+    { success: false, message: 'Assistant diagnostics access denied.' });
+  return false;
+}
+
 async function handleAssistantDiagnostics(req, res, url) {
   const authToken = backendAuthFromRequest(req, url).token;
   if (!authToken) return sendJson(res, 401, { success: false, message: 'CMDBuild session is required.' });
-  const session = await requireValidBackendSession(authToken, res);
-  if (!session) return;
-  if (!session.data.rolePrivileges?.admin_classes_modify) return sendJson(res, 403, { success: false, message: 'Assistant diagnostics access denied.' });
+  if (!await requireAssistantDiagnosticsAdmin(authToken, res)) return;
   let schema;
   try { schema = buildTechnicalSchema(url.searchParams.get('root') || DEFAULT_TECHNICAL_ROOT); }
   catch { return sendJson(res, 400, { success: false, message: 'Invalid diagnostic root.' }); }
-  const classAccess = await cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(schema.classNames.config)}`, authToken);
-  if (!classAccess.ok || classAccess.json?.data?._can_read !== true) return sendJson(res, [401, 403, 404].includes(classAccess.statusCode) || classAccess.ok ? 403 : 502,
-    { success: false, message: 'Assistant diagnostics access denied.' });
+  if (!await requireAssistantDiagnosticsConfigRead(authToken, res, schema)) return;
   if (!['GET', 'POST', 'DELETE'].includes(req.method)) return methodAllowed(req, res, ['GET', 'POST', 'DELETE']);
   if (req.method !== 'GET' && !requireStateChangingRequest(req, res, authToken)) return;
   const route = url.pathname.slice(`${BACKEND_PREFIX}/assistant/diagnostics/`.length);
@@ -68814,10 +70371,237 @@ async function handleAssistantDiagnostics(req, res, url) {
   }
 }
 
+const REPORT_REFRESH_UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const REPORT_REFRESH_BROWSER_OUTCOMES = new Set([
+  'display_replaced', 'display_preserved', 'display_cleared', 'display_unconfirmed', 'access_denied', 'cancelled', 'refresh_wait'
+]);
+const REPORT_REFRESH_BROWSER_PHASES = new Set(['run', 'options', 'dependents', 'rows', 'snapshot', 'render']);
+const REPORT_REFRESH_BROWSER_REASONS = new Set(['http_error', 'network_error', 'unexpected_response', 'none']);
+const REPORT_REFRESH_REASON_CODES = new Set([
+  'cmdbuild_session_invalid', 'technical_schema_access_denied', 'data_access_denied', 'runtime_cache_unavailable',
+  'report_runtime_config_unavailable', 'report_source_restriction_required', 'report_source_filter_invalid',
+  'draft_preview_timeout', 'execution_busy', 'table_page_invalid', 'table_key_unavailable', 'table_scope_invalid',
+  'table_not_available', 'table_snapshot_changed', 'table_template_unavailable', 'table_result_incomplete',
+  'snapshot_refresh_conflict', 'snapshot_refresh_unavailable', 'snapshot_refresh_incomplete', 'snapshot_refresh_timeout',
+  'snapshot_refresh_template_unavailable', 'snapshot_refresh_data_unavailable', 'snapshot_storage_unavailable',
+  'snapshot_commit_outcome_unknown', 'template_update_forbidden', 'template_permission_check_failed',
+  'report_class_access_changed', 'report_class_access_unconfirmed', 'runtime_cache_generation_changed', 'table_view_expired'
+]);
+const REPORT_REFRESH_LIMITS = new Set([
+  'maxRows', 'maxRestCalls', 'maxSelectionScanRows', 'maxRelationsPerCard', 'maxClasses', 'maxDomains',
+  'maxTraversalDepth', 'executionTimeoutMs', 'maxMatchRuleChecks', 'maxCmsRequests', 'maxScanRows'
+]);
+let pendingReportRefreshParents = 0;
+
+function reportRefreshDiagnosticId(root, templateCode, authToken, refreshId, kind) {
+  const hash = crypto.createHmac('sha256', CSRF_SECRET)
+    .update(JSON.stringify(['report-refresh-diagnostics', root, templateCode, authToken, refreshId, kind])).digest('hex');
+  return hash.slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
+}
+
+function bindReportRefreshCapture(req, res, url) {
+  if (!url.pathname.startsWith(BACKEND_PREFIX + '/')) return null;
+  const match = /^\/(templates|public-snapshots)\/([A-Za-z][A-Za-z0-9_]{0,255})\/(run|table-page|refresh-snapshot|refresh-diagnostics)$/
+    .exec(url.pathname.slice(BACKEND_PREFIX.length));
+  if (!match) return null;
+  const [, collection, templateCode, route] = match;
+  const receipt = collection === 'templates' && route === 'refresh-diagnostics';
+  const refreshId = String(req.headers['x-cmdp-refresh-id'] || '').toLowerCase();
+  if (!receipt && (!REDIS_ENABLED || !REPORT_REFRESH_UUID.test(refreshId))) return null;
+  const authToken = backendAuthFromRequest(req, url).token;
+  if (!receipt && !authToken) return null;
+  const roots = url.searchParams.getAll('root');
+  const root = (roots[0] ?? DEFAULT_TECHNICAL_ROOT).trim();
+  if (roots.length > 1 || !/^[A-Za-z][A-Za-z0-9_]{0,255}$/.test(root)) return receipt ? {} : null;
+  const parentId = authToken && REPORT_REFRESH_UUID.test(refreshId)
+    ? reportRefreshDiagnosticId(root, templateCode, authToken, refreshId, 'primary') : '';
+  if (receipt) return { root, templateCode, authToken, refreshId, parentId };
+
+  const status = assistantCaptureController.snapshot(root);
+  if (!status || !['Basic', 'Verbose'].includes(status.mode)) return null;
+  const supplied = String(req.cmdpRequestId || '').toLowerCase();
+  const httpRequestId = REPORT_REFRESH_UUID.test(supplied) || /^[a-f0-9]{16,64}$/.test(supplied) ? supplied : undefined;
+  const primary = collection === 'templates' &&
+    (req.method === 'POST' && route === 'refresh-snapshot' ||
+      req.method === 'GET' && route === 'run' && url.searchParams.get('refresh') === '1');
+  let phase = primary ? route === 'run' ? 'run' : 'snapshot' : '';
+  const rawTable = url.searchParams.get('cmdpTable');
+  if (!phase && req.method === 'GET' && rawTable?.length <= 16384) {
+    const op = safeJsonValue(rawTable, null)?.op;
+    if (route === 'table-page' && ['options', 'rows'].includes(op)) phase = op;
+    if (collection === 'templates' && route === 'run' && op === 'dependents') phase = op;
+  }
+  if (!phase) return null;
+  const capture = res.cmdpReportRefresh = {
+    root, templateCode, refreshId, parentId, httpRequestId, primary, phase,
+    method: req.method, status, started: Date.now(), serverPhase: phase === 'snapshot' ? 'precondition' : undefined,
+    admitted: collection === 'public-snapshots', queue: Promise.resolve(), bytes: 0
+  };
+  res.once('close', () => {
+    if (!res.writableFinished) finishReportRefreshCapture(res, null, null);
+  });
+  return null;
+}
+
+function admitReportRefreshCapture(res) {
+  const capture = res.cmdpReportRefresh;
+  if (!capture || capture.admitted || res.headersSent || res.destroyed) return;
+  capture.admitted = true;
+  if (capture.primary) {
+    res.setHeader('x-cmdp-refresh-captured', '1');
+    try {
+      const { phase, serverPhase, method, httpRequestId } = capture;
+      void queueReportRefreshRecord(capture, { phase, serverPhase, method, httpRequestId }, capture.parentId, capture.started, true);
+    } catch {
+      logWarn('report.refresh_capture_unavailable', { requestId: capture.refreshId });
+    }
+  }
+}
+
+function reportRefreshServerEvidence(capture, statusCode, payload) {
+  const code = REPORT_REFRESH_REASON_CODES.has(payload?.code) ? payload.code
+    : REPORT_REFRESH_REASON_CODES.has(payload?.reason) ? payload.reason : undefined;
+  const cacheStatus = ['refresh', 'refresh-wait', 'ready', 'read', 'bypass', 'miss', 'hit', 'snapshot-published'].includes(payload?.cache?.status)
+    ? payload.cache.status : undefined;
+  const responseShapeOk = capture.phase === 'options' ? Array.isArray(payload?.items)
+    : capture.phase === 'rows' ? Array.isArray(payload?.table?.rows) : payload?.success === true;
+  const success = Number.isInteger(statusCode) && statusCode >= 200 && statusCode < 300 && responseShapeOk;
+  let outcome = statusCode === null ? 'response_not_sent' : !success ? 'rejected'
+    : cacheStatus === 'refresh-wait' ? 'refresh_wait'
+      : capture.phase === 'run' && cacheStatus !== 'refresh' ? 'refresh_not_acknowledged'
+        : payload?.incomplete === true ? 'incomplete' : 'completed';
+  if (capture.phase === 'snapshot' && code === 'snapshot_commit_outcome_unknown') outcome = 'commit_unknown';
+  const snapshotOutcome = capture.snapshotReplaced ? 'replaced'
+    : capture.snapshotMode === 'personal' ? 'not_applicable'
+      : capture.phase !== 'snapshot' ? undefined
+        : outcome === 'commit_unknown' || statusCode === null && capture.serverPhase === 'commit' ? 'unknown' : 'not_replaced';
+  const metadata = { phase: capture.phase, serverPhase: capture.serverPhase, method: capture.method, httpRequestId: capture.httpRequestId,
+    statusCode, outcome, code, cacheStatus, snapshotMode: capture.snapshotMode, snapshotOutcome };
+  if (capture.status.mode === 'Verbose') {
+    metadata.limits = (Array.isArray(payload?.diagnostics?.limits) ? payload.diagnostics.limits : [])
+      .filter((item) => REPORT_REFRESH_LIMITS.has(item?.limitName)).slice(0, 12).map((item) => ({
+        limitName: item.limitName,
+        ...assistantTraceCounts(item, ['requested', 'effectiveLimit', 'observed', 'returned', 'total'])
+      }));
+    if (typeof payload?.cache?.allowManualRefresh === 'boolean') metadata.allowManualRefresh = payload.cache.allowManualRefresh;
+    if (typeof payload?.cache?.enabled === 'boolean') metadata.cacheEnabled = payload.cache.enabled;
+    const storage = payload?.diagnostics?.snapshotStorage || capture.storageFailure;
+    if (storage && typeof storage === 'object') metadata.storage = {
+      phase: ['publication_baseline', 'snapshot_read', 'snapshot_commit', 'snapshot_source_check'].includes(storage.phase) ? storage.phase : undefined,
+      cause: ['timeout', 'backoff', 'connection', 'protocol', 'other', 'disabled', 'access_denied', 'unavailable', 'invalid_snapshot'].includes(storage.cause) ? storage.cause : undefined,
+      incidentId: REPORT_REFRESH_UUID.test(storage.incidentId || '') ? storage.incidentId : undefined,
+      ...assistantTraceCounts(storage, ['timeoutMs', 'retryAfterMs'])
+    };
+  }
+  return metadata;
+}
+
+function queueReportRefreshRecord(capture, metadata, id, started = capture.started, inProgress = false) {
+  const policy = normalizeAssistantDiagnosticsPolicy(capture.status.policy, ASSISTANT_DIAGNOSTICS_CAPS);
+  const action = 'report-refresh.' + metadata.phase;
+  const statusCode = metadata.statusCode;
+  const terminalStatus = statusCode === null || statusCode >= 400 ||
+    ['display_preserved', 'display_cleared', 'display_unconfirmed', 'access_denied'].includes(metadata.outcome) ? 'error' : 'completed';
+  const evidence = {
+    refreshOutcome: metadata.outcome, refreshCode: metadata.code, snapshotOutcome: metadata.snapshotOutcome,
+    finishedAt: inProgress ? null : new Date().toISOString(), statusCode,
+    status: inProgress ? 'in_progress' : terminalStatus
+  };
+  const previous = capture.primaryWrite;
+  if (previous) {
+    Object.assign(previous.trace, evidence);
+    Object.assign(previous.trace.spans[0], { statusCode, durationMs: Date.now() - started, metadata });
+    previous.bytes = Buffer.byteLength(JSON.stringify(previous.trace));
+    previous.closed = true;
+    return queueAssistantTraceSave(previous);
+  }
+  const trace = { id, requestId: capture.refreshId, templateCode: capture.templateCode, action,
+    captureGeneration: capture.status.captureGeneration, storageEpoch: capture.status.storageEpoch, mode: capture.status.mode,
+    startedAt: new Date(started).toISOString(),
+    expiresAt: new Date(started + policy.retentionSec * 1000).toISOString(), ...evidence,
+    capture: { activeUntil: capture.status.activeUntil, policy },
+    spans: [{ id: crypto.randomUUID(), kind: metadata.phase === 'browser' ? 'browser' : 'bff',
+      name: action, statusCode, durationMs: Date.now() - started, metadata }]
+  };
+  const write = {
+    root: capture.root, requestId: capture.refreshId, trace, policy, secrets: [], queue: Promise.resolve(),
+    bytes: Buffer.byteLength(JSON.stringify(trace)), closed: !inProgress
+  };
+  if (inProgress) capture.primaryWrite = write;
+  return queueAssistantTraceSave(write);
+}
+
+async function findReportRefreshParent(capture) {
+  if (pendingReportRefreshParents >= 64) return false;
+  pendingReportRefreshParents += 1;
+  try {
+    for (const delay of [0, 125, 125]) {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      const parent = await assistantDiagnosticsStore.get(capture.root, capture.parentId);
+      if (parent) return parent.requestId === capture.refreshId && parent.templateCode === capture.templateCode &&
+        ['report-refresh.run', 'report-refresh.snapshot'].includes(parent.action) &&
+        parent.captureGeneration === capture.status.captureGeneration && parent.storageEpoch === capture.status.storageEpoch &&
+        Date.now() - Date.parse(parent.finishedAt || parent.startedAt) <= 10 * 60_000;
+    }
+  } catch {
+    logWarn('report.refresh_capture_unavailable', { requestId: capture.refreshId });
+  } finally {
+    pendingReportRefreshParents -= 1;
+  }
+  return false;
+}
+
+function finishReportRefreshCapture(res, statusCode, payload) {
+  const capture = res.cmdpReportRefresh;
+  if (!capture?.admitted || capture.finished) return;
+  capture.finished = true;
+  // Capture is best effort, with no Redis I/O on the report response path.
+  try {
+    const evidence = reportRefreshServerEvidence(capture, statusCode, payload);
+    if (capture.primary) {
+      void queueReportRefreshRecord(capture, evidence, capture.parentId);
+    } else {
+      void findReportRefreshParent(capture).then((found) => {
+        if (found) return queueReportRefreshRecord(capture, evidence, crypto.randomUUID());
+      }).catch(() => logWarn('report.refresh_capture_unavailable', { requestId: capture.refreshId }));
+    }
+  } catch {
+    logWarn('report.refresh_capture_unavailable', { requestId: capture.refreshId });
+  }
+}
+
+async function handleReportRefreshReceipt(req, res, capture) {
+  if (!methodAllowed(req, res, 'POST')) return;
+  if (!capture.authToken) return sendJson(res, 401, { success: false, code: 'session_required' });
+  if (!requireStateChangingRequest(req, res, capture.authToken) || !requireJsonContentType(req, res)) return;
+  if (!capture.parentId) return sendJson(res, 400, { success: false, code: 'refresh_diagnostic_invalid_id' });
+  const status = REDIS_ENABLED && assistantCaptureController.snapshot(capture.root);
+  if (!status || !['Basic', 'Verbose'].includes(status.mode)) return sendJson(res, 202, { success: true, accepted: false });
+  const body = await readJsonObjectBody(req, res, 1024);
+  if (!body) return;
+  if (Object.keys(body).some((key) => !['outcome', 'phase', 'reason', 'httpRequestId'].includes(key)) ||
+    !REPORT_REFRESH_BROWSER_OUTCOMES.has(body.outcome) || !REPORT_REFRESH_BROWSER_PHASES.has(body.phase) ||
+    !REPORT_REFRESH_BROWSER_REASONS.has(body.reason) ||
+    body.httpRequestId !== undefined && (typeof body.httpRequestId !== 'string' || !REPORT_REFRESH_UUID.test(body.httpRequestId))) {
+    return sendJson(res, 400, { success: false, code: 'refresh_diagnostic_invalid_receipt' });
+  }
+  capture.status = status;
+  const found = await findReportRefreshParent(capture);
+  if (found) {
+    if (!await requireValidBackendSession(capture.authToken, res)) return;
+    const id = reportRefreshDiagnosticId(capture.root, capture.templateCode, capture.authToken, capture.refreshId, 'browser');
+    void queueReportRefreshRecord(capture, { phase: 'browser', failedPhase: body.phase, outcome: body.outcome,
+      reason: body.reason, httpRequestId: body.httpRequestId }, id, Date.now());
+  }
+  return sendJson(res, 202, { success: true, accepted: found });
+}
+
 async function handleBackend(req, res, requestUrl) {
   if (requestUrl.pathname.startsWith(`${BACKEND_PREFIX}/assistant/diagnostics/`)) {
     return handleAssistantDiagnostics(req, res, requestUrl);
   }
+  const reportReceipt = bindReportRefreshCapture(req, res, requestUrl);
+  if (reportReceipt) return handleReportRefreshReceipt(req, res, reportReceipt);
   const extractionSource = req.method === 'POST' && requestUrl.pathname.replace(/\/+$/, '') === `${BACKEND_PREFIX}/draft/preview`
     ? draftExtractionSource(requestUrl) : '';
   const draft = Boolean(extractionSource) || (req.method === 'POST' && requestUrl.pathname === `${BACKEND_PREFIX}/draft/object-flow/apply`);
@@ -68880,11 +70664,39 @@ function templateTransferComparesReferenceIds(operator) {
 async function validateTemplateTransferRawSteps(spec, parameters, { field, readClass, readDomain, catalog, issues, filterReference, selectors }) {
   const aliases = new Map();
   const unverified = (path, message) => issues.push(templateTransferIssue(path, 'template_transfer_dependency_unverified', message));
-  const copy = (source) => ({ className: source?.className || '', columns: new Map(source?.columns || []) });
+  // Names include branch-only and unresolved projections; columns only carry known provenance.
+  const names = (source) => new Set([...(source?.names || []), ...(source?.columns.keys() || [])]);
+  const copy = (source) => ({ className: source?.className || '', columns: new Map(source?.columns || []),
+    names: names(source), partial: new Set(source?.partial) });
+  const project = (source, name, origin) => {
+    (source.names ||= new Set()).add(name);
+    if (origin) source.columns.set(name, origin);
+    else source.columns.delete(name);
+  };
   const column = async (source, name, path) => {
-    const origin = source?.columns.get(name) || (source?.className ? { className: source.className, path: name } : null);
+    const origin = source?.columns.get(name) ||
+      (source?.className && !source.names?.has(name) ? { className: source.className, path: name } : null);
     if (!origin) { unverified(path, `Cannot statically resolve row field ${name}.`); return null; }
-    return origin.literal ? origin : { ...origin, attribute: await field(origin.className, origin.path, path) };
+    if (origin.literal || origin.attribute) return origin;
+    const attribute = await field(origin.className, origin.path, path);
+    return attribute ? { ...origin, attribute } : null;
+  };
+  const unionKeyOrigin = (left, right) => {
+    const referral = (origin) => templateTransferReferenceType(origin.attribute);
+    const multiple = (origin) => Boolean(origin.attribute?.multiple || origin.attribute?.multiValued);
+    const scalar = (origin) => origin.literal ? origin.constant == null || typeof origin.constant !== 'object'
+      : Boolean(origin.attribute?.type && !/reference|lookup|card|array|collection|object|json|list/i
+        .test(origin.attribute.referenceType || origin.attribute.type) && !multiple(origin));
+    const a = referral(left);
+    const b = referral(right);
+    if (a && b && stableJsonStringify(a) === stableJsonStringify(b) && multiple(left) === multiple(right)) {
+      const attribute = a.kind === 'card' ? { type: 'reference', targetClass: a.className } : { type: 'lookup', lookupType: a.lookupType };
+      return { attribute: { ...attribute, multiple: multiple(left) } };
+    }
+    if (scalar(left) && scalar(right)) {
+      return stableJsonStringify(left) === stableJsonStringify(right) ? left : { literal: true };
+    }
+    return null;
   };
   const filters = async (source, values, path, step) => {
     for (const [index, filter] of (Array.isArray(values) ? values : []).entries()) {
@@ -68940,11 +70752,17 @@ async function validateTemplateTransferRawSteps(spec, parameters, { field, readC
             : step.classColumn ? left?.columns.get(step.classColumn)?.constant : ''
         : readStepOrParam(step, parameters.values, 'targetClass', 'targetClassParam');
       source = step.type === 'expandRelations' ? await relationSource(step, left, path) : await cardSource(className, path);
-      if (left) for (const [name, origin] of left.columns) source.columns.set(`Source_${name}`, origin);
+      if (left && step.includeSource !== false) {
+        const prefix = step.sourcePrefix === undefined ? 'Source_' : String(step.sourcePrefix);
+        for (const name of names(left)) {
+          if (step.type === 'expandRelations' && ['Class', '_id', 'Code', 'Description'].includes(name)) continue;
+          project(source, prefix + name, left.columns.get(name));
+        }
+      }
       if (step.type === 'selectCards') await filters(source, step.filters || step.where, `${path}.${step.filters ? 'filters' : 'where'}`, step);
       for (const projection of normalizePathColumnSpecs(step.columns || step.cardColumns || step.outputColumns)) {
         const origin = await column(source, projection.path, `${path}.columns`);
-        if (origin) source.columns.set(projection.as, origin);
+        project(source, projection.as, origin);
       }
     } else if (step.type === 'filterRows') {
       await filters(left, step.filters || step.where, `${path}.${step.filters ? 'filters' : 'where'}`, step);
@@ -68962,9 +70780,9 @@ async function validateTemplateTransferRawSteps(spec, parameters, { field, readC
       if (related) for (const projection of normalizePathColumnSpecs(step.columns)) await column(related, projection.path, `${path}.columns`);
       if (['matchRows', 'joinRows'].includes(step.type) && left && right) {
         const mapping = step.type === 'matchRows'
-          ? buildMatchRowsColumnMapping([...left.columns.keys()], [...right.columns.keys()], step)
-          : buildRightColumnMapping([...left.columns.keys()], [...right.columns.keys()], pairs, step);
-        for (const item of mapping.mapping) source.columns.set(item.target, right.columns.get(item.source));
+          ? buildMatchRowsColumnMapping([...names(left)], [...names(right)], step)
+          : buildRightColumnMapping([...names(left)], [...names(right)], pairs, step);
+        for (const item of mapping.mapping) project(source, item.target, right.columns.get(item.source));
       }
     } else if (step.type === 'composeRows' || step.type === 'compose') {
       source = { className: '', columns: new Map() };
@@ -68972,27 +70790,38 @@ async function validateTemplateTransferRawSteps(spec, parameters, { field, readC
         const origin = projection.hasValue || projection.valueParam || projection.template
           ? { literal: true, ...(projection.hasValue ? { constant: projection.value } : projection.valueParam ? { constant: parameters.values[projection.valueParam] } : {}) }
           : await column(projection.source === 'right' ? right : left, projection.column, `${path}.columns`);
-        if (origin) source.columns.set(projection.name, origin);
+        project(source, projection.name, origin);
       }
     } else if (step.type === 'enrichRows') {
       for (const projection of normalizePathColumnSpecs(step.columns || step.fields)) {
         const origin = await column(left, projection.path, `${path}.columns`);
-        if (origin) source.columns.set(projection.as, origin);
+        project(source, projection.as, origin);
       }
     } else if (step.type === 'unionRows') {
       if (!left || !right || left.className !== right.className) source.className = '';
-      for (const [name, origin] of right?.columns || []) {
-        if (stableJsonStringify(source.columns.get(name)) !== stableJsonStringify(origin)) source.columns.delete(name);
+      const leftNames = names(left);
+      const rightNames = names(right);
+      const used = new Set([...leftNames, ...rightNames]);
+      source.names = new Set(used);
+      source.partial = new Set([...used].filter((name) =>
+        !leftNames.has(name) || !rightNames.has(name) || left?.partial?.has(name) || right?.partial?.has(name)));
+      for (const name of rightNames) {
+        if (stableJsonStringify(source.columns.get(name)) !== stableJsonStringify(right.columns.get(name))) source.columns.delete(name);
       }
-      for (const pair of normalizeRowOperationKeys(step)) {
+      for (const [keyIndex, pair] of normalizeRowOperationKeys(step, isCommonUnionOutputAvailable).entries()) {
         if (!pair.output) continue;
-        const a = await column(left, pair.left, `${path}.on`);
-        const b = await column(right, pair.right, `${path}.on`);
-        if (!a || !b) continue;
-        if (stableJsonStringify(a) === stableJsonStringify(b)) source.columns.set(pair.output, a);
-        else if ([a, b].every((origin) => origin.literal || !['reference', 'lookup'].includes(String(origin.attribute?.type || '').toLowerCase()))) {
-          source.columns.set(pair.output, { literal: true });
+        const keyPath = `${path}.on[${keyIndex}]`;
+        if (!isCommonUnionOutputAvailable(pair, true, used)) {
+          issues.push(templateTransferIssue(`${keyPath}.output`, 'report_union_key_output_conflict',
+            `Common union key ${pair.output} already exists in an input.`));
+          continue;
         }
+        used.add(pair.output);
+        const a = leftNames.has(pair.left) ? await column(left, pair.left, `${keyPath}.left`) : null;
+        const b = rightNames.has(pair.right) ? await column(right, pair.right, `${keyPath}.right`) : null;
+        const origin = a && b && !left.partial?.has(pair.left) && !right.partial?.has(pair.right) ? unionKeyOrigin(a, b) : null;
+        if (!origin) unverified(`${keyPath}.output`, 'The common union key requires two verified scalar fields or references with the same target and multiplicity.');
+        project(source, pair.output, origin);
       }
     } else if (['extractVariables', 'extract'].includes(step.type)) {
       source = { className: '', columns: new Map() };
@@ -70049,15 +71878,29 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       if (!requireJsonContentType(req, res)) return;
       const scopes = requestUrl.searchParams.getAll('scope');
       const [scope] = scopes;
-      if (scopes.length > 1 || (scope !== undefined && scope !== 'general' && scope !== 'execution')) {
-        return sendJson(res, 400, { success: false, code: 'invalid_config_scope', message: 'Config scope must be general or execution.' });
+      if (scopes.length > 1 || (scope !== undefined && !['general', 'execution', 'assistant', 'assistant-diagnostics'].includes(scope))) {
+        return sendJson(res, 400, { success: false, code: 'invalid_config_scope',
+          message: 'Config scope must be general, execution, assistant or assistant-diagnostics.' });
+      }
+      const generalOnly = scope === 'general';
+      const executionOnly = scope === 'execution';
+      const assistantOnly = scope === 'assistant';
+      const assistantDiagnosticsOnly = scope === 'assistant-diagnostics';
+      if (assistantDiagnosticsOnly) {
+        if (!await requireAssistantDiagnosticsAdmin(authToken, res)) return;
+        let schema;
+        try { schema = buildTechnicalSchema(root); }
+        catch { return sendJson(res, 400, { success: false, message: 'Invalid diagnostic root.' }); }
+        if (!await requireAssistantDiagnosticsConfigRead(authToken, res, schema)) return;
       }
       const body = await readJsonObjectBody(req, res);
       if (!body) return;
       const requestedRuntimeConfig = body.runtimeConfig ?? safeJsonValue(body.RuntimeConfigJson, {});
-      const generalOnly = scope === 'general';
-      const executionOnly = scope === 'execution';
+      const diagnosticsPolicy = body.runtimeConfig?.assistant?.diagnostics;
+      const preserveDiagnostics = scope === undefined && requestedRuntimeConfig?.assistant?.diagnostics === undefined;
       if (executionOnly && !await requireReportExecutionLimitsAdmin(authToken, res)) return;
+      if (assistantOnly && !await requireValidBackendSession(authToken, res)) return;
+      const assistantUpdate = assistantOnly ? readAssistantConfigPatch(requestedRuntimeConfig?.assistant) : null;
       const numericErrors = [];
       const cooldown = requestedRuntimeConfig?.runtimeCache?.refreshCooldownSec;
       if (generalOnly) {
@@ -70065,6 +71908,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           numericErrors.push({ path: 'runtimeCache.refreshCooldownSec',
             message: 'runtimeCache.refreshCooldownSec must be a positive integer.' });
         }
+      } else if (assistantDiagnosticsOnly) {
+        numericErrors.push(...validateAssistantDiagnosticsPolicyPatch(diagnosticsPolicy));
+      } else if (assistantOnly) {
+        numericErrors.push(...assistantUpdate.errors);
       } else if (!executionOnly) {
         numericErrors.push(...validateAssistantConfigurationNumbers(requestedRuntimeConfig), ...validateAssistantResponseFormat(requestedRuntimeConfig));
       }
@@ -70074,21 +71921,13 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         let found;
         let payload;
         let stored;
-        if (generalOnly || executionOnly) {
+        if (generalOnly || executionOnly || assistantOnly || assistantDiagnosticsOnly || preserveDiagnostics) {
           try {
             found = await findStrictConfigCard(authToken, root);
             if (generalOnly) {
               payload = runtimeCooldownPatch(found, cooldown);
             } else {
-              const { card, response, schema } = found;
-              const matching = response.json.data.filter((item) => item.RootCode === schema.root || item.Code === schema.root);
-              stored = card ? safeJsonValue(card.RuntimeConfigJson, null) : {};
-              if (!completeVisibilityPage(response) || matching.length > 1 ||
-                (card && !((typeof card._id === 'string' && card._id) || Number.isSafeInteger(card._id))) ||
-                !isRuntimeConfigObject(stored) ||
-                (stored.executionLimits !== undefined && !isRuntimeConfigObject(stored.executionLimits))) {
-                throw reportRuntimeConfigUnavailable();
-              }
+              stored = readConfigForScopedMutation(found, executionOnly ? 'executionLimits' : 'assistant');
             }
           } catch (error) {
             if (error.code !== 'report_runtime_config_unavailable') throw error;
@@ -70116,7 +71955,23 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           return;
         }
 
-        if (!generalOnly) {
+        if (assistantOnly) {
+          const assistant = { ...stored.assistant };
+          for (const [section, patch] of Object.entries(assistantUpdate.patch)) {
+            if (Object.hasOwn(assistant, section) && !isRuntimeConfigObject(assistant[section])) {
+              return sendJson(res, 502, { success: false, code: 'runtime_config_unavailable',
+                message: 'Could not read existing Assistant settings. No settings were saved.' });
+            }
+            assistant[section] = { ...assistant[section], ...patch };
+          }
+          const runtimeConfig = { ...stored, assistant };
+          payload = found.card ? { RuntimeConfigJson: cmdbuildJsonAttribute(runtimeConfig) }
+            : normalizeConfigPayload({ runtimeConfig }, found.schema.root);
+        } else if (assistantDiagnosticsOnly) {
+          const runtimeConfig = { ...stored, assistant: { ...stored.assistant, diagnostics: diagnosticsPolicy } };
+          payload = found.card ? { RuntimeConfigJson: cmdbuildJsonAttribute(runtimeConfig) }
+            : normalizeConfigPayload({ runtimeConfig }, found.schema.root);
+        } else if (!generalOnly) {
           const currentLimits = sanitizeConfigCard(found.card, found.schema.root).runtimeConfig.executionLimits;
           const requestedLimits = requestedRuntimeConfig?.executionLimits;
           const errors = validateReportExecutionLimitConfig({
@@ -70130,9 +71985,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
               RuntimeConfigJson: cmdbuildJsonAttribute({ ...stored, executionLimits: { ...stored.executionLimits, ...executionLimits } })
             } : normalizeConfigPayload({ runtimeConfig: { executionLimits } }, found.schema.root);
           } else {
-            const requested = requestedRuntimeConfig && typeof requestedRuntimeConfig === 'object' && !Array.isArray(requestedRuntimeConfig)
-              ? requestedRuntimeConfig : {};
-            payload = normalizeConfigPayload({ ...body, runtimeConfig: { ...requested, executionLimits } }, found.schema.root);
+            const requested = isRuntimeConfigObject(requestedRuntimeConfig) ? requestedRuntimeConfig : {};
+            payload = normalizeConfigPayload({ ...body, runtimeConfig: { ...requested, executionLimits } }, found.schema.root, {
+              preservedAssistantDiagnostics: preserveDiagnostics ? stored.assistant?.diagnostics : undefined
+            });
             const keys = Object.keys(REPORT_EXECUTION_CAPS);
             const changesLimits = keys.some((key) => executionLimits[key] !== currentLimits[key]);
             // Changing activation can switch the effective policy to or from deployment defaults.
@@ -70151,6 +72007,9 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             method: 'POST',
             body: payload
           });
+        if (assistantOnly && sendTechnicalSchemaAccessDeniedIfNeeded(res, {
+          cmdbuildStatus: saved.statusCode, root: found.schema.root, className: found.schema.classNames.config
+        })) return;
         const writeOk = saved.ok && saved.json?.success !== false;
         const config = sanitizeConfigCard(saved.json && saved.json.data, found.schema.root);
         const configDiagnostics = assistantConfigResponseDiagnostics(config.runtimeConfig);
@@ -72100,7 +73959,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         template,
         params: draft.params,
         ...reportLimitErrorDetails(error, permissionDenied, authToken),
-        code: error.reportLimits?.length || error.sourceRead ? error.reason || error.code : undefined,
+        code: error.reportLimits?.length || error.sourceRead || (!permissionDenied &&
+          ['report_union_key_incomplete', 'report_union_key_output_conflict'].includes(error.code)) ? error.reason || error.code : undefined,
         message: permissionDenied ? permissionDeniedText : (error && error.message ? error.message : String(error)),
         errors: error && error.code === 'diagram_template_contract_violation' && Array.isArray(error.details)
           ? error.details.slice(0, 100)
@@ -72127,12 +73987,16 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         root: list.schema.root,
         className: list.schema.classNames.template
       })) return;
+      const fallbackPermission = list.cards.some((card) => card && typeof card._can_update !== 'boolean')
+        ? await resolveTemplateUpdatePermission(authToken, list.schema, null) : null;
       sendJson(res, list.response.ok ? 200 : 502, {
         success: list.response.ok,
         cmdbuildStatus: list.response.statusCode,
         root: list.schema.root,
         className: list.schema.classNames.template,
-        data: await Promise.all(list.cards.map(sanitizeTemplateCardForRead)),
+        data: await Promise.all(list.cards.map((card) => sanitizeTemplateCardForRead(
+          card && typeof card._can_update !== 'boolean' && fallbackPermission?.verified
+            ? { ...card, _can_update: fallbackPermission.allowed } : card))),
         meta: list.meta
       });
       return;
@@ -72199,10 +74063,12 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           if (!await requireTemplateClassPermission(authToken, res, existing.schema, '_can_create')) return;
           if (!await verifyTemplateActivation(req, res, authToken, existing.schema.root, payload.Code, storedSpec, executionValidation)) return;
         }
-        const created = await cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(existing.schema.classNames.template)}/cards`, authToken, {
-          method: 'POST',
-          body: payload
-        });
+        const created = await withTemplateCacheMutationGuard(res, root, [payload.Code], () =>
+          cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(existing.schema.classNames.template)}/cards`, authToken, {
+            method: 'POST',
+            body: payload
+          }));
+        if (!created) return;
         if (created.ok) markMutated();
         const versionLog = created.ok
           ? await writeTemplateVersion(authToken, existing.schema.root, payload.Code, storedSpec, session.data && session.data.username, body.changeComment || 'create')
@@ -72234,7 +74100,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
     const templateSuffix = requestUrl.pathname.slice(`${BACKEND_PREFIX}/templates/`.length);
     const templateParts = templateSuffix.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
     const templateCode = templateParts[0];
-    const templateAction = templateParts[1] || '';
+    const clearTemplateCache = templateParts[1] === 'cache' && templateParts[2] === 'clear';
+    const templateAction = clearTemplateCache ? 'publish' : templateParts[1] || '';
     const templateSubAction = templateParts[2] || '';
     const runtimeAction = ['run', 'publish', 'refresh-snapshot', 'table-page'].includes(templateAction);
     const root = runtimeAction
@@ -72251,7 +74118,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
     }
 
     if (templateAction) {
-      if (templateSubAction) {
+      if (templateSubAction && !clearTemplateCache) {
         sendJson(res, 404, { success: false, message: `Unknown template route: ${requestUrl.pathname}` });
         return;
       }
@@ -72289,6 +74156,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         });
         return;
       }
+      if (clearTemplateCache && !methodAllowed(req, res, 'POST')) return;
       const publishBaselineRead = templateAction === 'publish' && req.method === 'GET';
       const runtimeReadOnly = (templateAction === 'run' && req.method === 'GET') || publishBaselineRead;
       if (!methodAllowed(req, res, ['run', 'publish'].includes(templateAction) ? ['GET', 'POST'] : 'POST')) return;
@@ -72298,10 +74166,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       }
 
       const runtimeLogContext = { requestId: req.cmdpRequestId || '', root, templateCode };
-      const runSession = templateAction === 'run' || publishBaselineRead
+      const runSession = templateAction === 'run' || publishBaselineRead || clearTemplateCache
         ? await requireValidBackendSession(authToken, res, runtimeLogContext)
         : null;
-      if ((templateAction === 'run' || publishBaselineRead) && !runSession) return;
+      if ((templateAction === 'run' || publishBaselineRead || clearTemplateCache) && !runSession) return;
 
       let body = {};
       let observedGeneration;
@@ -72309,6 +74177,14 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       if (templateAction === 'publish' && !publishBaselineRead) {
         body = await readTemplateActionBody(req, res, templateAction);
         if (!body) return;
+        if (clearTemplateCache) {
+          if (typeof body.expectedSpecHash !== 'string' || !/^[0-9a-f]{64}$/.test(body.expectedSpecHash) ||
+            (body.params !== undefined && (!body.params || Array.isArray(body.params) || typeof body.params !== 'object'))) {
+            sendJson(res, 400, { success: false, reason: 'clear_template_cache_invalid', message: 'Provide a saved template version and valid report parameters.' });
+            return;
+          }
+          body = { savedSpecHash: body.expectedSpecHash, params: body.params, noCache: true };
+        }
         // Keep the generation, not the lock, alive until the publish request ends.
         observation = retainTemplateMutationState(root, templateCode);
         publication.release = observation.release;
@@ -72383,7 +74259,75 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           currentTemplate: template, phase: 'publish_precondition', cause: 'spec_hash_changed' });
         return;
       }
-      if (templateAction === 'run') {
+      if (clearTemplateCache && normalizePublishConfig(template.spec).mode === 'dynamicUser') {
+        try {
+          const timeoutMs = REPORT_EXECUTION_CAPS.executionTimeoutMs;
+          const deadlineAt = Date.now() + timeoutMs;
+          const deadline = { deadlineAt, deadlineTimeoutMs: timeoutMs };
+          const expectedEpoch = await requireReportTableEpoch(root, templateCode, deadlineAt, timeoutMs);
+          const clearWithRecheck = async () => {
+            if (observation.state.generation !== observedGeneration) {
+              throw snapshotStoreError('runtime_cache_generation_changed', 'The template changed before its cache could be cleared.', 409);
+            }
+            if (res.destroyed) return false;
+            const latest = await waitForExecutionDeadline(findTemplateCard(authToken, root, templateCode, deadline), deadlineAt, timeoutMs);
+            if (isPermissionDeniedStatus(latest.response.statusCode) || latest.card?._can_read === false) {
+              throw snapshotStoreError('technical_schema_access_denied', DEFAULT_PERMISSION_DENIED_TEXT, 403);
+            }
+            if (!latest.response.ok || latest.response.json?.success === false) {
+              throw snapshotStoreError('clear_template_recheck_failed', 'Could not verify the saved template before clearing its cache.', 502);
+            }
+            const current = sanitizeTemplateCard(latest.card);
+            const cause = !current ? 'template_missing'
+              : String(current.id) !== String(template.id) ? 'template_identity_changed'
+                : current.specHash !== savedSpecHash.value ? 'spec_hash_changed'
+                  : current.active !== template.active ? 'template_activity_changed' : '';
+            if (cause) {
+              sendTemplateVersionConflict(res, { root, templateCode, expectedSpecHash: savedSpecHash.value, currentTemplate: current,
+                phase: 'cache_clear_commit', cause, action: 'clear-template-cache',
+                message: 'The template changed before its cache could be cleared.' });
+              return false;
+            }
+            if (!await requireTemplateUpdatePermission(authToken, res, latest.schema, latest.card, templateCode, deadline)) return false;
+            assertExecutionDeadline(deadlineAt, timeoutMs);
+            if (!await clearTemplateRuntimeEpoch(root, templateCode, expectedEpoch, deadlineAt)) {
+              throw snapshotStoreError('runtime_cache_generation_changed', 'Another operation already changed the template cache.', 409);
+            }
+            return true;
+          };
+          const cleared = await withTemplateMutationLock(root, [templateCode], () =>
+            withTemplateCacheMutationGuard(res, root, [templateCode], clearWithRecheck, deadlineAt), deadline);
+          if (!cleared) return;
+          logInfo('runtime.template_cache_cleared', runtimeLogContext);
+          sendJson(res, 200, { success: true, action: 'clear-template-cache', mode: 'dynamicUser',
+            message: 'Template cache cleared. The next report run will recalculate it.' }, { 'cache-control': 'no-store' });
+        } catch (error) {
+          logWarn('runtime.template_cache_clear_failed', { ...runtimeLogContext, reason: error.reason });
+          sendJson(res, error.statusCode || 503, { success: false, action: 'clear-template-cache', code: error.reason,
+            reason: error.reason, message: error.message });
+        }
+        return;
+      }
+      const d2Output = templateAction === 'run' && runtimeD2OutputRequested(requestUrl);
+      const publishConfig = normalizePublishConfig(template.spec);
+      let scopedD2;
+      let d2ViewerUpdate;
+      if (d2Output && publishConfig.mode !== 'staticSnapshot') {
+        try {
+          if (found.card._can_read === false) throw snapshotStoreError('technical_schema_access_denied', DEFAULT_PERMISSION_DENIED_TEXT, 403);
+          if (template.active === false) throw snapshotStoreError('diagram_not_available', 'No D2 source is available for this report.', 404);
+          d2ViewerUpdate = viewerSelectionUpdate(requestUrl, true);
+          if (d2ViewerUpdate && (!runtimeReadOnly || !browserTableShellRequested(requestUrl) ||
+              runtimeJsonOutputRequested(requestUrl) || !reportPagedTables(template.spec).length)) {
+            throw snapshotStoreError('table_page_invalid', 'Invalid report selection update.', 400);
+          }
+          scopedD2 = scopeRuntimeD2Download(template.spec, runtimeD2DiagramSelector(requestUrl), d2ViewerUpdate?.diagramIndex);
+        } catch (error) {
+          sendJson(res, error.statusCode || 400, { success: false, reason: error.reason, message: error.message });
+          return;
+        }
+      }
+      if (templateAction === 'run' && (!scopedD2 || d2ViewerUpdate)) {
         const conflicts = reportSelectorOwnerConflicts(template.spec);
         if (conflicts.length) {
           sendJson(res, 422, { success: false, message: conflicts[0].message, ...reportSelectorOwnerConflictDetails(conflicts), errors: conflicts });
@@ -72391,12 +74335,13 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         }
       }
       const includeDiagrams = templateOutputIncludesDiagrams(template.spec);
-      const diagramAuthoringStatus = diagramAuthoringStatusForSpec(template.spec);
+      const validationSpec = scopedD2?.spec || template.spec;
+      const diagramAuthoringStatus = diagramAuthoringStatusForSpec(validationSpec);
       if (includeDiagrams && (diagramAuthoringStatus.status === 'unsupported' || diagramAuthoringStatus.status === 'needsReanalysis')) {
-        sendJson(res, 409, d2AuthoringCurrentContractRequiredPayload(template.spec));
+        sendJson(res, 409, d2AuthoringCurrentContractRequiredPayload(validationSpec));
         return;
       }
-      const errors = validateTemplateSpecForExecution(template.spec, { includeDiagrams });
+      const errors = validateTemplateSpecForExecution(validationSpec, { includeDiagrams });
       if (templateAction === 'validate') {
         sendJson(res, errors.length ? 400 : 200, {
           success: errors.length === 0,
@@ -72440,11 +74385,9 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         return;
       }
       const jsonOutput = templateAction === 'run' && runtimeJsonOutputRequested(requestUrl);
-      const d2Output = templateAction === 'run' && runtimeD2OutputRequested(requestUrl);
       const session = runSession || await getSessionData(authToken);
       const username = session.data && session.data.username ? session.data.username : '';
       const startedAt = Date.now();
-      const publishConfig = normalizePublishConfig(template.spec);
       const pagedShell = templateAction === 'run' && !jsonOutput && (!d2Output || requestUrl.searchParams.has('cmdpTable')) && browserTableShellRequested(requestUrl) &&
         reportPagedTables(template.spec).length > 0;
       const dynamicShell = pagedShell && publishConfig.mode !== 'staticSnapshot';
@@ -72472,8 +74415,9 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         traversalDepthDefault: executionLimits.maxTraversalDepthDefault,
         maxTraversalDepthMax: executionLimits.maxTraversalDepthMax,
         includeDiagrams,
+        disallowPartialReport: d2Output,
         ...(!includeDiagrams ? { executionScope: 'tables' } : templateAction === 'run'
-          ? { executionScope: normalizeRuntimeOutputMode(resultPresentationFromSpec(template.spec).outputMode || 'both') === 'diagrams'
+          ? { executionScope: scopedD2 || normalizeRuntimeOutputMode(resultPresentationFromSpec(template.spec).outputMode || 'both') === 'diagrams'
             ? 'diagrams' : 'report' } : {})
       });
       let executionOptions = executionLimits && executionOptionsFor(executionLimits);
@@ -72597,12 +74541,15 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       let publicationTimeoutMs = DRAFT_PREVIEW_TIMEOUT_MS;
       let publicationPhase = 'rows';
       try {
+        if (scopedD2 && !await runtimeD2ExecutableAttested(template.spec, scopedD2.diagram, scopedD2.spec)) {
+          throw snapshotStoreError('diagram_access_unconfirmed', 'The selected diagram no longer matches its approved D2 mapping.', 422);
+        }
         if (templateAction === 'publish') {
           if (publishConfig.paramsMode === 'exact') {
             try { staticSnapshotParamPairs(params); }
             catch (error) { throw snapshotStoreError('snapshot_params_invalid', error.message, 400); }
           }
-          if (typeof body.publishBaseline !== 'string' || !/^[a-f0-9]{64}$/.test(body.publishBaseline)) {
+          if (!clearTemplateCache && (typeof body.publishBaseline !== 'string' || !/^[a-f0-9]{64}$/.test(body.publishBaseline))) {
             throw snapshotStoreError('publication_baseline_required', 'Read a valid publication baseline before publishing.', 400);
           }
           const configDeadline = startedAt + REPORT_EXECUTION_CAPS.executionTimeoutMs;
@@ -72616,7 +74563,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           const publicationRemainingMs = snapshotDeadlineBudget(publicationDeadlineAt, publicationTimeoutMs);
           const deadlineOptions = { deadlineAt: publicationDeadlineAt, deadlineTimeoutMs: publicationTimeoutMs };
           const baseline = await waitForExecutionDeadline(readPublishBaseline(root, template, params, publishConfig), publicationDeadlineAt, publicationTimeoutMs);
-          if (baseline.publishBaseline !== body.publishBaseline) {
+          if (clearTemplateCache && !baseline.snapshotRevision) {
+            throw snapshotStoreError('snapshot_not_published', 'No published snapshot exists for the selected parameters.', 404);
+          }
+          if (!clearTemplateCache && baseline.publishBaseline !== body.publishBaseline) {
             throw snapshotStoreError('snapshot_publish_conflict', 'The published snapshot changed. Check the current snapshot before publishing again.', 409);
           }
           const preparedReport = await materializePublishedReport(authToken, template.spec, params, {
@@ -72671,6 +74621,11 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             paramsMode: publishConfig.paramsMode || 'exact',
             sourceCache: reportSourceCacheDiagnostics(result).map(({ alias, ...evidence }) => ({ alias: safeReportDiagnosticLabel(alias, authToken), ...evidence }))
           });
+          if (clearTemplateCache) {
+            sendJson(res, 200, { success: true, action: 'clear-template-cache', mode: 'staticSnapshot',
+              message: 'The published snapshot was rebuilt.', cache }, { 'cache-control': 'no-store' });
+            return;
+          }
         } else if (dynamicShell) {
           const configDeadline = startedAt + REPORT_EXECUTION_CAPS.executionTimeoutMs;
           const configRequest = { deadlineAt: configDeadline, deadlineTimeoutMs: REPORT_EXECUTION_CAPS.executionTimeoutMs };
@@ -72678,43 +74633,74 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             configDeadline, configRequest.deadlineTimeoutMs);
           executionLimits = normalizeExecutionLimitConfig(strictConfig);
           executionOptions = executionOptionsFor(executionLimits);
+          const templateEpoch = await requireReportTableEpoch(root, template.code,
+            executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
           const cacheConfig = normalizeTemplateCacheConfig(template.spec, strictConfig);
           const refreshSource = !cacheDisabled && (forceRefreshRequested || refreshRequested && cacheConfig.allowManualRefresh);
-          const reportSourceCache = !cacheDisabled ? createReportSourceCache(authToken, root, template, session.data, cacheConfig, {
-            deadlineAt: executionOptions.executionDeadlineAt, refresh: refreshSource,
+          const viewerCache = { root, template, session: session.data, cacheConfig, runtimeConfig: strictConfig, noCache: cacheDisabled, templateEpoch };
+          const classAccessEnabled = reportClassAccessEnabled(cacheConfig);
+          if (classAccessEnabled) executionOptions.restBudget = { calls: 0 };
+          const reportSourceCache = !cacheDisabled && !classAccessEnabled ? createReportSourceCache(authToken, root, template, session.data, cacheConfig, {
+            deadlineAt: executionOptions.executionDeadlineAt, refresh: refreshSource, templateEpoch,
             forceRefresh: forceRefreshRequested, cooldownMs: normalizeRuntimeCacheConfig(strictConfig).refreshCooldownSec * 1000
           }) : null;
-          const plan = dynamicViewerBlocks(template.spec, includeDiagrams, params);
-          const update = runtimeReadOnly ? viewerSelectionUpdate(requestUrl, d2Output) : null;
+          const plan = dynamicViewerBlocks(template.spec, includeDiagrams, params, scopedD2?.index);
+          const update = d2ViewerUpdate || (runtimeReadOnly && !d2Output ? viewerSelectionUpdate(requestUrl, false) : null);
           if (update?.changed.some((name) => !plan.owners.some(({ table }) => table === name)) ||
             update?.selections.some(([name]) => !plan.owners.some(({ table }) => table === name))) {
             throw snapshotStoreError('table_page_invalid', 'Unknown report selector.', 400);
           }
           const optionEvidence = [];
           const scopedParams = update ? resolveViewerSelections(template.spec,
-            reportTableOwner(authToken, session.data, root, template, params), params, update.selections, executionLimits, optionEvidence) : params;
-          if (update?.diagramIndex !== undefined) {
-            plan.tables = [];
-            plan.diagrams = plan.diagrams.filter(({ index }) => index === update.diagramIndex);
-          }
+            reportTableOwner(authToken, session.data, root, template, params), params, update.selections, executionLimits, optionEvidence, templateEpoch) : params;
+          viewerCache.bypassResult = optionEvidence.some(({ classAccess }) => !classAccess);
           if (!update) {
-            const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refreshSource);
+            const ack = classAccessEnabled && refreshSource
+              ? await acknowledgePagedViewerRefresh(viewerCache, executionOptions, forceRefreshRequested,
+                normalizeRuntimeCacheConfig(strictConfig).refreshCooldownSec * 1000)
+              : await acknowledgeRuntimeSourceRefresh(reportSourceCache, refreshSource);
             cache = {
               enabled: true, allowManualRefresh: cacheConfig.allowManualRefresh,
+              configuredScopeMode: cacheConfig.scopeMode, resultScopeReason: 'paged_viewer',
               status: refreshSource ? 'refresh' : 'ready', ...ack
             };
-            if (refreshSource) logInfo('runtime.source_refresh', { ...runtimeLogContext, stage: 'source_cache', status: cache.status });
+            if (refreshSource) logInfo(classAccessEnabled ? 'runtime.viewer_refresh' : 'runtime.source_refresh', {
+              ...runtimeLogContext, stage: classAccessEnabled ? 'result_cache' : 'source_cache', status: cache.status
+            });
           }
           if (cache?.status === 'refresh-wait') {
             sendJson(res, 200, { success: true, action: templateAction, cache });
             return;
           }
+          viewerCache.refresh = refreshSource && !update;
+          const selectorOptions = { ...reportTableExecutionOptions(executionLimits, executionOptions.executionDeadlineAt, strictConfig?.executionLimits),
+            restBudget: executionOptions.restBudget };
+          await assertReportViewerOptionAccess(authToken, template.spec, optionEvidence, selectorOptions);
           await assertReportOptionFresh(optionEvidence, executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
           result = await executeDynamicViewerShell(authToken, template.spec, plan, scopedParams,
-            { ...executionOptions, skipD2Render: d2Output, reportSourceCache }, update?.changed);
+            { ...executionOptions, skipD2Render: d2Output, reportSourceCache, viewerCache }, update?.changed);
+          await assertReportViewerOptionAccess(authToken, template.spec, optionEvidence, selectorOptions);
           await assertReportOptionFresh(optionEvidence, executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
-        } else if (templateAction === 'run' && !cacheDisabled) {
-          const cached = await executeTemplateRunWithCache(authToken, root, template, params, session.data, executionOptions, {
+          await assertReportTableEpoch(root, template.code, templateEpoch, executionOptions.executionDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
+          if (viewerCache.status) {
+            cache ||= { enabled: true, allowManualRefresh: cacheConfig.allowManualRefresh, configuredScopeMode: cacheConfig.scopeMode };
+            cache.resultScopeReason = 'verified_class_access';
+            if (!refreshSource) cache.status = viewerCache.status;
+          }
+        } else if (scopedD2) {
+          const options = { ...executionOptions, skipD2Render: true, strictDataReads: true, viewerDiagramWorkflowSpec: template.spec,
+            restBudget: executionOptions.restBudget || { calls: 0 } };
+          const proof = await getReportClassAccess(authToken, scopedD2.spec, params, options);
+          if (proof && !proof.ok) {
+            throw snapshotStoreError('report_class_access_unconfirmed', 'The selected diagram dependencies could not be verified.', 422);
+          }
+          result = await executeTemplateSpec(authToken, proof?.executionSpec || scopedD2.spec, params, options);
+          if (proof) await assertSameReportClassAccess(authToken, scopedD2.spec, params, options, proof);
+        } else if (templateAction === 'run' && (!cacheDisabled || reportClassAccessEnabled(normalizeTemplateCacheConfig(template.spec)))) {
+          const cached = await executeTemplateRunWithCache(authToken, root, template, params, session.data, {
+            ...executionOptions, ...(cacheDisabled ? { skipD2Render: Boolean(d2Output) } : {})
+          }, {
+            cacheDisabled,
             refreshRequested,
             forceRefreshRequested,
             runtimeCacheConfig,
@@ -72733,6 +74719,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             status: cache && cache.status || '',
             scope: cache && cache.scope || '',
             scopeMode: cache && cache.scopeMode || '',
+            configuredScopeMode: cache?.configuredScopeMode,
+            resultScopeReason: cache?.resultScopeReason,
             backend: cache && cache.backend || '',
             accessReason: cache?.accessProbe?.reason || cache?.reason || undefined,
             sourceCache: reportSourceCacheDiagnostics(result).map(({ alias, ...evidence }) => ({
@@ -72749,6 +74737,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           });
         }
       } catch (error) {
+        if (res.cmdpReportRefresh && error.reportRefreshStage) {
+          res.cmdpReportRefresh.serverPhase = error.reportRefreshStage;
+          res.cmdpReportRefresh.storageFailure = error.reportRefreshStorage;
+        }
         const permissionDenied = errorLooksPermissionDenied(error);
         const permissionDeniedText = permissionDeniedTextFromSpec(template.spec);
         const cmdbuildStatus = permissionDenied
@@ -72825,7 +74817,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       };
       if (d2Output) {
         sendRuntimeD2Source(res, payload, {
-          selector: runtimeReadOnly && dynamicShell ? '' : runtimeD2DiagramSelector(requestUrl),
+          selector: scopedD2 ? '' : runtimeD2DiagramSelector(requestUrl),
           publicAllowed: true
         });
         return;
@@ -72884,11 +74876,15 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           });
           return;
         }
-        const revocation = await beginSnapshotRevocation(res, root, [protectedTemplate.code]);
-        if (!revocation) return;
-        const { response: deleted, snapshotRevocation } = await runRevokedTemplateMutation(revocation, () => cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(found.schema.classNames.template)}/cards/${encodeURIComponent(cardId)}`, authToken, {
-          method: 'DELETE'
-        }));
+        const mutation = await withTemplateCacheMutationGuard(res, root, [protectedTemplate.code], async () => {
+          const revocation = await beginSnapshotRevocation(res, root, [protectedTemplate.code]);
+          if (!revocation) return null;
+          return runRevokedTemplateMutation(revocation, () => cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(found.schema.classNames.template)}/cards/${encodeURIComponent(cardId)}`, authToken, {
+            method: 'DELETE'
+          }));
+        });
+        if (!mutation) return;
+        const { response: deleted, snapshotRevocation } = mutation;
         if (deleted.ok) markMutated();
         const cacheInvalidation = deleted.ok
           ? await invalidateTemplateCaches(found.schema.root, [protectedTemplate.code])
@@ -72938,11 +74934,14 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         });
         return;
       }
+      const permission = typeof found.card._can_update !== 'boolean'
+        ? await resolveTemplateUpdatePermission(authToken, found.schema, found.card) : null;
       sendJson(res, 200, {
         success: true,
         root: found.schema.root,
         className: found.schema.classNames.template,
-        template: await sanitizeTemplateCardForRead(found.card)
+        template: await sanitizeTemplateCardForRead(permission?.verified
+          ? { ...found.card, _can_update: permission.allowed } : found.card)
       });
       return;
     }
@@ -73096,12 +75095,16 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         const deactivated = currentTemplate.active && writePayload.Active === false;
         const changedCodes = renamed ? [currentCode, nextCode] : [currentCode];
         const revoke = renamed || deactivated || (executionChanged && normalizePublishConfig(currentTemplate.spec).mode === 'staticSnapshot');
-        const revocation = revoke ? await beginSnapshotRevocation(res, root, changedCodes) : null;
-        if (revoke && !revocation) return;
-        const { response: updated, snapshotRevocation } = await runRevokedTemplateMutation(revocation, () => cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(found.schema.classNames.template)}/cards/${encodeURIComponent(found.card._id)}`, authToken, {
-          method: 'PUT',
-          body: writePayload
-        }));
+        const mutation = await withTemplateCacheMutationGuard(res, root, changedCodes, async () => {
+          const revocation = revoke ? await beginSnapshotRevocation(res, root, changedCodes) : null;
+          if (revoke && !revocation) return null;
+          return runRevokedTemplateMutation(revocation, () => cmdbuildRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(found.schema.classNames.template)}/cards/${encodeURIComponent(found.card._id)}`, authToken, {
+            method: 'PUT',
+            body: writePayload
+          }));
+        });
+        if (!mutation) return;
+        const { response: updated, snapshotRevocation } = mutation;
         if (updated.ok) markMutated();
         const versionLog = updated.ok
           ? await writeTemplateVersion(authToken, found.schema.root, payload.Code, storedSpec, session.data && session.data.username, body.changeComment || 'update')
@@ -73132,7 +75135,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           cmdbuildStatus: updated.statusCode,
           root: found.schema.root,
           className: found.schema.classNames.template,
-          template: sanitizeTemplateCard(updated.json && updated.json.data),
+          template: sanitizeTemplateCard(updated.json?.data && updated.ok && typeof updated.json.data._can_update !== 'boolean'
+            ? { ...updated.json.data, _can_update: true } : updated.json?.data),
           ...snapshotRevocationResult(snapshotRevocation),
           versionLog,
           executionValidation,
@@ -73489,6 +75493,7 @@ if (isMainModule) {
       backendPrefix: BACKEND_PREFIX,
       runtimeConfig: runtimeConfigLogSummary(runtimeConfig),
       logging: loggingStatus(),
+      reportClassAccessCache: REPORT_CLASS_ACCESS_CACHE,
       redis: {
         enabled: REDIS_ENABLED,
         commandTimeoutMs: REDIS_TIMEOUT_MS,
@@ -73584,6 +75589,8 @@ export {
   d2RendererConfigSummary,
   d2CacheContext,
   d2WorkflowStatusForSpec,
+  runtimeD2ExecutableAttested,
+  scopeRuntimeD2Download,
   diagramAuthoringStatusForSpec,
   decorateD2MarkdownFrames,
   diagramSvgExecutionContract,

@@ -231,6 +231,7 @@ test('[required:object-flow-recovery-extraction] Extraction remains usable with 
     await page.locator('#cmdp-extraction-editor td', { hasText: 'DNS' }).waitFor({ state: 'visible', timeout: 10_000 });
     assert.equal(assistantRequests, 0);
 
+    await page.locator('a[data-designer-section="template"]').click();
     const saveResponse = page.waitForResponse((response) => response.url().includes('/cmdbuild/custom-api/templates/') && response.request().method() === 'PUT');
     await page.locator('button[data-action="save-template"]').first().click();
     assert.equal((await saveResponse).status(), 200);
@@ -462,6 +463,11 @@ test('testtemplate3 Diagram Assistant completes mapping and renders the applied 
         && response.request().method() === 'POST'
         && response.status() === 200
     ), { timeout: 300_000 });
+    const applyResponsePromise = page.waitForResponse((response) => (
+      response.url().includes('/cmdbuild/custom-api/draft/diagram-import/apply') && response.request().method() === 'POST'
+    ), { timeout: 360_000 });
+    // Mapping and integration are separate requests from the same explicit action.
+    applyResponsePromise.catch(() => {});
     await page.locator('button[data-action="assistant-diagram-map"]').click();
     await page.waitForFunction(() => document.querySelector('button[data-action="assistant-diagram-map"]')?.disabled === true, null, { timeout: 10_000 });
     const mappingOutcome = await Promise.race([
@@ -480,17 +486,11 @@ test('testtemplate3 Diagram Assistant completes mapping and renders the applied 
     assert.equal(Array.isArray(mappingBody?.mapping?.unresolved) ? mappingBody.mapping.unresolved.length : Number(mappingBody?.mapping?.unresolved || 0), 0);
     assert.equal(mappingStatuses.includes(422), false, `UI mapping required a correction: ${JSON.stringify(mappingStatuses)}`);
 
-    const applyButton = page.locator('button[data-action="diagram-import-apply"]');
-    await applyButton.waitFor({ state: 'visible', timeout: 30_000 });
-    assert.equal(await applyButton.isEnabled(), true);
-    const applyResponsePromise = page.waitForResponse((response) => (
-      response.url().includes('/cmdbuild/custom-api/draft/diagram-import/apply') && response.request().method() === 'POST'
-    ), { timeout: 120_000 });
-    await applyButton.click();
     const applyResponse = await applyResponsePromise;
     const applyBody = await applyResponse.json();
     assert.equal(applyResponse.status(), 200, JSON.stringify(applyBody));
     assert.equal(applyBody.partial, false, JSON.stringify(applyBody));
+    await page.getByText(/D2 mapping (?:применен|was applied)/).waitFor();
 
     await page.locator('a[data-designer-section="visualization"]').click();
     await page.locator('#cmdp-visualization-editor').waitFor({ state: 'visible', timeout: 20_000 });
@@ -1565,16 +1565,10 @@ test('Diagram editor separates element data from hierarchy correlations', { skip
       for (let index = 0; index < 2; index += 1) {
         if (index > 0) await page.locator('button[data-action="add-object-selection"]').click();
         const selection = page.locator('[data-object-selection]').first();
-        const className = selection.locator('[data-object-selection-field="className"]');
-        if (await className.locator('option[value="ARM"]').count() === 0) {
-          await page.locator('#cmdp-catalog-header').click();
-          await className.locator('option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
-        }
         await selection.locator('[data-object-selection-field="name"]').fill(index === 0 ? 'Родительский результат' : 'Дочерний результат');
         hierarchyStageIds.push(await selection.getAttribute('data-object-selection-id'));
-        await className.selectOption('ARM');
+        await selectObjectGroupClass(page, selection, 'ARM');
       }
-      await page.locator('button[data-action="apply-object-group"]').click();
       const assistantLink = page.locator('a[data-designer-section="diagram-assistant"]');
       await assistantLink.waitFor({ timeout: 10_000 });
       await page.waitForFunction(() => document.querySelector('a[data-designer-section="diagram-assistant"]')?.getAttribute('aria-disabled') !== 'true', null, { timeout: 10_000 });
@@ -1859,7 +1853,7 @@ test('Diagram editor saves incomplete structure edits as template state', { skip
       await labelTemplate.blur();
       assert.equal(await page.locator('button[data-action="save-template"]').isDisabled(), false);
 
-      await page.locator('button[data-action="open-visualization"]').click();
+      await page.locator('a[data-designer-section="visualization"]').click();
       const visualization = page.locator('#cmdp-visualization-editor');
       await visualization.waitFor({ state: 'visible', timeout: 10_000 });
       assert.equal(await visualization.locator('[data-diagram-editor-section="d2-mappings"]').count(), 0, 'Visualization must not duplicate the D2 mapping editor.');
@@ -2004,7 +1998,7 @@ test('Runtime settings expose a configurable Assistant reference-path depth', { 
   });
 });
 
-test('Assistant diagnostics UI configures tokens and lazily opens redacted request bodies', { skip: skipReason }, async () => {
+test('Assistant diagnostics UI saves capture limits and lazily opens redacted request bodies', { skip: skipReason }, async () => {
   await withPage(async (page) => {
     let spanRequests = 0;
     let savedConfig;
@@ -2013,6 +2007,7 @@ test('Assistant diagnostics UI configures tokens and lazily opens redacted reque
     const traceId = '11111111-1111-4111-8111-111111111111';
     await page.route('**/cmdbuild/custom-api/config?*', async (route) => {
       if (route.request().method() !== 'PUT') return route.continue();
+      assert.equal(new URL(route.request().url()).searchParams.get('scope'), 'assistant-diagnostics');
       savedConfig = route.request().postDataJSON().runtimeConfig;
       await route.fulfill({ json: { success: true, config: { exists: true, runtimeConfig: savedConfig }, effectiveAssistantDiagnostics: savedConfig.assistant.diagnostics } });
     });
@@ -2026,17 +2021,16 @@ test('Assistant diagnostics UI configures tokens and lazily opens redacted reque
       else response = { traces: [{ id: traceId, requestId: 'ui-diagnostic-request', templateCode: 'example', action: 'semantic-plan', statusCode: 502 }] };
       await route.fulfill({ json: { success: true, ...response } });
     });
-    await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer/settings`, { waitUntil: 'domcontentloaded' });
+    await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer/diagnostics`, { waitUntil: 'domcontentloaded' });
     await page.locator('#cmdp-assistant-debug-panel').waitFor({ timeout: 10000 });
     await page.locator('#cmdp-language').selectOption('ru');
-    const tokens = page.locator('#cmdp-assistant-llm-max-tokens');
-    assert.equal(await tokens.getAttribute('max'), '131072');
-    await tokens.fill('32768');
+    await page.locator('#cmdp-assistant-debug-duration').fill('300');
     await page.locator('#cmdp-assistant-debug-mode').selectOption('Verbose');
     page.once('dialog', (dialog) => dialog.accept());
     await page.locator('[data-action="assistant-debug-apply"]').click();
     await page.waitForFunction(() => document.querySelector('#cmdp-assistant-debug-panel')?.textContent.includes('Действует до'));
-    assert.equal(savedConfig.assistant.llm.maxTokens, 32768);
+    assert.deepEqual(Object.keys(savedConfig.assistant), ['diagnostics']);
+    assert.equal(savedConfig.assistant.diagnostics.captureDurationSec, 300);
     assert.equal(capture.mode, 'Verbose');
     assert.equal(capture.confirmed, true);
     await page.locator('[data-action="assistant-debug-search"]').click();
@@ -2071,7 +2065,7 @@ test('Live Assistant trace can be captured and inspected through the deployed UI
       return response.json();
     };
     try {
-      await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer/settings`, { waitUntil: 'domcontentloaded' });
+      await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer/diagnostics`, { waitUntil: 'domcontentloaded' });
       await page.locator('#cmdp-assistant-debug-mode').waitFor();
       await page.locator('#cmdp-language').selectOption('ru');
       originalConfig = (await api('config?root=Cst_QueryTool')).config;
@@ -2368,13 +2362,8 @@ test('Assistant persists canonical authoring only through the explicit template 
     await page.locator('a[data-designer-section="object-group"]').click();
     await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
     const selection = page.locator('[data-object-selection]').first();
-    if (await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').count() === 0) {
-      await page.locator('#cmdp-catalog-header').click();
-      await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
-    }
     await selection.locator('[data-object-selection-field="name"]').fill('Рабочие места');
-    await selection.locator('[data-object-selection-field="className"]').selectOption('ARM');
-    await page.locator('button[data-action="apply-object-group"]').click();
+    await selectObjectGroupClass(page, selection, 'ARM');
     const rebuildSavePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${encodeURIComponent(code)}`) && response.request().method() === 'PUT');
     await page.locator('button[data-action="save-template"]').click();
     const rebuildSave = await rebuildSavePromise;
@@ -2395,7 +2384,7 @@ test('Assistant persists canonical authoring only through the explicit template 
   });
 });
 
-test('Assistant keeps an Object Flow response after updating a saved template variable and reloading it', { skip: skipReason, timeout: 90_000 }, async () => {
+test('Assistant accepts an Object Flow response after a semantically unchanged draft edit', { skip: skipReason, timeout: 90_000 }, async () => {
   await withPage(async (page) => {
     const code = `AssistantFlowRevisionUiSmoke${Date.now()}`;
     const prompt = [
@@ -2492,7 +2481,8 @@ test('Assistant keeps an Object Flow response after updating a saved template va
       await flowResponseGate;
       await route.fulfill({
         contentType: 'application/json',
-        body: JSON.stringify({ success: true, action: 'assistant-object-flow-plan', flow, canApply: true, explanation: 'Flow ready.', warnings: [] })
+        body: JSON.stringify({ success: true, action: 'assistant-object-flow-plan', flow, canApply: true,
+          outputBindings: [{ blockId: 'block-1', alias: 'ipRanges' }], explanation: 'Flow ready.', warnings: [] })
       });
     });
 
@@ -2510,18 +2500,10 @@ test('Assistant keeps an Object Flow response after updating a saved template va
       node.value = value;
       node.dispatchEvent(new Event('input', { bubbles: true }));
     }, `${prompt}\n`);
-    const refreshResponsePromise = page.waitForResponse((response) => response.url().includes('/cmdbuild/custom-api/templates?limit=1000') && response.request().method() === 'GET');
-    await page.locator('button[data-action="refresh"]').click();
-    await refreshResponsePromise;
-    await page.waitForFunction((value) => document.querySelector('#assistant-flow-0-description')?.value === value, `${prompt}\n`, { timeout: 10_000 });
-
+    const applied = page.waitForResponse((response) => response.url().includes('/draft/object-flow/apply'));
     releaseFlowResponse();
-    await page.waitForFunction(() => {
-      const button = document.querySelector('button[data-action="assistant-flow-apply"]');
-      return Boolean(button && !button.disabled);
-    }, null, { timeout: 10_000 });
-    assert.match(await page.locator('#cmdp-assistant-editor').innerText(), /Flow ready\./);
-    assert.match(await page.locator('#cmdp-assistant-object-flow').innerText(), /ISZabbixMonitoringDomain/);
+    assert.equal((await applied).status(), 200);
+    await page.locator('[data-assistant-flow-apply-status]').filter({ hasText: /цепочка применена|flow applied/i }).waitFor();
     assert.doesNotMatch(await page.locator('.notice').first().innerText(), /предыдущей ревизии|older template revision/i);
 
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/plan?*');
@@ -2537,7 +2519,7 @@ test('Assistant keeps an Object Flow response after updating a saved template va
   });
 });
 
-test('Assistant shows a read-only Object Flow draft and disables Apply', { skip: skipReason }, async () => {
+test('Assistant shows a read-only Object Flow draft without integrating it', { skip: skipReason }, async () => {
   await withPage(async (page) => {
     const flow = {
       version: 1,
@@ -2585,9 +2567,9 @@ test('Assistant shows a read-only Object Flow draft and disables Apply', { skip:
     assert.match(semanticPlanText, /Сравнение атрибутов|Attribute comparison/);
     assert.match(semanticPlanText, /ARM\.Location equals Location\.Code/);
     await page.locator('button[data-action="assistant-flow-generate"]').click();
-    const applyButton = page.locator('button[data-action="assistant-flow-apply"]');
     await page.waitForFunction(() => Boolean(document.querySelector('#cmdp-assistant-object-flow')?.textContent?.includes('Read-only flow ready.')), null, { timeout: 10_000 });
-    assert.equal(await applyButton.isDisabled(), true);
+    assert.equal(await page.locator('[data-action="assistant-flow-apply"]').count(), 0);
+    assert.doesNotMatch(await page.locator('[data-assistant-flow-apply-status]').innerText(), /цепочка применена|flow applied/i);
     assert.match(await page.locator('#cmdp-assistant-object-flow').innerText(), /Read-only flow ready\./);
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/plan?*');
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/semantic-plan?*');
@@ -2772,7 +2754,7 @@ test('Assistant explains a predicate erroneously added to an independent Semanti
     await technicalDetails.locator('summary').click();
     assert.match(await technicalDetails.innerText(), /comparisonBlockId/);
     assert.equal(await page.locator('button[data-action="assistant-flow-generate"]').isDisabled(), true);
-    assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').isDisabled(), true);
+    assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').count(), 0);
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/semantic-plan?*');
   });
 });
@@ -2817,7 +2799,7 @@ for (const operation of ['save', 'extraction', 'preview']) {
   for (const format of ['html', 'empty', 'invalid_json', 'incomplete_json']) {
     test(`Designer response contracts reject ${format} in ${operation} without losing edits`, { skip: skipReason }, async () => {
       await withPage(async (page) => {
-        const fixture = await openDesignerContractFixture(page, operation === 'preview' ? 'assistant' : 'extraction');
+        const fixture = await openDesignerContractFixture(page, operation === 'preview' ? 'run' : operation === 'save' ? 'template' : 'extraction');
         const requestId = `invalid-${operation}-${format}`;
         const body = format === 'html' ? '<h1>Unexpected gateway page</h1>' : format === 'empty' ? ''
           : format === 'invalid_json' ? '{invalid' : JSON.stringify({ success: true, template: {}, result: { tables: 'not-an-array' } });
@@ -2827,7 +2809,7 @@ for (const operation of ['save', 'extraction', 'preview']) {
         } else {
           await page.route('**/cmdbuild/custom-api/draft/preview?*', fulfill);
         }
-        const action = operation === 'save' ? 'save-template' : operation === 'extraction' ? 'extract-template' : 'draft-preview';
+        const action = operation === 'save' ? 'save-template' : operation === 'extraction' ? 'extract-template' : 'visualize-editor';
         await page.locator(`[data-action="${action}"]`).first().click();
         const details = page.locator('[data-ui-error-diagnostics]');
         await details.waitFor();
@@ -3091,7 +3073,7 @@ for (const language of ['ru', 'en']) {
         const box = await rejected.boundingBox();
         assert.ok(box && box.width > 0 && box.height > 0);
         assert.equal(await page.locator('button[data-action="assistant-flow-generate"]').isDisabled(), true);
-        assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').isDisabled(), true);
+        assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').count(), 0);
         return text;
       };
       for (const reason of ['maxClasses', 'maxContextBytes', 'timeout', 'missingFields', 'missingMetadata']) {
@@ -3257,6 +3239,7 @@ test('Assistant retries a timed-out flow generation with the saved semantic chec
             selections: [{ id: 'selection:systems', name: 'Результат 1', alias: 'systems', className: 'IS', from: '', limit: 100, columns: ['Code', 'Description'], rules: [{ action: 'include', path: 'Code', negate: false, op: 'matches', regex: '.*', value: '', valueParam: '', valueColumn: '' }] }],
             operations: [], publishedAlias: 'systems'
           },
+          outputBindings: [{ blockId: 'block-1', alias: 'systems' }],
           explanation: 'Поток готов.', warnings: [], canApply: true
         })
       });
@@ -3277,8 +3260,10 @@ test('Assistant retries a timed-out flow generation with the saved semantic chec
     const box = await rejected.boundingBox();
     assert.ok(box && box.width > 0 && box.height > 0, JSON.stringify(box));
     assert.match(await rejected.innerText(), /Reverse proxy|reverse proxy/);
+    const applied = page.waitForResponse((response) => response.url().includes('/draft/object-flow/apply'));
     await retry.click();
-    await page.waitForFunction(() => Boolean(document.querySelector('button[data-action="assistant-flow-apply"]:not([disabled])')), null, { timeout: 10_000 });
+    assert.equal((await applied).status(), 200);
+    await page.locator('[data-assistant-flow-apply-status]').filter({ hasText: /цепочка применена|flow applied/i }).waitFor();
     assert.equal(semanticRequests, 1);
     assert.deepEqual(flowResumeIds, [flowResumeIds[0], flowResumeIds[0]]);
     assert.ok(flowResumeIds[0]);
@@ -3287,7 +3272,7 @@ test('Assistant retries a timed-out flow generation with the saved semantic chec
   });
 });
 
-test('Assistant renders rejected Object Flow diagnostics without enabling Apply', { skip: skipReason }, async () => {
+test('Assistant renders rejected Object Flow diagnostics without integrating the draft', { skip: skipReason }, async () => {
   await withPage(async (page) => {
     const rejectedFlow = {
       version: 1,
@@ -3375,11 +3360,11 @@ test('Assistant renders rejected Object Flow diagnostics without enabling Apply'
     await technicalDetails.locator('summary').click();
     assert.match(await technicalDetails.innerText(), /ipRangeVlanDomain/);
     assert.match(await technicalDetails.innerText(), /declared earlier/);
-    assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').isDisabled(), true);
+    assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').count(), 0);
 
     await prompt.fill('Измененный промпт.');
     await page.waitForFunction(() => !document.querySelector('[data-assistant-flow-rejected]'), null, { timeout: 10_000 });
-    assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').isDisabled(), true);
+    assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').count(), 0);
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/plan?*');
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/semantic-plan?*');
   });
@@ -3401,7 +3386,7 @@ test('Designer run page exposes contextual buttons after selecting a template', 
 
     assert.ok(await page.locator('button[data-action="visualize-editor"]').isVisible());
     assert.ok(await page.locator('button[data-action="force-refresh-editor"]').isVisible());
-    assert.ok(await page.locator('button[data-action="visualize-external"]').isVisible());
+    assert.ok(await page.locator('button[data-action="draft-validate"]').isVisible());
     assert.ok(await page.locator('#cmdp-run-launch-url, .run-launch-url a').count() > 0);
   });
 });
@@ -3586,18 +3571,20 @@ test('[required:visible-columns-order] Designer reorders visible columns and kee
 
     await section('params').click();
     await editor.waitFor({ state: 'hidden' });
+    assert.ok(await page.locator('#cmdp-params-editor [data-action="add-param-row"]').isVisible());
+    assert.equal(await action('add-param-row').count(), 0);
+    assert.equal(await action('draft-validate').count(), 0);
     await section('final-view').click();
     await editor.waitFor({ state: 'visible' });
-    await assertColumns(expectedOrder, 'Return to Final data without applying');
-
-    await action('apply-view-composer').click();
-    await page.locator('#cmdp-designer-notice').getByText(/Final data applied to Spec JSON\.|Итоговые данные применены к Spec JSON\./).waitFor();
+    await assertColumns(expectedOrder, 'Return to Final data after automatic integration');
+    assert.equal(await action('apply-view-composer').count(), 0);
     const [saved] = await Promise.all([responseFor('PUT', templatePath), action('save-template').click()]);
     assert.equal(saved.status(), 200, await saved.text());
     await openFinalData();
     await assertColumns(expectedOrder, 'Reopen the saved template');
 
     await section('run').click();
+    assert.ok(await action('draft-validate').isVisible());
     const launchUrl = await page.locator('#cmdp-run-launch-url').getAttribute('href');
     assert.ok(launchUrl, 'The saved template must expose a report URL.');
     const [preview] = await Promise.all([
@@ -3743,7 +3730,7 @@ test('Designer cache launch URLs do not collapse into one-character columns', { 
   });
 });
 
-test('Relations Apply keeps 3-stage dependency order and custom match columns', { skip: skipReason, timeout: 90_000 }, async () => {
+test('Relations edits keep 3-stage dependency order and custom match columns', { skip: skipReason, timeout: 90_000 }, async () => {
   await withPage(async (page) => {
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
@@ -3757,24 +3744,20 @@ test('Relations Apply keeps 3-stage dependency order and custom match columns', 
     for (let index = 0; index < 3; index += 1) {
       if (index > 0) await page.locator('button[data-action="add-object-selection"]').click();
       const selection = page.locator('[data-object-selection]').first();
-      if (await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').count() === 0) {
-        await page.locator('#cmdp-catalog-header').click();
-        await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
-      }
-      await selection.locator('[data-object-selection-field="className"]').selectOption('ARM');
+      await selectObjectGroupClass(page, selection, 'ARM');
     }
-    await page.locator('button[data-action="apply-object-group"]').click();
     await page.locator('a[data-designer-section="relations"]').click();
-    await page.waitForSelector('#cmdp-relation-expansion-editor', { timeout: 10_000 });
+    const relations = page.locator('#cmdp-relation-expansion-editor');
+    await relations.waitFor({ timeout: 10_000 });
     assert.equal(await page.locator('[data-matching-block]').count(), 0);
-    await page.locator('button[data-action="add-relation-operation"]').click();
+    await relations.locator('button[data-action="add-relation-operation"]').click();
     const relationOperation = page.locator('[data-relation-operation]').first();
     await relationOperation.waitFor({ state: 'visible', timeout: 10_000 });
     assert.equal(await relationOperation.locator('[data-relation-operation-field="columns"]').count(), 0);
     assert.equal(await relationOperation.locator('[data-relation-operation-field="limit"]').count(), 0);
     await relationOperation.locator('button[data-action="clear-relation-operation"]').click();
     assert.equal(await page.locator('[data-relation-operation]').count(), 0);
-    await page.locator('button[data-action="add-matching-block"]').click();
+    await relations.locator('button[data-action="add-matching-block"]').click();
     let matchingBlock = page.locator('[data-matching-block]').first();
     assert.deepEqual(await matchingBlock.locator('[data-matching-block-field="from"] option').evaluateAll((options) => options.map((option) => option.value).filter(Boolean)), ['objects', 'objects2', 'objects3']);
     const firstBlockHandle = await matchingBlock.elementHandle();
@@ -3808,13 +3791,13 @@ test('Relations Apply keeps 3-stage dependency order and custom match columns', 
     assert.ok(relationPickerLayout.maxHeight > 260, JSON.stringify(relationPickerLayout));
     assert.ok(relationPickerLayout.left >= 0 && relationPickerLayout.right <= relationPickerLayout.viewportWidth, JSON.stringify(relationPickerLayout));
     assert.ok(relationPickerLayout.top >= 0 && relationPickerLayout.bottom <= relationPickerLayout.viewportHeight, JSON.stringify(relationPickerLayout));
-    await page.locator('button[data-action="add-matching-block"]').click();
+    await relations.locator('button[data-action="add-matching-block"]').click();
     matchingBlock = page.locator('[data-matching-block]').first();
     assert.deepEqual(await matchingBlock.locator('[data-matching-block-field="from"] option').evaluateAll((options) => options.map((option) => option.value).filter(Boolean)), ['objects', 'objects2', 'objects3', firstMatchAlias]);
     await matchingBlock.locator('[data-matching-block-field="from"]').selectOption(firstMatchAlias);
     await matchingBlock.locator('[data-matching-block-field="with"]').selectOption('objects3');
     const secondMatchAlias = await matchingBlock.locator('[data-matching-block-field="as"]').inputValue();
-    await page.locator('button[data-action="add-set-operation"]').click();
+    await relations.locator('button[data-action="add-set-operation"]').click();
     const setOperation = page.locator('[data-set-operation]').first();
     assert.deepEqual(await setOperation.locator('[data-set-operation-field="from"] option').evaluateAll((options) => options.map((option) => option.value).filter(Boolean)), ['objects', 'objects2', 'objects3', firstMatchAlias, secondMatchAlias]);
     await setOperation.locator('[data-set-operation-field="type"]').selectOption('union');
@@ -3823,13 +3806,12 @@ test('Relations Apply keeps 3-stage dependency order and custom match columns', 
     const unionAlias = await setOperation.locator('[data-set-operation-field="as"]').inputValue();
     await setOperation.locator('[data-flow-result-name]').fill('All ARMs');
     assert.equal(await page.locator('[data-result-set-field="publishedAlias"]').count(), 0);
-    await page.locator('button[data-action="apply-relation-expansion"]').click();
 
     await page.locator('a[data-designer-section="extraction"]').click();
     await page.waitForSelector('#cmdp-extraction-editor', { timeout: 10_000 });
     await page.locator('#cmdp-extraction-source').selectOption(unionAlias);
 
-    await page.locator('a[data-designer-section="assistant"]').click();
+    await page.locator('a[data-designer-section="run"]').click();
     await page.route('**/cmdbuild/custom-api/draft/preview?*', async (route) => {
       await route.fulfill({
         status: 200,
@@ -3842,7 +3824,7 @@ test('Relations Apply keeps 3-stage dependency order and custom match columns', 
       (response) => response.url().includes('/cmdbuild/custom-api/draft/preview'),
       { timeout: 60_000 }
     );
-    await page.locator('button[data-action="draft-preview"]').click();
+    await page.locator('button[data-action="visualize-editor"]').click();
     let previewRequest;
     let previewResponse;
     try {
@@ -3851,7 +3833,7 @@ test('Relations Apply keeps 3-stage dependency order and custom match columns', 
       const diagnostic = await page.evaluate(() => ({
         url: location.href,
         notices: Array.from(document.querySelectorAll('.notice,[role="alert"]')).map((node) => node.textContent),
-        previewButton: document.querySelector('button[data-action="draft-preview"]')?.outerHTML || ''
+        previewButton: document.querySelector('button[data-action="visualize-editor"]')?.outerHTML || ''
       }));
       throw new Error(`Draft preview did not start: ${JSON.stringify(diagnostic)} cause=${error.message || String(error)}`);
     }
@@ -3879,9 +3861,9 @@ test('Relations Apply keeps 3-stage dependency order and custom match columns', 
     await page.locator('[data-flow-operation-summary] button[data-action="relation-operation-expand"]').last().click();
     await page.locator('[data-set-operation]').waitFor({ state: 'visible', timeout: 10_000 });
     await page.locator('[data-set-operation-field="from"]').selectOption('');
-    await page.locator('button[data-action="apply-relation-expansion"]').click();
-    await page.locator('[role="alert"]').waitFor({ timeout: 10_000 });
-    assert.match(await page.locator('[role="alert"]').innerText(), /requires both source aliases/);
+    const invalidDraft = page.locator('#cmdp-manual-draft-error');
+    await invalidDraft.waitFor({ timeout: 10_000 });
+    assert.match(await invalidDraft.innerText(), /requires both source aliases/);
     await page.unroute('**/cmdbuild/custom-api/draft/preview?*');
   });
 });
@@ -3899,12 +3881,7 @@ test('Object Group keeps path suggestion filters conditional and out of the Spec
     await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
 
     const selection = page.locator('[data-object-selection]').first();
-    const classField = selection.locator('[data-object-selection-field="className"]');
-    if (await classField.locator('option[value="ARM"]').count() === 0) {
-      await page.locator('#cmdp-catalog-header').click();
-      await classField.locator('option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
-    }
-    await classField.selectOption('ARM');
+    await selectObjectGroupClass(page, selection, 'ARM');
 
     const provenance = await selection.locator('[data-object-scope-field="path"]').first().evaluate((field) => {
       const values = Array.from(field.options)
@@ -3921,11 +3898,10 @@ test('Object Group keeps path suggestion filters conditional and out of the Spec
       assert.match(await filters.innerText(), /Домен:|Кардинальность:|Направление:/);
     }
 
-    await page.locator('button[data-action="apply-object-group"]').click();
-    await page.locator('a[data-designer-section="assistant"]').click();
+    await page.locator('a[data-designer-section="run"]').click();
     const previewRequestPromise = page.waitForRequest((request) => request.url().includes('/cmdbuild/custom-api/draft/preview'));
     const previewResponsePromise = page.waitForResponse((response) => response.url().includes('/cmdbuild/custom-api/draft/preview'));
-    await page.locator('button[data-action="draft-preview"]').click();
+    await page.locator('button[data-action="visualize-editor"]').click();
     const previewRequest = await previewRequestPromise;
     const spec = previewRequest.postDataJSON()?.template?.spec || {};
     for (const step of spec.steps || []) {
@@ -4066,7 +4042,7 @@ test('Designer renders D2 import preview before structure interpretation', { ski
   });
 });
 
-test('Diagram Assistant applies valid D2 mappings partially and previews only confirmed data', { skip: skipReason, timeout: 120_000 }, async () => {
+test('Diagram Assistant keeps partial mappings out of the draft and previews only confirmed data', { skip: skipReason, timeout: 120_000 }, async () => {
   await withPage(async (page) => {
     const code = `D2PartialApplyUiSmoke${Date.now()}`;
     const source = [
@@ -4102,14 +4078,9 @@ test('Diagram Assistant applies valid D2 mappings partially and previews only co
       await page.locator('a[data-designer-section="object-group"]').click();
       await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
       const selection = page.locator('[data-object-selection]').first();
-      if (await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').count() === 0) {
-        await page.locator('#cmdp-catalog-header').click();
-        await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
-      }
       await selection.locator('[data-object-selection-field="name"]').fill('Workstations');
       const workstationStage = await selection.getAttribute('data-object-selection-id');
-      await selection.locator('[data-object-selection-field="className"]').selectOption('ARM');
-      await page.locator('button[data-action="apply-object-group"]').click();
+      await selectObjectGroupClass(page, selection, 'ARM');
       await page.locator('a[data-designer-section="diagram-assistant"]').click();
       await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
       await page.locator('#cmdp-diagram-import-source').fill(source);
@@ -4175,40 +4146,25 @@ test('Diagram Assistant applies valid D2 mappings partially and previews only co
       const mappingResponsePromise = page.waitForResponse((response) => (
         response.url().includes('/assistant/diagram-import/map-selections') && response.status() === 200
       ));
+      const automaticRequests = [];
+      const watchAutomaticRequests = (request) => {
+        if (request.method() === 'POST' && /\/draft\/(?:diagram-import\/apply|preview)$/.test(new URL(request.url()).pathname)) {
+          automaticRequests.push(request.url());
+        }
+      };
+      page.on('request', watchAutomaticRequests);
       await page.locator('button[data-action="assistant-diagram-map"]').click();
       const mappingResponse = await mappingResponsePromise;
       assert.equal(mappingResponse.status(), 200, await mappingResponse.text());
-
-      const applyButton = page.locator('button[data-action="diagram-import-apply"]');
-      try {
-        await applyButton.waitFor({ state: 'visible', timeout: 10_000 });
-      } catch (error) {
-        throw new Error(`Partial D2 proposal did not expose Apply. ${await page.locator('#cmdp-diagram-assistant-editor').innerText()} Browser errors: ${pageErrors.join(' | ') || '(none)'}`);
-      }
-      if (!await applyButton.isEnabled()) {
-        throw new Error(`Partial D2 proposal Apply is disabled. ${await page.locator('#cmdp-diagram-assistant-editor').innerText()} Browser errors: ${pageErrors.join(' | ') || '(none)'}`);
-      }
-      assert.equal((await applyButton.innerText()).trim(), 'Применить доступные сопоставления');
-      const applyResponsePromise = page.waitForResponse((response) => response.url().includes('/draft/diagram-import/apply'));
-      let previewRequestsAfterApply = 0;
-      const countPreviewRequest = (request) => {
-        if (request.url().includes('/cmdbuild/custom-api/draft/preview?') && request.method() === 'POST') previewRequestsAfterApply += 1;
-      };
-      page.on('request', countPreviewRequest);
-      await applyButton.click();
-      const applyResponse = await applyResponsePromise;
-      const applyBody = await applyResponse.json();
-      assert.equal(applyResponse.status(), 200, JSON.stringify(applyBody));
-      assert.equal(applyBody.status, 'partial');
-      assert.equal(applyBody.partial, true);
-      assert.equal(applyBody.d2Workflow.state, 'pending');
-      await page.waitForTimeout(300);
-      page.off('request', countPreviewRequest);
-      assert.equal(previewRequestsAfterApply, 0, 'Applying a D2 mapping in Diagram Assistant must not start runtime visualization.');
+      assert.equal((await mappingResponse.json()).mapping.status, 'partial');
+      await page.getByText(/Сопоставление выполнено частично/).waitFor();
+      assert.equal(await page.locator('[data-action="diagram-import-apply"]').count(), 0);
       assert.equal(await page.locator('#cmdp-diagram-assistant-editor [data-diagram-import-runtime-preview]').count(), 0, 'Diagram Assistant must not render the runtime data preview.');
 
       await page.locator('a[data-designer-section="visualization"]').click();
       await page.locator('#cmdp-visualization-editor').waitFor({ state: 'visible', timeout: 10_000 });
+      page.off('request', watchAutomaticRequests);
+      assert.deepEqual(automaticRequests, [], 'A partial mapping must neither integrate nor start a runtime preview.');
       let visualizationPreviewRequest = null;
       const captureVisualizationPreviewRequest = (request) => {
         if (request.url().includes('/cmdbuild/custom-api/draft/preview?') && request.method() === 'POST') visualizationPreviewRequest = request;
@@ -4232,15 +4188,14 @@ test('Diagram Assistant applies valid D2 mappings partially and previews only co
       const preview = page.locator('[data-diagram-import-runtime-preview]');
       assert.notEqual((await preview.innerText()).trim(), '', 'Visualization must render the partial-preview status even when the confirmed result has no cards.');
 
-      // Apply changes result.diagrams. Saving after Apply must bind the
-      // persisted analysis checkpoint to that new deterministic spec, so a
-      // later template selection restores it instead of reporting a false
-      // stale-analysis conflict.
+      // Saving an incomplete proposal retains its checkpoint, not an applied diagram.
       const saveResponsePromise = page.waitForResponse((response) =>
         response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'PUT'
       );
       await page.locator('button[data-action="save-template"]').click();
-      assert.equal((await saveResponsePromise).status(), 200);
+      const saved = await saveResponsePromise;
+      assert.equal(saved.status(), 200);
+      assert.equal(saved.request().postDataJSON().spec.result?.diagrams?.length || 0, 0);
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
       const restoreResponsePromise = page.waitForResponse((response) =>
@@ -4350,14 +4305,9 @@ test('Diagram Assistant continues a staged D2 mapping through bounded correction
     await page.locator('a[data-designer-section="object-group"]').click();
     await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
     const selection = page.locator('[data-object-selection]').first();
-    if (await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').count() === 0) {
-      await page.locator('#cmdp-catalog-header').click();
-      await selection.locator('[data-object-selection-field="className"] option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
-    }
     await selection.locator('[data-object-selection-field="name"]').fill('Workstations');
     const workstationStage = await selection.getAttribute('data-object-selection-id');
-    await selection.locator('[data-object-selection-field="className"]').selectOption('ARM');
-    await page.locator('button[data-action="apply-object-group"]').click();
+    await selectObjectGroupClass(page, selection, 'ARM');
     await page.locator('a[data-designer-section="diagram-assistant"]').click();
     await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
     await page.locator('#cmdp-diagram-import-source').fill('workstation: Workstation');
@@ -4597,14 +4547,9 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
     await page.locator('a[data-designer-section="object-group"]').click();
     await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
     const firstSelection = page.locator('[data-object-selection]').first();
-    if (await firstSelection.locator('[data-object-selection-field="className"] option[value="ARM"]').count() === 0) {
-      await page.locator('#cmdp-catalog-header').click();
-      await firstSelection.locator('[data-object-selection-field="className"] option[value="ARM"]').waitFor({ state: 'attached', timeout: 60_000 });
-    }
     await firstSelection.locator('[data-object-selection-field="name"]').fill('Workstations');
     const workstationStage = await firstSelection.getAttribute('data-object-selection-id');
-    await firstSelection.locator('[data-object-selection-field="className"]').selectOption('ARM');
-    await page.locator('button[data-action="apply-object-group"]').click();
+    await selectObjectGroupClass(page, firstSelection, 'ARM');
     await page.locator('a[data-designer-section="diagram-assistant"]').click();
     await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
     assert.equal(await page.locator('[data-object-selection], [data-matching-block]').count(), 0);
@@ -4643,7 +4588,7 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
     assert.ok(workstationRole);
     assert.ok(usersRole);
     assert.equal(await page.locator('#cmdp-diagram-section-editor').count(), 0);
-    assert.equal(await page.locator('button[data-action="diagram-import-apply"]').isDisabled(), true);
+    assert.equal(await page.locator('button[data-action="diagram-import-apply"]').count(), 0);
     assert.equal(await page.locator('button[data-action="assistant-diagram-map"]').isEnabled(), true);
 
     // Analyze is a deterministic authoring action. Saving it must restore the
@@ -4740,35 +4685,15 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
     assert.equal(await page.locator('#cmdp-diagram-assistant-editor').count(), 1);
     assert.equal(await page.locator('#cmdp-diagram-section-editor').count(), 0);
 
-    await page.locator('button[data-action="assistant-diagram-map"]').click();
-    await page.locator('.notice').filter({ hasText: 'Mapping proposal prepared.' }).waitFor({ state: 'visible', timeout: 10_000 });
-
-    const directApply = page.locator('button[data-action="diagram-import-apply"]');
-    assert.equal(await directApply.isEnabled(), true);
-    const saveResponsePromise = page.waitForResponse((response) =>
-      response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'PUT'
-    );
-    const restoreResponsePromise = page.waitForResponse((response) => response.url().includes('/cmdbuild/custom-api/draft/diagram-import/restore'));
-    await page.locator('button[data-action="save-template"]').click();
-    const saveResponse = await saveResponsePromise;
-    assert.equal(saveResponse.status(), 200, await saveResponse.text());
-    const restoreResponse = await restoreResponsePromise;
-    assert.equal(restoreResponse.status(), 200, await restoreResponse.text());
-    await directApply.waitFor({ state: 'visible', timeout: 30_000 });
-    assert.equal(await directApply.isEnabled(), true, 'Saved Assistant proposal must be restored without repeated analysis.');
-    const noticesAfterSave = await page.locator('.notice').allInnerTexts();
-    assert.equal(noticesAfterSave.some((text) => /предыдущей ревизии шаблона|older template revision/i.test(text)), false, noticesAfterSave.join('\n'));
-
-    const directApplyRequestPromise = page.waitForRequest((request) => request.url().includes('/cmdbuild/custom-api/draft/diagram-import/apply'));
     const directApplyResponsePromise = page.waitForResponse((response) => response.url().includes('/cmdbuild/custom-api/draft/diagram-import/apply'));
     let previewRequestsAfterApply = 0;
     const countPreviewRequestsAfterApply = (request) => {
       if (request.url().includes('/cmdbuild/custom-api/draft/preview') && request.method() === 'POST') previewRequestsAfterApply += 1;
     };
     page.on('request', countPreviewRequestsAfterApply);
-    await directApply.click();
+    await page.locator('button[data-action="assistant-diagram-map"]').click();
     const directApplyResponse = await directApplyResponsePromise;
-    const directApplyRequest = await directApplyRequestPromise;
+    const directApplyRequest = directApplyResponse.request();
     assert.equal(directApplyRequest.postDataJSON().d2Source, d2Source);
     assert.equal(Object.hasOwn(directApplyRequest.postDataJSON(), 'persist'), false, 'D2 Apply must remain a local draft operation until normal Save.');
     const directApplyBody = await directApplyResponse.json();
@@ -4777,7 +4702,7 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
     assert.ok(directApplyBody.spec, JSON.stringify(directApplyBody));
     assert.equal(directApplyBody.template, undefined);
     assert.equal(directApplyBody.versionLog, undefined);
-    await page.waitForTimeout(300);
+    await page.getByText(/D2 mapping (?:применен|was applied)/).waitFor();
     page.off('request', countPreviewRequestsAfterApply);
     assert.equal(previewRequestsAfterApply, 0, 'D2 Apply must not start data preview from Diagram Assistant.');
     assert.equal(await page.locator('#cmdp-diagram-assistant-editor').count(), 1, 'Apply keeps the author in Diagram Assistant.');
@@ -5109,7 +5034,7 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
     const reopenedAppliedBlock = page.locator('[data-diagram-editor-section="d2-mappings"][data-diagram-import-editor-mode="applied"]');
     assert.equal(await reopenedAppliedBlock.isVisible(), true, 'Analyze must not replace the saved mapping shown by Diagram editor.');
     assert.equal(await page.locator('[data-diagram-editor-section="d2-mappings"][data-diagram-import-editor-mode="proposal"]').count(), 0);
-    assert.equal(await reopenedAppliedBlock.locator('button[data-action="diagram-import-apply"]').count(), 0, 'Assistant Apply must remain in Diagram Assistant, not the manual editor.');
+    assert.equal(await reopenedAppliedBlock.locator('button[data-action="diagram-import-apply"]').count(), 0, 'There is no manual Assistant Apply.');
     assert.equal(await reopenedAppliedBlock.locator('button[data-action="diagram-import-update-applied"]').count(), 0);
     assert.equal(await reopenedAppliedBlock.locator('[data-diagram-import-pending-priority]').count(), 0);
     await reopenedStructurePanel.locator('[data-diagram-structure-tree-row]').filter({ hasText: /workstation/i }).first().locator('button[data-action="diagram-structure-select"]').click();
@@ -5352,10 +5277,12 @@ test('Assistant generates an ARM by router Location object group and preview ren
         })
       });
     });
-    assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').isDisabled(), true);
+    assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').count(), 0);
     await page.locator('button[data-action="assistant-flow-prepare"]').click();
     await page.locator('[data-assistant-flow-semantic-plan]').waitFor({ timeout: 60_000 });
     const flowResponsePromise = page.waitForResponse((response) => response.url().includes('/assistant/object-flow/plan'));
+    const applyResponsePromise = page.waitForResponse((response) => response.url().includes('/draft/object-flow/apply'));
+    applyResponsePromise.catch(() => {});
     await page.locator('button[data-action="assistant-flow-generate"]').click();
     const flowResponse = await flowResponsePromise;
     const flowBody = await flowResponse.json();
@@ -5367,11 +5294,8 @@ test('Assistant generates an ARM by router Location object group and preview ren
     assert.ok(flowBody.flow?.selections?.[1]?.rules?.some((rule) => rule.path === 'Location' && rule.op === 'equals' && rule.rightExpression === '${previous.Location}'), JSON.stringify(flowBody));
     assert.equal(flowBody.flow?.operations?.some((operation) => operation.type === 'match'), false, JSON.stringify(flowBody));
     assert.equal(await page.locator('[data-object-selection], [data-matching-block], [data-matching-rule-row]').count(), 0);
-    assert.equal(await page.locator('[data-object-selection], [data-matching-block], [data-matching-rule-row]').count(), 0);
     assert.equal(await page.locator('button[data-action="assistant-flow-preview"]').count(), 0);
-    assert.match(await page.locator('button[data-action="assistant-flow-apply"]').innerText(), /Применить цепочку|Apply data flow/);
-    const applyResponsePromise = page.waitForResponse((response) => response.url().includes('/draft/object-flow/apply'));
-    await page.locator('button[data-action="assistant-flow-apply"]').click();
+    assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').count(), 0);
     let applyResponse;
     try {
       applyResponse = await applyResponsePromise;
@@ -5379,7 +5303,7 @@ test('Assistant generates an ARM by router Location object group and preview ren
       const diagnostic = await page.evaluate(() => ({
         url: location.href,
         notices: Array.from(document.querySelectorAll('.notice,[role="alert"]')).map((node) => node.textContent),
-        applyButton: document.querySelector('button[data-action="assistant-flow-apply"]')?.outerHTML || ''
+        status: document.querySelector('[data-assistant-flow-apply-status]')?.textContent || ''
       }));
       throw new Error(`Assistant Object Flow apply did not start: ${JSON.stringify(diagnostic)} cause=${error.message || String(error)}`);
     }
@@ -5458,7 +5382,6 @@ test('Assistant generates an ARM by router Location object group and preview ren
     for (const field of ['model', 'model2']) await addViewComposerColumn(page, field);
     const finalRowsAfterAutoAdd = await page.locator('[data-view-column-row]').count();
     assert.ok(finalRowsAfterAutoAdd >= finalRowsBeforeAutoAdd + 2, `Final data did not auto-add rows after filling the last empty row: before=${finalRowsBeforeAutoAdd} after=${finalRowsAfterAutoAdd}`);
-    await page.locator('button[data-action="apply-view-composer"]').first().click();
     await page.locator('a[data-designer-section="run"]').click();
     await page.waitForSelector('button[data-action="visualize-editor"]', { timeout: 10_000 });
     await page.locator('button[data-action="visualize-editor"]').first().click();
@@ -5666,18 +5589,16 @@ test('[required:exact-snapshot-url] Designer links retain the published typed pa
     assert.equal(published.status(), 200, await published.text());
     assert.deepEqual((await published.json()).params, { site: 42, enabled: false });
     await page.unroute(publishRoute);
+    assert.equal(await page.locator('[data-run-param-field="site"]').inputValue(), '99');
+    await page.locator('a[data-designer-section="run"]').click();
     await page.waitForFunction(() => {
-      const url = new URL(document.getElementById('cmdp-run-launch-url').href);
-      return url.searchParams.get('snapshotParams') === '[["enabled",false],["site",42]]';
+      const href = document.getElementById('cmdp-run-launch-url')?.href;
+      return href && new URL(href).searchParams.get('snapshotParams') === '[["enabled",false],["site",42]]';
     });
     const htmlLink = await page.locator('#cmdp-run-launch-url').getAttribute('href');
     const jsonLink = await page.locator('#cmdp-run-launch-json-url').getAttribute('href');
     assert.deepEqual(JSON.parse(new URL(htmlLink).searchParams.get('snapshotParams')), [['enabled', false], ['site', 42]]);
-    assert.equal(await page.locator('[data-run-param-field="site"]').inputValue(), '99');
-    await page.locator('a[data-designer-section="run"]').click();
-    await page.evaluate(() => { window.open = (url) => { window.cmdpTestOpenedReport = new URL(url, location.origin).href; }; });
-    await page.locator('.designer-actionbar [data-action="visualize-external"]').click();
-    assert.equal(await page.evaluate(() => window.cmdpTestOpenedReport), htmlLink);
+    assert.equal(await page.locator('.designer-actionbar #cmdp-run-launch-url').getAttribute('target'), '_blank');
     const viewerCookies = await page.context().cookies();
     await page.context().clearCookies();
     const json = await page.request.get(jsonLink);
@@ -5835,7 +5756,8 @@ test('[required:snapshot-refresh] Static reports reread, refresh personally or r
         await page.route(route, intercept);
         page.once('dialog', (dialog) => dialog.accept());
         await Promise.all([page.waitForResponse(refreshRequest), action(page, 'refresh').click()]);
-        await status.filter({ hasText: id }).waitFor();
+        await status.locator('xpath=self::*[contains(@class, "snapshot-error")]').waitFor();
+        await page.locator('[data-snapshot-diagnostics] summary').filter({ hasText: id }).waitFor();
         assert.equal(await check.isVisible(), Boolean(unknown));
         assert.equal(await row(page, 'New shared value').isVisible(), true);
         if (unknown) {
@@ -6182,13 +6104,14 @@ test('[required:publication-outcome] Designer distinguishes a proven deadline fr
       await page.locator('#cmdp-publish-params-mode').selectOption('ignore');
       await page.locator('a[data-designer-section="templates"]').click();
       const other = page.locator(`[data-action="select-template"]:not([data-code="${code}"])`).first();
+      page.once('dialog', (dialog) => dialog.accept());
       await other.click();
       await page.locator('a[data-designer-section="publication"]').click();
       const failed = page.waitForEvent('requestfailed', isPublish);
       releaseDisconnect();
       await failed;
-      assert.equal(await check.count(), 0);
-      assert.equal(await details.count(), 0);
+      assert.equal(await check.isVisible(), false);
+      assert.equal(await details.locator('summary').filter({ hasText: interruptedId }).count(), 0);
       await page.locator('a[data-designer-section="templates"]').click();
       await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
       await page.locator('a[data-designer-section="publication"]').click();
@@ -6238,7 +6161,7 @@ test('[required:publication-outcome] Designer distinguishes a proven deadline fr
   });
 });
 
-test('[required:large-report-tables] Viewer selects a key and lazily opens grouped rows in dynamic and static reports', {
+test('[required:large-report-tables] Viewer selects a key and switches between Summary and Rows in dynamic and static reports', {
   skip: skipReason || (!useExactSnapshotFixture && process.env.CMDBDYNAMIC_E2E_WRITE !== '1' && 'Set CMDBDYNAMIC_E2E_WRITE=1 to use temporary templates.'),
   timeout: 75_000
 }, async () => {
@@ -6327,12 +6250,19 @@ test('[required:large-report-tables] Viewer selects a key and lazily opens group
         assert.equal(await mainRow.nth(0).locator('td').nth(1).textContent(), '1');
         assert.equal(await table.locator('[data-large-row-search]').count(), 0);
         assert.equal(await table.locator('[data-large-action="sort"]').count(), 0);
-        assert.equal(await table.locator('[data-large-detail-content]').count(), 0);
-        await table.locator('[data-large-action="details"]').click();
-        await table.locator('[data-large-detail-content]').getByText(label, { exact: true }).waitFor();
+        assert.equal(await table.locator('[data-large-rows] thead th').count(), 2);
+        assert.equal(await table.locator('[data-large-action="details"], [data-large-detail-row]').count(), 0);
+        await tab.locator('[data-large-view="rows"]').click();
+        await mainRow.getByText(label, { exact: true }).waitFor();
+        assert.equal(await picker.textContent(), label);
+        await tab.locator('[data-large-view="summary"]').click();
+        await mainRow.locator('td').nth(1).getByText('1', { exact: true }).waitFor();
+        assert.equal(await table.locator('[data-large-action="details"], [data-large-detail-row]').count(), 0);
         assert.ok(requests.every((endpoint) => endpoint.pathname.includes('/' + collection + '/')));
-        assert.deepEqual([...new Set(requests.map((endpoint) => JSON.parse(endpoint.searchParams.get('cmdpTable')).op))],
-          ['options', 'rows', 'details']);
+        const queries = requests.map((endpoint) => JSON.parse(endpoint.searchParams.get('cmdpTable')));
+        assert.deepEqual([...new Set(queries.map(({ op }) => op))], ['options', 'rows']);
+        assert.deepEqual(queries.filter(({ op }) => op === 'rows').map(({ view }) => view || 'summary'),
+          ['summary', 'rows', 'summary']);
       } finally {
         tab.off('request', onRequest);
       }
@@ -6938,10 +6868,10 @@ test('Object Group exposes one right expression for parameters and previous-resu
       });
       await page.locator('button[data-action="assistant-flow-prepare"]').click();
       await page.locator('[data-assistant-flow-semantic-plan]').waitFor({ timeout: 30_000 });
+      const applied = page.waitForResponse((response) => response.url().includes('/draft/object-flow/apply'));
       await page.locator('button[data-action="assistant-flow-generate"]').click();
-      await page.waitForFunction(() => !document.querySelector('button[data-action="assistant-flow-apply"]')?.disabled, null, { timeout: 30_000 });
-      await page.locator('button[data-action="assistant-flow-apply"]').click();
-      await page.waitForFunction(() => /изменения готовы|changes are ready/i.test(String(document.querySelector('.notice')?.textContent || '')), null, { timeout: 30_000 });
+      assert.equal((await applied).status(), 200);
+      await page.locator('[data-assistant-flow-apply-status]').filter({ hasText: /цепочка применена|flow applied/i }).waitFor();
 
       await page.locator('a[data-designer-section="object-group"]').click();
       await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
@@ -6979,6 +6909,26 @@ async function withPage(fn, options = {}) {
   } finally {
     await browser.close();
   }
+}
+
+async function selectObjectGroupClass(page, selection, className) {
+  const field = selection.locator('input[type="hidden"][data-object-selection-field="className"]');
+  const picker = field.locator('xpath=ancestor::*[@data-catalog-field-picker][1]');
+  const option = picker.locator(`[data-action="catalog-field-picker-select"][data-catalog-field-picker-value=${JSON.stringify(className)}]`);
+  const next = picker.locator('[data-catalog-field-picker-page="next"]:enabled');
+  const search = async () => {
+    await picker.locator('[data-action="catalog-field-picker-toggle"]').click();
+    await picker.locator('[data-catalog-field-picker-search]').fill(className);
+    while (!await option.isVisible() && await next.isVisible()) await next.click();
+    return option.isVisible();
+  };
+  if (!await search()) {
+    await page.locator('#cmdp-catalog-header').click();
+    await page.locator('#cmdp-catalog-lamp.loading').waitFor({ state: 'detached', timeout: 60_000 });
+    assert.ok(await search(), `Class ${className} was not found after catalog sync.`);
+  }
+  await option.click();
+  assert.equal(await field.inputValue(), className);
 }
 
 async function objectGroupSelections(page) {

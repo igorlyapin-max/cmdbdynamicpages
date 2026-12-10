@@ -371,7 +371,8 @@ export function createAssistantDiagnosticsStore({ redisCommand, keyPrefix = 'cmd
       safe.diagnostics = { actualBytes: cleaned.actualBytes, redacted: cleaned.redacted || bodySizes.some((body) => body.redacted),
         truncated: bodySizes.some((body) => body.truncated), omitted: false };
       const summary = { id, traceId: id };
-      for (const field of ['requestId', 'templateCode', 'action', 'mode', 'startedAt', 'finishedAt', 'statusCode', 'status']) {
+      for (const field of ['requestId', 'templateCode', 'action', 'mode', 'startedAt', 'finishedAt', 'statusCode', 'status',
+        'refreshOutcome', 'refreshCode', 'snapshotOutcome']) {
         const value = safe[field];
         if (typeof value === 'string') summary[field] = value.slice(0, 256);
         else if (typeof value === 'number' && Number.isFinite(value)) summary[field] = value;

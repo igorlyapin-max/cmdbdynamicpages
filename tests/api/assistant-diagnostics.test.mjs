@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 
 async function listen(t, server) {
@@ -65,6 +65,14 @@ async function fixture(t, options = {}) {
           const n = Number(args[1]);
           const keys = args.slice(2, 2 + n);
           const argv = args.slice(2 + n);
+          if (keys[0].includes(':report-source-epoch:')) {
+            const [action, cooldown, nonce] = argv;
+            const refresh = action !== '0';
+            const value = refresh ? `${Date.now()}:${nonce}` : read(keys[0]) || `0:${nonce}`;
+            strings.set(keys[0], { value, until: Infinity });
+            socket.write(resp([value, refresh ? 'refresh' : 'read', refresh ? Number(cooldown) : 0]));
+            continue;
+          }
           const index = (indexes.get(keys[0]) || []).filter((key) => read(key) !== null);
           indexes.set(keys[0], index);
           const total = () => index.reduce((sum, key) => sum + Buffer.byteLength(read(key) || ''), 0);
@@ -122,33 +130,52 @@ async function fixture(t, options = {}) {
   });
   const llmPort = await listen(t, llm);
   const runtime = { assistant: { llm: { enabled: true, model: 'test-model', baseUrl: `http://127.0.0.1:${llmPort}`, maxTokens: 4567 }, mcp: { enabled: true } } };
+  const configCards = new Map(['Cst_QueryTool', 'Trace_QueryTool'].map((root) => [root, {
+    _id: 1, Code: root, RootCode: root, Active: true, Description: `Settings for ${root}`, RuntimeConfigJson: JSON.stringify(runtime)
+  }]));
   const configWrites = [];
   const upstream = http.createServer(async (req, res) => {
     const auth = req.headers['cmdbuild-authorization'];
     let data;
     let status = 200;
+    let total;
     const path = new URL(req.url, 'http://mock').pathname;
+    const configPath = /\/(Cst|Trace)_QueryToolConfig\/cards(\/1)?$/.exec(path);
     if (path.endsWith('/sessions/current')) {
-      status = auth === 'expired-test-session' ? 401 : 200;
+      status = auth === 'expired-test-session' || options.sessionExpired?.(auth) ? 401 : 200;
       data = { username: 'test', rolePrivileges: { admin_classes_modify: auth !== 'reader-test-session' } };
-    } else if (req.method === 'PUT' && path.endsWith('/Cst_QueryToolConfig/cards/1')) {
-      let text = ''; for await (const chunk of req) text += chunk;
-      data = { _id: 1, ...JSON.parse(text) }; configWrites.push(data);
-      Object.assign(runtime, typeof data.RuntimeConfigJson === 'string' ? JSON.parse(data.RuntimeConfigJson) : data.RuntimeConfigJson);
+    } else if (configPath) {
+      const root = `${configPath[1]}_QueryTool`;
+      const card = configCards.get(root);
+      if (req.method === 'PUT' || req.method === 'POST') {
+        let text = ''; for await (const chunk of req) text += chunk;
+        const payload = JSON.parse(text);
+        status = options.configWriteStatus?.(auth) ?? 200;
+        if (status === 200) {
+          configWrites.push({ root, method: req.method, payload });
+          data = Object.assign(card, payload);
+        }
+      } else {
+        const override = options.configRead?.(card);
+        data = override?.data ?? [card];
+        status = override?.status ?? 200;
+        total = override?.total;
+      }
     } else if (/\/(Cst|Trace)_QueryToolConfig$/.test(path)) data = { _can_read: auth !== 'denied-test-session' };
-    else if (/\/(Cst|Trace)_QueryToolConfig\/cards$/.test(path)) {
-      const root = path.split('/').at(-2).replace(/Config$/, '');
-      data = [{ _id: 1, Code: root, RootCode: root, RuntimeConfigJson: JSON.stringify(runtime) }];
-    } else if (/\/(Cst|Trace)_QueryTemplate$/.test(path)) data = { _can_create: true, _can_read: true };
-    else if (/\/(Cst|Trace)_QueryTemplate\/cards$/.test(path)) data = options.templates || [];
+    else if (/\/(Cst|Trace)_QueryTemplate$/.test(path)) data = { _can_create: true, _can_read: true };
+    else if (/\/(Cst|Trace)_QueryTemplate\/cards$/.test(path)) {
+      await options.templateReadWait?.();
+      data = options.templates || [];
+    }
     else if (path.endsWith('/classes')) data = [{ name: 'Asset', description: 'Asset', _can_read: true, active: true }];
     else if (path.endsWith('/classes/Asset')) data = { name: 'Asset', description: 'Asset', _can_read: true, active: true };
+    else if (path.endsWith('/classes/Asset/attributes') && options.assetAttributes) data = options.assetAttributes;
     else if (path.endsWith('/classes/Asset/cards')) data = options.assetCards || [];
     else if (path.includes('/classes/Asset/cards/')) data = options.assetCards?.find((card) => path.endsWith(`/cards/${card._id}`));
     else if (options.failingClass && path.endsWith(`/classes/${options.failingClass}/cards`)) { status = 400; data = { detail: options.upstreamFailure }; }
     else data = [];
     res.writeHead(status, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ success: status === 200, data, meta: { total: Array.isArray(data) ? data.length : 1 } }));
+    res.end(JSON.stringify({ success: status === 200, data, meta: { total: total ?? (Array.isArray(data) ? data.length : 1) } }));
   });
   const upstreamPort = await listen(t, upstream);
   const reserve = net.createServer();
@@ -176,17 +203,20 @@ async function fixture(t, options = {}) {
     assert.ok(Date.now() < deadline && child.exitCode === null, logs);
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
-  async function request(path, { method = 'GET', body, rawBody, session = 'admin-test-session', csrf = true } = {}) {
-    const headers = { cookie: `CMDBuild-Authorization=${session}`, origin, 'content-type': 'application/json' };
-    if (method !== 'GET' && csrf) {
+  async function request(path, { method = 'GET', body, rawBody, session = 'admin-test-session', csrf = true, requestOrigin = origin,
+    headers: extraHeaders = {} } = {}) {
+    const headers = { cookie: `CMDBuild-Authorization=${session}`, origin: requestOrigin, 'content-type': 'application/json' };
+    if (typeof csrf === 'string') {
+      headers['x-cmdbdynamicpages-csrf'] = csrf;
+    } else if (method !== 'GET' && csrf) {
       const response = await fetch(origin + '/cmdbuild/custom-api/csrf', { headers });
       headers['x-cmdbdynamicpages-csrf'] = (await response.json()).token;
     }
-    const response = await fetch(origin + '/cmdbuild/custom-api' + path, { method, headers,
+    const response = await fetch(origin + '/cmdbuild/custom-api' + path, { method, headers: { ...headers, ...extraHeaders },
       ...(rawBody !== undefined ? { body: rawBody } : body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10000) });
     return { status: response.status, headers: response.headers, json: await response.json() };
   }
-  return { request, outgoing, writes, runtime, configWrites, logs: () => logs, unavailable: () => { unavailable = true; },
+  return { request, outgoing, writes, runtime, configCards, configWrites, logs: () => logs, unavailable: () => { unavailable = true; },
     hangDiagnostics: () => { hanging = true; }, releaseDiagnostics: () => { hanging = false; for (const socket of heldSockets) socket.destroy(); heldSockets.clear(); } };
 }
 
@@ -399,6 +429,245 @@ async function exportFinishedTrace(f, response, mode, root = 'Trace_QueryTool') 
   return trace;
 }
 
+test('report refresh capture groups only admitted server requests and the browser receipt by refresh ID', async (t) => {
+  const root = 'Trace_QueryTool';
+  const otherRoot = 'Cst_QueryTool';
+  const templateCode = 'RefreshDiagnostics';
+  const browserSession = 'reader-test-session';
+  const cardCode = 'PrivateRefreshCardCode';
+  const cardDescription = 'PrivateRefreshCardDescription';
+  const parameter = 'PrivateRefreshParameter';
+  const forbidden = 'PrivateRefreshReceiptBody';
+  let sessionExpired = false;
+  const spec = {
+    version: 1, params: { chosen: { type: 'string', default: cardCode }, note: { type: 'string', default: parameter } },
+    steps: [{ type: 'selectCards', className: 'Asset', as: 'assets',
+      filters: [{ path: 'Code', op: 'equals', valueParam: 'chosen' }] }],
+    result: { tables: [{ name: 'assets', columns: ['Code'], presentation: { largeTable: {
+      mode: 'key', selector: { kind: 'class', source: 'Asset', idField: 'Code', labelField: 'Description', matchField: 'Code', parameter: 'chosen' }
+    } } }] }
+  };
+  const f = await fixture(t, {
+    sessionExpired: (auth) => sessionExpired && auth === browserSession,
+    templates: [{ _id: 1, Code: templateCode, Active: true, SpecJson: JSON.stringify(spec) },
+      { _id: 2, Code: 'StaticRefreshDiagnostics', Active: true, SpecJson: JSON.stringify({
+        ...spec, publish: { mode: 'staticSnapshot', paramsMode: 'ignore', warningAccepted: true }
+      }) }],
+    assetCards: [{ _id: 91825641, Code: cardCode, Description: cardDescription }],
+    assetAttributes: ['Code', 'Description'].map((name) => ({ name, type: 'string', active: true, _can_read: true }))
+  });
+  const base = '/templates/' + templateCode;
+  const headers = (id, requestId = id) => ({ 'X-CMDP-Refresh-ID': id, 'X-Request-ID': requestId });
+  const control = (scope, mode) => f.request('/assistant/diagnostics/capture?root=' + scope,
+    mode ? { method: 'POST', body: { mode, confirmed: true, durationSec: 60 } } : { method: 'DELETE' });
+  const list = async (id, scope = root, code = templateCode) => {
+    const query = new URLSearchParams({ root: scope, requestId: id, templateCode: code });
+    const result = await f.request('/assistant/diagnostics/traces?' + query);
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    return result.json.traces;
+  };
+  const run = (id, extra = {}, options = {}) => f.request(base + '/run?' + new URLSearchParams({
+    root, refresh: '1', cmdpTableShell: '1', note: parameter, ...extra
+  }), { session: browserSession, headers: headers(id), ...options });
+  const child = (id, requestId, phase, args = {}) => f.request(base + (phase === 'dependents' ? '/run?' : '/table-page?') +
+    new URLSearchParams({ root, cmdpTableShell: '1', note: parameter, cmdpTable: JSON.stringify({ op: phase, table: 'assets', ...args }) }),
+  { session: browserSession, headers: headers(id, requestId) });
+  const body = { outcome: 'display_replaced', phase: 'render', reason: 'none' };
+  const receipt = (id, options = {}, scope = root) => f.request(base + '/refresh-diagnostics?root=' + scope,
+    { method: 'POST', body, session: browserSession, headers: headers(id, randomUUID()), ...options });
+
+  const offId = randomUUID();
+  const off = await run(offId);
+  assert.equal(off.status, 200, JSON.stringify(off.json));
+  assert.equal(off.headers.get('x-cmdp-refresh-captured'), null);
+  const offReceipt = await receipt(offId);
+  assert.equal(offReceipt.status, 202);
+  assert.equal(offReceipt.json.accepted, false);
+  assert.deepEqual(await list(offId), []);
+
+  assert.equal((await control(otherRoot, 'Basic')).status, 200, 'foreign root must also be capturing for the isolation check');
+  let lastId;
+  for (const mode of ['Basic', 'Verbose']) {
+    assert.equal((await control(root, mode)).status, 200);
+    const id = lastId = randomUUID();
+    const primaryHttpId = mode === 'Basic' ? id : randomUUID();
+    const primary = await run(id, {}, { headers: headers(id, primaryHttpId) });
+    assert.equal(primary.status, 200, JSON.stringify(primary.json));
+    assert.equal(primary.json.cache.status, 'refresh');
+    assert.equal(primary.headers.get('x-cmdp-refresh-captured'), '1');
+    assert.equal(primary.headers.get('x-request-id'), primaryHttpId);
+    const childIds = { options: randomUUID(), dependents: randomUUID(), rows: randomUUID(), rejectedRows: randomUUID() };
+    const options = await child(id, childIds.options, 'options');
+    assert.equal(options.status, 200, JSON.stringify(options.json));
+    assert.match(JSON.stringify(options.json), new RegExp(cardDescription));
+    const dependents = await child(id, childIds.dependents, 'dependents', { changed: ['assets'], selections: [] });
+    assert.equal(dependents.status, 200, JSON.stringify(dependents.json));
+    const page = await child(id, childIds.rows, 'rows', { key: options.json.items[0].key });
+    assert.equal(page.status, 200, JSON.stringify(page.json));
+    assert.ok(page.json.table.rows.some((row) => row.Code === cardCode), JSON.stringify(page.json));
+    const missingTable = 'PrivateMissingRefreshTable';
+    const rows = await child(id, childIds.rejectedRows, 'rows', { table: missingTable });
+    assert.ok(rows.status >= 400, JSON.stringify(rows.json));
+    for (const denied of [
+      await receipt(id, { session: 'admin-test-session' }), await receipt(id, {}, otherRoot), await receipt(randomUUID())
+    ]) {
+      assert.equal(denied.status, 202);
+      assert.equal(denied.json.accepted, false);
+    }
+    assert.deepEqual(await list(id, otherRoot), []);
+    const deniedCsrf = await receipt(id, { csrf: false });
+    assert.equal(deniedCsrf.status, 403);
+    const csrf = await f.request('/csrf', { session: browserSession });
+    assert.equal(csrf.status, 200);
+    sessionExpired = true;
+    try {
+      assert.equal((await receipt(id, { csrf: csrf.json.token })).status, 401);
+    } finally {
+      sessionExpired = false;
+    }
+    const wrongId = await receipt('not-uuid');
+    assert.equal(wrongId.status, 400);
+    assert.equal(wrongId.json.code, 'refresh_diagnostic_invalid_id');
+    for (const invalidBody of [{ ...body, detail: forbidden }, { ...body, httpRequestId: forbidden }]) {
+      const invalid = await receipt(id, { body: invalidBody });
+      assert.equal(invalid.status, 400);
+      assert.equal(invalid.json.code, 'refresh_diagnostic_invalid_receipt');
+    }
+    const browser = mode === 'Basic' ? { ...body, httpRequestId: id }
+      : { outcome: 'display_preserved', phase: 'rows', reason: 'http_error', httpRequestId: childIds.rejectedRows };
+    const accepted = await receipt(id, { body: browser });
+    assert.equal(accepted.status, 202);
+    assert.equal(accepted.json.accepted, true);
+    let summaries;
+    await waitUntil(async () => (summaries = await list(id)).length >= 6, 'Refresh server or browser trace was not persisted.');
+    assert.deepEqual(summaries.map(({ action }) => action).sort(),
+      ['browser', 'dependents', 'options', 'rows', 'rows', 'run'].map((phase) => 'report-refresh.' + phase).sort());
+    assert.deepEqual(await list(childIds.rows), [], 'child HTTP ID is not the refresh group ID');
+    assert.deepEqual(await list(id, root, 'AnotherTemplate'), []);
+    const traces = new Map();
+    for (const { id: traceId, action } of summaries) {
+      const response = await f.request('/assistant/diagnostics/traces/' + traceId + '/export?root=' + root);
+      assert.equal(response.status, 200);
+      const { trace } = response.json;
+      assert.equal(trace.requestId, id);
+      assert.equal(trace.mode, mode);
+      assert.equal(trace.templateCode, templateCode);
+      assert.equal(trace.spans.length, 1);
+      const [span] = trace.spans;
+      assert.equal(span.request, undefined);
+      assert.equal(span.response, undefined);
+      traces.set(action === 'report-refresh.browser' ? 'browser' : span.metadata.httpRequestId, span);
+    }
+    const serverTrace = (phase, httpRequestId, statusCode, outcome) => {
+      const span = traces.get(httpRequestId);
+      assert.equal(span.kind, 'bff');
+      assert.equal(span.statusCode, statusCode);
+      assert.equal(span.metadata.phase, phase);
+      assert.equal(span.metadata.httpRequestId, httpRequestId);
+      assert.equal(span.metadata.outcome, outcome);
+      if (mode === 'Basic') assert.equal(span.metadata.limits, undefined);
+      else assert.ok(Array.isArray(span.metadata.limits));
+    };
+    serverTrace('run', primaryHttpId, primary.status, 'completed');
+    serverTrace('options', childIds.options, options.status, 'completed');
+    serverTrace('dependents', childIds.dependents, dependents.status, 'completed');
+    serverTrace('rows', childIds.rows, page.status, 'completed');
+    serverTrace('rows', childIds.rejectedRows, rows.status, 'rejected');
+    assert.equal(traces.get(primaryHttpId).metadata.cacheStatus, 'refresh');
+    assert.equal(traces.get('browser').kind, 'browser');
+    assert.deepEqual(traces.get('browser').metadata, {
+      phase: 'browser', failedPhase: browser.phase, outcome: browser.outcome, reason: browser.reason, httpRequestId: browser.httpRequestId
+    });
+    for (const marker of [cardCode, cardDescription, '91825641', parameter, forbidden, browserSession, missingTable]) {
+      assert.ok(!JSON.stringify([...traces.values()]).includes(marker), marker);
+      assert.ok(!JSON.stringify(f.writes).includes(marker), marker);
+    }
+  }
+
+  const snapshotId = randomUUID();
+  const staticCode = 'StaticRefreshDiagnostics';
+  const snapshot = await f.request('/templates/' + staticCode + '/refresh-snapshot?root=' + root, {
+    method: 'POST', session: browserSession, headers: headers(snapshotId),
+    body: { expectedMode: 'shared', expectedSnapshotRevision: 'a'.repeat(64) }
+  });
+  assert.equal(snapshot.status, 409, JSON.stringify(snapshot.json));
+  assert.equal(snapshot.headers.get('x-cmdp-refresh-captured'), '1');
+  let snapshotTrace;
+  await waitUntil(async () => {
+    [snapshotTrace] = await list(snapshotId, root, staticCode);
+    return Boolean(snapshotTrace);
+  }, 'Static refresh precondition was not traced.');
+  const exported = await f.request('/assistant/diagnostics/traces/' + snapshotTrace.id + '/export?root=' + root);
+  assert.equal(exported.status, 200);
+  assert.equal(exported.json.trace.requestId, snapshotId);
+  const { cacheStatus, ...metadata } = exported.json.trace.spans[0].metadata;
+  assert.ok(!cacheStatus, 'A precondition conflict has no cache outcome.');
+  assert.deepEqual(metadata, {
+    phase: 'snapshot', serverPhase: 'precondition', method: 'POST', httpRequestId: snapshotId, statusCode: 409,
+    outcome: 'rejected', code: 'snapshot_refresh_conflict', snapshotMode: 'shared', snapshotOutcome: 'not_replaced', limits: []
+  });
+
+  assert.equal((await control(root)).status, 200);
+  const before = await list(lastId);
+  assert.equal(before.length, 6);
+  const stopped = await receipt(lastId, { body: { ...body, outcome: 'cancelled' } });
+  assert.equal(stopped.status, 202);
+  assert.equal(stopped.json.accepted, false);
+  assert.deepEqual(await list(lastId), before);
+});
+
+test('report refresh capture is nonblocking and never admits a new request after expiry', async (t) => {
+  const templateCode = 'NonblockingRefresh';
+  let pause;
+  const spec = { version: 1,
+    steps: [{ type: 'selectCards', className: 'Asset', as: 'assets', limit: 2 }],
+    result: { tables: [{ name: 'assets', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } }] } };
+  const f = await fixture(t, {
+    templates: [{ _id: 1, Code: templateCode, Active: true, SpecJson: JSON.stringify(spec) }],
+    assetCards: [{ _id: 7, Code: 'Fixture' }],
+    assetAttributes: [{ name: 'Code', type: 'string', active: true, _can_read: true }],
+    templateReadWait: () => pause
+  });
+  const run = (id = randomUUID()) =>
+    f.request('/templates/' + templateCode + '/run?refresh=1&cmdpTableShell=1', {
+      headers: { 'X-CMDP-Refresh-ID': id, 'X-Request-ID': id }
+    });
+  const activated = await f.request('/assistant/diagnostics/capture', {
+    method: 'POST', body: { mode: 'Verbose', confirmed: true, durationSec: 10 }
+  });
+  assert.equal(activated.status, 200);
+  f.hangDiagnostics();
+  try {
+    const started = Date.now();
+    const result = await run();
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    assert.equal(result.headers.get('x-cmdp-refresh-captured'), '1');
+    assert.ok(Date.now() - started < 1500, 'Refresh must not await a trace write.');
+  } finally { f.releaseDiagnostics(); }
+
+  const short = await f.request('/assistant/diagnostics/capture', {
+    method: 'POST', body: { mode: 'Basic', confirmed: true, durationSec: 1 }
+  });
+  assert.equal(short.status, 200);
+  const id = randomUUID();
+  let unblock;
+  pause = new Promise((resolve) => { unblock = resolve; });
+  const started = run(id);
+  let summary;
+  const list = async () => (await f.request('/assistant/diagnostics/traces?requestId=' + id)).json.traces?.[0];
+  try {
+    await waitUntil(async () => (summary = await list())?.status === 'in_progress', 'Refresh start was not traced.');
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Date.parse(short.json.status.activeUntil) - Date.now()) + 50));
+  } finally { unblock(); await started; }
+  assert.equal((await started).status, 200);
+  const traceId = summary.id;
+  await waitUntil(async () => (summary = await list())?.status === 'completed', 'An admitted refresh must finish its trace after expiry.');
+  assert.equal(summary.id, traceId);
+  const expired = await run();
+  assert.equal(expired.status, 200, JSON.stringify(expired.json));
+  assert.equal(expired.headers.get('x-cmdp-refresh-captured'), null);
+});
+
 test('draft Apply uses root and template scope and stores only allowlisted metadata', async (t) => {
   const spec = { result: { tables: [] }, steps: [], version: 1 };
   const secret = 'fixture-apply-password';
@@ -576,6 +845,181 @@ test('malformed provider credentials are masked in actual trace writes and expor
     assert.equal(JSON.stringify(f.writes).includes(secret), false);
     assert.equal(f.logs().includes(secret), false);
   }
+});
+
+const assistantDiagnosticsConfigPath = '/config?root=Trace_QueryTool&scope=assistant-diagnostics';
+const diagnosticsPolicy = {
+  captureDurationSec: 7200, retentionSec: 30000, maxBodyBytes: 30000, maxTraceBytes: 20000, maxStoredBytes: 10000
+};
+
+test('scoped Assistant settings patch preserves other settings, diagnostics and config-card permissions', async (t) => {
+  let configRead;
+  let expired = false;
+  const expiringSession = 'assistant-settings-expiring-session';
+  const f = await fixture(t, {
+    configRead: (card) => configRead?.(card),
+    configWriteStatus: (auth) => auth === 'config-readonly-session' ? 403 : 200,
+    sessionExpired: (auth) => expired && auth === expiringSession
+  });
+  const root = 'Trace_QueryTool';
+  const path = '/config?root=' + root + '&scope=assistant';
+  const save = (assistant, options = {}) => f.request(path, { method: 'PUT', body: {
+    active: true, description: 'ignored', runtimeConfig: {
+      assistant, executionLimits: { maxRowsMax: 123 }, runtimeCache: { refreshCooldownSec: 1 }, d2: { ignored: true }
+    }
+  }, ...options });
+  const card = f.configCards.get(root);
+  card.Active = false;
+  const stored = {
+    assistant: { ...f.runtime.assistant, prompt: { extension: 'keep' }, diagnostics: diagnosticsPolicy,
+      extension: { keep: true } },
+    runtimeCache: { refreshCooldownSec: 240, extension: true },
+    executionLimits: { reportPageSize: 19 }, d2: { render: { enabled: false } }
+  };
+  card.RuntimeConfigJson = JSON.stringify(stored);
+  const otherRoot = structuredClone(f.configCards.get('Cst_QueryTool'));
+  const assistant = {
+    llm: { model: 'scoped-report-model', maxTokens: 7654, responseFormat: 'prompt', allowedBaseUrls: ['ignored'] },
+    mcp: { maxClasses: 123 },
+    semanticPlan: { checkpointTtlSec: 600 },
+    prompt: { system: 'Scoped system prompt' },
+    diagnostics: { captureDurationSec: 0 }, extension: 'ignored'
+  };
+  const updated = await save(assistant, { session: 'reader-test-session' });
+  assert.equal(updated.status, 200, JSON.stringify(updated.json));
+  assert.equal(updated.json.config.active, false);
+  assert.equal(updated.json.config.description, 'Settings for ' + root);
+  assert.deepEqual(JSON.parse(card.RuntimeConfigJson), { ...stored, assistant: {
+    ...stored.assistant, llm: { ...stored.assistant.llm, model: assistant.llm.model, maxTokens: 7654, responseFormat: 'prompt' },
+    mcp: { ...stored.assistant.mcp, maxClasses: 123 }, semanticPlan: assistant.semanticPlan,
+    prompt: { ...stored.assistant.prompt, system: assistant.prompt.system }
+  } });
+  assert.deepEqual(f.configCards.get('Cst_QueryTool'), otherRoot);
+  assert.deepEqual(f.configWrites.map(({ root, method, payload }) => [root, method, Object.keys(payload)]),
+    [['Trace_QueryTool', 'PUT', ['RuntimeConfigJson']]]);
+  assert.equal((await save(assistant, { csrf: false })).status, 403);
+  assert.equal((await save(assistant, { requestOrigin: 'https://other-origin.test' })).status, 403);
+  assert.equal((await save(assistant, { session: 'config-readonly-session' })).status, 403);
+  const csrf = await f.request('/csrf', { session: expiringSession });
+  assert.equal(csrf.status, 200);
+  expired = true;
+  assert.equal((await save(assistant, { session: expiringSession, csrf: csrf.json.token })).status, 401);
+  for (const invalid of [null, {}, { diagnostics: diagnosticsPolicy }, { llm: [] },
+    { llm: { maxTokens: 0 } }, { llm: { responseFormat: 'invalid' } }, { mcp: { timeoutMs: 0 } }]) {
+    const result = await save(invalid);
+    assert.equal(result.status, 422, JSON.stringify(result.json));
+    assert.equal(result.json.code, 'runtime_config_invalid');
+  }
+  for (const unreliable of [
+    () => ({ status: 503 }), (card) => ({ data: [card], total: 2 }),
+    (card) => ({ data: [card, { ...card, _id: 2 }] }),
+    (card) => ({ data: [{ ...card, RuntimeConfigJson: '{"assistant":{"llm":[]}}' }] })
+  ]) {
+    configRead = unreliable;
+    const result = await save(assistant);
+    assert.equal(result.status, 502);
+    assert.equal(result.json.code, 'runtime_config_unavailable');
+  }
+  assert.equal(f.configWrites.length, 1, 'failed Assistant patch must not write');
+});
+
+test('scoped diagnostics config updates only the selected root policy and unscoped saves preserve it unless explicit', async (t) => {
+  const f = await fixture(t);
+  const card = f.configCards.get('Trace_QueryTool');
+  const stored = {
+    ...structuredClone(f.runtime),
+    runtimeCache: { refreshCooldownSec: 240 }, executionLimits: { reportPageSize: 19 }
+  };
+  stored.assistant.prompt = { fixturePrompt: 'retain me verbatim' };
+  card.RuntimeConfigJson = JSON.stringify(stored);
+  const otherRoot = structuredClone(f.configCards.get('Cst_QueryTool'));
+  const update = await f.request(assistantDiagnosticsConfigPath, { method: 'PUT', body: {
+    active: false, description: 'must not be saved', runtimeConfig: {
+      assistant: { diagnostics: diagnosticsPolicy, llm: { model: 'ignored' }, prompt: {} },
+      executionLimits: { reportPageSize: 99 }, runtimeCache: { refreshCooldownSec: 1 }
+    }
+  } });
+  assert.equal(update.status, 200);
+  assert.equal(update.json.root, 'Trace_QueryTool');
+  assert.equal(update.json.config.active, true);
+  assert.equal(update.json.config.description, 'Settings for Trace_QueryTool');
+  assert.deepEqual(update.json.config.runtimeConfig.assistant.diagnostics, diagnosticsPolicy);
+  const effective = { ...diagnosticsPolicy, captureDurationSec: 3600, maxBodyBytes: 10000, maxTraceBytes: 10000 };
+  assert.deepEqual(update.json.effectiveAssistantDiagnostics, effective);
+  assert.ok(update.json.diagnostics.limits.some(({ settingPath, requested, effectiveLimit }) =>
+    settingPath === 'assistant.diagnostics.maxBodyBytes' && requested === 30000 && effectiveLimit === 10000));
+  assert.ok(update.json.warnings.some((warning) => warning.includes('assistant.diagnostics.maxBodyBytes')));
+  assert.deepEqual(f.configWrites.map(({ root, method, payload }) => [root, method, Object.keys(payload)]),
+    [['Trace_QueryTool', 'PUT', ['RuntimeConfigJson']]]);
+  assert.deepEqual(JSON.parse(card.RuntimeConfigJson), { ...stored, assistant: { ...stored.assistant, diagnostics: diagnosticsPolicy } });
+  assert.deepEqual(f.configCards.get('Cst_QueryTool'), otherRoot);
+  const status = await f.request('/assistant/diagnostics/status?root=Trace_QueryTool');
+  assert.equal(status.status, 200);
+  assert.equal(status.json.status.mode, 'Off');
+  assert.deepEqual(status.json.status.policy, effective);
+
+  const unscoped = '/config?root=Trace_QueryTool';
+  const storedPolicy = { ...diagnosticsPolicy, extension: 'stored metadata' };
+  const current = JSON.parse(card.RuntimeConfigJson);
+  current.assistant.diagnostics = storedPolicy;
+  card.RuntimeConfigJson = JSON.stringify(current);
+  stored.assistant.llm.model = 'updated-by-normal-save';
+  const saved = await f.request(unscoped, { method: 'PUT', body: { runtimeConfig: stored } });
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json.config.runtimeConfig.assistant.llm.model, 'updated-by-normal-save');
+  assert.deepEqual(saved.json.config.runtimeConfig.assistant.diagnostics, diagnosticsPolicy);
+  assert.deepEqual(JSON.parse(card.RuntimeConfigJson).assistant.diagnostics, storedPolicy);
+  const explicitPolicy = { ...diagnosticsPolicy, captureDurationSec: 60 };
+  const explicit = await f.request(unscoped, { method: 'PUT', body: { runtimeConfig: {
+    ...stored, assistant: { ...stored.assistant, diagnostics: explicitPolicy }
+  } } });
+  assert.equal(explicit.status, 200);
+  assert.deepEqual(explicit.json.config.runtimeConfig.assistant.diagnostics, explicitPolicy);
+  assert.deepEqual(JSON.parse(card.RuntimeConfigJson).assistant.diagnostics, explicitPolicy);
+});
+
+test('scoped diagnostics config rejects unauthorized requests, invalid policy and unreliable config reads without writing', async (t) => {
+  let configRead;
+  let expired = false;
+  const expiringSession = 'expiring-test-session';
+  const f = await fixture(t, {
+    configRead: (card) => configRead?.(card), sessionExpired: (auth) => expired && auth === expiringSession
+  });
+  const body = (diagnostics) => ({ runtimeConfig: { assistant: { diagnostics } } });
+  const save = (args = {}) => f.request(assistantDiagnosticsConfigPath, { method: 'PUT', body: body(diagnosticsPolicy), ...args });
+  const csrf = await f.request('/csrf', { session: expiringSession });
+  assert.equal(csrf.status, 200);
+  expired = true;
+  for (const [args, expected] of [
+    [{ session: expiringSession, csrf: csrf.json.token }, 401], [{ session: 'reader-test-session' }, 403],
+    [{ session: 'denied-test-session' }, 403], [{ csrf: false }, 403],
+    [{ requestOrigin: 'https://other-origin.test' }, 403]
+  ]) assert.equal((await save(args)).status, expected);
+  const invalidScope = await f.request(assistantDiagnosticsConfigPath + '&scope=general', { method: 'PUT', body: body(diagnosticsPolicy) });
+  assert.equal(invalidScope.status, 400);
+  assert.equal(invalidScope.json.code, 'invalid_config_scope');
+  for (const diagnostics of [undefined, null, [], {}, { ...diagnosticsPolicy, mode: 'Verbose' },
+    ...[0, -1, 1.5, null, '123', Number.MAX_SAFE_INTEGER + 1].map((maxBodyBytes) => ({ ...diagnosticsPolicy, maxBodyBytes }))]) {
+    const response = await save({ body: body(diagnostics) });
+    assert.equal(response.status, 422);
+    assert.equal(response.json.code, 'runtime_config_invalid');
+    assert.ok(response.json.errors.every(({ path }) => path.startsWith('$.runtimeConfig.assistant.diagnostics')));
+  }
+  for (const invalidRead of [
+    () => ({ status: 503 }),
+    (card) => ({ data: [card], total: 2 }),
+    (card) => ({ data: [card, { ...card, _id: 2 }] }),
+    (card) => ({ data: [{ ...card, RuntimeConfigJson: '{broken' }] }),
+    (card) => ({ data: [{ ...card, RuntimeConfigJson: '{"assistant":[]}' }] })
+  ]) {
+    configRead = invalidRead;
+    const response = await save();
+    assert.equal(response.status, 502);
+    assert.equal(response.json.code, 'runtime_config_unavailable');
+  }
+  const unscoped = await f.request('/config?root=Trace_QueryTool', { method: 'PUT', body: { runtimeConfig: {} } });
+  assert.equal(unscoped.status, 502, 'unscoped PUT cannot safely preserve unknown policy');
+  assert.deepEqual(f.configWrites, []);
 });
 
 test('config keeps requested values, returns clamps and rejects invalid numbers before writes', async (t) => {

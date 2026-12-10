@@ -26,6 +26,7 @@ function harness() {
     document: { getElementById: (id) => fields.get(id), querySelector: () => null, querySelectorAll: () => [...fields.values()] },
     window: {}, t: (key) => key, runtimeSettingsReadDraft: null,
     renderDesigner: () => {}, syncImportedDiagramSaveGate: () => {}, captureVisibleDesignerState: () => true,
+    flushManualDraft: () => {}, manualDraftError: () => '',
     captureAssistantPromptsFromDom: () => {}, updateSelectedFromEditor: () => {}, assistantSpecWithPrompts: (value) => value,
     defaultSpec: () => ({}), activeDiagramImportEditorModel: () => null,
     cloneJsonValue: (value) => structuredClone(value),
@@ -37,9 +38,12 @@ function harness() {
   });
   const start = source.indexOf('  var designerRoot = state.root;');
   vm.runInContext(source.slice(start, source.indexOf('  function runtimeSettingsScope()', start)), context);
+  const settingsContainers = source.match(/^  var runtimeSettingsContainers = .+;$/m)?.[0];
+  assert.ok(settingsContainers);
+  vm.runInContext(settingsContainers, context);
   load(context, ['runtimeSettingsScope', 'runtimeSettingsScopeIsCurrent', 'runtimeSettingsDraft', 'captureRuntimeSettingsInput',
-    'captureRuntimeSettingsFields', 'restoreRuntimeSettingsFields', 'readValue', 'readChecked', 'hasField', 'readPositiveIntField',
-    'uiRequestOwner', 'uiDiagnosticIsCurrent', 'captureTemplateEditorSnapshot', 'saveTemplateSnapshot', 'saveTemplate', 'runtimeConfigWarnings', 'persistRuntimeConfig',
+    'runtimeSettingsFields', 'captureRuntimeSettingsFields', 'restoreRuntimeSettingsFields', 'readValue', 'readChecked', 'hasField', 'readPositiveIntField',
+    'uiRequestOwner', 'uiDiagnosticIsCurrent', 'requireManualDraftReady', 'captureTemplateEditorSnapshot', 'saveTemplateSnapshot', 'saveTemplate', 'runtimeConfigWarnings', 'persistRuntimeConfig',
     'readTemplateCode', 'templateWriteKey', 'templateWritePending']);
   return { fields, state, calls, context };
 }

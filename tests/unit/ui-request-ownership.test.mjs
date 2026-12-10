@@ -5,10 +5,12 @@ import vm from 'node:vm';
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
 
 const source = fs.readFileSync(new URL('../../scripts/dev-proxy-server.mjs', import.meta.url), 'utf8');
-function harness() {
+function harness({ editor = null, scheduleManualDraft = () => {} } = {}) {
   const state = { selectedTemplate: { code: 'sample' }, designerSection: 'template', uiDiagnosticGeneration: 0, uiDiagnosticRevision: 0 };
-  const sandbox = vm.createContext({ state, boot: { mode: 'designer' }, uiRequestDiagnostics: createUiRequestDiagnostics(), t: (key) => key });
-  for (const name of ['runUiOperation', 'runUiMutation', 'invalidateUiDiagnosticRevision', 'uiRequestOwner', 'uiDiagnosticIsCurrent', 'uiErrorMessage', 'setUiError']) {
+  const sandbox = vm.createContext({ state, boot: { mode: 'designer' }, uiRequestDiagnostics: createUiRequestDiagnostics(), t: (key) => key,
+    manualDraftEditors: { template: 'cmdp-template-editor' }, document: { getElementById: (id) => id === 'cmdp-template-editor' ? editor : null },
+    scheduleManualDraft });
+  for (const name of ['runUiOperation', 'runUiMutation', 'invalidateUiDiagnosticRevision', 'uiRequestOwner', 'uiDiagnosticIsCurrent', 'uiErrorMessage', 'setUiError', 'currentManualDraftEditor']) {
     const start = source.indexOf('  function ' + name + '(');
     assert.ok(start >= 0, name);
     const end = source.indexOf('\n  }', start) + 4;
@@ -28,6 +30,16 @@ test('one explicit operation retains ownership across its asynchronous stages', 
   assert.equal(state.uiDiagnosticGeneration, 1);
   assert.equal(result.action, 'semantic-plan');
   assert.equal(sandbox.uiDiagnosticIsCurrent({ owner: result }), true);
+});
+
+test('eligible manual draft fields invalidate ownership and schedule local compilation', () => {
+  const target = { matches: (selector) => selector === 'input, textarea, select' };
+  const scheduled = [];
+  const { sandbox } = harness({ editor: { contains: (node) => node === target }, scheduleManualDraft: (immediate) => scheduled.push(immediate) });
+  const owner = sandbox.uiRequestOwner();
+  sandbox.invalidateUiDiagnosticRevision({ target });
+  assert.equal(sandbox.uiDiagnosticIsCurrent({ owner }), false);
+  assert.deepEqual(scheduled, [false]);
 });
 
 test('picker searches and language changes preserve ownership, selected values invalidate it', () => {

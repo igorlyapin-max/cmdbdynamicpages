@@ -555,6 +555,38 @@ test('draft preview executes unionRows and differenceRows without CMDBuild reads
   assert.equal(backend.exitCode, null);
 });
 
+test('draft preview rejects a branch-only union key after a join instead of returning incomplete data', async (t) => {
+  const mock = await startMockCmdbuild(t);
+  const port = await freePort();
+  await startBackend(t, port, mock.origin);
+  const origin = `http://127.0.0.1:${port}`;
+  const cookie = 'CMDBuild-Authorization=union-join-token';
+  const csrf = await requestJson('GET', `${origin}/cmdbuild/custom-api/csrf`, undefined, { cookie });
+  const pair = { left: 'A', right: 'B' };
+  const final = { type: 'unionRows', as: 'final', from: 'joined', with: 'third' };
+  const steps = [
+    { type: 'extractVariables', as: 'left', sourceValue: ['7:101'], regex: '^(?<Scope>.+):(?<A>.+)$', all: true },
+    { type: 'extractVariables', as: 'right', sourceValue: ['7:102', '7:103'], regex: '^(?<Scope>.+):(?<B>.+)$', all: true },
+    { type: 'extractVariables', as: 'third', sourceValue: ['7:104'], regex: '^(?<Scope>.+):(?<NatId>.+)$', all: true },
+    { type: 'extractVariables', as: 'labels', sourceValue: ['7:Scope'], regex: '^(?<Scope>.+):(?<Label>.+)$', all: true },
+    { type: 'unionRows', as: 'combined', from: 'left', with: 'right', on: ['Scope', pair] },
+    { type: 'joinRows', as: 'joined', from: 'combined', with: 'labels', on: 'Scope' },
+    { ...final, on: ['Scope', { left: 'A', right: 'NatId' }] }
+  ];
+  const preview = () => requestJson('POST', `${origin}/cmdbuild/custom-api/draft/preview`, {
+    template: { code: 'UnionJoinPreview', spec: { version: 1, steps, result: { tables: [{ name: 'final' }] } } }, params: {}
+  }, { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token });
+
+  const rejected = await preview();
+  assert.equal(rejected.statusCode, 422, rejected.body);
+  assert.equal(rejected.json.code, 'report_union_key_incomplete');
+  steps[4].on = ['Scope', { ...pair, output: 'NatId' }];
+  steps[6] = { ...final, on: ['Scope', 'NatId'] };
+  const accepted = await preview();
+  assert.equal(accepted.statusCode, 200, accepted.body);
+  assert.deepEqual(accepted.json.result.tables[0].rows.map((row) => row.NatId), ['101', '102', '103', '104']);
+});
+
 test('set operations keep documented case and duplicate semantics', async (t) => {
   const mock = await startMockCmdbuild(t);
   const backendPort = await freePort();
@@ -7717,6 +7749,9 @@ async function startSnapshotRedisFixture(t) {
   const resp = (value) => value == null ? '$-1\r\n' : typeof value === 'number' ? `:${value}\r\n`
     : Array.isArray(value) ? `*${value.length}\r\n${value.map(resp).join('')}` : `$${Buffer.byteLength(value)}\r\n${value}\r\n`;
   const redis = net.createServer((socket) => {
+    socket.on('error', (error) => {
+      if (error.code !== 'ECONNRESET' && error.code !== 'EPIPE') throw error;
+    });
     let input = Buffer.alloc(0);
     socket.on('data', (chunk) => {
       input = Buffer.concat([input, chunk]);
@@ -7770,6 +7805,9 @@ async function startSnapshotRedisFixture(t) {
           const keyCount = Number(args[0]);
           const keys = args.slice(1, 1 + keyCount);
           const [expected, ...next] = args.slice(1 + keyCount);
+          if (keys[0]?.includes(':template-cache-mutation:')) {
+            return socket.end(resp(values.get(keys[0]) === expected ? Number(values.delete(keys[0])) : 0));
+          }
           if (key.includes('SADD')) {
             const [snapshot, indexMember, deadline, compare, raw, generation] = next;
             const [stateKey, snapshotKey, indexKey] = keys;
@@ -13120,6 +13158,9 @@ test('runtime relation cache isolates users and access contexts and expires desp
   assert.equal(warm.json.cache.status, 'miss');
   assert.equal(warm.json.cache.scope, 'per-user');
   assert.equal(warm.json.cache.scopeMode, 'privateUser');
+  assert.equal(warm.json.cache.configuredScopeMode, 'permissionOnly');
+  assert.equal(warm.json.cache.resultScopeReason, 'relation_visibility');
+  assert.equal(warm.json.cache.reason, undefined);
   assert.equal(warm.json.cache.sharedAcrossUsers, false);
   assert.deepEqual(warm.json.tables[0].rows, [{ Code: 'relation-alice' }]);
   assert.equal(Date.parse(warm.json.cache.expiresAt) - Date.parse(warm.json.cache.generatedAt), 3000);
@@ -13138,6 +13179,7 @@ test('runtime relation cache isolates users and access contexts and expires desp
   assert.equal(hit.statusCode, 200, hit.body);
   assert.equal(hit.json.cache.status, 'hit');
   assert.equal(hit.json.cache.key, warm.json.cache.key);
+  assert.equal(hit.json.cache.resultScopeReason, 'relation_visibility');
   assert.equal(hit.json.cache.generatedAt, warm.json.cache.generatedAt);
   assert.equal(hit.json.cache.expiresAt, warm.json.cache.expiresAt);
   assert.ok(hit.json.cache.ttlSec < warm.json.cache.ttlSec);

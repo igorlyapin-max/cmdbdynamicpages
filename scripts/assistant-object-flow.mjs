@@ -60,7 +60,7 @@
  * @property {string} from
  * @property {string} with
  * @property {string} as
- * @property {Array<{left: string, right: string, output?: string}>} on
+ * @property {Array<{left: string, right: string, output?: unknown}>} on
  * @property {boolean} distinct
  * @property {boolean} caseSensitive
  */
@@ -496,7 +496,7 @@ function normalizeSemiJoinOperation(value) {
 
 /**
  * @param {unknown} value
- * @returns {Array<{left: string, right: string, output?: string}>}
+ * @returns {Array<{left: string, right: string, output?: unknown}>}
  */
 function normalizeSetOperationKeys(value) {
   const source = Array.isArray(value) ? value : [value];
@@ -512,10 +512,23 @@ function normalizeSetOperationKeys(value) {
     }
     if (isRecord(item)) {
       keys.push({ left: text(item.left || item.leftColumn || item.from || item.column), right: text(item.right || item.rightColumn || item.with || item.column),
-        ...(item.output !== undefined ? { output: text(item.output) } : {}) });
+        ...(item.output !== undefined ? { output: item.output } : {}) });
     }
   }
-  return keys.filter((item) => item.left && item.right);
+  return keys.filter((item) => item.output !== undefined || item.left && item.right);
+}
+
+/**
+ * @param {{left: string, right: string, output?: unknown}} key
+ * @param {boolean} isUnion
+ * @param {Set<string>} used
+ * @returns {key is {left: string, right: string, output: string}}
+ */
+export function isCommonUnionOutputAvailable(key, isUnion, used) {
+  const { output } = key;
+  return isUnion && typeof key.left === 'string' && Boolean(key.left.trim()) &&
+    typeof key.right === 'string' && Boolean(key.right.trim()) && typeof output === 'string' &&
+    /^(?!__)[A-Za-z_][A-Za-z0-9_]*$/.test(output) && !Object.hasOwn(Object.prototype, output) && !used.has(output);
 }
 
 /**
@@ -1027,11 +1040,9 @@ export function validateObjectFlow(flow) {
           addError(errors, `${path}.on[${keyIndex}].right`, `Set operation key ${key.right} is not materialized by source ${operation.with}.`);
         }
         if (key.output !== undefined) {
-          if (operation.type !== 'union' || !IDENTIFIER_PATTERN.test(key.output) || key.output.startsWith('__') ||
-              Object.hasOwn(Object.prototype, key.output) || usedOutputs.has(key.output)) {
+          if (!isCommonUnionOutputAvailable(key, operation.type === 'union', usedOutputs)) {
             addError(errors, `${path}.on[${keyIndex}].output`, 'Common union key must use a unique new column identifier.');
-          }
-          usedOutputs.add(key.output);
+          } else usedOutputs.add(key.output);
         }
       });
     }

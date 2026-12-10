@@ -117,10 +117,21 @@ test('request retains server/client IDs separately and passes owner and action m
   assert.equal(result.contentType, 'application/json');
   assert.deepEqual(result.diagnostic.context, {
     path: '/api/items', method: 'GET', requestId: 'client-id', startedAt: 10000,
-    timeoutMs: 15000, attempt: 1, owner, action: 'preview', phase: 'load', blockName: 'topology'
+    timeoutMs: 15000, attempt: 1, owner, action: 'preview', phase: 'load', blockName: 'topology',
+    refreshId: undefined, refreshPrimary: undefined
   });
   assert.equal(h.diagnostics.length, 1);
   assert.equal(h.timers.size, 0);
+});
+
+test('request propagates refresh correlation and records the primary response acknowledgment', async () => {
+  const h = harness(() => response(200, '{"ok":true}', { 'X-CMDP-Refresh-Captured': '1' }));
+  const refreshPrimary = { sent: false, received: false, captured: false };
+  const result = await h.request('/api/items', { refreshId: 'refresh-id', refreshPrimary });
+  assert.equal(h.calls[0].options.headers['X-CMDP-Refresh-ID'], 'refresh-id');
+  assert.equal(result.diagnostic.context.refreshId, 'refresh-id');
+  assert.deepEqual(refreshPrimary, { sent: true, received: true, captured: true });
+  assert.deepEqual(result.diagnostic.context.refreshPrimary, refreshPrimary);
 });
 
 test('GET retries only supported HTTP statuses and collects only final diagnostics', async () => {

@@ -221,6 +221,12 @@ async function redisFixture(t) {
         const count = Number(args[0]);
         const [state, value, index, generationIndex] = args.slice(1, count + 1);
         const argv = args.slice(count + 1);
+        if (state.includes(':template-cache-mutation:')) return values.get(state) === argv[0] ? remove([state]) : 0;
+        if (state.includes(':template-cache-epoch:')) {
+          if ((values.get(state) || '') !== argv[0]) return 0;
+          values.set(state, argv[1]);
+          return 1;
+        }
         if (state.includes(':report-source-epoch:')) {
           const old = values.get(state);
           const now = Date.now();
@@ -437,6 +443,120 @@ async function publish(request, name, spec, token = 'editor', params = {}) {
 
 const storageUnavailable = 'snapshot_storage_unavailable';
 const privateRedisDetails = /fixture-private-(?:detail|session)|publication-test:|rediss?:\/\/|127\.0\.0\.1/i;
+
+test('Designer clears only one dynamic template across Redis-backed processes', async (t) => {
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] } };
+  const redis = await redisFixture(t);
+  let code = 'old';
+  const entered = deferredSignal();
+  const release = deferredSignal();
+  const origin = await upstream(t, { Clearable: spec, Neighbor: spec, Racing: spec }, async (url, token) => {
+    if (!url.pathname.endsWith('/Asset/cards')) return;
+    const data = [{ _id: 1, Code: code }];
+    if (token === 'racer') { entered.resolve(); await release.promise; }
+    return { data };
+  });
+  const a = await backend(t, origin, redis.origin);
+  const b = await backend(t, origin, redis.origin);
+  const run = async (client, name) => {
+    const result = await client(`/templates/${name}/run?json=1`, { token: 'editor' });
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    return result.json;
+  };
+  const clear = (token, expectedSpecHash = specHash(spec), withCsrf = true) =>
+    a('/templates/Clearable/cache/clear', { method: 'POST', token, body: { expectedSpecHash }, withCsrf });
+  await run(a, 'Clearable');
+  await run(a, 'Neighbor');
+  assert.equal((await run(b, 'Clearable')).cache.status, 'hit');
+  code = 'fresh';
+  assert.equal((await clear('reader')).status, 403);
+  assert.equal((await clear('editor', '0'.repeat(64))).status, 409);
+  assert.equal((await clear('editor', specHash(spec), false)).status, 403);
+  const cleared = await clear('editor');
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.json));
+  assert.equal(cleared.json.mode, 'dynamicUser');
+  const fresh = await run(b, 'Clearable');
+  assert.equal(fresh.cache.status, 'miss');
+  assert.deepEqual(fresh.tables[0].rows, [{ Code: 'fresh' }]);
+  assert.deepEqual((await run(b, 'Neighbor')).tables[0].rows, [{ Code: 'old' }]);
+  const inFlight = a('/templates/Racing/run?json=1', { token: 'racer' });
+  try {
+    await Promise.race([entered.promise, inFlight.then((result) => assert.fail(JSON.stringify(result)))]);
+    const rotated = await b('/templates/Racing/cache/clear', {
+      method: 'POST', token: 'editor', body: { expectedSpecHash: specHash(spec) }
+    });
+    assert.equal(rotated.status, 200, JSON.stringify(rotated.json));
+    code = 'after-race';
+  } finally {
+    release.resolve();
+  }
+  assert.equal((await inFlight).status, 409);
+  assert.deepEqual((await run(b, 'Racing')).tables[0].rows, [{ Code: 'after-race' }]);
+});
+
+test('Designer rebuilds just the selected static snapshot and preserves it on failure', async (t) => {
+  const spec = { version: 1, publish: { ...STATIC, paramsMode: 'exact' },
+    steps: [SELECT], result: { tables: [TABLE] } };
+  const redis = await redisFixture(t);
+  let code = 'old';
+  let denied = false;
+  const origin = await upstream(t, { Rebuildable: spec }, (url) =>
+    url.pathname.endsWith('/Asset/cards') ? denied ? { status: 403 } : { data: [{ _id: 1, Code: code }] } : undefined);
+  const request = await backend(t, origin, redis.origin);
+  const clear = (key) => request('/templates/Rebuildable/cache/clear', {
+    method: 'POST', token: 'editor', body: { expectedSpecHash: specHash(spec), params: { key } }
+  });
+  const run = async (key) => {
+    const result = await request('/public-snapshots/Rebuildable/run?' + new URLSearchParams({
+      json: '1', snapshotParams: JSON.stringify([['key', key]])
+    }));
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    return result.json.tables[0].rows;
+  };
+  for (const key of ['first', 'second']) {
+    const initial = await publish(request, 'Rebuildable', spec, 'editor', { key });
+    assert.equal(initial.status, 200, JSON.stringify(initial.json));
+  }
+  code = 'fresh';
+  const rebuilt = await clear('first');
+  assert.equal(rebuilt.status, 200, JSON.stringify(rebuilt.json));
+  assert.equal(rebuilt.json.mode, 'staticSnapshot');
+  assert.deepEqual(await run('first'), [{ Code: 'fresh' }]);
+  assert.deepEqual(await run('second'), [{ Code: 'old' }]);
+  assert.equal((await clear('absent')).status, 404);
+  denied = true;
+  assert.equal((await clear('first')).status, 403);
+  assert.deepEqual(await run('first'), [{ Code: 'fresh' }]);
+});
+
+test('dynamic Clear cannot cross an in-flight Save on another backend process', async (t) => {
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] } };
+  const redis = await redisFixture(t);
+  const held = deferredSignal();
+  const resume = deferredSignal();
+  const origin = await upstream(t, { GuardedClear: spec }, async (url, _token, req) => {
+    if (req.method !== 'PUT' || !url.pathname.endsWith('/Cst_QueryTemplate/cards/GuardedClear')) return;
+    held.resolve();
+    await resume.promise;
+    return { data: templateCard('GuardedClear', spec, true) };
+  });
+  const a = await backend(t, origin, redis.origin);
+  const b = await backend(t, origin, redis.origin);
+  const save = a('/templates/GuardedClear', { method: 'PUT', token: 'editor',
+    body: { code: 'GuardedClear', spec, description: 'new description', expectedSpecHash: specHash(spec) } });
+  const clear = () => b('/templates/GuardedClear/cache/clear', { method: 'POST', token: 'editor',
+    body: { expectedSpecHash: specHash(spec) } });
+  try {
+    await Promise.race([held.promise, save.then((result) => assert.fail(JSON.stringify(result)))]);
+    const refused = await clear();
+    assert.equal(refused.status, 409, JSON.stringify(refused.json));
+    assert.equal(refused.json.reason, 'template_cache_mutation_busy');
+  } finally {
+    resume.resolve();
+  }
+  assert.equal((await save).status, 200);
+  assert.equal((await clear()).status, 200);
+});
 
 test('CMDB model publication and shared refresh keep the old revision when a catalog is incomplete', async (t) => {
   const code = 'ModelCatalogCompleteness';
@@ -1383,6 +1503,23 @@ test('transfer replacement checks active static readiness before revoking a publ
     }],
     result: { tables: [{ ...TABLE, name: 'combined', columns: ['CommonKey'] }] }
   }, true);
+  const onlyRight = { type: 'composeRows', as: 'onlyRight', from: SELECT.as,
+    columns: ['Code', { name: 'OnlyRight', value: 'right' }] };
+  const prior = { type: 'unionRows', as: 'prior', from: SELECT.as, with: 'onlyRight', on: 'Code' };
+  for (const { from, output, prefix } of [
+    { from: SELECT.as, output: 'Code', prefix: [onlyRight] },
+    { from: 'prior', output: 'OnlyRight', prefix: [onlyRight, prior] }
+  ]) {
+    const rejectedSpec = {
+      ...original, steps: [...original.steps, ...prefix, {
+        type: 'unionRows', from, with: SELECT.as, as: 'combined', on: [{ left: 'Code', right: 'Code', output }]
+      }], result: { tables: [{ ...TABLE, name: 'combined', columns: ['Code'] }] }
+    };
+    const rejected = await replace(await prepare(code, rejectedSpec, false));
+    assert.equal(rejected.status, 422, JSON.stringify(rejected.json));
+    assert.ok(rejected.json.issues.some((issue) => issue.code === 'report_union_key_output_conflict' &&
+      issue.path === `$.spec.steps[${prefix.length + 1}].on[0].output`), JSON.stringify(rejected.json));
+  }
   assert.deepEqual(writes, []);
   assert.deepEqual(redis.snapshotRevocations, []);
   assert.deepEqual(await request(publicPath), before);
@@ -1407,6 +1544,71 @@ test('transfer replacement checks active static readiness before revoking a publ
   assert.equal(savedInactive.status, 200, JSON.stringify(savedInactive.json));
   assert.equal(savedInactive.json.template.active, false);
   assert.equal(savedInactive.json.template.specHash, specHash(invalid));
+});
+
+test('transfer preserves compatible union reference and lookup types through a projection', async (t) => {
+  const ref = (name, targetClass, extra = {}) => ({ name, type: 'reference', targetClass, ...extra });
+  const lookup = (name, lookupType) => ({ name, type: 'lookup', lookupType });
+  const reads = [];
+  const mock = await upstream(t, {}, async ({ pathname }) => {
+    if (pathname.endsWith('/classes/Cst_QueryTemplate')) return { data: { _can_read: true, _can_create: true } };
+    if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true } };
+    if (pathname.endsWith('/classes/Asset/attributes')) return { data: [
+      ref('OwnerA', 'Person'), ref('OwnerB', 'Person'), ref('OtherOwner', 'Other'),
+      ref('OwnerList', 'Person', { multiple: true }), ref('HiddenOwner', 'Person', { _can_read: false }),
+      lookup('StatusA', 'Statuses'), lookup('StatusB', 'Statuses'), lookup('OtherStatus', 'OtherStatuses')
+    ] };
+    if (pathname.endsWith('/Asset/cards')) {
+      reads.push(pathname);
+      return { status: 400 };
+    }
+    const id = /\/(?:classes\/Person\/cards|lookup_types\/Statuses\/values)\/(17|42)$/.exec(pathname)?.[1];
+    if (id) {
+      reads.push(pathname);
+      return { data: { _id: Number(id) } };
+    }
+  });
+  const request = await backend(t, mock);
+  const post = (path, body) => request(path, { token: 'editor', method: 'POST', body });
+  const valuePath = '$.spec.steps[4].filters[0].value';
+  const pkg = async (left, right) => {
+    const exported = await post('/template-transfer/export', { template: { code: 'PortableUnion', spec: {
+      version: 1, steps: [SELECT, { ...SELECT, as: 'other' }, {
+        type: 'unionRows', from: SELECT.as, with: 'other', as: 'combined', on: [{ left, right, output: 'CommonKey' }]
+      }, { type: 'composeRows', from: 'combined', as: 'projected', columns: [{ name: 'Chosen', field: 'CommonKey' }] },
+      { type: 'filterRows', from: 'projected', as: 'filtered', filters: [{ field: 'Chosen', op: 'equals', value: 17 }] }],
+      result: { tables: [{ ...TABLE, name: 'filtered', columns: ['Chosen'] }] }
+    } } });
+    assert.equal(exported.status, 200, JSON.stringify(exported.json));
+    return exported.json.package;
+  };
+  const prepare = (pkg, overrides) => post('/template-transfer/prepare', { package: pkg, mode: 'new', overrides });
+  for (const [left, right, expected] of [
+    ['OwnerA', 'OwnerB', { kind: 'card', className: 'Person' }],
+    ['StatusA', 'StatusB', { kind: 'lookup', lookupType: 'Statuses' }]
+  ]) {
+    const portable = await pkg(left, right);
+    const prepared = await prepare(portable, [{ path: valuePath, value: 42 }]);
+    assert.equal(prepared.status, 200, JSON.stringify(prepared.json));
+    assert.equal(prepared.json.checks.executionReady, true, JSON.stringify(prepared.json));
+    const [reference] = prepared.json.checks.environmentReferences;
+    assert.equal(reference.path, valuePath);
+    assert.equal(reference.value, 42);
+    for (const [key, value] of Object.entries(expected)) assert.equal(reference[key], value);
+    assert.equal(prepared.json.template.spec.steps[4].filters[0].value, 42);
+  }
+  for (const [left, right] of [['OwnerA', 'OtherOwner'], ['OwnerA', 'OwnerList'], ['OwnerA', 'Code'],
+    ['OwnerA', 'HiddenOwner'], ['StatusA', 'OtherStatus']]) {
+    const prepared = await prepare(await pkg(left, right));
+    assert.equal(prepared.status, 200, JSON.stringify(prepared.json));
+    assert.equal(prepared.json.checks.executionReady, false, JSON.stringify(prepared.json));
+    assert.ok(prepared.json.checks.issues.some(({ path, code }) =>
+      path === '$.spec.steps[2].on[0].output' && code === 'template_transfer_dependency_unverified'));
+    assert.deepEqual(prepared.json.checks.environmentReferences, []);
+  }
+  assert.deepEqual(reads.map((path) => path.replace('/cmdbuild/services/rest/v3/', '')), [
+    'classes/Person/cards/17', 'classes/Person/cards/42', 'lookup_types/Statuses/values/17', 'lookup_types/Statuses/values/42'
+  ]);
 });
 
 test('shared refresh rechecks publish permission after computation and keeps the original snapshot on revocation', async (t) => {
@@ -1725,9 +1927,10 @@ test('a stored page size reaches the public table and details only after shared 
   const code = 'PageSizing';
   const largeTable = { mode: 'key', groupKeys: ['Band'],
     selector: { kind: 'result', source: 'items', idField: 'Category', labelField: 'Category', matchField: 'Category' } };
-  const spec = { version: 1, steps: [SELECT, { type: 'enrichRows', from: 'items', as: 'view', purpose: 'viewComposer',
+  const spec = { version: 1, params: { system: { type: 'string', default: 'Default system' } },
+    steps: [SELECT, { type: 'enrichRows', from: 'items', as: 'view', purpose: 'viewComposer',
     columns: [{ path: 'Band', as: 'Band' }] }],
-    result: { tables: [{ name: 'view', columns: ['Band', 'Code'], presentation: { largeTable } }] }, publish: SHARED };
+    result: { tables: [{ name: 'view', title: 'Report for ${param.system}', columns: ['Band', 'Code'], presentation: { largeTable } }] }, publish: SHARED };
   const config = { _id: 9, Code: ROOT, RootCode: ROOT, Active: true,
     RuntimeConfigJson: JSON.stringify({ executionLimits: { reportPageSize: 3 } }) };
   const records = Array.from({ length: 12 * 4 * 4 }, (_, index) => ({
@@ -1768,7 +1971,9 @@ test('a stored page size reaches the public table and details only after shared 
     assert.equal(details.json.table.rows.length, size);
     assert.equal(details.json.total, 4);
   };
-  const before = (await request(shellPath)).json.tableView;
+  const initialShell = (await request(shellPath)).json;
+  assert.equal(initialShell.result.tables[0].title, 'Report for Default system');
+  const before = initialShell.tableView;
   await verify(before, 3);
   const saved = await request(`/config?root=${ROOT}&scope=execution`, {
     token: 'admin', method: 'PUT', body: { runtimeConfig: { executionLimits: { reportPageSize: 2 } } }
@@ -1784,7 +1989,9 @@ test('a stored page size reaches the public table and details only after shared 
     body: { expectedMode: 'shared', expectedSnapshotRevision: before.snapshotRevision } });
   assert.equal(refreshed.status, 200, JSON.stringify(refreshed.json));
   assert.notEqual(refreshed.json.tableView.snapshotRevision, before.snapshotRevision);
-  assert.deepEqual((await request(shellPath)).json.tableView, refreshed.json.tableView);
+  const updatedShell = (await request(shellPath)).json;
+  assert.deepEqual(updatedShell.tableView, refreshed.json.tableView);
+  assert.equal(updatedShell.result.tables[0].title, 'Report for Default system');
   await verify(refreshed.json.tableView, 2);
 });
 
@@ -2512,6 +2719,195 @@ test('personal refresh timing out at the final recheck neither returns a view no
   assert.equal(redis.commits.length, 1, 'only the initial publication wrote to Redis');
 });
 
+test('class access cache rechecks metadata without reading cards on a warm hit', async (t) => {
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' },
+    steps: [SELECT], result: { tables: [TABLE] } };
+  const redis = await redisFixture(t);
+  const reads = [];
+  let denied = false;
+  let revokedWhileReading = false;
+  let marker = 'before-policy';
+  const mock = await upstream(t, { ClassProof: spec, RevokedBuild: spec }, (url, token) => {
+    if (url.pathname.endsWith('/classes/Asset')) {
+      return (denied && token === 'second') || (revokedWhileReading && token === 'revoked') ? { status: 403 }
+        : { data: { name: 'Asset', active: true, _can_read: true, prototype: false } };
+    }
+    if (url.pathname.endsWith('/classes/Asset/cards')) {
+      reads.push(token);
+      if (token === 'revoked') revokedWhileReading = true;
+      return { data: rows(marker) };
+    }
+  });
+  const request = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const otherBackend = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const legacy = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0' });
+  const run = (token) => request('/templates/ClassProof/run?json=true', { token });
+  const previous = await legacy('/templates/ClassProof/run?json=true', { token: 'first' });
+  assert.equal(previous.status, 200, JSON.stringify(previous.json));
+  assert.equal(previous.json.cache.status, 'miss');
+  marker = 'after-policy';
+  reads.length = 0;
+  const first = await run('first');
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.equal(first.json.cache.status, 'miss');
+  assert.notEqual(first.json.cache.key, previous.json.cache.key);
+  assert.notDeepEqual(first.json.tables, previous.json.tables);
+  const second = await otherBackend('/templates/ClassProof/run?json=true', { token: 'second' });
+  assert.equal(second.status, 200, JSON.stringify(second.json));
+  assert.equal(second.json.cache.status, 'hit');
+  assert.equal(second.json.cache.backend, 'redis');
+  assert.deepEqual(second.json.tables, first.json.tables);
+  assert.ok(reads.length > 0);
+  assert.ok(reads.every((token) => token === 'first'), 'warm hit must not read reports cards');
+  const count = reads.length;
+  denied = true;
+  const forbidden = await run('second');
+  assert.equal(forbidden.status, 403, JSON.stringify(forbidden.json));
+  assert.equal(forbidden.json.tables, undefined);
+  assert.equal(reads.length, count);
+  const revokedBuild = await request('/templates/RevokedBuild/run?json=true', { token: 'revoked' });
+  assert.equal(revokedBuild.status, 403, JSON.stringify(revokedBuild.json));
+  assert.equal(revokedBuild.json.tables, undefined);
+  const rebuilt = await otherBackend('/templates/RevokedBuild/run?json=true', { token: 'first' });
+  assert.equal(rebuilt.status, 200, JSON.stringify(rebuilt.json));
+  assert.equal(rebuilt.json.cache.status, 'miss', 'the revoked result must not reach Redis');
+});
+
+test('class access skips shared results when the current tenant is unconfirmed', async (t) => {
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' }, steps: [SELECT], result: { tables: [TABLE] } };
+  const redis = await redisFixture(t);
+  const mock = await upstream(t, { TenantCache: spec }, (url, token) => {
+    if (url.pathname.endsWith('/sessions/current')) return { data: {
+      username: token, role: 'Reader', availableTenants: ['one', 'two'],
+      ...(token.startsWith('confirmed-') ? { currentTenant: 'one' } : {})
+    } };
+    if (url.pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (url.pathname.endsWith('/Asset/cards')) return { data: [{ _id: 1, Code: token }] };
+  });
+  const request = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = (token) => request('/templates/TenantCache/run?json=true', { token });
+  for (const token of ['unknown-one', 'unknown-two']) {
+    const result = await run(token);
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    assert.equal(result.json.cache.status, 'bypass');
+    assert.equal(result.json.cache.reason, 'active_tenant_unconfirmed');
+    assert.deepEqual(result.json.tables[0].rows, [{ Code: token }]);
+  }
+  assert.equal((await run('confirmed-a')).json.cache.status, 'miss');
+  assert.equal((await run('confirmed-b')).json.cache.status, 'hit');
+});
+
+test('class access field cache never serves a full result for a limited field set', async (t) => {
+  const both = { ...TABLE, columns: ['Code', 'Description'] };
+  const spec = { version: 1, cache: { scopeMode: 'visibilityHash' }, steps: [SELECT], result: { tables: [both] } };
+  const guarded = { ...spec, steps: [{ ...SELECT, filters: [{ path: 'Description', op: 'equals', value: 'Restricted' }] }] };
+  const permissionOnly = { ...spec, cache: { scopeMode: 'permissionOnly' } };
+  const independent = { ...spec, steps: [SELECT, { ...guarded.steps[0], as: 'restricted' }],
+    result: { tables: [TABLE, { ...both, name: 'restricted' }] } };
+  const reads = [];
+  const mock = await upstream(t, { FieldProof: spec, Guarded: guarded, FullOnly: permissionOnly,
+    Independent: independent }, (url, token) => {
+    if (url.pathname.endsWith('/classes/Asset')) {
+      return { data: { name: 'Asset', active: true, _can_read: true, prototype: false } };
+    }
+    if (url.pathname.endsWith('/classes/Asset/attributes')) return { data: [
+      { name: 'Code', active: true, type: 'string', _can_read: true },
+      { name: 'Description', active: true, type: 'string', _can_read: token === 'full' }
+    ] };
+    if (url.pathname.endsWith('/classes/Asset/cards')) {
+      reads.push(token);
+      // A producer may unexpectedly receive the field in the raw upstream record.
+      return { data: [{ _id: 1, Code: 'public', Description: 'restricted-field-value' }] };
+    }
+  });
+  const request = await backend(t, mock, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = (token, code = 'FieldProof') => request('/templates/' + code + '/run?json=true', { token });
+  const restricted = await run('restricted-first');
+  assert.equal(restricted.status, 200, JSON.stringify(restricted.json));
+  assert.deepEqual(restricted.json.reportAccess, { partial: true });
+  assert.deepEqual(restricted.json.tables[0].rows, [{ Code: 'public' }]);
+  assert.doesNotMatch(JSON.stringify(restricted.json), /restricted-field-value/);
+  const allowed = await run('full');
+  assert.equal(allowed.status, 200, JSON.stringify(allowed.json));
+  assert.notEqual(allowed.json.cache.key, restricted.json.cache.key);
+  assert.equal(allowed.json.tables[0].rows[0].Description, 'restricted-field-value');
+  const count = reads.length;
+  const same = await run('restricted-second');
+  assert.equal(same.status, 200, JSON.stringify(same.json));
+  assert.equal(same.json.cache.status, 'hit');
+  assert.equal(same.json.cache.key, restricted.json.cache.key);
+  assert.deepEqual(same.json.tables[0].rows, restricted.json.tables[0].rows);
+  for (const code of ['Guarded', 'FullOnly']) {
+    const forbidden = await run('restricted-first', code);
+    assert.equal(forbidden.status, 403, JSON.stringify(forbidden.json));
+    assert.equal(forbidden.json.tables, undefined);
+  }
+  assert.equal(reads.length, count);
+  const available = await run('restricted-first', 'Independent');
+  assert.equal(available.status, 200, JSON.stringify(available.json));
+  assert.deepEqual(available.json.reportAccess, { unavailableBlocks: 1 });
+  assert.deepEqual(available.json.tables.map(({ name, rows }) => [name, rows]), [['items', [{ Code: 'public' }]]]);
+  assert.doesNotMatch(JSON.stringify(available.json), /restricted-field-value/);
+});
+
+test('class access relation cache rechecks the domain and related class before serving', async (t) => {
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' },
+    steps: [SELECT, { type: 'expandRelations', as: 'related', from: 'items', domain: 'Owns',
+      targetClass: 'Target', direction: 'source' }],
+    result: { tables: [{ name: 'related', columns: ['Code', 'SourceId'] }] } };
+  const collision = { ...spec, steps: [SELECT, { ...spec.steps[1], sourcePrefix: 'S' }] };
+  const reads = [];
+  let denied = '';
+  const mock = await upstream(t, { DomainProof: spec, RelationCollision: collision }, (url, token) => {
+    const path = url.pathname;
+    if (path.endsWith('/domains/Owns')) return denied === 'domain' ? { status: 403 } : {
+      data: { name: 'Owns', active: true, source: 'Asset', destination: 'Target', _can_read: true }
+    };
+    if (path.endsWith('/classes/Asset') || path.endsWith('/classes/Target')) {
+      const name = path.split('/').at(-1);
+      return denied === 'target' && name === 'Target' ? { status: 403 }
+        : { data: { name, active: true, prototype: false, _can_read: true } };
+    }
+    if (path.endsWith('/Asset/cards')) {
+      reads.push([token, 'cards']);
+      return { data: [{ _id: 501, Code: 'asset', ...(token === 'collision' ? { ourceId: 'unexpected' } : {}) }] };
+    }
+    if (path.endsWith('/Asset/cards/501/relations')) {
+      reads.push([token, 'relations']);
+      return { data: [{ _id: 1, _sourceType: 'Asset', _sourceId: 501,
+        _destinationType: 'Target', _destinationId: 41, _domain: 'Owns' }] };
+    }
+    if (path.endsWith('/Target/cards/41')) {
+      reads.push([token, 'related']);
+      return { data: { _id: 41, Code: 'target' } };
+    }
+  });
+  const request = await backend(t, mock, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = (token) => request('/templates/DomainProof/run?json=true', { token });
+  const first = await run('first');
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.deepEqual(first.json.tables[0].rows, [{ Code: 'target', SourceId: '501' }]);
+  assert.ok(reads.some(([, kind]) => kind === 'relations'));
+  const count = reads.length;
+  const second = await run('second');
+  assert.equal(second.status, 200, JSON.stringify(second.json));
+  assert.equal(second.json.cache.status, 'hit');
+  assert.deepEqual(second.json.tables, first.json.tables);
+  for (const decision of ['domain', 'target']) {
+    denied = decision;
+    const result = await run('second');
+    assert.equal(result.status, 403, JSON.stringify(result.json));
+    assert.equal(result.json.tables, undefined);
+  }
+  assert.equal(reads.length, count);
+  denied = '';
+  const ordinary = await backend(t, mock, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0' });
+  const conflicted = await ordinary('/templates/RelationCollision/run?json=1&noCache=1', { token: 'collision' });
+  assert.equal(conflicted.status, 422, JSON.stringify(conflicted.json));
+  assert.equal(conflicted.json.reason, 'report_relation_field_conflict');
+  assert.equal(conflicted.json.tables, undefined);
+});
+
 test('visibilityHash shares only a complete visibility proof and isolates an identical partial first page', async (t) => {
   const full = { version: 1, cache: { scopeMode: 'visibilityHash' },
     steps: [SELECT], result: { tables: [TABLE] } };
@@ -2534,6 +2930,8 @@ test('visibilityHash shares only a complete visibility proof and isolates an ide
   const [one, two] = [await run('Full', 'one'), await run('Full', 'two')];
   assert.equal(one.status, 200, JSON.stringify(one.json));
   assert.equal(one.json.cache.scopeMode, 'visibilityHash');
+  assert.equal(one.json.cache.configuredScopeMode, 'visibilityHash');
+  assert.equal(one.json.cache.resultScopeReason, undefined);
   assert.equal(one.json.cache.key, two.json.cache.key);
   assert.equal(two.json.cache.status, 'hit');
 
@@ -2542,12 +2940,17 @@ test('visibilityHash shares only a complete visibility proof and isolates an ide
   for (const [result, token] of [[first, 'partial-a'], [second, 'partial-b']]) {
     assert.equal(result.status, 200, JSON.stringify(result.json));
     assert.equal(result.json.cache.scopeMode, 'privateUser');
+    assert.equal(result.json.cache.configuredScopeMode, 'visibilityHash');
+    assert.equal(result.json.cache.resultScopeReason, 'visibility_unconfirmed');
+    assert.equal(result.json.cache.reason, undefined);
     assert.equal(result.json.cache.accessProbe.reason, 'visibility_unconfirmed');
     assert.deepEqual(result.json.cache.accessProbe.checkedClasses, []);
     assert.deepEqual(result.json.tables[0].rows, [{ Code: 'match-' + token }]);
   }
   assert.notEqual(first.json.cache.key, second.json.cache.key);
-  assert.equal((await run('Partial', 'partial-a')).json.cache.status, 'hit');
+  const privateHit = (await run('Partial', 'partial-a')).json.cache;
+  assert.equal(privateHit.status, 'hit');
+  assert.equal(privateHit.resultScopeReason, 'visibility_unconfirmed');
   for (const deniedSurface of ['fields', 'classes']) {
     deny = deniedSurface;
     const forbidden = await run('Partial', 'partial-a');
@@ -2710,6 +3113,12 @@ async function sharedCardSourceScenario(t, redis, cardCount = 2) {
   const warmMs = Math.round(performance.now() - startWarm);
   const evidence = assertSharedSourceEvidence(warm, 'items', 'hit', sourcePages);
   assert.equal(warm.json.cache.status, 'miss', 'second template must calculate its own result');
+  for (const response of [cold, warm]) {
+    assert.equal(response.json.cache.configuredScopeMode, 'permissionOnly');
+    assert.equal(response.json.cache.scopeMode, 'privateUser');
+    assert.equal(response.json.cache.resultScopeReason, 'shared_source_scope');
+    assert.equal(response.json.cache.reason, undefined);
+  }
   assert.deepEqual(warm.json.tables[0].rows, [{ Code: 'Second' }]);
   assert.ok(probes.includes('bob'), 'warm source must confirm current class attributes');
   const warmReads = reads.filter(({ token }) => token === 'bob');
@@ -2987,6 +3396,10 @@ test('native relation reads use the current session and memoize only within a re
       for (const [code, token] of [['SharedRelationA', 'alice'], ['SharedRelationB', 'bob'], ['SharedRelationB', 'bob']]) {
         const response = await run(code, token);
         assert.equal(response.status, 200, JSON.stringify(response.json));
+        assert.equal(response.json.cache.configuredScopeMode, 'permissionOnly');
+        assert.equal(response.json.cache.status, 'bypass');
+        assert.equal(response.json.cache.reason, classes ? 'relation_visibility_recheck' : 'source_restriction_policy');
+        assert.equal(response.json.cache.resultScopeReason, undefined);
         assert.deepEqual(response.json.tables[0].rows, [{ Code: `${token}-only`, Domain: 'AssetTarget', Source_ViaPath: `${token}-only` }]);
         assert.ok(!response.json.sourceCache?.some(({ alias }) => alias === 'related'));
       }
@@ -3584,6 +3997,8 @@ test('selectCards optional parameter: caches absent and explicit inputs separate
     const response = await request('/templates/OptionalSourceCache/run?json=1' + query, { token: 'editor' });
     assert.equal(response.status, 200, JSON.stringify(response.json));
     assert.equal(response.json.cache.status, status);
+    assert.equal(response.json.cache.configuredScopeMode, 'privateUser');
+    assert.equal(response.json.cache.resultScopeReason, 'configured_private');
     assert.deepEqual(response.json.tables[0].rows, codes.map((Code) => ({ Code })));
   }
   assert.equal(reads.length, 2);
@@ -3639,6 +4054,8 @@ test('selectCards optional parameter: cache probes omit only dependencies of the
   const bypassed = await run('&rank=7');
   expectRows(bypassed, 'bypass', []);
   assert.equal(bypassed.json.cache.reason, 'access_probe_unconfirmed');
+  assert.equal(bypassed.json.cache.configuredScopeMode, 'permissionOnly');
+  assert.equal(bypassed.json.cache.resultScopeReason, undefined);
   expectRows(await run(), 'hit', ['first', 'second']);
 
   const visible = (query = '') => request('/templates/OptionalVisibility/run?json=1' + query, { token: 'editor' });

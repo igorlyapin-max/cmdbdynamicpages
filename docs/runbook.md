@@ -103,13 +103,30 @@ all traces for that root; handle any previously downloaded exports separately.
 Redis-backed capture applies to **all users of the selected technical root**.
 Treat traces/exports as sensitive even after redaction; do not publish raw exports.
 
-In Designer, open **Runtime settings → Assistant diagnostics**, select Verbose,
+In Designer, open **Diagnostics → Diagnostic capture**. Use **Save capture
+settings** to save the policy without starting capture. To start capture, select Verbose,
 apply the mode and confirm capture. After reproducing the issue, expand Assistant
-requests and responses below the result, or search by Request ID in settings.
+requests and responses below the result, or search by Request ID in Diagnostics.
 Bodies load only when a span opens; copy and JSON export are available. Each HTTP
 stage has its own trace: resumable operations can record MCP context and LLM generation
 separately. An interrupted response retains its already-read prefix with a partial
 marker; diagnostic storage does not replace the original error.
+
+### Report Refresh Capture
+
+Enable Basic or Verbose capture on the report's technical root, then reproduce a
+dynamic, personal snapshot or shared snapshot refresh. Search for the **Refresh ID**
+shown by the viewer in the same panel. The server stages and the browser's
+confirmation are separate records. A successful server execution alone does not
+mean new data was displayed. If the browser confirmation did not arrive, no
+display outcome is assumed. If no request reached the application, use the
+gateway logs; a trace cannot be guaranteed.
+
+Report traces store HTTP status, stage and normalized outcomes in both modes;
+Verbose adds allowlisted limit and storage evidence. They never store report rows,
+parameter values or HTTP bodies. A stage's HTTP request ID correlates with the
+backend log. Opening a report, reading the current snapshot and publishing from
+Designer do not start a refresh trace.
 
 Trace writes are asynchronous: `diagnostics.assistantTrace.storageStatus` is `pending`, `stored`,
 `discarded` (lifecycle/quota rejection), or `unavailable` (storage/control failure).
@@ -357,10 +374,21 @@ Source caching is personal by default. Configure these optional variables in the
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES` | empty | Comma-separated CMDBuild class technical names eligible for sharing. Empty disables shared class sources. |
+| `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE` | `0` | Set to `1` only when class read access grants **all** class rows, and read access to the domain and endpoint classes grants **all** relations in that domain. Do not enable with per-row or per-relation restrictions. Permission-only mode requires access to all used fields; field-aware mode separates cached report results by allowed fields. This flag does not change static publication or enable shared source caching. |
 | `CMDBDYNAMIC_SHARED_REPORT_SOURCE_FRESHNESS_SEC` | `3600` | Maximum age in seconds for reuse as a fresh shared source. |
 | `CMDBDYNAMIC_SHARED_REPORT_SOURCE_RETENTION_SEC` | `86400` | Redis retention in seconds for shared source entries. A retained entry is not necessarily fresh; a hit does not renew its age. |
 
-Use exact names only, never wildcards. Inclusion asserts that users in the same CMDBuild group and tenant see the same rows and fields for those classes. Compare representative sessions before enabling sharing and after permission or schema changes. If visibility equivalence cannot be established, leave the source personal. For `permissionOnly` templates, source sharing does not grant access; the finished dynamic result is cached per user (`privateUser`). Native relations are always read under the current session and reused only within one execution. Remove the retired `CMDBDYNAMIC_SHARED_REPORT_SOURCE_DOMAINS` setting; the backend no longer uses it.
+For shared **source** caching, use exact names only, never wildcards. Inclusion asserts that users in the same CMDBuild group and tenant see the same rows and fields for those classes. Compare representative sessions before enabling sharing and after permission or schema changes. If visibility equivalence cannot be established, leave the source personal. Without the new policy, results built using a shared source are cached per user (`privateUser`). Remove the retired `CMDBDYNAMIC_SHARED_REPORT_SOURCE_DOMAINS` setting; the backend no longer uses it.
+
+Before enabling `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE`, verify ordinary and paged reports with representative user accounts. Aggregation and D2 use the same class access policy and add their own required fields. Only outputs with verified dependencies are shared; keep templates with unverified field provenance or unsupported D2 mappings in personal mode.
+
+When a session reports available tenants but does not confirm the active tenant, report results are not shared. The ordinary run response reports `cache.reason=active_tenant_unconfirmed` and reads under the current session.
+
+Paging, searching and opening group details use the authorization already recorded in the session-bound `viewId`, for at most two minutes with no extension. A new view checks access again. A changed template version or a cleared cache generation invalidates existing views.
+
+In **Publication**, **Clear template cache** rotates the dynamic template's generation for all users and inputs without affecting other templates. For a static report it rebuilds the existing snapshot directly from CMDBuild and replaces it only after success. Exact-parameter mode replaces only the selected snapshot; ignore-parameter mode replaces the shared snapshot. Running a draft does not change data at the published URL.
+
+When Redis is enabled, cache clear and the final template write use the same cross-process guard. On `409 template_cache_mutation_busy`, wait for the competing operation and reload the template. If the guard cannot be acquired, the write does not start. Do not retry a snapshot rebuild with an unknown outcome until Designer checks the published revision.
 
 The Redis 7.4+ requirement and the source cache limits above still apply. A cache miss, bypass, stale entry or Redis failure is not a reason to fall back to an unfiltered scan: any upstream read must retain the original filters or anchors and run under the current session and existing execution limits. Inspect `sourceCache` (`status`, `reason` when present, `savedRestCalls`) separately from `cache.status` and `cache.scopeMode`. An ordinary run served from the result cache may show diagnostics from the calculation that built it. Use a result-cache miss to verify source reuse, and correlate failures by `X-Request-ID` without logging Redis keys or source payloads.
 
@@ -371,6 +399,8 @@ Templates configured for `visibilityHash` never reuse cached source rows, even w
 An accepted refresh of a cached ordinary report supersedes the previous result generation. If source verification prevents caching the new result, the next run recalculates rather than serving the previous generation. The paged Viewer replaces its displayed result only after the refreshed shell and the first pages for active tables are ready. An access denial clears protected rows.
 
 Before rolling out this version, check saved dynamic templates for more than one large-table selector bound to the same input parameter. Keep the parameter binding on only one selector and save the template in Designer. Stop old BFF instances before routing requests to the new version; do not flush Redis. Invalid or incomplete reads of Runtime settings prevent a scoped execution-limits save from changing any settings.
+
+Before the access-policy rollout, turn off `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE` on old instances or remove them from traffic. The new key version applies to dynamic results and indexes; reopen existing dynamic views. Existing keys expire normally. Source caches and published snapshots are not cleared. Keep shared class caching disabled on rollback. Verify and rebuild affected snapshots individually; revoke only confirmed unsafe snapshots before rebuilding.
 
 ### Cache does not refresh
 

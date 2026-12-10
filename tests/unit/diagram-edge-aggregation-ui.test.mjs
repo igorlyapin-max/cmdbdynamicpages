@@ -343,21 +343,25 @@ test('pure label change captures and stores without scheduling a full Designer r
   const start = source.indexOf("  document.addEventListener('change', function (event) {\n    var target = event.target;");
   const end = source.indexOf("\n  window.addEventListener('popstate'", start);
   assert.ok(start >= 0 && end > start);
-  let handler;
+  const changeHandlers = [];
   let captures = 0;
   let stores = 0;
   let renders = 0;
   let scheduled = 0;
   const proposal = {};
-  new Function('document', 'window', 'captureDiagramImportProposalFromDom', 'storeDiagramImportEditorMutation', 'renderDesigner', 'syncDiagramImportAggregationValidationClient', source.slice(start, end))(
-    { addEventListener: (_name, callback) => { handler = callback; } },
+  new Function('document', 'window', 'captureDiagramImportProposalFromDom', 'storeDiagramImportEditorMutation', 'renderDesigner', 'syncDiagramImportAggregationValidationClient', 'pendingManualDraft', source.slice(start, end))(
+    { addEventListener: (name, callback) => { if (name === 'change') changeHandlers.push(callback); } },
     { setTimeout: () => { scheduled += 1; } },
     () => { captures += 1; return proposal; },
     (value) => { assert.equal(value, proposal); stores += 1; },
     () => { renders += 1; }, () => {}
   );
-  for (const attribute of ['data-diagram-import-label-template', 'data-diagram-import-aggregation-label-template']) {
-    handler({ target: { matches: (selector) => selector.includes(attribute) || selector.includes('[data-diagram-import-placement-field],') } });
+  for (const attributes of [
+    ['data-diagram-import-placement-field', 'data-diagram-import-label-template'],
+    ['data-diagram-import-rule-field', 'data-diagram-import-aggregation-label-template']
+  ]) {
+    const target = { matches: (selector) => selector.split(',').some((part) => attributes.some((attribute) => part.trim() === '[' + attribute + ']')) };
+    for (const handler of changeHandlers) handler({ target });
   }
   assert.equal(captures, 2);
   assert.equal(stores, 2);

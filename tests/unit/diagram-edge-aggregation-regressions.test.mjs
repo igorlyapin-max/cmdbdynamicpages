@@ -34,9 +34,9 @@ test('ordinary deployment row ceiling does not clamp explicit diagram node limit
       nodeMappings: ['left', 'right'].map(from => ({ from, fields: { id: 'Code', label: 'Code' } }))
     }] } };
     const [diagram] = buildResultDiagrams(spec, { left: nodes('L'), right: nodes('R') }, {}, { maxRows: 4 });
-    console.log(JSON.stringify({ count: diagram.nodes.length, truncated: diagram.truncated }));
+    console.log(JSON.stringify({ count: diagram.nodes.length, truncated: diagram.truncated, maxNodes: diagram.execution.limits.maxNodes }));
   `], { env: { ...process.env, CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '4', CMDP_LARGE_TABLE_MAX_ROWS: '10000' }, encoding: 'utf8' });
-  assert.deepEqual(JSON.parse(output), { count: 6, truncated: false });
+  assert.deepEqual(JSON.parse(output), { count: 6, truncated: false, maxNodes: 10 });
 });
 
 test('matching yields without output rows and stops on its cumulative budget, deadline or cancellation', async () => {

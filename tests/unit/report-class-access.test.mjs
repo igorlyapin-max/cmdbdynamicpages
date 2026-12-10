@@ -1,0 +1,325 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { prepareReportClassAccess } from '../../scripts/report-class-access.mjs';
+import { buildLargeTableIndex } from '../../scripts/report-table-pages.mjs';
+import { buildResultDiagrams } from '../../scripts/dev-proxy-server.mjs';
+
+const entry = (name, properties = {}) => ({ name, active: true, _can_read: true, ...properties });
+const field = (name, properties = {}) => ({ ...entry(name), type: 'string', ...properties });
+const select = { type: 'selectCards', as: 'items', className: 'Asset' };
+const table = { name: 'items', columns: ['Code'] };
+const denied = { _can_read: false };
+const flags = { active: true, _can_read: true };
+const spec = (steps = [select], output = table, extra = {}) => ({
+  version: 1, steps, result: { tables: [output] }, ...extra
+});
+
+function fixture({ classes, attrs = {}, domains = {}, override = () => undefined } = {}) {
+  const catalog = classes || [entry('Asset'), entry('Contact'), entry('Site'), entry('Workstation', { parent: 'Site' })];
+  const paths = [];
+  const ok = (data) => ({ ok: true, statusCode: 200, json: { success: true, data,
+    ...(Array.isArray(data) ? { meta: { total: data.length } } : {}) } });
+  const request = async (path) => {
+    paths.push(path);
+    const url = new URL(path, 'http://fixture');
+    const route = url.pathname.replace('/cmdbuild/services/rest/v3', '');
+    if (route === '/classes') return override(url) || ok(catalog);
+    const classMatch = /^\/classes\/([A-Za-z]+)(\/attributes)?$/.exec(route);
+    if (classMatch) {
+      const [, name, attributes] = classMatch;
+      return override(url) || (attributes ? ok(attrs[name] || [field('Code'), field('Description')])
+        : ok(catalog.find((item) => item.name === name)));
+    }
+    const domainMatch = /^\/domains\/([A-Za-z]+)$/.exec(route);
+    if (domainMatch) return override(url) || ok(domains[domainMatch[1]]);
+    throw new Error(`Unexpected proof request: ${path}`);
+  };
+  const run = async (spec, params = {}, mode = 'permissionOnly', verifiedD2 = false) => {
+    const result = await prepareReportClassAccess({ spec, params, request, mode, verifiedD2 });
+    assert.ok(paths.every((path) => !/\/cards(?:\/|\?|$)/.test(path)), JSON.stringify(paths));
+    return result;
+  };
+  return { run, paths };
+}
+
+test('proof uses effective filter bindings and class metadata, never samples cards', async () => {
+  const { run, paths } = fixture({ attrs: { Asset: [field('Code'), field('Risk')] } });
+  const template = spec([{ type: 'selectCards', as: 'items', classNameParam: 'source', filters: [
+    { path: 'Risk', op: 'equals', valueExpression: '${param.risk}', skipIfParamMissing: true }
+  ] }], table, { params: { source: { default: 'Asset' }, risk: { required: false } } });
+  const one = await run(template, { risk: 'high' });
+  const two = await run(template, { risk: 'low' });
+  assert.equal(one.ok, true, JSON.stringify(one));
+  assert.deepEqual(one.dependencies, { classes: ['Asset'], domains: [] });
+  assert.deepEqual(one.executionSpec, template);
+  assert.equal(one.partial, false);
+  assert.match(one.shapeHash, /^[a-f0-9]{64}$/);
+  assert.equal(one.shapeHash, two.shapeHash, 'the caller, not the permission shape, keys filter values');
+  assert.notEqual(one.shapeHash, (await run(template)).shapeHash, 'an absent optional filter is not structural');
+  const reordered = await fixture({ attrs: { Asset: [field('Risk'), field('Code')] } }).run(template, { risk: 'high' });
+  assert.equal(one.shapeHash, reordered.shapeHash);
+  const different = await fixture({ attrs: { Asset: [field('Code'), field('Risk'), field('Unprojected')] } }).run(template, { risk: 'high' });
+  assert.notEqual(one.shapeHash, different.shapeHash, 'an unprojected field can change the serialized trace');
+  assert.ok(paths.every((path) => path === '/cmdbuild/services/rest/v3/classes?scope=service&detailed=true&limit=1000' ||
+    path.includes('/classes/Asset')));
+});
+
+test('visibilityHash projects inaccessible display fields and aliases before execution; permissionOnly rejects', async () => {
+  const { run } = fixture({ attrs: { Asset: [field('Code'), field('Secret', denied)] } });
+  const template = spec([{ ...select, columns: [{ path: 'Secret', as: 'PrivateAlias' }, 'Code'] }], {
+    ...table, published: true, columns: ['Code', 'PrivateAlias', 'HiddenByCatalog'],
+    columnLabels: { Code: 'Code label', PrivateAlias: 'Private label', HiddenByCatalog: 'Hidden label' }
+  });
+  const snapshot = structuredClone(template);
+  const limited = await run(template, {}, 'visibilityHash');
+  assert.equal(limited.ok, true, JSON.stringify(limited));
+  assert.equal(limited.partial, true);
+  assert.deepEqual(limited.hiddenColumnsByTable, { items: ['PrivateAlias', 'HiddenByCatalog'] });
+  assert.deepEqual(limited.executionSpec.steps[0].columns, ['Code']);
+  assert.deepEqual(limited.executionSpec.result.tables[0], {
+    ...table, published: true, columnLabels: { Code: 'Code label' }
+  });
+  assert.deepEqual(template, snapshot);
+  assert.deepEqual(await run(template), { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+  assert.deepEqual(await run(spec([select], { ...table, columns: ['Code', 'Absent'] })),
+    { ok: false, reason: 'display_fields_unconfirmed', denied: false });
+  const fullCatalog = fixture({ attrs: { Asset: [field('Code'), field('Secret'), field('HiddenByCatalog')] } });
+  assert.notEqual((await fullCatalog.run(template, {}, 'visibilityHash')).shapeHash, limited.shapeHash);
+});
+
+test('structural filter aliases and sorted or grouped fields are never hidden', async () => {
+  const { run } = fixture({ attrs: { Asset: [field('Code'), field('Secret', denied)] } });
+  const first = { ...select, columns: [{ path: 'Secret', as: 'PrivateAlias' }] };
+  const filter = { type: 'filterRows', as: 'filtered', from: 'items', filters: [{ column: 'PrivateAlias', op: 'equals', value: 'X' }] };
+  const structural = { ok: false, reason: 'structural_field_unconfirmed', denied: true };
+  assert.deepEqual(await run(spec([first, filter], { ...table, name: 'filtered' }), {}, 'visibilityHash'), structural);
+  for (const presentation of [{ sortColumn: 'PrivateAlias' }, { groupBy: 'Secret' }, { rowGroups: [{ column: 'Secret' }] }]) {
+    assert.deepEqual(await run(spec([first], { ...table, presentation }), {}, 'visibilityHash'), structural);
+  }
+  assert.deepEqual(await run(spec([first], { ...table, columns: ['PrivateAlias'] }), {}, 'visibilityHash'),
+    { ok: false, reason: 'display_fields_unconfirmed', denied: false });
+});
+
+test('raw reference output proves target class and labels; reference path proves its terminal field', async () => {
+  const asset = [field('Code'), field('Owner', { type: 'reference', targetClass: 'Contact' })];
+  const template = spec([select], { ...table, columns: ['Code', 'Owner'] });
+  const full = await fixture({ attrs: { Asset: asset } }).run(template);
+  assert.equal(full.ok, true, JSON.stringify(full));
+  assert.deepEqual(full.dependencies.classes, ['Asset', 'Contact']);
+  const { run } = fixture({ attrs: { Asset: asset, Contact: [field('Code'), field('Description', denied)] } });
+  assert.deepEqual(await run(template), { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+  const projected = await run(template, {}, 'visibilityHash');
+  assert.deepEqual(projected.hiddenColumnsByTable, { items: ['Owner'] });
+  const chain = await run(spec([{ ...select, columns: [{ path: 'Owner.Code', as: 'OwnerCode' }] }],
+    { ...table, columns: ['OwnerCode'] }));
+  assert.equal(chain.ok, true, JSON.stringify(chain));
+  const unknown = await fixture({ attrs: { Asset: [field('Code'), field('Owner', { type: 'reference' })] } }).run(template);
+  assert.deepEqual(unknown, { ok: false, reason: 'field_path_unconfirmed', denied: false });
+});
+
+test('domain expansion validates direction, endpoint descendants and projected origin fields', async () => {
+  const domain = { ...flags, name: 'RunsAt', source: 'Asset', destination: 'Site', destinations: ['Site', 'Workstation'] };
+  const relation = { type: 'expandRelations', as: 'relations', from: 'items', domainParam: 'domain',
+    targetClassParam: 'target', direction: 'source', includeSource: false };
+  const template = spec([select, relation], { name: 'relations', columns: ['Code', 'SourceDescription', 'Domain'] },
+    { params: { domain: { default: 'RunsAt' }, target: { default: 'Workstation' } } });
+  const full = await fixture({ domains: { RunsAt: domain } }).run(template);
+  assert.equal(full.ok, true, JSON.stringify(full));
+  assert.deepEqual(full.dependencies, { classes: ['Asset', 'Site', 'Workstation'], domains: ['RunsAt'] });
+  const unconfirmed = await fixture({ domains: { RunsAt: { ...domain, _can_read: undefined } } }).run(template);
+  assert.deepEqual(unconfirmed, { ok: false, reason: 'metadata_unconfirmed', denied: false });
+  const { run } = fixture({ domains: { RunsAt: domain }, attrs: { Asset: [field('Code'), field('Description', denied)] } });
+  assert.deepEqual(await run(template), { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+  assert.deepEqual((await run(template, {}, 'visibilityHash')).hiddenColumnsByTable, { relations: ['SourceDescription'] });
+  const forbiddenTarget = await fixture({ domains: { RunsAt: { ...domain, disabledDestinationDescendants: ['Workstation'] } } }).run(template);
+  assert.deepEqual(forbiddenTarget, { ok: false, reason: 'domain_endpoints_unconfirmed', denied: false });
+  const inverse = await fixture({ domains: { RunsAt: domain } }).run(spec([select, { ...relation, direction: 'destination' }],
+    template.result.tables[0], { params: template.params }));
+  assert.deepEqual(inverse, { ok: false, reason: 'domain_endpoints_unconfirmed', denied: false });
+});
+
+test('copied origin fields cannot replace the proven structural identity of a relation row', async () => {
+  const domains = { RunsAt: { ...flags, name: 'RunsAt', source: 'Asset', destination: 'Site' } };
+  const attrs = { Asset: [field('Code'), field('Description'), field('Id', denied)] };
+  const output = { name: 'relations', columns: ['Code', 'RelatedId'],
+    presentation: { largeTable: { mode: 'all', groupKeys: ['RelatedId'] } } };
+  const expand = { type: 'expandRelations', as: 'relations', from: 'items', domain: 'RunsAt', targetClass: 'Site',
+    direction: 'source', sourcePrefix: 'Related' };
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    assert.deepEqual(await fixture({ domains, attrs }).run(spec([select, expand], output), {}, mode),
+      { ok: false, reason: 'field_path_unconfirmed', denied: false });
+    assert.equal((await fixture({ domains, attrs }).run(spec([select, { ...expand, includeSource: false }], output), {}, mode)).ok, true);
+  }
+});
+
+test('concrete class selection follows active readable descendants in the execution catalog', async () => {
+  const classes = [entry('Asset', { prototype: false }), entry('ActiveChild', { parent: 'Asset' }),
+    entry('DeniedChild', { parent: 'Asset', ...denied }), entry('InactiveChild', { parent: 'Asset', active: false })];
+  const { run, paths } = fixture({ classes });
+  assert.deepEqual(await run(spec()), { ok: false, reason: 'access_denied', denied: true });
+  paths.length = 0;
+  assert.deepEqual(await run(spec(), {}, 'visibilityHash'), { ok: false, reason: 'access_denied', denied: true });
+  assert.ok(!paths.some((path) => /InactiveChild/.test(path)));
+  const complete = await fixture({ classes: classes.map((item) => ({ ...item, _can_read: true })) }).run(spec());
+  const omitted = await fixture({ classes: classes.filter((item) => item.name !== 'DeniedChild') }).run(spec());
+  assert.equal(complete.ok, true, JSON.stringify(complete));
+  assert.equal(omitted.ok, true, JSON.stringify(omitted));
+  assert.notEqual(complete.shapeHash, omitted.shapeHash);
+  const incomplete = fixture({ override: (url) => url.pathname.endsWith('/attributes') && { ok: true, statusCode: 200,
+    json: { data: [field('Code')], meta: { total: 2 } } } });
+  assert.deepEqual(await incomplete.run(spec()), { ok: false, reason: 'metadata_unconfirmed', denied: false });
+  const deniedClass = fixture({ override: (url) => url.pathname.endsWith('/classes/Asset') && { ok: false, statusCode: 403 } });
+  assert.deepEqual(await deniedClass.run(spec()), { ok: false, reason: 'access_denied', denied: true });
+});
+
+test('keyed pagination proves option ID, label and report match field as structural', async () => {
+  const selector = { kind: 'class', source: 'Contact', idField: '_id', labelField: 'Description', matchField: 'Owner' };
+  const keyed = { ...table, presentation: { largeTable: { mode: 'key', selector, groupKeys: [], reductions: [] } } };
+  const asset = [field('Code'), field('Owner')];
+  const proven = await fixture({ attrs: { Asset: asset } }).run(spec([select], keyed));
+  assert.equal(proven.ok, true, JSON.stringify(proven));
+  assert.deepEqual(proven.dependencies.classes, ['Asset', 'Contact']);
+  for (const attrs of [{ Asset: [field('Code'), field('Owner', denied)] }, {
+    Asset: asset, Contact: [field('Code'), field('Description', denied)]
+  }]) {
+    assert.deepEqual(await fixture({ attrs }).run(spec([select], keyed), {}, 'visibilityHash'),
+      { ok: false, reason: 'structural_field_unconfirmed', denied: true });
+  }
+  const plain = { ...table, presentation: { largeTable: { mode: 'all', groupKeys: [], reductions: [] } } };
+  assert.equal((await fixture().run(spec([select], plain))).ok, true);
+});
+
+test('aggregate grouping, count targets, unique targets, and tuple components are structural', async () => {
+  const columns = ['Code', 'State', 'Host', 'TupleOutput', 'Rows', 'Comment'];
+  const reductions = [{ kind: 'unique', column: 'State' }, { kind: 'count', column: 'Rows' },
+    { kind: 'tuples', column: 'TupleOutput', fields: ['Host', 'State'] }];
+  const largeTable = { mode: 'all', groupKeys: ['Code'], reductions };
+  const template = spec([select], { ...table, columns, columnLabels: { Comment: 'Sensitive label' }, presentation: { largeTable } });
+  const restricted = fixture({ attrs: { Asset: columns.map((name) => field(name, name === 'Comment' ? denied : {})) } });
+  const proof = await restricted.run(template, {}, 'visibilityHash');
+  assert.equal(proof.ok, true, JSON.stringify(proof));
+  assert.deepEqual(proof.hiddenColumnsByTable, { items: ['Comment'] });
+  const [output] = proof.executionSpec.result.tables;
+  assert.deepEqual(output.columns, columns.slice(0, -1));
+  assert.deepEqual(output.columnLabels, {});
+  assert.deepEqual(output.presentation.largeTable, largeTable);
+  const composed = await restricted.run(spec([select, { type: 'enrichRows', from: 'items', as: 'view',
+    purpose: 'viewComposer', columns: columns.map((path) => ({ path, as: path, multiMode: 'join', emptyRow: true }))
+  }], { ...template.result.tables[0], name: 'view' }), {}, 'visibilityHash');
+  assert.equal(composed.ok, true, JSON.stringify(composed));
+  assert.deepEqual(composed.executionSpec.steps[1].columns.map(({ path }) => path), columns.slice(0, -1));
+  assert.deepEqual(composed.executionSpec.result.tables[0].columns, columns.slice(0, -1));
+  const index = buildLargeTableIndex({ ...output, rows: [
+    { Code: 'A', State: 'up', Host: 'h1' }, { Code: 'A', State: 'down', Host: 'h1' }
+  ] });
+  assert.deepEqual(index.groupsByScope.all.summaries[0].visible, {
+    Code: 'A', State: 'down, up', Host: 'h1', TupleOutput: 'h1 [down, up]', Rows: 2
+  });
+  for (const blocked of ['Code', 'State', 'Host', 'TupleOutput', 'Rows']) {
+    const fixtureWithDenied = fixture({ attrs: { Asset: columns.map((name) => field(name, name === blocked ? denied : {})) } });
+    assert.deepEqual(await fixtureWithDenied.run(template, {}, 'visibilityHash'),
+      { ok: false, reason: 'structural_field_unconfirmed', denied: true }, blocked);
+  }
+  const invalidOutput = { ...template.result.tables[0], columns: columns.filter((name) => name !== 'Host') };
+  assert.deepEqual(await restricted.run(spec([select], invalidOutput), {}, 'visibilityHash'),
+    { ok: false, reason: 'aggregate_fields_unconfirmed', denied: false });
+  const keyed = { ...largeTable, mode: 'key', selector: { kind: 'class', source: 'Contact', idField: '_id',
+    labelField: 'Description', matchField: 'State' } };
+  const keyedProof = await restricted.run(spec([select], { ...table, columns, presentation: { largeTable: keyed } }), {}, 'visibilityHash');
+  assert.equal(keyedProof.ok, true, JSON.stringify(keyedProof));
+  assert.deepEqual(keyedProof.dependencies.classes, ['Asset', 'Contact']);
+});
+
+const savedDiagram = (id, overrides = {}) => {
+  const sourceHash = 'a'.repeat(64);
+  const structureTree = { version: 5, items: [{ id: 'placement', roleId: 'nodeRole', templateElementKey: 'd2node' }] };
+  return {
+    id, name: 'topology', type: 'topology', structureTree,
+    authoring: { d2Import: { version: 3, diagramId: id, sourceHash, structureTree } },
+    templateGrammar: { version: 3, roles: [{ roleId: 'nodeRole', roleKey: 'node', visualKind: 'node' }],
+      elements: [{ key: 'd2node', roleKey: 'node', kind: 'node' }] },
+    nodeMappings: [{ id: 'mapping', from: 'items', fields: { id: '_id', label: 'Description', code: 'Code' },
+      labelTemplate: '${Description} (${param.scope})', dataProfile: { className: 'Asset', fields: ['Code'] },
+      importRole: { key: 'node', structureItemId: 'placement', elementKey: 'd2node', primaryCardSourceClassName: 'Asset' } }],
+    ...overrides
+  };
+};
+const diagramSpec = (diagram, steps = [select]) => spec(steps, table, { result: { diagrams: [diagram], presentation: { outputMode: 'diagrams' } } });
+
+test('verified diagram-only input proves renderer labels and metadata without rewriting the signed D2', async () => {
+  const template = diagramSpec(savedDiagram('stable-diagram'));
+  const { run, paths } = fixture();
+  assert.deepEqual(await run(template), { ok: false, reason: 'diagram_access_unconfirmed', denied: false });
+  assert.deepEqual(paths, []);
+  const proof = await run(template, { scope: 'test' }, 'permissionOnly', true);
+  assert.equal(proof.ok, true, JSON.stringify(proof));
+  assert.deepEqual(proof.executionSpec, template);
+  assert.deepEqual(proof.dependencies, { classes: ['Asset'], domains: [] });
+  const [rendered] = buildResultDiagrams(proof.executionSpec, { items: { rows: [
+    { Class: 'Asset', _id: 17, Code: 'ASSET', Description: 'Approved node', NotMapped: 'raw-secret' }
+  ] } }, { scope: 'test' }, { maxRows: 10 });
+  assert.equal(rendered.nodes[0].label, 'Approved node (test)');
+  assert.match(rendered.d2.source, /Approved node/);
+  assert.doesNotMatch(rendered.d2.source, /raw-secret/);
+  assert.notEqual(proof.shapeHash, (await run(diagramSpec(savedDiagram('other-diagram')), {}, 'permissionOnly', true)).shapeHash);
+  const hiddenFallback = fixture({ attrs: { Asset: [field('Code'), field('Description'), field('href', denied)] } });
+  assert.deepEqual(await hiddenFallback.run(template, {}, 'visibilityHash', true),
+    { ok: false, reason: 'structural_field_unconfirmed', denied: true });
+  const unknownProfile = savedDiagram('reference-profile');
+  unknownProfile.nodeMappings[0].dataProfile.fields.push('Owner');
+  const attrs = { Asset: [field('Code'), field('Description'), field('Owner', { type: 'reference', targetClass: 'Contact' })] };
+  assert.deepEqual(await fixture({ attrs }).run(diagramSpec(unknownProfile), {}, 'visibilityHash', true),
+    { ok: false, reason: 'diagram_access_unconfirmed', denied: false });
+});
+
+test('D2 edges prove explicit endpoints and edge aggregation, not dependent placement heuristics', async () => {
+  const mapping = { from: 'items', fields: { source: 'Start', target: 'End', label: 'Code' },
+    type: 'computed', importRole: { elementKey: 'd2edge', sourceKey: 'node', targetKey: 'node' },
+    aggregation: { enabled: true, groupBy: ['Protocol'] } };
+  const diagram = savedDiagram('edges', { edgeMappings: [mapping] });
+  diagram.templateGrammar.edges = [{ key: 'd2edge', sourceRoleKey: 'node', targetRoleKey: 'node' }];
+  const template = diagramSpec(diagram);
+  const fields = ['Code', 'Description', 'Start', 'End', 'Protocol'];
+  const ok = await fixture({ attrs: { Asset: fields.map((name) => field(name)) } }).run(template, {}, 'permissionOnly', true);
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  for (const deniedField of ['Start', 'End', 'Protocol']) {
+    const attrs = { Asset: fields.map((name) => field(name, name === deniedField ? denied : {})) };
+    assert.deepEqual(await fixture({ attrs }).run(template, {}, 'visibilityHash', true),
+      { ok: false, reason: 'structural_field_unconfirmed', denied: true });
+  }
+  const unsupported = savedDiagram('heuristic', { edgeMappings: [{ ...mapping, type: 'attributeEndpoints' }] });
+  assert.deepEqual(await fixture().run(diagramSpec(unsupported), {}, 'visibilityHash', true),
+    { ok: false, reason: 'diagram_access_unconfirmed', denied: false });
+});
+
+test('a rejected D2 block never becomes a partial diagram; independent scopes retain their own identity', async () => {
+  const good = savedDiagram('allowed-id');
+  const bad = savedDiagram('denied-id');
+  bad.nodeMappings[0].from = 'blocked';
+  bad.nodeMappings[0].fields.label = 'Secret';
+  bad.nodeMappings[0].labelTemplate = '${Secret}';
+  bad.nodeMappings[0].dataProfile.className = 'Contact';
+  bad.nodeMappings[0].importRole.primaryCardSourceClassName = 'Contact';
+  const blockedStep = { ...select, as: 'blocked', className: 'Contact' };
+  const both = diagramSpec(good, [select, blockedStep]);
+  both.result.diagrams.unshift(bad);
+  const { run } = fixture({ attrs: { Contact: [field('Code'), field('Secret', denied)] } });
+  assert.deepEqual(await run(both, {}, 'visibilityHash', true), { ok: false, reason: 'structural_field_unconfirmed', denied: true });
+  const independent = await run(diagramSpec(good), {}, 'visibilityHash', true);
+  assert.equal(independent.ok, true, JSON.stringify(independent));
+  assert.equal(independent.partial, false);
+  assert.equal(independent.executionSpec.result.diagrams[0].id, 'allowed-id');
+  assert.deepEqual(independent.dependencies.classes, ['Asset']);
+});
+
+test('unsupported dataflow, implicit outputs, and serialization ambiguity fail closed', async () => {
+  const { run } = fixture();
+  for (const template of [spec([select, { type: 'enrichRows', as: 'derived', from: 'items', columns: ['Code'] }]),
+    spec([select], { name: 'items' }), spec([select], { ...table, presentation: { columnLinks: { Code: 'x' } } }),
+    spec([select], { ...table, presentation: { largeTable: { mode: 'all', groupKeys: ['Code', 'Code'] } } })]) {
+    assert.deepEqual(await run(template), { ok: false, reason: 'unsupported_plan', denied: false });
+  }
+  assert.deepEqual(await run(spec(), {}, 'privateUser'), { ok: false, reason: 'unsupported_mode', denied: false });
+  const raw = fixture({ attrs: { Asset: [field('Code'), field('IndirectClass'), field('IndirectId')] } });
+  assert.deepEqual(await raw.run(spec()), { ok: false, reason: 'field_path_unconfirmed', denied: false });
+});
