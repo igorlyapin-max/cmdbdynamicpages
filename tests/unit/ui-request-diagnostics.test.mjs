@@ -13,6 +13,17 @@ const context = {
 };
 const result = (json, extra = {}) => ({ status: 502, ok: false, json, body: '', contentType: 'application/json', requestId: 'server-456', ...extra });
 
+test('called report diagnostics keep its separate budget without inputs or rows', () => {
+  const expected = { report: 'AssetReport', exportName: 'assets', stepAlias: 'calledAssets',
+    restCalls: 20, restLimit: 20, accessRestCalls: 6, accessRestLimit: 40, cache: 'miss' };
+  const diagnostic = api.response(result({ code: 'report_call_failed', diagnostics: { reportCall: {
+    ...expected, params: { value: 'hidden-param' }, rows: [{ value: 'hidden-row' }], revision: 'hidden-revision'
+  } } }), context);
+  assert.deepEqual(diagnostic.diagnostics.reportCall, expected);
+  assert.deepEqual(JSON.parse(api.serialize(diagnostic)).diagnostics.reportCall, expected);
+  assert.doesNotMatch(api.serialize(diagnostic), /hidden-(?:param|row|revision)/);
+});
+
 test('provider status and context preparation evidence remain visible without raw payloads', () => {
   const diagnostic = api.response(result({ diagnostics: {
     llm: { upstreamStatus: 200, responseFormat: 'json_object', finish_reason: 'stop', maxTokens: 16384,

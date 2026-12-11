@@ -142,6 +142,20 @@ export function createUiRequestDiagnostics() {
     }
     return result;
   }
+  function reportCallFields(input) {
+    const source = object(input);
+    const report = text(source.report, 128);
+    const exportName = text(source.exportName, 128);
+    const stepAlias = text(source.stepAlias, 128);
+    if (!report || !exportName || !stepAlias) return null;
+    const result = { report, exportName, stepAlias };
+    if (Number.isSafeInteger(source.restCalls) && source.restCalls >= 0) result.restCalls = source.restCalls;
+    if (Number.isSafeInteger(source.restLimit) && source.restLimit > 0) result.restLimit = source.restLimit;
+    if (Number.isSafeInteger(source.accessRestCalls) && source.accessRestCalls >= 0) result.accessRestCalls = source.accessRestCalls;
+    if (Number.isSafeInteger(source.accessRestLimit) && source.accessRestLimit > 0) result.accessRestLimit = source.accessRestLimit;
+    if (['hit', 'miss', 'bypass'].includes(source.cache)) result.cache = source.cache;
+    return result;
+  }
   function snapshotRevocationFields(input) {
     const source = object(input);
     const { phase, cause, operationId, templateOutcome } = source;
@@ -275,6 +289,8 @@ export function createUiRequestDiagnostics() {
     if (snapshotRevocation) result.diagnostics.snapshotRevocation = snapshotRevocation;
     const sourceRead = sourceReadFields(object(source.diagnostics).sourceRead);
     if (sourceRead) result.diagnostics.sourceRead = sourceRead;
+    const reportCall = reportCallFields(object(source.diagnostics).reportCall);
+    if (reportCall) result.diagnostics.reportCall = reportCall;
     if (publication && Array.isArray(limits) && limits.length > reportLimitCount) result.truncated = true;
     if (typeof source.requestSent === 'boolean') result.requestSent = source.requestSent;
     if (typeof trace.traceId === 'string' || typeof trace.warning === 'string') {
@@ -361,8 +377,8 @@ export function createUiRequestDiagnostics() {
     if (isPublicationRequest(safe.phase) && (safe.diagnostics.limits?.length || safe.diagnostics.omittedCount !== undefined || safe.diagnostics.sourceRead)) {
       safe.responseExcerpt = '';
       safe.errors = [];
-      const { limits, omittedCount, sourceRead, snapshotStorage, snapshotRevocation } = safe.diagnostics;
-      safe.diagnostics = { limits, omittedCount, sourceRead, snapshotStorage, snapshotRevocation };
+      const { limits, omittedCount, sourceRead, snapshotStorage, snapshotRevocation, reportCall } = safe.diagnostics;
+      safe.diagnostics = { limits, omittedCount, sourceRead, snapshotStorage, snapshotRevocation, reportCall };
       serialized = JSON.stringify(safe, null, 2);
       if (bytes(serialized) <= serializedLimit) return serialized;
       serialized = JSON.stringify(safe);
@@ -372,13 +388,13 @@ export function createUiRequestDiagnostics() {
       if (bytes(serialized) <= serializedLimit) return serialized;
     }
     // Drop optional detail before identity/context, retaining a valid JSON envelope.
-    const { snapshotStorage, snapshotRevocation } = safe.diagnostics;
-    for (const [key, value] of [['responseExcerpt', ''], ['diagnostics', { snapshotStorage, snapshotRevocation }], ['errors', []]]) {
+    const { snapshotStorage, snapshotRevocation, reportCall } = safe.diagnostics;
+    for (const [key, value] of [['responseExcerpt', ''], ['diagnostics', { snapshotStorage, snapshotRevocation, reportCall }], ['errors', []]]) {
       safe[key] = value;
       serialized = JSON.stringify(safe, null, 2);
       if (bytes(serialized) <= serializedLimit) return serialized;
     }
     return serialized;
   }
-  return { response, exception, sanitize, serialize, sourceRead: sourceReadFields };
+  return { response, exception, sanitize, serialize, sourceRead: sourceReadFields, reportCall: reportCallFields };
 }

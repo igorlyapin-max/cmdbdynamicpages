@@ -2233,6 +2233,30 @@ test('D2 mapping keeps its signed executable inputs on reload and ignores a prom
   assert.equal((await d2WorkflowStatusForSpec(reviewed)).state, 'applied');
 });
 
+test('D2 signs and materializes a card stage returned by a called report', async () => {
+  const { source, ir } = d2StructureTreeFixture();
+  const operation = {
+    id: 'callReport:remote', type: 'callReport', as: 'remote', reportCode: 'SourceReport', exportName: 'systems',
+    bindings: {}, output: { className: 'IS', keys: ['Class', '_id'], fields: [
+      { name: 'Class', type: 'string' }, { name: '_id', type: 'id' },
+      { name: 'Code', type: 'string' }, { name: 'Description', type: 'string' }
+    ] }
+  };
+  const spec = compileObjectFlowToSpec({ version: 1 }, { operations: [operation], publishedAlias: 'remote' });
+  const stages = assistantObjectFlowDiagramStages(spec);
+  assert.deepEqual(stages.find(({ id }) => id === operation.id).cardSources.map(({ classColumn, idColumn }) =>
+    [classColumn, idColumn]), [['Class', '_id']]);
+  const proposal = createDiagramImportProposal(spec, ir, { sourceText: source });
+  const role = proposal.roles.find(({ key }) => key === 'vlan');
+  const tree = structureTreeWithStage(proposal.structureTree, role.id, operation.id);
+  const applied = applyDiagramImportProposal(spec, proposal, [], [], tree);
+  assert.equal((await d2WorkflowStatusForSpec(applied)).state, 'applied');
+  const [diagram] = buildResultDiagrams(applied, {
+    remote: { rows: [{ Class: 'IS', _id: 41, Code: 'system', Description: 'Returned system' }] }
+  }, {}, { maxRows: 30 });
+  assert.ok(diagram.nodes.some(({ businessId }) => String(businessId) === '41'));
+});
+
 test('runtime D2 attests the saved graph and relevant steps against signed compiler output', async () => {
   const { currentSpec, proposal, roles } = d2StructureTreeFixture();
   const base = structureTreeWithStage(proposal.structureTree, roles.vlan.id, 'selection:systemsA');

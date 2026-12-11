@@ -444,6 +444,65 @@ async function publish(request, name, spec, token = 'editor', params = {}) {
 const storageUnavailable = 'snapshot_storage_unavailable';
 const privateRedisDetails = /fixture-private-(?:detail|session)|publication-test:|rediss?:\/\/|127\.0\.0\.1/i;
 
+test('a partial callReport cannot replace a published snapshot', async (t) => {
+  const output = { fields: [{ name: 'Domain', type: 'string' }], keys: ['Domain'] };
+  const child = { version: 1, steps: [{ type: 'listDomains', as: 'catalog' }],
+    reportExports: [{ ...output, name: 'domains', source: 'catalog' }] };
+  const parent = { version: 1, steps: [{ type: 'callReport', as: 'called', reportCode: 'CatalogExport',
+    exportName: 'domains', output, bindings: {} }],
+  result: { tables: [{ name: 'called', columns: ['Domain'] }] }, publish: SHARED };
+  let total = 1;
+  let domain = 'original';
+  const redis = await redisFixture(t);
+  const mock = await upstream(t, { CatalogExport: child, CatalogSnapshot: parent }, (url) => {
+    if (url.pathname.endsWith('/domains')) return { data: [{ name: domain }], total };
+    if (url.pathname.endsWith('/domains/' + domain)) return { data: { name: domain } };
+  });
+  const request = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0' });
+  const published = await publish(request, 'CatalogSnapshot', parent);
+  assert.equal(published.status, 200, JSON.stringify(published.json));
+  const publicPath = '/public-snapshots/CatalogSnapshot/run';
+  const before = await request(publicPath);
+  assert.deepEqual(before.json.result.tables[0].rows, [{ Domain: 'original' }]);
+  domain = 'updated';
+  total = 2;
+  const failed = await request('/templates/CatalogSnapshot/refresh-snapshot', { token: 'editor', method: 'POST',
+    body: { expectedMode: 'shared', expectedSnapshotRevision: published.json.cache.snapshotRevision } });
+  assert.equal(failed.status, 422, JSON.stringify(failed.json));
+  assert.ok(failed.json.diagnostics.limits.some((item) => item.limitName === 'maxDomains' && item.total === 2));
+  const after = await request(publicPath);
+  assert.deepEqual(after.json.result, before.json.result);
+  assert.equal(redis.commits.length, 1);
+});
+
+test('callReport diagnostics correlate with the request and omit data at every capture level', async (t) => {
+  const output = { fields: [{ name: 'Code', type: 'string' }], keys: ['Code'] };
+  const child = { version: 1, params: { input: { type: 'string', required: true } }, steps: [SELECT],
+    reportExports: [{ ...output, name: 'codes', source: 'items' }] };
+  const parent = { version: 1, steps: [{ type: 'callReport', as: 'called', reportCode: 'CodesExport',
+    exportName: 'codes', output, bindings: { input: { value: 'private-call-parameter' } } }],
+  result: { tables: [{ name: 'called', columns: ['Code'] }] } };
+  const mock = await upstream(t, { CodesExport: child, CodesViewer: parent }, (url) => {
+    if (url.pathname.endsWith('/classes/Asset/cards')) return { data: rows('private-result-value') };
+  });
+  for (const mode of ['off', 'basic', 'verbose']) {
+    const request = await backend(t, mock, null, { CMDP_DIAGNOSTIC_MODE: mode, CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0' });
+    const id = 'call-diag-' + mode;
+    const result = await request('/templates/CodesViewer/run', { token: 'editor', headers: { 'x-request-id': id } });
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    const logs = request.logs('diagnostic.report.call');
+    if (mode === 'off') {
+      assert.equal(logs.length, 0);
+    } else {
+      const matched = logs.find(({ requestId }) => requestId === id);
+      assert.ok(matched, JSON.stringify(logs));
+      assert.equal(matched.status, 'ok');
+      assert.equal(matched.report, 'CodesExport');
+      assert.doesNotMatch(JSON.stringify(matched), /private-(?:call-parameter|result-value)/);
+    }
+  }
+});
+
 test('Designer clears only one dynamic template across Redis-backed processes', async (t) => {
   const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] } };
   const redis = await redisFixture(t);

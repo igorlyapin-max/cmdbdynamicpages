@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { defaultRuntimeConfig, executeExpandRelations, executeMatchRows, executeSelectCards, executeUnionRows, renderDynamicPagesShell } from '../../scripts/dev-proxy-server.mjs';
+import { defaultRuntimeConfig, executeExpandRelations, executeMatchRows, executeSelectCards, executeUnionRows, renderDynamicPagesShell, scopeRuntimeD2Download } from '../../scripts/dev-proxy-server.mjs';
 
 const origin = 'https://designer-source-read.test';
 const api = '/cmdbuild/custom-api';
@@ -34,9 +34,10 @@ async function withDesigner(viewport, locale, run, { catalog, attributes = {} } 
     assert.ok(generated.includes(startup));
     const html = generated.replace(startup, `
       window.hasDesignerAttributes = (name) => state.catalogAttributeLoaded[catalogAttributeLoadKey(name)] === true;
-      window.seedDesigner = (template, section, imported, config, catalog) => {
+      window.seedDesigner = (template, section, imported, config, catalog, templates = []) => {
         state.config = { exists: true, runtimeConfig: config };
         state.selectedTemplate = template;
+        state.templates = templates;
         state.objectGroupDraft = null;
         state.viewComposerDraft = null;
         state.relationDraft = null;
@@ -72,10 +73,11 @@ async function withDesigner(viewport, locale, run, { catalog, attributes = {} } 
       unexpected.push(pathname);
       return route.abort();
     });
-    const seed = async (value, section = 'template', imported = false, language = locale) => {
+    const seed = async (value, section = 'template', imported = false, language = locale, templates = []) => {
       await page.goto(origin + '/?lang=' + language);
-      await page.evaluate(([value, section, imported, config, catalog]) => window.seedDesigner(value, section, imported, config, catalog),
-        [value, section, imported, defaultRuntimeConfig(), catalog ?? null]);
+      await page.evaluate(([value, section, imported, config, catalog, templates]) =>
+        window.seedDesigner(value, section, imported, config, catalog, templates),
+        [value, section, imported, defaultRuntimeConfig(), catalog ?? null, templates]);
     };
     try {
       await run({ page, seed, calls, reply: (json, status = 200) => { preview = { json, status }; } });
@@ -99,6 +101,116 @@ async function assertVisible(locator, width) {
 
 const action = (page, name) => page.locator('[data-action="' + name + '"]');
 const section = (page, name) => page.locator('[data-designer-section="' + name + '"]');
+
+test('Designer saves an export and binds its called result to a parent parameter', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const child = { ...template({ id: 1 }), code: 'AssetReport' };
+  const parent = { ...template({ id: 2 }), code: 'DiagramReport' };
+  const catalog = { limits: { includeAttributes: true }, classes: [{
+    name: 'Asset', attributes: [{ name: 'Code', type: 'string' }, { name: 'Owner', type: 'string' }]
+  }] };
+  await withDesigner(viewport, 'en', async ({ page, seed, reply }) => {
+    const save = async (code) => {
+      const pending = page.waitForResponse((response) => response.request().method() === 'PUT' &&
+        new URL(response.url()).pathname === api + '/templates/' + code);
+      await action(page, 'save-template').click();
+      const response = await pending;
+      assert.equal(response.status(), 200);
+      return (await response.json()).template;
+    };
+    await seed(child);
+    await action(page, 'add-report-export').click();
+    await page.locator('[data-report-export-name]').fill('assetRows');
+    await page.locator('[data-report-export-table]').selectOption(alias);
+    await page.locator('[data-report-export-key]').check();
+    const savedChild = await save(child.code);
+    assert.deepEqual(savedChild.spec.reportExports[0].keys, ['Code']);
+    assert.equal(savedChild.spec.reportExports[0].source, alias);
+
+    await seed(parent, 'relations', false, 'en', [savedChild, parent]);
+    await action(page, 'add-call-report').click();
+    const called = page.locator('[data-flow-operation="callReport"]');
+    await called.locator('[data-call-report-template]').selectOption(child.code);
+    await called.locator('[data-call-report-export]').selectOption('assetRows');
+    await called.locator('[data-call-report-mode]').selectOption('param');
+    await called.locator('[data-call-report-parent]').selectOption('ownerId');
+    const saved = await save(parent.code);
+    const step = saved.spec.steps.find(({ type }) => type === 'callReport');
+    assert.equal(step.reportCode, child.code);
+    assert.equal(step.exportName, 'assetRows');
+    assert.deepEqual(step.bindings, { ownerId: { param: 'ownerId' } });
+    assert.deepEqual(step.output.fields, [{ name: 'Code', type: 'string' }]);
+    await seed({ ...saved, id: parent.id }, 'relations', false, 'en', [savedChild, parent]);
+    if (!await called.isVisible()) await action(page, 'relation-operation-expand').first().click();
+    assert.equal(await called.locator('[data-call-report-parent]').inputValue(), 'ownerId');
+    await section(page, 'extraction').click();
+    await page.locator('#cmdp-extraction-source').selectOption(step.as);
+    reply({ success: true, result: {
+      tables: [{ name: step.as, columns: ['Code'], rows: [{ Code: 'ASSET-1' }] }],
+      trace: [{ as: step.as, reportCall: { report: child.code, exportName: step.exportName, stepAlias: step.as,
+        restCalls: 8, restLimit: 20, cache: 'miss' } }]
+    } });
+    await action(page, 'extract-template').click();
+    const budget = page.locator('[data-report-call-budget]');
+    await assertVisible(budget, viewport.width);
+    assert.match(await budget.innerText(), /AssetReport \/ assetRows: 8 of 20 REST calls/);
+
+    const revisedChild = (fields) => ({ ...savedChild, spec: { ...savedChild.spec,
+      reportExports: [{ ...savedChild.spec.reportExports[0], fields }] } });
+    const addedFields = [...step.output.fields, { name: 'Owner', type: 'string' }];
+    await seed({ ...saved, id: parent.id }, 'relations', false, 'en', [revisedChild(addedFields)]);
+    await assertVisible(action(page, 'rebind-call-report'), viewport.width);
+    assert.equal(await called.locator('[data-call-report-contract-changed]').count(), 0);
+    assert.deepEqual((await save(parent.code)).spec.steps.find(({ type }) => type === 'callReport').output, step.output);
+
+    const changedFields = [{ name: 'Code', type: 'integer' }, addedFields[1]];
+    await seed({ ...saved, id: parent.id }, 'relations', false, 'en', [revisedChild(changedFields)]);
+    await assertVisible(called.locator('[data-call-report-contract-changed]'), viewport.width);
+    assert.match(await called.locator('.call-report-schema').innerText(), /Code: string/);
+    await action(page, 'rebind-call-report').click();
+    assert.equal(await called.locator('[data-call-report-contract-changed]').count(), 0);
+    assert.match(await called.locator('.call-report-schema').innerText(), /Code: integer, Owner: string/);
+    const rebound = (await save(parent.code)).spec.steps.find(({ type }) => type === 'callReport');
+    assert.deepEqual(rebound.output, { ...step.output, fields: changedFields });
+    assert.deepEqual(rebound.bindings, step.bindings);
+  }, { catalog });
+});
+
+test('Designer infers the card class of a semi-join export from the left selection', async () => {
+  const source = template({ id: 1 });
+  source.spec.steps.push({ type: 'selectCards', as: 'hubs', className: 'Hub' }, {
+    type: 'semiJoinRows', from: alias, with: 'hubs', as: 'matched',
+    rules: [{ leftColumn: 'Code', rightColumn: 'Code', operator: 'equals' }]
+  });
+  source.spec.result.tables = [{ name: 'matched', columns: ['Class', '_id'] }];
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    await seed(source);
+    await action(page, 'add-report-export').click();
+    await page.locator('[data-report-export-name]').fill('matchedAssets');
+    await page.locator('[data-report-export-table]').selectOption('matched');
+    for (const key of await page.locator('[data-report-export-key]').all()) await key.check();
+    const pending = page.waitForResponse((response) => response.request().method() === 'PUT');
+    await action(page, 'save-template').click();
+    const { template: saved } = await (await pending).json();
+    assert.deepEqual(saved.spec.reportExports[0], { name: 'matchedAssets', source: 'matched', keys: ['Class', '_id'],
+      className: 'Asset', fields: [{ name: 'Class', type: 'string' }, { name: '_id', type: 'integer' }] });
+  });
+});
+
+test('D2 download retains exports only for reachable sources', () => {
+  const diagram = { id: 'diagram', nodeMappings: [{ from: 'graph' }] };
+  const reportExports = ['base', 'graph', 'table'].map((source) => ({ name: source + 'Export', source,
+    fields: [{ name: 'Code', type: 'string' }], keys: ['Code'] }));
+  const original = { version: 1, steps: [
+    { type: 'selectCards', as: 'base', className: 'Asset' },
+    { type: 'filterRows', as: 'graph', from: 'base' },
+    { type: 'selectCards', as: 'table', className: 'Hub' }
+  ], reportExports, result: { diagrams: [diagram], tables: [{ name: 'table' }] } };
+  const { spec } = scopeRuntimeD2Download(original, diagram.id);
+  assert.deepEqual(spec.steps.map(({ as }) => as), ['base', 'graph']);
+  assert.deepEqual(spec.reportExports, reportExports.slice(0, 2));
+  assert.equal(original.reportExports.length, 3);
+});
 
 test('Designer persists the creation default without rewriting saved or imported templates', async () => {
   const viewport = { width: 1280, height: 900 };
@@ -736,6 +848,112 @@ test('Manual match and relation result titles reach extraction and Save without 
     assert.equal(await preview.inputValue(), edits[1].operation.as);
   }, { catalog });
 });
+
+for (const [locale, viewport, label, example, meanings] of [
+  ['en', { width: 1280, height: 900 }, 'Direction', /System\s*→\s*Group/, [
+    /(?:both|either) endpoint/i, /CMDBuild.*\bdirect\b.*starting card/i,
+    /CMDBuild.*\binverse\b.*starting card/i, /starting card.*source side.*domain/i,
+    /starting card.*destination side.*domain/i
+  ]],
+  ['ru', { width: 390, height: 844 }, 'Направление', /Система\s*→\s*Группа/, [
+    /в обе стороны|на любом конце/i, /CMDBuild.*прям.*исходной карточки/i,
+    /CMDBuild.*обрат.*исходной карточки/i, /исходная карточка.*начальн.*сторон.*домена/i,
+    /исходная карточка.*конечн.*сторон.*домена/i
+  ]]
+]) {
+  test(`Related objects Direction help is accessible and preserves the selected value (${locale})`, async () => {
+    const directions = ['both', 'direct', 'inverse', 'source', 'destination'];
+    const selections = [{ alias: 'systems', name: 'Systems', className: 'System' }];
+    const operations = ['system_groups', 'other_groups'].map((as) => ({
+      id: 'relation:' + as, type: 'relation', from: 'systems', as,
+      domain: 'SystemGroup', targetClass: 'Group', direction: 'source'
+    }));
+    const source = { id: 1, active: true, code: 'relation-direction-help', spec: {
+      version: 1,
+      visualModels: [{ mode: 'objectGroup', selections }, {
+        mode: 'objectMatching', selections, operations, output: { alias: operations[1].as }
+      }],
+      steps: [{ type: 'selectCards', as: 'systems', className: 'System' },
+        ...operations.map(({ from, as, domain, targetClass, direction }) => ({
+          type: 'expandRelations', purpose: 'objectMatching', from, as, domain, targetClass, direction
+        }))],
+      result: { tables: [{ name: operations[1].as, columns: ['Code'] }] }
+    } };
+    const catalog = {
+      classes: ['System', 'Group'].map((name) => ({ name, attributes: [{ name: 'Code', type: 'string' }] })),
+      domains: [{ name: 'SystemGroup', source: 'System', destination: 'Group' }], limits: { includeAttributes: true }
+    };
+
+    await withDesigner(viewport, locale, async ({ page, seed }) => {
+      const openDirection = async (index) => {
+        const card = page.locator(`[data-flow-operation="relation"][data-flow-operation-index="${index}"]`);
+        if (!await card.isVisible()) {
+          await page.locator(`[data-action="relation-operation-expand"][data-relation-operation-id="${operations[index].id}"]`).click();
+        }
+        const id = `cmdp-relation-direction-${index}`;
+        const field = card.getByRole('combobox', { name: label, exact: true });
+        await assertVisible(field, viewport.width);
+        assert.equal(await field.getAttribute('id'), id);
+        assert.equal(await page.locator(`#${id}`).count(), 1);
+        assert.deepEqual(await field.locator('option').evaluateAll((options) => options.map((option) => option.value)), directions);
+        const help = card.locator('[data-positioned-field-help]').getByRole('button', {
+          name: locale === 'en' ? `Field help: ${label}` : `Справка по полю: ${label}`, exact: true
+        });
+        const tooltipId = await help.getAttribute('aria-describedby');
+        assert.ok(tooltipId);
+        assert.ok((await field.getAttribute('aria-describedby'))?.split(/\s+/).includes(tooltipId));
+        assert.equal(await page.locator(`[id="${tooltipId}"]`).count(), 1);
+        const tooltip = card.locator(`[id="${tooltipId}"][role="tooltip"]`);
+        assert.equal(await tooltip.count(), 1);
+        return { field, help, tooltip, tooltipId };
+      };
+
+      await seed(source, 'relations');
+      const { field, help, tooltip, tooltipId } = await openDirection(0);
+      await field.selectOption('direct');
+      await page.mouse.move(0, 0);
+      await field.focus();
+      assert.equal(await tooltip.isVisible(), false);
+      const helpFollowsField = await field.evaluate((select, id) =>
+        Boolean(select.compareDocumentPosition(document.getElementById(id)) & Node.DOCUMENT_POSITION_FOLLOWING), tooltipId);
+      await page.keyboard.press(helpFollowsField ? 'Tab' : 'Shift+Tab');
+      assert.equal(await help.evaluate((button) => document.activeElement === button), true);
+      await assertVisible(tooltip, viewport.width);
+      const box = await tooltip.boundingBox();
+      assert.ok(box && box.y >= 0 && box.y + box.height <= viewport.height + 1, JSON.stringify({ box, viewport }));
+      const copy = (await tooltip.innerText()).replace(/\s+/g, ' ').trim();
+      const entries = [...copy.matchAll(/\b(both|direct|inverse|source|destination):/g)];
+      assert.deepEqual(entries.map((entry) => entry[1]), directions);
+      const exampleIndex = copy.search(example);
+      assert.ok(exampleIndex > entries.at(-1).index, 'localized example follows the definitions');
+      assert.match(copy.slice(exampleIndex), locale === 'en'
+        ? /from a system to its groups[^.]*\bsource\b.*from a group to its systems[^.]*\bdestination\b/i
+        : /от системы к группам[^.]*\bsource\b.*от группы к системам[^.]*\bdestination\b/i);
+      entries.forEach((entry, index) => {
+        const definition = copy.slice(entry.index + entry[0].length, entries[index + 1]?.index ?? exampleIndex);
+        assert.match(definition, meanings[index], `${entry[1]} has a localized explanation`);
+      });
+      await page.keyboard.press('Escape');
+      await tooltip.waitFor({ state: 'hidden' });
+      assert.equal(await help.evaluate((button) => document.activeElement === button), true);
+      assert.equal(await field.inputValue(), 'direct');
+
+      const second = await openDirection(1);
+      assert.notEqual(second.tooltipId, tooltipId);
+      assert.equal(await second.field.inputValue(), 'source');
+      assert.equal(await (await openDirection(0)).field.inputValue(), 'direct');
+
+      const saving = page.waitForResponse((response) => response.request().method() === 'PUT' &&
+        new URL(response.url()).pathname === api + '/templates/' + source.code);
+      await action(page, 'save-template').click();
+      const response = await saving;
+      assert.equal(response.status(), 200);
+      const { template: saved } = await response.json();
+      await seed(saved, 'relations');
+      assert.equal(await (await openDirection(0)).field.inputValue(), 'direct');
+    }, { catalog });
+  });
+}
 
 test('Designer materializes a preserved relation source path on the original card and matches its actual value', async () => {
   const classes = [

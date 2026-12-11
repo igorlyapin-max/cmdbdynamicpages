@@ -2151,7 +2151,7 @@ test('runtime diagram view exposes D2 rendered SVG and source download affordanc
   assert.match(runtimeSource, /result\.downloadMode === 'draft'/);
   assert.match(proxySource, /result\.downloadMode = 'draft'/);
   assert.match(proxySource, /\^<svg\[\\\\s>\]/);
-  assert.match(proxySource, /templateAction === 'run' && \(!cacheDisabled \|\| reportClassAccessEnabled\(normalizeTemplateCacheConfig\(template\.spec\)\)\)\) \{\s*const cached = await executeTemplateRunWithCache\(/);
+  assert.match(proxySource, /templateAction === 'run' && \(!cacheDisabled \|\| hasReportCalls\(template\.spec\) \|\|\s*reportClassAccessEnabled\(normalizeTemplateCacheConfig\(template\.spec\)\)\)\) \{\s*const cached = await executeTemplateRunWithCache\(/);
   assert.match(runtimeSource, /renderRuntimeViewerBlock\(diagram, true, toolbar, result, diagramIndex\)/);
   assert.match(runtimeSource, /function renderRuntimeIntoApp\(result, restoringDynamic, preparedTables\)/);
   assert.match(runtimeSource, /initializeDiagramViewports\(app\)/);

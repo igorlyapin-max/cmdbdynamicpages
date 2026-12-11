@@ -333,7 +333,6 @@ test('report limit controls and remediation use deployment values in both locale
 
 const privateCacheLabel = /личн|персональн|пользовател/iu;
 const sharedCacheLabel = /общ|совмест|разделяем/iu;
-const unpersistedCacheLabel = /не используется|не кэш|без кэш|отключ|не сохран|не запис|нет кэш|обход|постранич/iu;
 const cacheTooltipCases = [
   { name: 'shared', scope: 'endpoint', scopeMode: 'permissionOnly', result: sharedCacheLabel },
   { name: 'configured private', scopeMode: 'privateUser', configured: 'privateUser',
@@ -347,19 +346,22 @@ const cacheTooltipCases = [
   { name: 'verified class access', scope: 'endpoint', scopeMode: 'visibilityHash', configured: 'visibilityHash',
     resultScopeReason: 'verified_class_access', result: sharedCacheLabel, why: /дополнительно подтверждены текущие права на классы/iu },
   { name: 'bypass', status: 'bypass', scope: 'disabled', scopeMode: 'disabled',
-    reason: 'source_restriction_policy', result: unpersistedCacheLabel, why: /ограничен|фильтр/iu },
-  { name: 'ready paged viewer', status: 'ready',
-    resultScopeReason: 'paged_viewer', result: unpersistedCacheLabel, why: /страниц/iu }
+    reason: 'source_restriction_policy', result: /^\s*Не используется\s*$/u, why: /ограничен|фильтр/iu },
+  { name: 'ready paged viewer (ru)', status: 'ready', resultScopeReason: 'paged_viewer',
+    pagedText: 'Страницы берутся из подготовленной таблицы без повторного чтения карточек. При открытии отчёта таблица может быть загружена из кэша.' },
+  { name: 'ready paged viewer (en)', locale: 'en', status: 'ready', resultScopeReason: 'paged_viewer',
+    pagedText: 'Pages use the prepared table without reading the cards again. When the report opens, the table may be loaded from the cache.' }
 ];
 
 for (const scenario of cacheTooltipCases) {
   test(`Refresh tooltip explains the cache without a request: ${scenario.name}`, async () => {
-    const { scope = 'per-user', scopeMode, configured = 'permissionOnly', status = 'hit', resultScopeReason, reason } = scenario;
-    const paged = status === 'ready';
+    const { scope = 'per-user', scopeMode, configured = 'permissionOnly', status = 'hit', resultScopeReason, reason,
+      locale = 'ru', pagedText } = scenario;
+    const paged = resultScopeReason === 'paged_viewer';
     const cache = { enabled: true, status, ...(!paged ? { scope, scopeMode } : {}), configuredScopeMode: configured,
       ...(resultScopeReason ? { resultScopeReason } : {}), ...(reason ? { reason } : {}) };
     await withViewer({
-      kind: 'dynamic', locale: 'ru',
+      kind: 'dynamic', locale,
       ...(paged ? { viewport: { width: 390, height: 840 } } : {}),
       respond: ({ query }) => query ? rowPage(query, ['Fixture row']) :
         shellPayload(paged ? { kind: 'dynamic' } : undefined, paged ? [all] : [ordinary], { cache })
@@ -377,20 +379,25 @@ for (const scenario of cacheTooltipCases) {
       assert.ok(tooltipId);
       assert.ok((await refresh.getAttribute('aria-describedby'))?.split(/\s+/).includes(tooltipId));
       const text = await tooltip.innerText();
-      const parts = text.split(/Настройка шаблона\s*:?|Кэш готового результата\s*:?|Почему\s*:?/u);
-      assert.match(text, /Настройка шаблона/u);
-      assert.match(text, /Кэш готового результата/u);
-      assert.match(parts[1] || '', configured === 'privateUser' ? privateCacheLabel : /прав|доступ|видимост/iu);
-      assert.match(parts[2] || '', scenario.result);
-      if (scenario.why) {
-        assert.match(text, /Почему/u);
-        assert.match(parts[3] || '', scenario.why);
-      } else assert.doesNotMatch(text, /Почему/u);
-      if (status === 'bypass') assert.match(text, /рассчитан заново/iu);
       if (paged) {
-        assert.doesNotMatch(text, /рассчитан заново|построено/iu);
+        assert.match(text, locale === 'ru' ? /Настройка шаблона: Только проверка прав/u :
+          /Template setting: Permission checks only/u);
+        assert.equal(await tooltip.getByText(pagedText, { exact: true }).isVisible(), true);
+        assert.doesNotMatch(text, /Кэш готового результата|Не используется|Почему|Report result cache|Not used|\bWhy\b/iu);
+        assert.doesNotMatch(text, /рассчитан заново|построено|\bRecalculated\b|\bGenerated\b/iu);
         const bounds = await tooltip.boundingBox();
         assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390 && bounds.y >= 0 && bounds.y + bounds.height <= 840);
+      } else {
+        const parts = text.split(/Настройка шаблона\s*:?|Кэш готового результата\s*:?|Почему\s*:?/u);
+        assert.match(text, /Настройка шаблона/u);
+        assert.match(text, /Кэш готового результата/u);
+        assert.match(parts[1] || '', configured === 'privateUser' ? privateCacheLabel : /прав|доступ|видимост/iu);
+        assert.match(parts[2] || '', scenario.result);
+        if (scenario.why) {
+          assert.match(text, /Почему/u);
+          assert.match(parts[3] || '', scenario.why);
+        } else assert.doesNotMatch(text, /Почему/u);
+        if (status === 'bypass') assert.match(text, /рассчитан заново/iu);
       }
       for (const token of [configured, scopeMode, resultScopeReason, reason].filter(Boolean)) {
         assert.ok(!text.includes(token), `technical cache token ${token} must not be shown as a label`);
@@ -405,6 +412,39 @@ for (const scenario of cacheTooltipCases) {
 }
 
 for (const locale of ['ru', 'en']) {
+  test(`Refresh tooltip shows confirmed table cache age and expiry (${locale})`, async () => {
+    const now = Date.now();
+    const hour = 3600000;
+    const tableCache = { createdAt: new Date(now - 2 * hour).toISOString(), expiresAt: new Date(now + 3 * hour).toISOString() };
+    const uncached = table('Uncached', 'all');
+    await withViewer({ kind: 'dynamic', locale, viewport: { width: 390, height: 840 }, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic' }, [all, uncached], {
+        cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer' }
+      });
+      return query.table === all.name && !query.search ? rowPage(query, ['Cached row'], { tableCache }) :
+        rowPage(query, [query.search ? 'Fresh row' : 'Uncached row']);
+    } }, async (page, calls) => {
+      await page.getByText('Cached row', { exact: true }).waitFor();
+      await page.getByText('Uncached row', { exact: true }).waitFor();
+      const timing = page.locator('[data-runtime-table-cache-timing]');
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const baseline = calls.length;
+      await refresh.focus();
+      const text = await timing.innerText();
+      assert.match(text, locale === 'ru' ? /Данные закэшированы 2.*назад.*Кэш истекает через 3\s*ч/u :
+        /Data cached 2.*ago.*Cache expires in 3\s*hr/u);
+      assert.ok(text.startsWith(all.name + ': '));
+      assert.doesNotMatch(text, /Uncached/u);
+      await page.clock.setFixedTime(new Date(tableCache.expiresAt));
+      await timing.getByText(locale === 'ru' ? /Срок действия кэша истёк/u : /Cache has expired/u).waitFor();
+      assert.equal(calls.length, baseline);
+      const tableNode = page.getByRole('region', { name: all.name, exact: true });
+      await tableNode.locator('[data-large-row-search]').fill('fresh');
+      await page.getByText('Fresh row', { exact: true }).waitFor();
+      assert.equal((await timing.textContent()).trim(), '');
+    });
+  });
+
   test(`Viewer scopes partial access to the current table page (${locale})`, async () => {
     const warning = locale === 'ru' ? 'Недостаточно прав на полный отчёт. Часть полей скрыта.' :
       'You do not have access to the full report. Some fields are hidden.';

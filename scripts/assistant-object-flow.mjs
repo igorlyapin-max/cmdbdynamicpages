@@ -1,5 +1,8 @@
 // @ts-check
 
+import { isDeepStrictEqual } from 'node:util';
+import { validReportFunctionOutput } from './report-functions.mjs';
+
 /** @typedef {'include' | 'exclude'} ObjectFlowRuleAction */
 /**
  * @typedef {object} ObjectFlowSelectionRule
@@ -56,7 +59,7 @@
  * @typedef {object} ObjectFlowSetOperation
  * @property {string=} name
  * @property {string} id
- * @property {string} type
+ * @property {'union' | 'difference' | 'intersect'} type
  * @property {string} from
  * @property {string} with
  * @property {string} as
@@ -98,7 +101,11 @@
  * @property {ObjectFlowMatchRule[]} rules
  */
 /**
- * @typedef {(ObjectFlowMatchBlock & {type: 'match'}) | ObjectFlowSemiJoinOperation | ObjectFlowSetOperation | ObjectFlowRelationOperation | ObjectFlowExistsRelatedOperation} ObjectFlowOperation
+ * @typedef {null | boolean | number | string} ReportCallScalar
+ * @typedef {{param: string} | {value: ReportCallScalar | ReportCallScalar[]}} ReportCallBinding
+ * @typedef {{className?: string, fields: Array<{name: string, type: string}>, keys: string[]}} ReportCallOutput
+ * @typedef {{type: 'callReport', id: string, as: string, name?: string, reportCode: string, exportName: string, bindings: Record<string, ReportCallBinding | null> | null, output: ReportCallOutput}} ObjectFlowCallReportOperation
+ * @typedef {(ObjectFlowMatchBlock & {type: 'match'}) | ObjectFlowSemiJoinOperation | ObjectFlowSetOperation | ObjectFlowRelationOperation | ObjectFlowExistsRelatedOperation | ObjectFlowCallReportOperation} ObjectFlowOperation
  */
 /**
  * @typedef {object} ObjectFlow
@@ -117,16 +124,18 @@
 /**
  * @typedef {object} ObjectFlowStageSummary
  * @property {string} id
- * @property {'selection' | 'match' | 'semiJoin' | 'set' | 'relation' | 'existsRelated'} kind
+ * @property {'selection' | 'match' | 'semiJoin' | 'set' | 'relation' | 'existsRelated' | 'callReport'} kind
  * @property {string} alias
  * @property {string=} className
  * @property {string[]} columns
+ * @property {ReportCallOutput['fields']=} fields
+ * @property {string[]=} keys
  */
 /**
  * @typedef {object} ObjectFlowResultOutput
  * @property {string} alias
  * @property {string} label
- * @property {'selection' | 'match' | 'semiJoin' | 'set' | 'relation' | 'existsRelated'} kind
+ * @property {'selection' | 'match' | 'semiJoin' | 'set' | 'relation' | 'existsRelated' | 'callReport'} kind
  * @property {boolean=} assistantManaged
  * @property {string=} assistantBlockId
  * @property {string[]=} assistantBlockIds
@@ -192,6 +201,9 @@ const SEMI_JOIN_ID_PATTERN = /^semiJoin:[A-Za-z_][A-Za-z0-9_]*$/;
 const SET_OPERATION_ID_PATTERN = /^set:[A-Za-z_][A-Za-z0-9_]*$/;
 const RELATION_OPERATION_ID_PATTERN = /^relation:[A-Za-z_][A-Za-z0-9_]*$/;
 const EXISTS_RELATED_OPERATION_ID_PATTERN = /^existsRelated:[A-Za-z_][A-Za-z0-9_]*$/;
+const CALL_REPORT_OPERATION_ID_PATTERN = /^callReport:[A-Za-z_][A-Za-z0-9_]*$/;
+const REPORT_CODE_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,255}$/;
+const RESERVED_REPORT_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
 const SET_OPERATION_TYPES = new Set(['union', 'difference', 'intersect']);
 const RELATION_DIRECTIONS = new Set(['both', 'source', 'destination', 'direct', 'inverse']);
 const RIGHT_EXPRESSION_TOKEN = /\$\{(param|previous)\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\}/g;
@@ -330,10 +342,9 @@ function cloneJsonValue(value) {
     return /** @type {T} */ (value.map((item) => cloneJsonValue(item)));
   }
   if (isRecord(value)) {
-    /** @type {Record<string, unknown>} */
-    const copy = {};
-    for (const [key, item] of Object.entries(value)) copy[key] = cloneJsonValue(item);
-    return /** @type {T} */ (copy);
+    return /** @type {T} */ (Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, cloneJsonValue(item)])
+    ));
   }
   return value;
 }
@@ -544,7 +555,7 @@ function normalizeSetOperation(value) {
     ...(typeof operation.name === 'string' ? { name: text(operation.name) } : {}),
     // Keep a supplied unknown type intact so deterministic validation rejects
     // it instead of silently changing the requested set operation to union.
-    type,
+    type: /** @type {ObjectFlowSetOperation['type']} */ (type),
     from: text(operation.from || operation.leftAlias || operation.leftSource),
     with: text(operation.with || operation.rightAlias || operation.rightSource),
     as,
@@ -618,7 +629,58 @@ function normalizeOperation(value) {
   }
   if (type === 'relation' || type === 'expandrelation' || type === 'expandrelations') return normalizeRelationOperation(operation);
   if (type === 'existsrelated' || type === 'existsrelatedrows') return normalizeExistsRelatedOperation(operation);
+  if (type === 'callreport') return normalizeCallReportOperation(operation);
   return normalizeSetOperation(operation);
+}
+
+/** @param {unknown} value @returns {value is ReportCallScalar} */
+function isReportCallScalar(value) {
+  return value === null || typeof value === 'string' || typeof value === 'boolean'
+    || (typeof value === 'number' && Number.isFinite(value));
+}
+
+/** @param {unknown} value @returns {string} */
+function reportCallText(value) {
+  return typeof value === 'string' ? value : '';
+}
+
+/** @param {unknown} value @returns {ReportCallBinding | null} */
+function normalizeReportCallBinding(value) {
+  if (!isRecord(value) || Object.keys(value).length !== 1) return null;
+  if (Object.hasOwn(value, 'param')) return { param: reportCallText(value.param) };
+  if (!Object.hasOwn(value, 'value')) return null;
+  const literal = value.value;
+  if (isReportCallScalar(literal)) return { value: literal };
+  if (Array.isArray(literal)) {
+    const items = Array.from(literal);
+    if (items.every(isReportCallScalar)) return { value: items };
+  }
+  return null;
+}
+
+/** @param {Record<string, unknown>} operation @returns {ObjectFlowCallReportOperation} */
+function normalizeCallReportOperation(operation) {
+  const as = reportCallText(operation.as);
+  const output = isRecord(operation.output) ? operation.output : {};
+  return {
+    type: 'callReport',
+    id: Object.hasOwn(operation, 'id') ? reportCallText(operation.id) : `callReport:${as}`,
+    as,
+    ...(typeof operation.name === 'string' ? { name: operation.name.trim() } : {}),
+    reportCode: reportCallText(operation.reportCode),
+    exportName: reportCallText(operation.exportName),
+    bindings: isRecord(operation.bindings)
+      ? Object.fromEntries(Object.entries(operation.bindings).map(([key, value]) => [key, normalizeReportCallBinding(value)]))
+      : null,
+    output: {
+      ...(Object.hasOwn(output, 'className') ? { className: reportCallText(output.className) } : {}),
+      fields: Array.isArray(output.fields) ? Array.from(output.fields, (field) => ({
+        name: isRecord(field) ? reportCallText(field.name) : '',
+        type: isRecord(field) ? reportCallText(field.type) : ''
+      })) : [],
+      keys: Array.isArray(output.keys) ? Array.from(output.keys, reportCallText) : []
+    }
+  };
 }
 
 /**
@@ -686,7 +748,9 @@ function objectFlowStages(flow) {
       index,
       path: `$.operations[${index}]`,
       alias: operation.as,
-      dependencies: uniqueStrings([operation.from, operation.type === 'relation' ? '' : operation.with])
+      dependencies: operation.type === 'callReport'
+        ? []
+        : uniqueStrings([operation.from, operation.type === 'relation' ? '' : operation.with])
     }))
   ];
 }
@@ -736,6 +800,7 @@ export function resolveObjectFlowContract(flow) {
  * @returns {string[]}
  */
 function operationOutputColumns(operation, materializedColumns) {
+  if (operation.type === 'callReport') return operation.output.fields.map((field) => field.name);
   const leftColumns = materializedColumns.get(operation.from) || [];
   const rightColumns = materializedColumns.get(operation.with) || [];
   if (operation.type === 'relation') {
@@ -767,14 +832,48 @@ function isTechnicalObjectFlowColumn(value) {
 /**
  * @param {string[] | undefined} columns
  * @param {unknown} column
+ * @param {boolean} [closed]
  * @returns {boolean}
  */
-function isRuntimeMaterializedObjectFlowColumn(columns, column) {
+function isRuntimeMaterializedObjectFlowColumn(columns, column, closed = false) {
   const normalized = text(column);
   return Boolean(normalized) && (
-    !isTechnicalObjectFlowColumn(normalized)
+    (!closed && !isTechnicalObjectFlowColumn(normalized))
     || Boolean(columns && columns.includes(normalized))
   );
+}
+
+/** @param {string} value */
+function isReportCallIdentifier(value) {
+  return value.length <= 256 && IDENTIFIER_PATTERN.test(value) && !RESERVED_REPORT_NAMES.has(value);
+}
+
+/**
+ * @param {ObjectFlowCallReportOperation} operation
+ * @param {string} path
+ * @param {ObjectFlowValidationError[]} errors
+ */
+function validateCallReportOperation(operation, path, errors) {
+  const invalid = (suffix, message) => addError(errors, `${path}.${suffix}`, message);
+  if (!REPORT_CODE_PATTERN.test(operation.reportCode) || RESERVED_REPORT_NAMES.has(operation.reportCode)) {
+    invalid('reportCode', 'Report code must be a safe report identifier.');
+  }
+  if (!isReportCallIdentifier(operation.exportName)) {
+    invalid('exportName', 'Export name must be a safe identifier.');
+  }
+  if (!operation.bindings) {
+    invalid('bindings', 'Report bindings must be an object.');
+  }
+  for (const [name, binding] of Object.entries(operation.bindings || {})) {
+    if (!isReportCallIdentifier(name)) {
+      invalid('bindings', 'Child parameter names must be safe identifiers.');
+    } else if (!binding || ('param' in binding && !isReportCallIdentifier(binding.param))) {
+      invalid(`bindings.${name}`, 'Binding must contain exactly one parent parameter identifier or a JSON scalar or list of scalars.');
+    }
+  }
+  if (!validReportFunctionOutput(operation.output)) {
+    invalid('output', 'Report output requires unique typed fields and declared keys; card outputs require Class and _id keys.');
+  }
 }
 
 /**
@@ -796,7 +895,8 @@ export function validateObjectFlow(flow) {
   if (normalized.version !== 1) {
     addError(errors, '$.version', 'Object flow version must be 1.');
   }
-  if (!normalized.selections.length) {
+  const reportAliases = new Set(normalized.operations.filter((operation) => operation.type === 'callReport').map((operation) => operation.as));
+  if (!normalized.selections.length && !reportAliases.size) {
     addError(errors, '$.selections', 'Object flow requires at least one selection.');
   }
 
@@ -892,9 +992,12 @@ export function validateObjectFlow(flow) {
     const isSemiJoin = operation.type === 'semiJoin';
     const isRelation = operation.type === 'relation';
     const isExistsRelated = operation.type === 'existsRelated';
-    const idPattern = isMatch ? MATCH_ID_PATTERN : isSemiJoin ? SEMI_JOIN_ID_PATTERN : isRelation ? RELATION_OPERATION_ID_PATTERN : isExistsRelated ? EXISTS_RELATED_OPERATION_ID_PATTERN : SET_OPERATION_ID_PATTERN;
+    const isCallReport = operation.type === 'callReport';
+    const idPattern = isCallReport ? CALL_REPORT_OPERATION_ID_PATTERN : isMatch ? MATCH_ID_PATTERN : isSemiJoin ? SEMI_JOIN_ID_PATTERN : isRelation ? RELATION_OPERATION_ID_PATTERN : isExistsRelated ? EXISTS_RELATED_OPERATION_ID_PATTERN : SET_OPERATION_ID_PATTERN;
     if (!idPattern.test(operation.id)) {
-      addError(errors, `${path}.id`, isMatch
+      addError(errors, `${path}.id`, isCallReport
+        ? 'Report-call id must be a stable callReport:<identifier> value.'
+        : isMatch
         ? 'Match id must be a stable match:<identifier> value.'
         : isSemiJoin
           ? 'Semi-join id must be a stable semiJoin:<identifier> value.'
@@ -909,10 +1012,16 @@ export function validateObjectFlow(flow) {
     } else {
       ids.set(operation.id, `${path}.id`);
     }
-    if (!operation.as || !IDENTIFIER_PATTERN.test(operation.as)) {
-      addError(errors, `${path}.as`, `${isMatch ? 'Match' : isSemiJoin ? 'Semi-join' : isRelation ? 'Relation' : isExistsRelated ? 'Related-existence' : 'Set operation'} output alias must be a non-empty identifier.`);
+    if (isCallReport ? !isReportCallIdentifier(operation.as) : !IDENTIFIER_PATTERN.test(operation.as)) {
+      const label = isCallReport ? 'Report-call' : isMatch ? 'Match' : isSemiJoin ? 'Semi-join' : isRelation ? 'Relation' : isExistsRelated ? 'Related-existence' : 'Set operation';
+      addError(errors, `${path}.as`, `${label} output alias must be a non-empty identifier.`);
     } else if (aliases.has(operation.as)) {
       addError(errors, `${path}.as`, `Object flow alias must be unique; already used at ${aliases.get(operation.as)}.`);
+    }
+    if (isCallReport) {
+      validateCallReportOperation(operation, path, errors);
+      if (!aliases.has(operation.as)) aliases.set(operation.as, `${path}.as`);
+      return;
     }
     const validateOperationSource = (alias, field) => {
       if (!alias || !declaredAliases.has(alias)) {
@@ -985,7 +1094,7 @@ export function validateObjectFlow(flow) {
     const item = stage.item;
     const dependencies = stage.dependencies.filter((alias) => declaredAliases.has(alias) && !orderedAliases.has(alias));
     for (const dependency of dependencies) {
-      const field = stage.kind === 'selection' ? 'from' : dependency === item.from ? 'from' : 'with';
+      const field = 'from' in item && dependency === item.from ? 'from' : 'with';
       addError(errors, `${stage.path}.${field}`, 'Data-flow dependency is cyclic or cannot be materialized before this stage.');
     }
   }
@@ -998,7 +1107,7 @@ export function validateObjectFlow(flow) {
       const sourceColumns = selection.from ? materializedColumns.get(selection.from) : undefined;
       for (const [ruleIndex, rule] of selection.rules.entries()) {
         for (const token of rightExpressionTokens(rule.rightExpression)) {
-          if (token.kind === 'previous' && sourceColumns && !isRuntimeMaterializedObjectFlowColumn(sourceColumns, token.name)) {
+          if (token.kind === 'previous' && sourceColumns && !isRuntimeMaterializedObjectFlowColumn(sourceColumns, token.name, reportAliases.has(selection.from))) {
             addError(errors, `${stage.path}.rules[${ruleIndex}].rightExpression`, `Previous-result field ${token.name} is not materialized by source ${selection.from}.`);
           }
         }
@@ -1010,6 +1119,10 @@ export function validateObjectFlow(flow) {
     }
 
     const operation = /** @type {ObjectFlowOperation} */ (stage.item);
+    if (operation.type === 'callReport') {
+      materializedColumns.set(operation.as, operationOutputColumns(operation, materializedColumns));
+      continue;
+    }
     const isMatch = operation.type === 'match';
     const isSemiJoin = operation.type === 'semiJoin';
     const isExistsRelated = operation.type === 'existsRelated';
@@ -1023,20 +1136,20 @@ export function validateObjectFlow(flow) {
         const ruleRightColumns = isExistsRelated
           ? uniqueStrings(BASE_RESULT_COLUMNS.concat(operation.columns))
           : rightColumns;
-        if (rule.leftColumn && ruleLeftColumns && !isRuntimeMaterializedObjectFlowColumn(ruleLeftColumns, rule.leftColumn)) {
+        if (rule.leftColumn && ruleLeftColumns && !isRuntimeMaterializedObjectFlowColumn(ruleLeftColumns, rule.leftColumn, reportAliases.has(isExistsRelated ? operation.with : operation.from))) {
           addError(errors, `${rulePath}.leftColumn`, `${isExistsRelated ? 'Related-existence' : isSemiJoin ? 'Semi-join' : 'Match'} rule column ${rule.leftColumn} is not materialized by source ${isExistsRelated ? operation.with : operation.from}.`);
         }
-        if (rule.rightColumn && ruleRightColumns && !isRuntimeMaterializedObjectFlowColumn(ruleRightColumns, rule.rightColumn)) {
+        if (rule.rightColumn && ruleRightColumns && !isRuntimeMaterializedObjectFlowColumn(ruleRightColumns, rule.rightColumn, !isExistsRelated && reportAliases.has(operation.with))) {
           addError(errors, `${rulePath}.rightColumn`, `${isExistsRelated ? 'Related-existence' : isSemiJoin ? 'Semi-join' : 'Match'} rule column ${rule.rightColumn} is not materialized by ${isExistsRelated ? 'related class' : `source ${operation.with}`}.`);
         }
       });
     } else if (operation.type !== 'relation') {
       const usedOutputs = new Set([...(leftColumns || []), ...(rightColumns || [])]);
       operation.on.forEach((key, keyIndex) => {
-        if (leftColumns && !isRuntimeMaterializedObjectFlowColumn(leftColumns, key.left)) {
+        if (leftColumns && !isRuntimeMaterializedObjectFlowColumn(leftColumns, key.left, reportAliases.has(operation.from))) {
           addError(errors, `${path}.on[${keyIndex}].left`, `Set operation key ${key.left} is not materialized by source ${operation.from}.`);
         }
-        if (rightColumns && !isRuntimeMaterializedObjectFlowColumn(rightColumns, key.right)) {
+        if (rightColumns && !isRuntimeMaterializedObjectFlowColumn(rightColumns, key.right, reportAliases.has(operation.with))) {
           addError(errors, `${path}.on[${keyIndex}].right`, `Set operation key ${key.right} is not materialized by source ${operation.with}.`);
         }
         if (key.output !== undefined) {
@@ -1227,6 +1340,17 @@ function compileObjectFlowSteps(flow) {
     return step;
   };
   const compileOperation = (operation) => {
+    if (operation.type === 'callReport') {
+      return {
+        type: 'callReport',
+        purpose: 'objectMatching',
+        as: operation.as,
+        reportCode: operation.reportCode,
+        exportName: operation.exportName,
+        bindings: cloneJsonValue(operation.bindings),
+        output: cloneJsonValue(operation.output)
+      };
+    }
     if (operation.type === 'match') {
       return {
         type: 'matchRows',
@@ -1356,14 +1480,20 @@ function isNewTemplateStarterTable(table) {
 function replaceManagedSteps(currentSteps, generatedSteps, migratedObjectGroupAliases = new Set()) {
   /** @type {unknown[]} */
   const result = [];
+  const generatedCallAliases = new Set(generatedSteps.filter((step) => step.type === 'callReport').map((step) => step.as));
   let inserted = false;
   for (const step of currentSteps) {
     const alias = isRecord(step) ? text(step.as) : '';
+    const reportCall = isRecord(step) && step.type === 'callReport';
+    if (reportCall && !generatedCallAliases.has(alias)) {
+      result.push(step);
+      continue;
+    }
     const storedObjectGroupStep = isRecord(step)
       && step.type === 'selectCards'
       && !isManagedObjectFlowStep(step)
       && migratedObjectGroupAliases.has(alias);
-    if (isManagedObjectFlowStep(step) || storedObjectGroupStep) {
+    if (reportCall || isManagedObjectFlowStep(step) || storedObjectGroupStep) {
       if (!inserted) {
         result.push(...generatedSteps);
         inserted = true;
@@ -1581,6 +1711,7 @@ export function objectFlowResultOutputs(flow, outputMetadata = []) {
   }
   const normalized = contract.flow;
   const materializedAliases = new Set(contract.aliases);
+  const manualCallAliases = new Set(normalized.operations.filter((operation) => operation.type === 'callReport').map((operation) => operation.as));
   const metadataByAlias = new Map();
   if (!Array.isArray(outputMetadata)) {
     throw contractError('Object-flow output metadata must be an array.', 'object_flow_output_metadata_invalid', 422);
@@ -1599,6 +1730,9 @@ export function objectFlowResultOutputs(flow, outputMetadata = []) {
     if (!alias || !materializedAliases.has(alias) || !label || metadataByAlias.has(alias)) {
       throw contractError('Object-flow output metadata must define one non-empty label for each known alias.', 'object_flow_output_metadata_invalid', 422);
     }
+    if (manualCallAliases.has(alias)) {
+      throw contractError('Assistant output metadata cannot own manual report calls.', 'object_flow_output_metadata_invalid', 422);
+    }
     if (assistantStageRole && !['terminal', 'helper'].includes(assistantStageRole)) {
       throw contractError('Object-flow output metadata assistantStageRole must be terminal or helper.', 'object_flow_output_metadata_invalid', 422);
     }
@@ -1609,8 +1743,7 @@ export function objectFlowResultOutputs(flow, outputMetadata = []) {
       assistantStageRole
     });
   }
-  if (metadataByAlias.size && (metadataByAlias.size !== materializedAliases.size
-    || Array.from(materializedAliases).some((alias) => !metadataByAlias.has(alias))
+  if (metadataByAlias.size && (Array.from(materializedAliases).some((alias) => !manualCallAliases.has(alias) && !metadataByAlias.has(alias))
     || Array.from(metadataByAlias.values()).some((metadata) => !metadata.assistantBlockIds.length))) {
     throw contractError('Assistant output metadata must own every materialized alias exactly once.', 'object_flow_output_metadata_invalid', 422);
   }
@@ -1638,6 +1771,8 @@ export function objectFlowResultOutputs(flow, outputMetadata = []) {
     } else if (stage.item.type === 'existsRelated') {
       existsRelatedIndex += 1;
       label = stage.item.name || `Отбор по связям ${existsRelatedIndex}`;
+    } else if (stage.item.type === 'callReport') {
+      label = stage.item.name || alias;
     } else {
       setIndex += 1;
       label = stage.item.name || `Операция множеств ${setIndex}`;
@@ -1646,7 +1781,7 @@ export function objectFlowResultOutputs(flow, outputMetadata = []) {
     outputs.push({
       alias,
       label: metadata?.label || label,
-      kind: stage.kind === 'selection' ? 'selection' : stage.item.type === 'relation' ? 'relation' : stage.item.type === 'existsRelated' ? 'existsRelated' : stage.item.type === 'match' ? 'match' : stage.item.type === 'semiJoin' ? 'semiJoin' : 'set',
+      kind: stage.kind === 'selection' ? 'selection' : SET_OPERATION_TYPES.has(stage.item.type) ? 'set' : stage.item.type,
       ...(metadata ? {
         assistantManaged: true,
         ...(metadata.assistantBlockId ? { assistantBlockId: metadata.assistantBlockId } : {}),
@@ -1776,6 +1911,34 @@ export function compileObjectFlowToSpec(currentSpec, flow, options = {}) {
   const replacesNewTemplateStarter = currentSteps.length === 1 && isNewTemplateStarterStep(currentSteps[0]);
   const storedGroupAliases = storedObjectGroupAliases(spec);
   const incomingSelectionAliases = new Set(normalized.selections.map((selection) => selection.alias));
+  const incomingOperations = new Map(normalized.operations.map((operation) => [operation.as, operation]));
+  if (options.assistantOutputManifest || options.outputMetadata?.length) {
+    for (const operation of normalized.operations) {
+      if (operation.type !== 'callReport') continue;
+      const existing = currentSteps.find((step) => isRecord(step) && step.type === 'callReport' && step.as === operation.as);
+      const previous = normalizeCallReportOperation(isRecord(existing) ? existing : {});
+      const executionContract = ({ as, reportCode, exportName, bindings, output }) => ({ as, reportCode, exportName, bindings, output });
+      if (!existing || !isDeepStrictEqual(executionContract(previous), executionContract(operation))) {
+        throw contractError('Assistant cannot introduce or change manual report calls.', 'object_flow_report_call_manual_only', 422);
+      }
+    }
+  }
+  const preservedCallAliases = new Set();
+  for (const step of currentSteps) {
+    if (!isRecord(step)) continue;
+    const alias = text(step.as);
+    const incoming = incomingOperations.get(alias);
+    if (step.type === 'callReport' && incoming?.type !== 'callReport') {
+      if (incoming || incomingSelectionAliases.has(alias)) {
+        throw contractError('Object-flow output alias conflicts with an existing report call.', 'object_flow_report_call_alias_conflict', 409);
+      }
+      preservedCallAliases.add(alias);
+    } else if (incoming?.type === 'callReport' && step.type !== 'callReport'
+      && !isManagedObjectFlowStep(step) && !replacesNewTemplateStarter
+      && !(step.type === 'selectCards' && storedGroupAliases.has(alias))) {
+      throw contractError('Report-call output alias conflicts with an existing unmanaged step.', 'object_flow_report_call_alias_conflict', 409);
+    }
+  }
   const unmarkedIncomingSelections = currentSteps.filter((step) => (
     isRecord(step)
     && step.type === 'selectCards'
@@ -1797,14 +1960,30 @@ export function compileObjectFlowToSpec(currentSpec, flow, options = {}) {
   );
   storedGroupAliases.forEach((alias) => oldManagedAliases.add(alias));
   storedObjectFlowOutputAliases(spec).forEach((alias) => oldManagedAliases.add(alias));
+  // Rebuilding Assistant-owned stages must not remove independent manual calls or their tables.
+  preservedCallAliases.forEach((alias) => oldManagedAliases.delete(alias));
   const generatedSteps = compileObjectFlowSteps(executableFlow);
   spec.steps = replaceManagedSteps(replacesNewTemplateStarter ? [] : currentSteps, generatedSteps, storedGroupAliases);
   if (replacesNewTemplateStarter && isRecord(spec.params) && Object.prototype.hasOwnProperty.call(spec.params, 'attrType')) {
     delete spec.params.attrType;
   }
+  const bindingErrors = [];
+  executableFlow.operations.forEach((operation, index) => {
+    if (operation.type !== 'callReport') return;
+    for (const [name, binding] of Object.entries(operation.bindings || {})) {
+      if (binding && 'param' in binding && (!isRecord(spec.params) || !Object.hasOwn(spec.params, binding.param))) {
+        addError(bindingErrors, `$.operations[${index}].bindings.${name}.param`, 'Binding must reference a declared parent Spec parameter.');
+      }
+    }
+  });
+  if (bindingErrors.length) {
+    throw contractError('Object flow contains undeclared parent parameters in report-call bindings.', 'object_flow_invalid', 422, bindingErrors);
+  }
 
   const outputs = objectFlowResultOutputs(executableFlow, options.outputMetadata || []);
-  const assistantOutputManifest = normalizeAssistantOutputManifest(options.assistantOutputManifest, outputs, executableFlow.publishedAlias);
+  const assistantOutputManifest = normalizeAssistantOutputManifest(
+    options.assistantOutputManifest, outputs.filter((output) => output.kind !== 'callReport'), executableFlow.publishedAlias
+  );
   const models = objectFlowVisualModels(executableFlow, outputs, assistantOutputManifest);
   const currentModels = Array.isArray(spec.visualModels) ? spec.visualModels : [];
   spec.visualModels = replaceObjectFlowVisualModels(currentModels, models.objectGroup, models.objectMatching);
@@ -1887,6 +2066,26 @@ export function objectFlowStageSummaries(flow) {
       continue;
     }
     const operation = /** @type {ObjectFlowOperation} */ (stage.item);
+    if (operation.type === 'callReport') {
+      const { className, fields, keys } = operation.output;
+      const columns = fields.map((field) => field.name);
+      const cardSources = className && keys.includes('Class') && keys.includes('_id')
+        ? [currentStageCardSource(className)]
+        : [];
+      summaries.push({
+        id: operation.id,
+        kind: 'callReport',
+        alias: operation.as,
+        ...(className ? { className } : {}),
+        columns,
+        fields: cloneJsonValue(fields),
+        keys: keys.slice(),
+        cardSources
+      });
+      columnsByAlias.set(operation.as, columns);
+      setSources(operation.as, cardSources);
+      continue;
+    }
     const leftColumns = columnsByAlias.get(operation.from) || [];
     const rightColumns = columnsByAlias.get(operation.with) || [];
     const leftSources = sourcesFor(operation.from);

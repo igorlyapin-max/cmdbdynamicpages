@@ -44,7 +44,7 @@ async function redisFixture(t) {
   const resultGenerations = new Map();
   const results = new Map();
   const generationIndexes = new Map();
-  const faults = { missingEpoch: false, delayedStore: false, invalidTemplateEpoch: false };
+  const faults = { missingEpoch: false, delayedStore: false, invalidTemplateEpoch: false, exportStore: false };
   let generationWrites = 0;
   let templateEpochWrites = 0;
   const sourceEpochs = [];
@@ -102,6 +102,7 @@ async function redisFixture(t) {
             socket.write(bulk(generation));
           } else {
             assert.equal(count, 4);
+            if (faults.exportStore) { socket.write('-ERR fixture store unavailable\r\n'); continue; }
             const [generation, payload, , , , touch] = args;
             const storageKey = parts[4];
             const stored = resultGenerations.get(key) === generation && (touch !== '1' || results.has(storageKey));
@@ -556,13 +557,30 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
   const narrowed = ok(await page({ ...rows, viewId: cached.viewId, search: 'Disabled', sort: 'Code', limit: 1 }, 'two'));
   assert.equal(narrowed.viewId, cached.viewId);
   assert.deepEqual(narrowed.table.rows, cached.table.rows);
-  assert.deepEqual(ok(await page({ ...rows, viewId: cached.viewId, offset: 1 }, 'two')).table.rows, []);
+  const nextPage = ok(await page({ ...rows, viewId: cached.viewId, offset: 1 }, 'two'));
+  assert.deepEqual(nextPage.table.rows, []);
   assert.ok(upstreamPaths.slice(beforePaging).every((path) => /\/(?:sessions\/current|Cst_QueryTemplate\/cards)$/.test(path)));
   assert.equal(redis.generationWrites, beforeFenceWrites, 'paging must not touch or rotate any result generation');
+  assert.ok(first.tableCache, 'the initial persisted index reports tableCache');
+  const { createdAt, expiresAt } = first.tableCache;
+  for (const [field, value] of Object.entries({ createdAt, expiresAt })) {
+    assert.equal(typeof value, 'string', `tableCache.${field} must be an ISO timestamp`);
+    const timestamp = Date.parse(value);
+    assert.ok(Number.isFinite(timestamp), `tableCache.${field} must be a valid timestamp`);
+    assert.equal(value, new Date(timestamp).toISOString(), `tableCache.${field} must use ISO format`);
+  }
+  assert.ok(Date.parse(expiresAt) > Date.parse(createdAt), 'the cached index expires after creation');
+  assert.deepEqual(cached.tableCache, first.tableCache, 'reopening reuses the persisted timestamps');
+  assert.deepEqual(narrowed.tableCache, first.tableCache, 'search and sort preserve the view timestamps');
+  assert.deepEqual(nextPage.tableCache, first.tableCache, 'paging preserves the view timestamps');
   assert.equal((await page({ ...rows, viewId: cached.viewId, selections: [] }, 'two')).status, 409);
   templates[name] = { ...spec, cache: { ttlSeconds: 601 } };
   assert.equal((await page({ ...rows, viewId: cached.viewId }, 'two')).status, 409);
   templates[name] = spec;
+
+  const bypass = ok(await page(rows, 'two', name, { noCache: '1' }));
+  assert.deepEqual(bypass.table.rows, cached.table.rows);
+  assert.equal(Object.hasOwn(bypass, 'tableCache'), false, 'noCache omits tableCache even with a persisted index');
 
   const partialQuery = (query, token) => page({ op: 'rows', table: 'dependentPaged', ...query }, token,
     'PartialShell', { snapshotParams: JSON.stringify([['chosen', false]]) });
@@ -705,4 +723,278 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
   await new Promise((resolve) => setTimeout(resolve, 550));
   assert.equal((await shortPage({ viewId: short.viewId })).status, 409, 'paging does not extend reported view lifetime');
   assert.deepEqual(redis.sourceEpochs, []);
+});
+
+async function startReportCallFixture(t, { restLimit = 20, classAccess = '1', redisUrl } = {}) {
+  const redis = redisUrl ? { url: redisUrl } : await redisFixture(t);
+  const output = {
+    className: 'Asset', fields: [{ name: 'Class', type: 'string' }, { name: '_id', type: 'id' },
+      { name: 'Code', type: 'string' }], keys: ['Class', '_id']
+  };
+  const exported = { name: 'assetRows', source: 'assets', ...output };
+  const child = {
+    version: 1, params: { childEnabled: { type: 'boolean', required: true } },
+    steps: [select('assets', 'Asset', [{ path: 'Enabled', op: 'equals', valueParam: 'childEnabled' }])],
+    reportExports: [exported], result: { tables: [{ name: 'assets', columns: ['Code'] }] }
+  };
+  const callReport = {
+    type: 'callReport', as: 'imported', reportCode: 'AssetExport', exportName: exported.name,
+    bindings: { childEnabled: { param: 'parentEnabled' } }, output
+  };
+  const parent = {
+    version: 1, params: { parentEnabled: { type: 'boolean', required: true } },
+    steps: [callReport], result: { tables: [{ name: 'imported', columns: ['Code'] }] }
+  };
+  const templates = {
+    AssetExport: child, AssetCaller: parent,
+    LiteralCaller: { ...parent, params: {}, steps: [{ ...callReport, bindings: { childEnabled: { value: false } } }] }
+  };
+  const reads = [];
+  const classChecks = [];
+  let assetReadable = true;
+  let failAssetRead = false;
+  const cards = [
+    { _id: 1, Class: 'Asset', Code: 'Disabled asset', Enabled: false, Address: '192.0.2.1' },
+    { _id: 2, Class: 'Asset', Code: 'Enabled asset', Enabled: true, Address: '192.0.2.2' }
+  ];
+  const attributes = [{ name: 'Code', type: 'string' }, { name: 'Description', type: 'string' },
+    { name: 'Enabled', type: 'boolean' }, { name: 'Address', type: 'ipAddress' },
+    { name: 'Site', type: 'reference', targetClass: 'Asset' }]
+    .map((field) => ({ ...field, active: true, _can_read: true }));
+  const upstream = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://fixture');
+    const { pathname } = url;
+    const token = req.headers['cmdbuild-authorization'];
+    let data = [];
+    if (pathname.endsWith('/sessions/current')) {
+      data = { username: token, role: 'Reader' };
+    } else if (pathname.endsWith('/Cst_QueryTemplate/cards')) {
+      data = Object.entries(templates).map(([code, entry]) => ({
+        _id: code, Code: code, Description: code, Active: true, _can_read: true,
+        SpecJson: JSON.stringify(entry)
+      }));
+    } else if (pathname.endsWith('/Cst_QueryToolConfig/cards')) {
+      data = [{ _id: 1, Code: root, RootCode: root, Active: true,
+        RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault: restLimit, maxDomainsDefault: 1 } }) }];
+    } else if (pathname.endsWith('/domains')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: true, data: [{ name: 'Membership' }], meta: { total: 2 } }));
+      return;
+    } else if (pathname.endsWith('/domains/Membership')) {
+      data = { name: 'Membership' };
+    } else if (pathname.endsWith('/classes')) {
+      data = [{ name: 'Asset', active: true }];
+    } else if (pathname.endsWith('/classes/Asset')) {
+      classChecks.push(token);
+      data = { name: 'Asset', active: true, _can_read: assetReadable };
+    } else if (pathname.endsWith('/classes/Asset/attributes')) {
+      data = attributes;
+    } else if (pathname.endsWith('/classes/Asset/cards')) {
+      if (!assetReadable) { res.writeHead(403).end(); return; }
+      if (failAssetRead) { res.writeHead(502).end(); return; }
+      const filter = JSON.parse(url.searchParams.get('filter'));
+      reads.push({ token, filter });
+      data = filter ? cards.filter((card) => matchesFilter(filter.attribute, { ...card, Id: card._id })) : cards;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ success: true, data, meta: { total: Array.isArray(data) ? data.length : 1 } }));
+  });
+  const call = await startViewer(t, redis, upstream, classAccess);
+  const run = (code, params = [], args) => call(`templates/${code}/run`, {
+    args: { ...(params.length ? { snapshotParams: JSON.stringify(params) } : {}), ...args }, token: 'report-reader'
+  });
+  return { run, reads, classChecks, templates, child, exported, callReport, cards, redis,
+    denyAssets: () => { assetReadable = false; }, failAssets: () => { failAssetRead = true; } };
+}
+
+function reportCallResult(response) {
+  assert.equal(response.status, 200, JSON.stringify(response.body));
+  return response.body.result;
+}
+
+test('callReport reuses the standalone export under the same class-checked session', async (t) => {
+  const { run, reads, classChecks } = await startReportCallFixture(t);
+  const child = reportCallResult(await run('AssetExport', [['childEnabled', true]]));
+  assert.deepEqual(child.tables[0].rows, [{ Code: 'Enabled asset' }]);
+  assert.ok(reads.length > 0, 'standalone execution must read the export source');
+  const warmedReads = reads.length;
+  const warmedChecks = classChecks.length;
+
+  const parent = reportCallResult(await run('AssetCaller', [['parentEnabled', true]]));
+  assert.deepEqual(parent.tables[0].rows, [{ Code: 'Enabled asset' }]);
+  assert.ok(classChecks.length > warmedChecks, 'a warm export still rechecks class access');
+  assert.ok(classChecks.every((token) => token === 'report-reader'));
+  assert.equal(reads.length, warmedReads, 'the caller must not reread the warmed export source');
+});
+
+test('callReport and standalone follow the latest compatible executable export', async (t) => {
+  const { run, reads, templates, child } = await startReportCallFixture(t);
+  const inputs = [['parentEnabled', true]];
+  const first = reportCallResult(await run('AssetCaller', inputs));
+  assert.deepEqual(first.tables[0].rows, [{ Code: 'Enabled asset' }]);
+  const firstCalls = reads.length;
+  reportCallResult(await run('AssetExport', [['childEnabled', true]]));
+  assert.ok(reads.length > firstCalls, 'the standalone table keeps the complete source needed by its renderer');
+
+  templates.AssetExport = { ...child, steps: [select('assets', 'Asset', [{ path: 'Enabled', op: 'equals', value: false }])] };
+  const updated = reportCallResult(await run('AssetCaller', inputs));
+  assert.deepEqual(updated.tables[0].rows, [{ Code: 'Disabled asset' }]);
+  assert.ok(reads.length > firstCalls, 'the recalculated source must not return the former cache entry');
+});
+
+test('callReport executes a cold literal binding with its own REST budget', async (t) => {
+  const { run, reads } = await startReportCallFixture(t);
+  const result = reportCallResult(await run('LiteralCaller', [], { maxRestCalls: '1' }));
+  assert.deepEqual(result.tables[0].rows, [{ Code: 'Disabled asset' }]);
+  const { reportCall } = result.trace.find(({ as }) => as === 'imported');
+  assert.equal(reportCall.restLimit, 20);
+  assert.ok(reportCall.restCalls > 1, 'child execution must exceed the parent override');
+  assert.ok(reads.length > 0, 'the cold child must read its source');
+});
+
+test('callReport leaf limits and caller ID enrichment use independent counters', async (t) => {
+  const { run, reads, templates } = await startReportCallFixture(t);
+  const caller = templates.LiteralCaller;
+  templates.LiteralCaller = { ...caller, steps: [...caller.steps, {
+    type: 'selectCards', as: 'addresses', className: 'Asset', from: 'imported',
+    filters: [{ path: '_id', op: 'equals', compareAs: 'id', valueColumn: '_id' }]
+  }], result: { tables: [{ name: 'addresses', columns: ['Address'] }] } };
+  const result = reportCallResult(await run('LiteralCaller', [], { maxRestCalls: '4' }));
+  assert.deepEqual(result.tables[0].rows, [{ Address: '192.0.2.1' }], JSON.stringify({ reads, trace: result.trace }));
+  const call = result.trace.find(({ as }) => as === 'imported');
+  const enrichment = result.trace.find(({ as }) => as === 'addresses');
+  assert.equal(call.restCalls, 0);
+  assert.ok(call.reportCall.restCalls + result.limits.restCalls > 4);
+  assert.ok(enrichment.restCalls > 0 && result.limits.restCalls <= 4);
+  assert.ok(reads.at(-1).filter, 'the local read is restricted by card ID');
+  const limited = await run('LiteralCaller', [], { maxRestCalls: '1' });
+  assert.equal(limited.status, 422, JSON.stringify(limited.body));
+  assert.ok(limited.body.diagnostics.limits.some(({ stepAlias, limitName }) => stepAlias === 'addresses' && limitName === 'maxRestCalls'));
+  assert.equal(limited.body.diagnostics.reportCall, undefined);
+});
+
+test('callReport reports the child limit without consuming the parent allowance', async (t) => {
+  const { run } = await startReportCallFixture(t, { restLimit: 1, classAccess: '0' });
+  const response = await run('LiteralCaller', [], { maxRestCalls: '20' });
+  assert.equal(response.status, 422, JSON.stringify(response.body));
+  assert.equal(response.body.diagnostics.reportCall.restLimit, 1);
+  assert.equal(response.body.diagnostics.reportCall.restCalls, 1);
+  assert.ok(response.body.diagnostics.limits.some(({ stepAlias, limitName }) => stepAlias === 'assets' && limitName === 'maxRestCalls'));
+});
+
+test('callReport keeps the permission REST budget separate from data reads', async (t) => {
+  const { run } = await startReportCallFixture(t, { restLimit: 4 });
+  const report = reportCallResult(await run('LiteralCaller'));
+  const { reportCall } = report.trace.find(({ as }) => as === 'imported');
+  assert.ok(reportCall.restCalls > 0 && reportCall.accessRestCalls > 0);
+  assert.equal(reportCall.restLimit, 4);
+  assert.equal(reportCall.accessRestLimit, 8);
+  assert.ok(reportCall.restCalls + reportCall.accessRestCalls > 4);
+});
+
+test('callReport returns fully read rows when Redis rejects a cache write', async (t) => {
+  const { run, redis } = await startReportCallFixture(t);
+  redis.faults.exportStore = true;
+  const report = reportCallResult(await run('LiteralCaller'));
+  assert.deepEqual(report.tables[0].rows, [{ Code: 'Disabled asset' }]);
+});
+
+test('callReport passes reference IDs to a dependent selection after a cache hit', async (t) => {
+  const { run, child, exported, templates, cards, reads } = await startReportCallFixture(t);
+  cards[0].Site = { _id: 2, description: 'Reference label' };
+  const fields = [...exported.fields, { name: 'Site', type: 'reference' }];
+  templates.AssetExport = { ...child, reportExports: [{ ...exported, fields }] };
+  const parent = templates.LiteralCaller;
+  const [step] = parent.steps;
+  templates.LiteralCaller = { ...parent, steps: [{ ...step, output: { ...step.output, fields } }, {
+    type: 'selectCards', as: 'linked', className: 'Asset', from: 'imported',
+    filters: [{ path: '_id', op: 'equals', compareAs: 'id', valueColumn: 'Site' }]
+  }], result: { tables: [{ name: 'linked', columns: ['Code'] }] } };
+  for (const status of ['miss', 'hit']) {
+    const report = reportCallResult(await run('LiteralCaller'));
+    assert.equal(report.trace.find(({ as }) => as === 'imported').reportCall.cache, status);
+    assert.deepEqual(report.tables[0].rows, [{ Code: 'Enabled asset' }], JSON.stringify(reads));
+    assert.doesNotMatch(JSON.stringify(report), /rawFields/);
+  }
+});
+
+test('callReport never serves a warmed export or skips the access proof with noCache', async (t) => {
+  const { run, classChecks, denyAssets } = await startReportCallFixture(t);
+  reportCallResult(await run('AssetExport', [['childEnabled', true]]));
+  denyAssets();
+  for (const args of [{}, { noCache: '1' }]) {
+    const count = classChecks.length;
+    const response = await run('AssetCaller', [['parentEnabled', true]], args);
+    assert.equal(response.status, 403, JSON.stringify(response.body));
+    assert.equal(response.body.result, undefined);
+    assert.ok(classChecks.length > count);
+  }
+});
+
+async function assertFreshReportCall(t, redisUrl) {
+  const { run, cards, reads, failAssets, templates } = await startReportCallFixture(t, { redisUrl });
+  const inputs = [['parentEnabled', true]];
+  const read = (args) => run('AssetCaller', inputs, args);
+  assert.deepEqual(reportCallResult(await read()).tables[0].rows, [{ Code: 'Enabled asset' }]);
+  const warmReads = reads.length;
+  cards[1].Code = 'Updated asset';
+  assert.deepEqual(reportCallResult(await read()).tables[0].rows, [{ Code: 'Enabled asset' }]);
+  assert.equal(reads.length, warmReads);
+  const refreshed = await read({ refresh: '1' });
+  assert.equal(refreshed.body.cache?.status, 'refresh', JSON.stringify(refreshed.body));
+  assert.deepEqual(reportCallResult(refreshed).tables[0].rows, [{ Code: 'Updated asset' }]);
+  assert.deepEqual(reportCallResult(await read()).tables[0].rows, [{ Code: 'Updated asset' }]);
+  templates.AssetCaller = { ...templates.AssetCaller, cache: { ttlSeconds: 10 } };
+  failAssets();
+  const failed = await read({ refresh: '1' });
+  assert.ok(failed.status >= 400, JSON.stringify(failed.body));
+  assert.notEqual(failed.body.cache?.status, 'refresh');
+}
+
+test('callReport refresh acknowledges only the newly read result, bypassing the warmed export', async (t) => {
+  await assertFreshReportCall(t);
+});
+
+test('callReport refresh rotates the export in real Redis', { skip: !process.env.CMDP_TEST_CALL_REPORT_REDIS_URL }, async (t) => {
+  await assertFreshReportCall(t, process.env.CMDP_TEST_CALL_REPORT_REDIS_URL);
+});
+
+test('callReport accepts an empty selection and rejects a silently truncated catalog', async (t) => {
+  const { run, cards, templates, child } = await startReportCallFixture(t, { classAccess: '0' });
+  cards.splice(0);
+  const result = reportCallResult(await run('LiteralCaller'));
+  assert.deepEqual(result.tables[0].rows, []);
+  assert.deepEqual(result.tables[0].columns, ['Code']);
+
+  const output = { fields: [{ name: 'Domain', type: 'string' }], keys: ['Domain'] };
+  templates.AssetExport = { ...child, params: {}, steps: [{ type: 'listDomains', as: 'catalog' }],
+    reportExports: [{ ...output, name: 'domains', source: 'catalog' }], result: { tables: [{ name: 'catalog' }] } };
+  templates.LiteralCaller = { ...templates.LiteralCaller, steps: [{ type: 'callReport', as: 'imported',
+    reportCode: 'AssetExport', exportName: 'domains', bindings: {}, output }],
+  result: { tables: [{ name: 'imported', columns: ['Domain'] }] } };
+  const limited = await run('LiteralCaller');
+  assert.equal(limited.status, 422, JSON.stringify(limited.body));
+  assert.equal(limited.body.code, 'report_call_incomplete');
+  assert.ok(limited.body.diagnostics.limits.some(({ limitName, stepAlias, total }) =>
+    limitName === 'maxDomains' && stepAlias === 'catalog' && total === 2), JSON.stringify(limited.body));
+});
+
+test('callReport rejects incompatible and nested exports before reading cards', async (t) => {
+  const { run, reads, templates, child, exported, callReport } = await startReportCallFixture(t);
+  const changedFields = exported.fields.map((field) => field.name === 'Code' ? { ...field, type: 'integer' } : field);
+  for (const [entry, reason] of [
+    [{ ...child, reportExports: [{ ...exported, fields: changedFields }] }, 'report_call_contract_changed'],
+    [{ ...child, reportExports: [{ ...exported, source: 'missingSource' }] }, 'report_call_contract_changed'],
+    [{ ...child, steps: [...child.steps, { ...callReport, reportCode: 'AnotherReport' }] }, 'report_call_nested']
+  ]) {
+    templates.AssetExport = entry;
+    const response = await run('AssetCaller', [['parentEnabled', true]]);
+    assert.equal(response.status, 422, JSON.stringify(response.body));
+    assert.equal(response.body.code, reason, JSON.stringify(response.body));
+    const { report, exportName, stepAlias } = response.body.diagnostics.reportCall;
+    assert.deepEqual({ report, exportName, stepAlias }, {
+      report: 'AssetExport', exportName: 'assetRows', stepAlias: 'imported'
+    });
+    assert.deepEqual(reads, [], reason);
+  }
 });
