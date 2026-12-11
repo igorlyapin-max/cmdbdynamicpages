@@ -444,35 +444,62 @@ async function publish(request, name, spec, token = 'editor', params = {}) {
 const storageUnavailable = 'snapshot_storage_unavailable';
 const privateRedisDetails = /fixture-private-(?:detail|session)|publication-test:|rediss?:\/\/|127\.0\.0\.1/i;
 
-test('a partial callReport cannot replace a published snapshot', async (t) => {
-  const output = { fields: [{ name: 'Domain', type: 'string' }], keys: ['Domain'] };
-  const child = { version: 1, steps: [{ type: 'listDomains', as: 'catalog' }],
-    reportExports: [{ ...output, name: 'domains', source: 'catalog' }] };
-  const parent = { version: 1, steps: [{ type: 'callReport', as: 'called', reportCode: 'CatalogExport',
-    exportName: 'domains', output, bindings: {} }],
-  result: { tables: [{ name: 'called', columns: ['Domain'] }] }, publish: SHARED };
-  let total = 1;
-  let domain = 'original';
+test('callReport rejects public snapshot writes without replacing a previous snapshot', async (t) => {
+  const output = { fields: [{ name: 'Code', type: 'string' }], keys: ['Code'] };
+  const original = { version: 1, steps: [SELECT], result: { tables: [TABLE] }, publish: SHARED };
+  const child = { version: 1, steps: [SELECT], reportExports: [{ ...output, name: 'codes', source: 'items' }] };
+  const parent = { ...original, steps: [{ type: 'callReport', as: 'items', reportCode: 'SourceExport',
+    exportName: 'codes', output, bindings: {} }] };
+  const templates = { SourceExport: child, Snapshot: original, Independent: original };
+  let reads = 0;
   const redis = await redisFixture(t);
-  const mock = await upstream(t, { CatalogExport: child, CatalogSnapshot: parent }, (url) => {
-    if (url.pathname.endsWith('/domains')) return { data: [{ name: domain }], total };
-    if (url.pathname.endsWith('/domains/' + domain)) return { data: { name: domain } };
+  const mock = await upstream(t, templates, async (url, _token, req) => {
+    if (req.method === 'PUT' && url.pathname.endsWith('/Cst_QueryTemplate/cards/Snapshot')) {
+      const body = [];
+      for await (const chunk of req) body.push(chunk);
+      const card = JSON.parse(Buffer.concat(body));
+      templates.Snapshot = JSON.parse(card.SpecJson);
+      return { data: { ...card, _id: 'Snapshot', _can_update: true } };
+    }
+    if (url.pathname.endsWith('/classes/Asset/cards')) {
+      reads += 1;
+      return { data: rows('original') };
+    }
   });
   const request = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0' });
-  const published = await publish(request, 'CatalogSnapshot', parent);
+  const published = await publish(request, 'Snapshot', original);
   assert.equal(published.status, 200, JSON.stringify(published.json));
-  const publicPath = '/public-snapshots/CatalogSnapshot/run';
+  assert.equal((await publish(request, 'Independent', original)).status, 200);
+  const baseline = await readBaseline(request, 'Snapshot');
+  const publicPath = '/public-snapshots/Snapshot/run';
   const before = await request(publicPath);
-  assert.deepEqual(before.json.result.tables[0].rows, [{ Domain: 'original' }]);
-  domain = 'updated';
-  total = 2;
-  const failed = await request('/templates/CatalogSnapshot/refresh-snapshot', { token: 'editor', method: 'POST',
-    body: { expectedMode: 'shared', expectedSnapshotRevision: published.json.cache.snapshotRevision } });
-  assert.equal(failed.status, 422, JSON.stringify(failed.json));
-  assert.ok(failed.json.diagnostics.limits.some((item) => item.limitName === 'maxDomains' && item.total === 2));
+  const initialReads = reads;
+  assert.deepEqual(before.json.result.tables[0].rows, [{ Code: 'original' }]);
+  templates.Snapshot = parent;
+  const refreshPath = '/templates/Snapshot/refresh-snapshot';
+  for (const failed of [
+    await readBaseline(request, 'Snapshot'),
+    await postPublish(request, 'Snapshot', parent, baseline.json.publishBaseline),
+    await request('/templates/Snapshot/cache/clear', { token: 'editor', method: 'POST',
+      body: { expectedSpecHash: specHash(parent), params: {} } }),
+    await request(refreshPath, { token: 'editor' }),
+    await request(refreshPath, { token: 'editor', method: 'POST',
+      body: { expectedMode: 'shared', expectedSnapshotRevision: published.json.cache.snapshotRevision } })
+  ]) {
+    assert.equal(failed.status, 422, JSON.stringify(failed.json));
+    assert.equal(failed.json.code, 'snapshot_report_call_unsupported', JSON.stringify(failed.json));
+  }
   const after = await request(publicPath);
   assert.deepEqual(after.json.result, before.json.result);
-  assert.equal(redis.commits.length, 1);
+  assert.equal(redis.commits.length, 2);
+  assert.equal(reads, initialReads);
+
+  const corrected = { ...parent, publish: { mode: 'dynamicUser' } };
+  const save = await request('/templates/Snapshot', { token: 'editor', method: 'PUT',
+    body: { code: 'Snapshot', spec: corrected, expectedSpecHash: specHash(parent) } });
+  assert.equal(save.status, 200, JSON.stringify(save.json));
+  assert.equal((await request(publicPath)).json.snapshotFound, false);
+  assert.equal((await request('/public-snapshots/Independent/run')).json.snapshotFound, true);
 });
 
 test('callReport diagnostics correlate with the request and omit data at every capture level', async (t) => {
@@ -501,6 +528,47 @@ test('callReport diagnostics correlate with the request and omit data at every c
       assert.doesNotMatch(JSON.stringify(matched), /private-(?:call-parameter|result-value)/);
     }
   }
+});
+
+test('personal refresh of a previously published callReport leaves the common export warm', async (t) => {
+  const output = { fields: [{ name: 'Code', type: 'string' }], keys: ['Code'] };
+  const source = { version: 1, steps: [SELECT], reportExports: [{ ...output, name: 'codes', source: 'items' }] };
+  const parent = { version: 1, steps: [{ type: 'callReport', as: 'items', reportCode: 'Source',
+    exportName: 'codes', output, bindings: {} }], result: { tables: [TABLE] } };
+  const initial = { ...parent, steps: [SELECT], publish: STATIC };
+  const templates = { Source: source, Viewer: parent, Snapshot: initial };
+  let code = 'old';
+  const redis = await redisFixture(t);
+  const mock = await upstream(t, templates, (url) => {
+    if (url.pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (url.pathname.endsWith('/classes/Asset/cards')) return { data: rows(code) };
+  });
+  const request = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const pub = await publish(request, 'Snapshot', initial);
+  assert.equal(pub.status, 200, JSON.stringify(pub.json));
+  // Represent a stored v40 snapshot, without bypassing this version's publication guard.
+  templates.Snapshot = { ...parent, publish: STATIC };
+  const snapshotKey = [...redis.values.keys()].find((key) => key.includes(':snapshot:'));
+  const stored = JSON.parse(redis.values.get(snapshotKey));
+  redis.values.set(snapshotKey, JSON.stringify({ ...stored, specHash: specHash(templates.Snapshot) }));
+  const refreshPath = '/templates/Snapshot/refresh-snapshot';
+  const capability = await request(refreshPath, { token: 'editor' });
+  assert.equal(capability.status, 200, JSON.stringify(capability.json));
+  assert.equal(capability.json.mode, 'personal');
+  const read = () => request('/templates/Viewer/run', { token: 'editor' });
+  assert.deepEqual((await read()).json.result.tables[0].rows, [{ Code: 'old' }]);
+  const cached = await read();
+  assert.equal(cached.json.result.trace[0].reportCall.cache, 'hit');
+
+  code = 'fresh';
+  const personal = await request(refreshPath, { token: 'editor', method: 'POST',
+    body: { expectedMode: 'personal', expectedSnapshotRevision: capability.json.snapshotRevision } });
+  assert.equal(personal.status, 200, JSON.stringify(personal.json));
+  assert.deepEqual(personal.json.result.tables[0].rows, [{ Code: 'fresh' }]);
+  const after = await read();
+  assert.equal(after.json.result.trace[0].reportCall.cache, 'hit');
+  assert.deepEqual(after.json.result.tables[0].rows, [{ Code: 'old' }]);
+  assert.equal(redis.commits.length, 1);
 });
 
 test('Designer clears only one dynamic template across Redis-backed processes', async (t) => {

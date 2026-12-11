@@ -140,7 +140,12 @@ async function redisFixture(t) {
         } else if (command === 'GET' && resultGenerations.has(parts[1])) {
           socket.write(bulk(resultGenerations.get(parts[1])));
         } else if (command === 'GET' && results.has(parts[1])) {
-          socket.write(bulk(results.get(parts[1])));
+          const payload = results.get(parts[1]);
+          const entry = faults.expireExportOnRecheck && JSON.parse(payload);
+          if (entry?.data) {
+            faults.exportExpiresAt = Date.now() + 500;
+            socket.write(bulk(JSON.stringify({ ...entry, expiresAt: faults.exportExpiresAt })));
+          } else socket.write(bulk(payload));
         } else if (command === 'PING') socket.write('+PONG\r\n');
         else if (command === 'SET') socket.write('+OK\r\n');
         else if (command === 'SADD' || command === 'EXPIRE') socket.write(':1\r\n');
@@ -725,7 +730,8 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
   assert.deepEqual(redis.sourceEpochs, []);
 });
 
-async function startReportCallFixture(t, { restLimit = 20, classAccess = '1', redisUrl } = {}) {
+async function startReportCallFixture(t, { restLimit = 20, classAccess = '1', redisUrl,
+  executionTimeoutMs, localPrecheckDelayMs = 0, assetReadDelayMs = 0 } = {}) {
   const redis = redisUrl ? { url: redisUrl } : await redisFixture(t);
   const output = {
     className: 'Asset', fields: [{ name: 'Class', type: 'string' }, { name: '_id', type: 'id' },
@@ -752,7 +758,12 @@ async function startReportCallFixture(t, { restLimit = 20, classAccess = '1', re
   const reads = [];
   const classChecks = [];
   let assetReadable = true;
+  let assetMetadataReadable = true;
   let failAssetRead = false;
+  let localReadable = true;
+  let revokeLocalAfterRead = false;
+  let localReads = 0;
+  let localChecks = 0;
   const cards = [
     { _id: 1, Class: 'Asset', Code: 'Disabled asset', Enabled: false, Address: '192.0.2.1' },
     { _id: 2, Class: 'Asset', Code: 'Enabled asset', Enabled: true, Address: '192.0.2.2' }
@@ -766,6 +777,7 @@ async function startReportCallFixture(t, { restLimit = 20, classAccess = '1', re
     const { pathname } = url;
     const token = req.headers['cmdbuild-authorization'];
     let data = [];
+    let delayMs = 0;
     if (pathname.endsWith('/sessions/current')) {
       data = { username: token, role: 'Reader' };
     } else if (pathname.endsWith('/Cst_QueryTemplate/cards')) {
@@ -775,7 +787,9 @@ async function startReportCallFixture(t, { restLimit = 20, classAccess = '1', re
       }));
     } else if (pathname.endsWith('/Cst_QueryToolConfig/cards')) {
       data = [{ _id: 1, Code: root, RootCode: root, Active: true,
-        RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault: restLimit, maxDomainsDefault: 1 } }) }];
+        RuntimeConfigJson: JSON.stringify({ executionLimits: {
+          maxRestCallsDefault: restLimit, maxDomainsDefault: 1, executionTimeoutMs
+        } }) }];
     } else if (pathname.endsWith('/domains')) {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ success: true, data: [{ name: 'Membership' }], meta: { total: 2 } }));
@@ -783,28 +797,52 @@ async function startReportCallFixture(t, { restLimit = 20, classAccess = '1', re
     } else if (pathname.endsWith('/domains/Membership')) {
       data = { name: 'Membership' };
     } else if (pathname.endsWith('/classes')) {
-      data = [{ name: 'Asset', active: true }];
+      data = ['Asset', 'Local'].map((name) => ({ name, active: true }));
     } else if (pathname.endsWith('/classes/Asset')) {
       classChecks.push(token);
-      data = { name: 'Asset', active: true, _can_read: assetReadable };
+      data = { name: 'Asset', active: true, _can_read: assetReadable && assetMetadataReadable };
+      if (redis.faults?.exportExpiresAt) {
+        const wait = Math.max(0, redis.faults.exportExpiresAt - Date.now() + 10);
+        delete redis.faults.exportExpiresAt;
+        setTimeout(() => res.end(JSON.stringify({ success: true, data })), wait);
+        return;
+      }
     } else if (pathname.endsWith('/classes/Asset/attributes')) {
       data = attributes;
+    } else if (pathname.endsWith('/classes/Local')) {
+      localChecks++;
+      if (localChecks % 2 === 1) delayMs = localPrecheckDelayMs;
+      data = { name: 'Local', active: true, _can_read: localReadable };
+    } else if (pathname.endsWith('/classes/Local/attributes')) {
+      data = attributes;
+    } else if (pathname.endsWith('/classes/Local/cards')) {
+      localReads++;
+      if (revokeLocalAfterRead) localReadable = false;
+      data = [{ _id: 3, Class: 'Local', Code: 'Local row' }];
     } else if (pathname.endsWith('/classes/Asset/cards')) {
       if (!assetReadable) { res.writeHead(403).end(); return; }
       if (failAssetRead) { res.writeHead(502).end(); return; }
+      delayMs = assetReadDelayMs;
       const filter = JSON.parse(url.searchParams.get('filter'));
       reads.push({ token, filter });
       data = filter ? cards.filter((card) => matchesFilter(filter.attribute, { ...card, Id: card._id })) : cards;
     }
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ success: true, data, meta: { total: Array.isArray(data) ? data.length : 1 } }));
+    const send = () => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ success: true, data, meta: { total: Array.isArray(data) ? data.length : 1 } }));
+    };
+    if (delayMs) setTimeout(send, delayMs);
+    else send();
   });
   const call = await startViewer(t, redis, upstream, classAccess);
   const run = (code, params = [], args) => call(`templates/${code}/run`, {
     args: { ...(params.length ? { snapshotParams: JSON.stringify(params) } : {}), ...args }, token: 'report-reader'
   });
   return { run, reads, classChecks, templates, child, exported, callReport, cards, redis,
-    denyAssets: () => { assetReadable = false; }, failAssets: () => { failAssetRead = true; } };
+    denyAssets: () => { assetReadable = false; }, failAssets: () => { failAssetRead = true; },
+    denyAssetMetadata: () => { assetMetadataReadable = false; },
+    localAccess: (allowed, revokeAfterRead = false) => { localReadable = allowed; revokeLocalAfterRead = revokeAfterRead; },
+    localCounts: () => ({ reads: localReads, checks: localChecks }) };
 }
 
 function reportCallResult(response) {
@@ -929,6 +967,90 @@ test('callReport never serves a warmed export or skips the access proof with noC
     assert.equal(response.body.result, undefined);
     assert.ok(classChecks.length > count);
   }
+});
+
+test('composed runtime proves only executed parent sources before and after reading them', async (t) => {
+  const { run, templates, localAccess, localCounts } = await startReportCallFixture(t);
+  const parent = templates.LiteralCaller;
+  const local = select('local', 'Local', []);
+  templates.LiteralCaller = { ...parent, steps: [...parent.steps, local] };
+  localAccess(false);
+  reportCallResult(await run('LiteralCaller', [], { noCache: '1' }));
+  assert.deepEqual(localCounts(), { reads: 0, checks: 0 });
+
+  templates.LiteralCaller.result = { tables: [...parent.result.tables, { name: local.as, columns: ['Code'] }] };
+  const deniedBefore = await run('LiteralCaller', [], { noCache: '1' });
+  assert.equal(deniedBefore.status, 403, JSON.stringify(deniedBefore.body));
+  assert.equal(localCounts().reads, 0);
+
+  localAccess(true, true);
+  const deniedAfter = await run('LiteralCaller', [], { noCache: '1' });
+  assert.equal(deniedAfter.status, 403, JSON.stringify(deniedAfter.body));
+  assert.equal(deniedAfter.body.result, undefined);
+  assert.deepEqual(localCounts(), { reads: 1, checks: 3 });
+});
+
+test('checked parent requires child access with either child cache or request cache disabled', async (t) => {
+  const { run, child, templates, reads, classChecks, denyAssetMetadata } = await startReportCallFixture(t);
+  templates.AssetExport = { ...child, cache: { enabled: false } };
+  const result = reportCallResult(await run('LiteralCaller'));
+  assert.equal(result.trace.find(({ as }) => as === 'imported').reportCall.cache, 'bypass');
+  assert.ok(classChecks.length >= 2);
+  const before = reads.length;
+  denyAssetMetadata();
+  for (const args of [{}, { noCache: '1' }]) {
+    const denied = await run('LiteralCaller', [], args);
+    assert.equal(denied.status, 403, JSON.stringify(denied.body));
+    assert.equal(denied.body.result, undefined);
+  }
+  assert.equal(reads.length, before);
+});
+
+test('class-checked paged Viewer shell verifies composed ordinary blocks, not unopened paged tables', async (t) => {
+  const { run, templates, localAccess, localCounts } = await startReportCallFixture(t);
+  const parent = templates.LiteralCaller;
+  templates.LiteralCaller = { ...parent, steps: [...parent.steps,
+    select('ordinary', 'Local', []), select('paged', 'Asset', [])],
+  result: { tables: [...parent.result.tables, { name: 'ordinary', columns: ['Code'] },
+    { name: 'paged', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } }] } };
+  localAccess(true);
+  const payload = reportCallResult(await run('LiteralCaller', [], { cmdpTableShell: '1', noCache: '1' }));
+  assert.deepEqual(payload.tables.find(({ name }) => name === 'ordinary').rows, [{ Code: 'Local row' }]);
+  assert.deepEqual(localCounts(), { reads: 1, checks: 2 });
+  localAccess(false);
+  const denied = await run('LiteralCaller', [], { cmdpTableShell: '1', noCache: '1' });
+  assert.equal(denied.status, 403, JSON.stringify(denied.body));
+  assert.equal(denied.body.result, undefined);
+  assert.deepEqual(localCounts(), { reads: 1, checks: 3 });
+});
+
+test('callReport does not return an export whose TTL elapses during the final access proof', async (t) => {
+  const { run, redis } = await startReportCallFixture(t);
+  reportCallResult(await run('LiteralCaller'));
+  redis.faults.expireExportOnRecheck = true;
+  const response = await run('LiteralCaller');
+  assert.equal(response.status, 409, JSON.stringify(response.body));
+  assert.equal(response.body.code, 'runtime_cache_generation_changed');
+  assert.equal(response.body.result, undefined);
+});
+
+test('composed run and paged Viewer preserve the parent post-proof budget across a slow child', async (t) => {
+  const { run, templates, localCounts } = await startReportCallFixture(t, {
+    executionTimeoutMs: 1800, localPrecheckDelayMs: 650, assetReadDelayMs: 1400
+  });
+  const parent = templates.LiteralCaller;
+  const local = select('local', 'Local', []);
+  templates.LiteralCaller = { ...parent, steps: [...parent.steps, local],
+    result: { tables: [...parent.result.tables, { name: local.as, columns: ['Code'] }] } };
+  const ordinary = reportCallResult(await run('LiteralCaller', [], { noCache: '1' }));
+  assert.deepEqual(ordinary.tables.find(({ name }) => name === local.as).rows, [{ Code: 'Local row' }]);
+  assert.deepEqual(localCounts(), { reads: 1, checks: 2 });
+
+  templates.LiteralCaller.steps.push(select('paged', 'Asset', []));
+  templates.LiteralCaller.result.tables.push({ name: 'paged', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } });
+  const viewer = reportCallResult(await run('LiteralCaller', [], { cmdpTableShell: '1', noCache: '1' }));
+  assert.deepEqual(viewer.tables.find(({ name }) => name === local.as).rows, [{ Code: 'Local row' }]);
+  assert.deepEqual(localCounts(), { reads: 2, checks: 4 });
 });
 
 async function assertFreshReportCall(t, redisUrl) {

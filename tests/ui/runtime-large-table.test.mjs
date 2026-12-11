@@ -4,7 +4,7 @@ import test from 'node:test';
 import { chromium } from 'playwright';
 import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostics-ui.mjs';
 import { buildLargeTableIndex, LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE, queryLargeTablePage } from '../../scripts/report-table-pages.mjs';
-import { resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
+import { coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
 import { REPORT_EXECUTION_CAPS, tablePageResult } from '../../scripts/dev-proxy-server.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
@@ -14,8 +14,9 @@ const source = readFileSync(new URL('../../scripts/dev-proxy-server.mjs', import
 const first = source.indexOf('function renderDynamicPagesShell(');
 const last = source.indexOf('\nfunction isCollectionLimitedAuthoringRequest(', first);
 assert.ok(first >= 0 && last > first);
+const escapeSource = source.slice(source.indexOf('function htmlEscape('), source.indexOf('function extractDesignerSection('));
 const shellSource = source.slice(first, last).replace('  function reportLimitSummary(diagnostic) {',
-  '  window.reportLimitTest = { summary: reportLimitSummary, fields: renderExecutionLimitFields, view: renderViewLargeTable };\n' +
+  '  window.reportLimitTest = { summary: reportLimitSummary, fields: renderExecutionLimitFields, view: renderViewLargeTable, actionResult: renderActionResult };\n' +
   '  function reportLimitSummary(diagnostic) {');
 // Render the actual embedded script and stylesheet without starting the backend.
 const shellBindings = Object.fromEntries([...shellSource.matchAll(/(?<!\\)\$\{(?:JSON\.stringify\()?([A-Z][A-Z0-9_]+)\b/g)].map(([, name]) => [name, 1]));
@@ -34,9 +35,9 @@ Object.assign(shellBindings, {
   assistantStatus: () => ({}),
   renderViewLargeExecutionHelpers: bindViewLargeExecutionHelpers(source),
   initializeCmdbModelView,
-  createAssistantDiagnosticsUi, createUiRequestDiagnostics, resolveTemplateParameters, staticSnapshotParamPairs
+  createAssistantDiagnosticsUi, createUiRequestDiagnostics, coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs
 });
-const renderShell = Function(...Object.keys(shellBindings), shellSource + '\nreturn renderDynamicPagesShell;')(...Object.values(shellBindings));
+const renderShell = Function(...Object.keys(shellBindings), escapeSource + shellSource + '\nreturn renderDynamicPagesShell;')(...Object.values(shellBindings));
 
 const api = '/cmdbuild/custom-api';
 const origin = 'https://report-table.test';
@@ -98,10 +99,11 @@ async function assertVisibleInWidth(locator, width) {
   assert.ok(bounds && bounds.width > 0 && bounds.height > 0 && bounds.x >= 0 && bounds.x + bounds.width <= width);
 }
 
-async function withViewer({ kind, snapshotRefreshSessionPresent = false, locale = 'en', viewport = { width: 1280, height: 900 }, respond }, run) {
+async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresent = false, locale = 'en', viewport = { width: 1280, height: 900 }, embedded = false, fixedTime, respond }, run) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/google-chrome' });
   try {
     const page = await browser.newPage({ viewport });
+    if (fixedTime !== undefined) await page.clock.setFixedTime(fixedTime);
     page.setDefaultTimeout(5000);
     const errors = [];
     const calls = [];
@@ -109,7 +111,8 @@ async function withViewer({ kind, snapshotRefreshSessionPresent = false, locale 
     await page.route(origin + '/**', async (route) => {
       const url = new URL(route.request().url());
       if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: renderShell({
-        mode: 'runtime', session: null, templateCode: 'Report', root: 'Root_A', publicRuntime: kind === 'public', snapshotRefreshSessionPresent
+        mode, session: mode === 'designer' ? { username: 'fixture' } : null,
+        templateCode: 'Report', root: 'Root_A', publicRuntime: kind === 'public', snapshotRefreshSessionPresent
       }) });
       if (url.pathname === api + '/client-log') return route.fulfill({ status: 204 });
       const wire = url.searchParams.get('cmdpTable');
@@ -130,9 +133,16 @@ async function withViewer({ kind, snapshotRefreshSessionPresent = false, locale 
     url.searchParams.set('snapshotParams', typed);
     url.searchParams.set('region', 'url-value');
     url.searchParams.set('lang', locale);
-    await page.goto(url.href);
+    if (embedded) {
+      await page.setContent('<body style="margin:0;min-height:200vh"><iframe name="report-viewer" title="Report" ' +
+        'style="display:block;width:100%;height:100vh;border:0" src="' + url.href.replaceAll('&', '&amp;') + '"></iframe></body>');
+    } else {
+      await page.goto(url.href);
+    }
     try {
-      await run(page, calls);
+      const viewer = embedded ? page.frame({ name: 'report-viewer' }) : page;
+      assert.ok(viewer);
+      await run(viewer, calls, page);
     } catch (error) {
       assert.deepEqual(errors, [], 'Viewer raised a browser error before the assertion');
       throw error;
@@ -142,6 +152,237 @@ async function withViewer({ kind, snapshotRefreshSessionPresent = false, locale 
     await browser.close();
   }
 }
+
+for (const { name, paged, embedded } of [
+  { name: 'mobile paged snapshot', paged: true },
+  { name: 'mobile paged snapshot in iframe', paged: true, embedded: true },
+  { name: 'desktop ordinary report', paged: false }
+]) {
+  test(`Viewer scroll: ${name}`, async () => {
+    const viewport = paged ? { width: 390, height: 840 } : { width: 1280, height: 900 };
+    const columns = ['value', ...Array.from({ length: 30 }, (_, i) => 'Column ' + (i + 1))];
+    const rows = Array.from({ length: 50 }, (_, i) => Object.fromEntries(
+      columns.map((column) => [column, column === 'value' ? 'Scroll row ' + (i + 1) : 'Sample value'])
+    ));
+    const reportTable = paged ? { ...all, columns } : { ...ordinary, columns, rows };
+    const revision = 'scroll-revision';
+    await withViewer({
+      kind: paged ? 'public' : 'dynamic',
+      snapshotRefreshSessionPresent: paged,
+      viewport,
+      embedded,
+      respond: ({ path, query }) => {
+        if (path.endsWith('/refresh-snapshot')) return { available: true, mode: 'personal', snapshotRevision: revision };
+        if (query) return { table: { ...reportTable, rows }, total: rows.length, offset: query.offset, limit: rows.length };
+        const payload = shellPayload(paged ? { kind: 'public', snapshotRevision: revision, pageSize: rows.length } : undefined,
+          [reportTable], paged
+            ? { snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: revision } }
+            : { cache: { enabled: true, status: 'ready' } });
+        payload.result.diagrams = [];
+        return payload;
+      }
+    }, async (viewer, _calls, page) => {
+      const header = viewer.locator('[data-viewer-header]');
+      const grid = viewer.locator('[data-viewer-rows]');
+      const collapsed = viewer.locator('[data-viewer-header][data-collapsed]');
+      const heading = header.getByRole('heading', { name: 'Report', exact: true });
+      const refresh = paged ? ['Reload snapshot', 'Refresh for me'] : ['Refresh'];
+      await assertVisibleInWidth(heading, viewport.width);
+      for (const name of refresh) {
+        await assertVisibleInWidth(header.getByRole('button', { name, exact: true }), viewport.width);
+      }
+      await grid.getByText('Scroll row 1', { exact: true }).waitFor();
+      assert.equal(await grid.evaluate((node) => node.classList.contains('runtime-large-scroll')), paged);
+      const metrics = () => grid.evaluate((node) => {
+        const th = node.querySelector('thead th');
+        return {
+          x: node.scrollLeft, y: node.scrollTop, overflowX: node.scrollWidth - node.clientWidth,
+          overflowY: node.scrollHeight - node.clientHeight, sticky: getComputedStyle(th).position,
+          thTop: th.getBoundingClientRect().top - node.getBoundingClientRect().top
+        };
+      });
+      const initial = await metrics();
+      const viewerY = await viewer.evaluate(() => window.scrollY);
+      assert.equal(initial.y, 0);
+      assert.ok(initial.overflowY >= 96, 'Rows must overflow the actual scroll container');
+      assert.equal(initial.sticky, 'sticky');
+      assert.equal(await collapsed.count(), 0);
+
+      if (embedded) {
+        await page.evaluate(() => window.scrollTo(0, 48));
+        await page.waitForFunction(() => window.scrollY === 48);
+        await viewer.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await collapsed.count(), 0, 'Parent scroll must not collapse the frame header');
+        assert.equal(await viewer.evaluate(() => window.scrollY), viewerY);
+        assert.equal((await metrics()).y, initial.y);
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await page.waitForFunction(() => window.scrollY === 0);
+      }
+
+      const wheel = async (x, y) => {
+        const bounds = await grid.boundingBox();
+        assert.ok(bounds);
+        const top = Math.max(0, bounds.y);
+        const bottom = Math.min(viewport.height, bounds.y + bounds.height);
+        assert.ok(bottom > top, 'Rows must be in the viewport to receive wheel input');
+        await page.mouse.move(bounds.x + bounds.width / 2, (top + bottom) / 2);
+        await page.mouse.wheel(x, y);
+      };
+      const waitForOffset = (axis, minimum, maximum) => viewer.waitForFunction(
+        ({ axis, minimum, maximum }) => {
+          const offset = document.querySelector('[data-viewer-rows]')?.[axis];
+          return offset >= minimum && offset <= maximum;
+        }, { axis, minimum, maximum }
+      );
+      await grid.evaluate((node) => { node.scrollTop = 48; });
+      await waitForOffset('scrollTop', 48, 48);
+      await viewer.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await collapsed.count(), 0, 'Programmatic grid scroll must not collapse the header');
+      await grid.evaluate((node) => { node.scrollTop = 0; });
+      if (paged) {
+        assert.ok(initial.overflowX >= 48, 'Mobile table must overflow horizontally');
+        await wheel(48, 0);
+        await waitForOffset('scrollLeft', 48, initial.overflowX);
+        await viewer.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await collapsed.count(), 0, 'Horizontal scroll must not collapse the header');
+        assert.equal((await metrics()).y, 0);
+      }
+      await wheel(0, 24);
+      await waitForOffset('scrollTop', 24, initial.overflowY);
+      await collapsed.waitFor({ state: 'attached' });
+      await viewer.waitForFunction(() => {
+        const title = document.querySelector('[data-viewer-header] h1');
+        return title?.getBoundingClientRect().bottom <= 0;
+      });
+
+      await wheel(0, 72);
+      await waitForOffset('scrollTop', 96, initial.overflowY);
+      const down = await metrics();
+      assert.ok(Math.abs(down.thTop - initial.thTop) <= 2, 'Column header stays pinned to its scrollport');
+
+      await wheel(0, -24);
+      await waitForOffset('scrollTop', 1, down.y - 24);
+      await collapsed.waitFor({ state: 'detached' });
+      assert.ok((await metrics()).y > 0, 'The header returns before reaching the first row');
+      await assertVisibleInWidth(heading, viewport.width);
+      assert.equal(await viewer.evaluate(() => window.scrollY), viewerY, 'Grid wheel input must not scroll the Viewer document');
+      if (embedded) assert.equal(await page.evaluate(() => window.scrollY), 0, 'Grid wheel input must not scroll the parent page');
+      if (!paged) {
+        const before = (await metrics()).y;
+        await wheel(0, 48);
+        await waitForOffset('scrollTop', before + 48, initial.overflowY);
+        await collapsed.waitFor({ state: 'attached' });
+        await grid.evaluate((node) => { node.scrollTop = 0; });
+        await viewer.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await collapsed.count(), 1, 'Programmatic reset must not reopen the header');
+        const focusedOffset = (await metrics()).y;
+        const refreshButton = header.getByRole('button', { name: 'Refresh', exact: true });
+        await refreshButton.focus();
+        await collapsed.waitFor({ state: 'detached' });
+        assert.equal((await metrics()).y, focusedOffset, 'Revealing a focused action must not reset the grid position');
+      }
+    });
+  });
+}
+
+test('Designer action results do not inherit the Viewer scroll container', async () => {
+  await withViewer({ mode: 'designer', respond: () => ({ success: true }) }, async (page) => {
+    const sections = await page.evaluate((tables) => {
+      const fixture = document.createElement('template');
+      fixture.innerHTML = window.reportLimitTest.actionResult({ ok: true, json: { result: { tables } } });
+      return Array.from(fixture.content.querySelectorAll('[data-result-table]')).map((node) => ({
+        scrollRegion: Boolean(node.querySelector('[data-viewer-rows]')),
+        actions: node.querySelector('.result-table-actions')?.textContent || ''
+      }));
+    }, [ordinary]);
+    assert.deepEqual(sections, [{ scrollRegion: false, actions: '' }]);
+  });
+});
+
+test('Viewer scroll: Shift+Tab reveals a link under pinned columns', async () => {
+  const reportTable = { ...all, presentation: { ...all.presentation,
+    columnLinks: { value: { mode: 'link', urlTemplate: '/cmdbuild/ui/#classes/ARM/cards/1' } }
+  } };
+  const rows = Array.from({ length: 50 }, (_, i) => ({ value: 'Row ' + i }));
+  const cellLinks = Object.fromEntries(rows.map((_, i) => [i, { value: {
+    href: '/cmdbuild/ui/#classes/ARM/cards/' + i, text: 'Open ' + i, target: 'blank'
+  } }]));
+  await withViewer({ kind: 'public', viewport: { width: 390, height: 840 }, respond: ({ query }) => query
+    ? { table: { ...reportTable, rows, cellLinks }, total: 50, offset: 0, limit: 50 }
+    : shellPayload({ kind: 'public', snapshotRevision: 'r' }, [reportTable], {
+      snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: 'r' }
+    })
+  }, async (viewer, _calls, page) => {
+    const grid = viewer.locator('[data-viewer-rows]');
+    const nextLink = grid.getByRole('link', { name: 'Open 11', exact: true });
+    await nextLink.waitFor();
+    await grid.focus();
+    await page.keyboard.press('PageDown');
+    await viewer.locator('[data-viewer-header][data-collapsed]').waitFor({ state: 'attached' });
+    await nextLink.focus();
+    await grid.evaluate((node) => {
+      const row = node.querySelectorAll('tbody tr')[10];
+      node.scrollTop += row.getBoundingClientRect().top - node.getBoundingClientRect().top + 3;
+    });
+    await page.keyboard.press('Shift+Tab');
+    await viewer.waitForFunction(() => {
+      const focused = document.activeElement;
+      if (focused?.textContent !== 'Open 10') return false;
+      const rect = focused.getBoundingClientRect();
+      return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === focused;
+    });
+  });
+});
+
+test('Viewer scroll: paging keeps the first row readable in a short iframe', async () => {
+  const columns = Array.from({ length: 18 }, (_, i) => 'Column ' + i);
+  const reportTable = { ...all, columns };
+  await withViewer({ kind: 'public', embedded: true, snapshotRefreshSessionPresent: true,
+    viewport: { width: 320, height: 240 }, respond: ({ query, path }) => {
+      if (path.endsWith('/refresh-snapshot')) return { available: true, mode: 'personal', snapshotRevision: 'r' };
+      if (query) {
+        const rows = Array.from({ length: 50 }, (_, i) => Object.fromEntries(
+          columns.map((column) => [column, 'Wide label for row ' + (query.offset + i)])
+        ));
+        return { table: { ...reportTable, rows }, total: 150, offset: query.offset, limit: 50 };
+      }
+      const result = shellPayload({ kind: 'public', snapshotRevision: 'r', pageSize: 50 }, [reportTable], {
+        snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: 'r' }
+      });
+      result.template.description = 'Quarterly infrastructure capacity report for distributed environments, service availability and lifecycle management';
+      result.result.diagrams = [];
+      return result;
+    }
+  }, async (viewer, _calls, page) => {
+    const grid = viewer.locator('[data-viewer-rows]');
+    await grid.locator('tbody tr').first().waitFor();
+    const header = viewer.locator('[data-viewer-header][data-collapsed]');
+    await viewer.evaluate(() => window.scrollTo(0, document.scrollingElement.scrollHeight));
+    await viewer.waitForFunction(() => window.scrollY > 0);
+    await viewer.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await header.count(), 0, 'Programmatic document scroll must not collapse the header');
+    await viewer.evaluate(() => window.scrollTo(0, 0));
+    await grid.focus();
+    await page.keyboard.press('PageDown');
+    await header.waitFor({ state: 'attached' });
+    const next = viewer.getByRole('button', { name: 'Next page', exact: true });
+    await next.click();
+    await viewer.waitForFunction(() => {
+      const grid = document.querySelector('[data-viewer-rows]');
+      const first = grid?.querySelector('tbody td');
+      if (!first?.textContent.includes('Wide label for row 50') || grid.scrollTop !== 0) return false;
+      const cell = first.getBoundingClientRect();
+      const port = grid.getBoundingClientRect();
+      const x = (Math.max(port.left, cell.left) + Math.min(port.right, cell.right)) / 2;
+      const y = Math.max(0, cell.top, port.top) + 12;
+      return y < Math.min(window.innerHeight, cell.bottom, port.bottom) &&
+        document.elementFromPoint(x, y)?.closest('td') === first;
+    });
+    assert.equal(await header.count(), 1, 'Paging must not expand a collapsed header');
+    assert.equal(await next.evaluate((button) => button === document.activeElement), true);
+    assert.equal(await page.evaluate(() => window.scrollY), 0);
+  });
+});
 
 test('public paged cells use the resolved link for the current row and do not revive unresolved links', async () => {
   const pageTable = {
@@ -417,7 +658,7 @@ for (const locale of ['ru', 'en']) {
     const hour = 3600000;
     const tableCache = { createdAt: new Date(now - 2 * hour).toISOString(), expiresAt: new Date(now + 3 * hour).toISOString() };
     const uncached = table('Uncached', 'all');
-    await withViewer({ kind: 'dynamic', locale, viewport: { width: 390, height: 840 }, respond: ({ query }) => {
+    await withViewer({ kind: 'dynamic', locale, fixedTime: now, viewport: { width: 390, height: 840 }, respond: ({ query }) => {
       if (!query) return shellPayload({ kind: 'dynamic' }, [all, uncached], {
         cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer' }
       });

@@ -1,4 +1,19 @@
-// Both helpers are self-contained so Designer can embed the server contract.
+// These helpers are self-contained so Designer can embed the server contract.
+export function coerceReportParameterValue(type, value) {
+  if (type === 'boolean') {
+    if (value === 'false' || value === 'true') return value === 'true';
+    if (typeof value === 'boolean') return value;
+  } else if (type === 'number' || type === 'integer') {
+    const number = typeof value === 'string' && String(Number(value)) === value ? Number(value) : value;
+    if (type === 'integer' ? Number.isSafeInteger(number) : Number.isFinite(number)) return number;
+  } else if (type === 'string') {
+    if (typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value)) return String(value);
+  } else {
+    return value;
+  }
+  throw new TypeError('The selected item is not valid for the parameter type.');
+}
+
 export function staticSnapshotParamPairs(params) {
   if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('Snapshot parameters must be an object.');
   return Object.entries(params).sort(([left], [right]) => left < right ? -1 : left === right ? 0 : 1).map(([name, value]) => {

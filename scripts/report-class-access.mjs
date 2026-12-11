@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { resolveTemplateParameters } from './template-parameters.mjs';
 import { normalizeLargeTablePresentation } from './report-table-pages.mjs';
 import { validateEdgeAggregation } from './diagram-edge-aggregation.mjs';
+import { validReportFunctionOutput } from './report-functions.mjs';
 
 const REST = '/cmdbuild/services/rest/v3';
 const FIELD = /^[\p{L}_][\p{L}\p{N}_]*$/u;
@@ -16,6 +17,9 @@ const OPERATORS = new Set(['equals', 'notEquals', 'in', 'notIn', 'contains', 'no
 const BASIC_STEP = ['type', 'as', 'label', 'purpose', 'managedBy', 'limit'];
 const SELECT_STEP = [...BASIC_STEP, 'className', 'classNameParam', 'filters', 'where', 'filterJoin', 'columns',
   'cardColumns', 'outputColumns', 'scanLimit', 'deduplicateCards', 'dedupeCards'];
+const PREVIOUS_FIELD_KEYS = ['valueColumn', 'sourceColumn', 'fromColumn'];
+const ANCHOR_FIELD_TYPES = new Set(['id', 'reference', 'string', 'text', 'integer', 'number', 'boolean']);
+const PREVIOUS_FIELD_EXPRESSION = /^\$\{previous\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\}$/;
 const EXPAND_STEP = [...BASIC_STEP, 'from', 'domain', 'domainParam', 'targetClass', 'targetClassParam',
   'direction', 'includeSource', 'sourcePrefix', 'distinct', 'skipMissingSource', 'columns', 'relatedColumns', 'fetchRelated'];
 const LOOKS = ['title', 'titleAlign', 'density', 'fontSize', 'zebra', 'sortable', 'filters', 'sortDirection'];
@@ -104,7 +108,7 @@ function catalogMap(items, check) {
  * schema only. The caller owns opt-in to the class-level permission model.
  * `request(path)` must return the CMDBuild request envelope for a GET.
  */
-export async function prepareReportClassAccess({ spec, params = {}, request, mode, verifiedD2 = false } = {}) {
+export async function prepareReportClassAccess({ spec, params = {}, request, mode, verifiedD2 = false, allowReportCalls = false } = {}) {
   try {
     if (!['permissionOnly', 'visibilityHash'].includes(mode)) fail('unsupported_mode');
     const diagramSpecs = spec?.result?.diagrams ?? [];
@@ -270,6 +274,10 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     };
     const resolveColumn = async (source, field, structural) => {
       if (typeof field !== 'string' || !field) fail();
+      if (source.reportFields) {
+        if (!source.reportFields.has(field)) fail('field_path_unconfirmed');
+        return true;
+      }
       if (source.projections.has(field)) return pathProof(source.names, source.projections.get(field), structural);
       if (source.relation && ['SourceCode', 'SourceDescription'].includes(field)) {
         return resolveColumn(source.driver, field.slice('Source'.length), structural);
@@ -283,19 +291,31 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (source.relation && (!fieldName(field) || !source.fetchRelated && !['Class', '_id', 'Code', 'Description'].includes(field))) fail();
       return pathProof(source.names, field, structural);
     };
-    const proveFilters = async (step, source) => {
+    const proveFilters = async (step, source, anchor) => {
       const key = oneOf(step, ['where', 'filters']);
       if (!key) return;
       if (!Array.isArray(step[key]) || step.filterJoin !== undefined && !['all', 'any'].includes(step.filterJoin)) fail();
       for (const filter of step[key]) {
-        only(filter, FILTER_KEYS);
+        only(filter, anchor ? [...FILTER_KEYS, ...PREVIOUS_FIELD_KEYS] : FILTER_KEYS);
         const kind = oneOf(filter, ['op', 'operator']);
         const op = kind ? filter[kind] : 'equals';
         if (!OPERATORS.has(op)) fail();
         const field = filter[oneOf(filter, ['path', 'column', 'attribute', 'field'])];
         if (typeof field !== 'string' || !field) fail();
         let name;
-        const input = oneOf(filter, ['value', 'values', 'valueParam', 'valuesParam', 'valueExpression']);
+        const input = oneOf(filter, ['value', 'values', 'valueParam', 'valuesParam', 'valueExpression', ...PREVIOUS_FIELD_KEYS]);
+        const previous = PREVIOUS_FIELD_KEYS.includes(input) ? [filter[input]]
+          : input === 'valueExpression' && typeof filter[input] === 'string'
+            ? PREVIOUS_FIELD_EXPRESSION.exec(filter[input])?.slice(1) : undefined;
+        if (previous) {
+          const type = anchor?.reportFields?.get(previous[0]);
+          const comparesId = filter.compareAs === 'id' || CARD_FIELDS.has(field) && field !== 'Class';
+          if (!ANCHOR_FIELD_TYPES.has(type) || type === 'reference' && !comparesId ||
+              !['equals', 'in'].includes(op) || ![undefined, false].includes(filter.negate) ||
+              ![undefined, 'include'].includes(filter.scope) || filter.skipIfParamMissing || !fieldName(field)) fail('field_path_unconfirmed');
+          await pathProof(source.names, field, true);
+          continue;
+        }
         if (input === 'valueExpression') {
           if (step.type !== 'selectCards' || typeof filter[input] !== 'string') fail();
           name = /^\$\{param\.([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(filter[input])?.[1];
@@ -311,7 +331,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         }
         if (!unary && (missing || (Array.isArray(value) ? !value.length || value.some((v) => !scalar(v)) : !scalar(value)))) fail();
         if (step.type === 'filterRows') {
-          if (!fieldName(field) || !Object.hasOwn(filter, 'column') && !Object.hasOwn(filter, 'field')) fail();
+          if ((!source.reportFields && !fieldName(field)) || !Object.hasOwn(filter, 'column') && !Object.hasOwn(filter, 'field')) fail();
           await resolveColumn(source, field, true);
         } else await pathProof(source.names, field, true);
       }
@@ -360,10 +380,19 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       const output = executionSpec.steps[index];
       if (!record(step) || !fieldName(step.as) || aliases.has(step.as)) fail();
       let source;
-      if (step.type === 'selectCards') {
-        only(step, SELECT_STEP);
+      if (step.type === 'callReport' && allowReportCalls) {
+        only(step, [...BASIC_STEP, 'id', 'reportCode', 'exportName', 'bindings', 'output']);
+        if (!technicalName(step.reportCode) || !fieldName(step.exportName) || !record(step.bindings) ||
+            !validReportFunctionOutput(step.output)) fail();
+        source = { names: step.output.className ? [step.output.className] : [], projections: new Map(),
+          reportFields: new Map(step.output.fields.map(({ name, type }) => [name, type])) };
+        evidence.push(['report_call', step]);
+      } else if (step.type === 'selectCards') {
+        only(step, allowReportCalls ? [...SELECT_STEP, 'from'] : SELECT_STEP);
+        const anchor = step.from === undefined ? undefined : aliases.get(step.from);
+        if (step.from !== undefined && !anchor?.reportFields) fail('field_path_unconfirmed');
         source = { names: await branch(operand(step, 'className', 'classNameParam')), projections: new Map() };
-        await proveFilters(step, source);
+        await proveFilters(step, source, anchor);
         await addProjections(step, output, source, ['columns', 'cardColumns', 'outputColumns']);
       } else if (step.type === 'filterRows') {
         only(step, [...BASIC_STEP, 'from', 'filters', 'where', 'filterJoin']);
@@ -373,7 +402,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       } else if (step.type === 'enrichRows' && step.purpose === 'viewComposer') {
         only(step, [...BASIC_STEP, 'from', 'columns']);
         source = aliases.get(step.from);
-        if (!source || !Array.isArray(step.columns)) fail();
+        if (!source || source.reportFields || !Array.isArray(step.columns)) fail();
         const kept = [];
         const seen = new Set();
         for (const column of step.columns) {
@@ -393,7 +422,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       } else if (step.type === 'expandRelations') {
         only(step, EXPAND_STEP);
         const origin = aliases.get(step.from);
-        if (!origin || origin.relation) fail();
+        if (!origin || origin.relation || origin.reportFields) fail();
         const direction = { direct: 'source', inverse: 'destination' }[step.direction] || step.direction || 'both';
         if (!['source', 'destination', 'both'].includes(direction)) fail();
         const selected = list(operand(step, 'domain', 'domainParam'), technicalName);
@@ -426,7 +455,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         if (!source.fetchRelated && oneOf(step, ['columns', 'relatedColumns'])) fail();
         await addProjections(step, output, source, ['columns', 'relatedColumns']);
       } else fail();
-      if (step.type !== 'filterRows') guardCardRowMetadata(source);
+      if (step.type !== 'filterRows' && !source.reportFields) guardCardRowMetadata(source);
       aliases.set(step.as, source);
       evidence.push([step.as, step.type, source.names]);
     }
@@ -509,6 +538,11 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       await provePresentation(settings, aliases.get(settings.name));
     }
     const diagramField = async (source, field) => {
+      if (source.reportFields) {
+        const type = source.reportFields.get(field);
+        if (!type || !SCALAR_DIAGRAM_TYPE.test(type) && !['id', 'number'].includes(type)) fail('diagram_access_unconfirmed');
+        return;
+      }
       if (!fieldName(field)) fail('diagram_access_unconfirmed');
       await resolveColumn(source, field, true);
       // D2 metadata embeds raw values, not only their rendered label. Do not
@@ -524,7 +558,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       }
     };
     const emptyList = (value) => value === undefined || Array.isArray(value) && value.length === 0;
-    const templateFields = (template) => {
+    const templateFields = (template, acceptsField = fieldName) => {
       if (template === undefined) return [];
       if (typeof template !== 'string') fail('diagram_access_unconfirmed');
       const fields = [];
@@ -535,7 +569,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           if (!fieldName(parameter[1])) fail('diagram_access_unconfirmed');
         } else {
           const name = trimmed.startsWith('row.') ? trimmed.slice(4) : trimmed;
-          if (!fieldName(name)) fail('diagram_access_unconfirmed');
+          if (!acceptsField(name)) fail('diagram_access_unconfirmed');
           fields.push(name);
         }
         return '';
@@ -602,14 +636,16 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
                 blueprint?.roleKey !== role.key) fail('diagram_access_unconfirmed');
           }
           if (mapping.dataProfile) only(mapping.dataProfile, ['name', 'className', 'includeSourceRef', 'fields']);
+          const source = mapping.from ? aliases.get(mapping.from) : null;
+          const acceptsField = source?.reportFields ? (field) => source.reportFields.has(field) : fieldName;
           const required = family === 'edgeMappings' ? ['source', 'target'] : ['id'];
-          if (required.some((key) => !fieldName(mapping.fields[key]))) fail('diagram_access_unconfirmed');
+          if (required.some((key) => !acceptsField(mapping.fields[key]))) fail('diagram_access_unconfirmed');
           const aggregation = mapping.aggregation;
           if (validateEdgeAggregation(aggregation).length) fail('diagram_access_unconfirmed');
           const dataFields = mapping.dataProfile?.fields ?? [];
           const labelFields = mapping.labelFields ?? [];
-          if (![dataFields, labelFields].every((value) => Array.isArray(value) && value.every(fieldName))) fail('diagram_access_unconfirmed');
-          const used = new Set([...Object.values(mapping.fields), ...dataFields, ...labelFields, ...templateFields(mapping.labelTemplate),
+          if (![dataFields, labelFields].every((value) => Array.isArray(value) && value.every(acceptsField))) fail('diagram_access_unconfirmed');
+          const used = new Set([...Object.values(mapping.fields), ...dataFields, ...labelFields, ...templateFields(mapping.labelTemplate, acceptsField),
             ...(aggregation?.enabled ? aggregation.groupBy || [] : [])]);
           if (!mapping.from) {
             if ((family === 'edgeMappings' && (role.templateStatic !== true || aggregation?.enabled)) ||
@@ -617,18 +653,19 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
               record(row) && Object.entries(row).every(([key, val]) => fieldName(key) && (val === null || scalar(val))))) fail('diagram_access_unconfirmed');
             continue;
           }
-          const source = aliases.get(mapping.from);
           if (!source || !emptyList(mapping.staticRows) || parents.has(mapping.importRole?.structureItemId)) fail('diagram_access_unconfirmed');
           for (const className of [mapping.importRole?.primaryCardSourceClassName, mapping.dataProfile?.className]) {
             if (className && (source.names.length !== 1 || source.names[0] !== className)) fail('diagram_access_unconfirmed');
           }
           if (mapping.importRole?.sourceAlias && !aliases.has(mapping.importRole.sourceAlias)) fail('diagram_access_unconfirmed');
           // These fields are exposed implicitly as structured data/source references.
-          for (const field of ['Code', 'Description']) used.add(field);
+          for (const field of ['Code', 'Description']) if (!source.reportFields || source.reportFields.has(field)) used.add(field);
           const fallback = new Set([...DIAGRAM_IMPLICIT_FIELDS, ...DIAGRAM_FALLBACK_FIELDS[family]].map((name) => name.toLowerCase()));
           // The renderer falls back case-insensitively and serializes implicit
           // fields even when they are not in the explicit data profile.
-          for (const field of [...source.projections.keys(), ...source.names.flatMap((name) => [...classes.get(name).keys()])]) {
+          const available = source.reportFields ? source.reportFields.keys()
+            : [...source.projections.keys(), ...source.names.flatMap((name) => [...classes.get(name).keys()])];
+          for (const field of available) {
             if (fallback.has(field.toLowerCase())) used.add(field);
           }
           for (const field of used) await diagramField(source, field);

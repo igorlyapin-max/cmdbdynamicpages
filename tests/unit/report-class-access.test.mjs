@@ -34,13 +34,43 @@ function fixture({ classes, attrs = {}, domains = {}, override = () => undefined
     if (domainMatch) return override(url) || ok(domains[domainMatch[1]]);
     throw new Error(`Unexpected proof request: ${path}`);
   };
-  const run = async (spec, params = {}, mode = 'permissionOnly', verifiedD2 = false) => {
-    const result = await prepareReportClassAccess({ spec, params, request, mode, verifiedD2 });
+  const run = async (spec, params = {}, mode = 'permissionOnly', verifiedD2 = false, allowReportCalls = false) => {
+    const result = await prepareReportClassAccess({ spec, params, request, mode, verifiedD2, allowReportCalls });
     assert.ok(paths.every((path) => !/\/cards(?:\/|\?|$)/.test(path)), JSON.stringify(paths));
     return result;
   };
   return { run, paths };
 }
+
+const call = {
+  type: 'callReport', as: 'imported', reportCode: 'AssetExport', exportName: 'rows', bindings: {},
+  output: { className: 'Asset', keys: ['Class', '_id'], fields: [
+    { name: 'Class', type: 'string' }, { name: '_id', type: 'id' }, { name: 'Derived.Code', type: 'string' },
+    { name: 'Target', type: 'reference' }
+  ] }
+};
+
+test('composed proof treats the export as opaque and proves the anchored selection against target metadata', async () => {
+  const { run, paths } = fixture();
+  const anchored = { ...select, className: 'Site', from: call.as, filters: [
+    { path: '_id', op: 'equals', compareAs: 'id', valueColumn: 'Target' }
+  ] };
+  const template = spec([call, anchored]);
+  assert.equal((await run(template)).ok, false);
+  const proof = await run(template, {}, 'permissionOnly', false, true);
+  assert.equal(proof.ok, true);
+  assert.deepEqual(proof.dependencies.classes, ['Site', 'Workstation']);
+  assert.ok(!paths.some((path) => path.includes('/classes/Asset')));
+  assert.equal((await run(spec([call], { name: call.as, columns: ['Derived.Code'] }), {}, 'permissionOnly', false, true)).ok, true);
+  const invalid = { ...anchored, filters: [{ ...anchored.filters[0], valueColumn: 'Undeclared' }] };
+  assert.equal((await run(spec([call, invalid]), {}, 'permissionOnly', false, true)).ok, false);
+  const compilerAnchor = { ...anchored, filters: [
+    { path: '_id', op: 'equals', scope: 'include', negate: false, valueExpression: '${previous._id}' }
+  ] };
+  assert.equal((await run(spec([call, compilerAnchor]), {}, 'permissionOnly', false, true)).ok, true);
+  const blocked = fixture({ attrs: { Workstation: [field('Code', denied)] } });
+  assert.equal((await blocked.run(template, {}, 'permissionOnly', false, true)).denied, true);
+});
 
 test('proof uses effective filter bindings and class metadata, never samples cards', async () => {
   const { run, paths } = fixture({ attrs: { Asset: [field('Code'), field('Risk')] } });
@@ -245,6 +275,18 @@ const savedDiagram = (id, overrides = {}) => {
   };
 };
 const diagramSpec = (diagram, steps = [select]) => spec(steps, table, { result: { diagrams: [diagram], presentation: { outputMode: 'diagrams' } } });
+
+test('verified D2 can use declared scalar report fields without treating them as card attributes', async () => {
+  const { run, paths } = fixture();
+  const diagram = savedDiagram('opaque');
+  const mapping = { ...diagram.nodeMappings[0], from: call.as, fields: { id: '_id', label: 'Class' },
+    labelTemplate: undefined, dataProfile: { className: 'Asset', fields: ['Class', 'Derived.Code'] } };
+  const prove = (node) => run(diagramSpec({ ...diagram, nodeMappings: [node] }, [call]), {}, 'permissionOnly', true, true);
+  assert.equal((await prove(mapping)).ok, true);
+  assert.equal(paths.length, 0);
+  assert.equal((await prove({ ...mapping, fields: { ...mapping.fields, label: 'Undeclared' } })).ok, false);
+  assert.equal((await prove({ ...mapping, fields: { ...mapping.fields, label: 'Target' } })).ok, false);
+});
 
 test('verified diagram-only input proves renderer labels and metadata without rewriting the signed D2', async () => {
   const template = diagramSpec(savedDiagram('stable-diagram'));

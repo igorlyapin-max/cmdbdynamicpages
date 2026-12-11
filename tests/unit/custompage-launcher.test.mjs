@@ -5,7 +5,7 @@ import vm from 'node:vm';
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
 import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostics-ui.mjs';
 import { DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS } from '../../scripts/dev-proxy-server.mjs';
-import { resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
+import { coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
 import { initializeCmdbModelView } from '../../src/special-renderers/cmdb-model-view-client.mjs';
 
@@ -147,6 +147,7 @@ function generatedDynamicPagesClientScript() {
     'createUiRequestDiagnostics',
     'createAssistantDiagnosticsUi',
     'resolveTemplateParameters',
+    'coerceReportParameterValue',
     'staticSnapshotParamPairs',
     'renderViewLargeExecutionHelpers',
     'DEFAULT_EMPTY_RESULT_TEXT',
@@ -177,7 +178,7 @@ function generatedDynamicPagesClientScript() {
     assert.ok(match, name);
     return Number(match[1]);
   });
-  return factory(initializeCmdbModelView, createUiRequestDiagnostics, createAssistantDiagnosticsUi, resolveTemplateParameters, staticSnapshotParamPairs,
+  return factory(initializeCmdbModelView, createUiRequestDiagnostics, createAssistantDiagnosticsUi, resolveTemplateParameters, coerceReportParameterValue, staticSnapshotParamPairs,
     bindViewLargeExecutionHelpers(proxySource), 'empty result', 'permission denied', DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS, ...versions, 'assistant system prompt',
     'object flow prompt', 'semantic plan prompt', 'diagram semantics prompt', 'diagram binding intent prompt', 'diagram placement prompt',
     'diagram connections prompt', 'diagram critique prompt')();

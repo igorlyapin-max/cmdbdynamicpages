@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
 import { normalizeLargeTablePresentation } from './report-table-pages.mjs';
+import { validateReportFunctions } from './report-functions.mjs';
 
 const FORMAT = 'cmdbdynamicpages.template';
 const TEMPLATE_KEYS = ['code', 'description', 'spec', 'paramsSchema', 'resultSchema'];
-const SPEC_KEYS = ['version', 'kind', 'protected', 'params', 'steps', 'objectFlow', 'visualModel', 'visualModels', 'result', 'authoring', 'cache', 'publish', 'execution', 'endpoint', 'cmdbBuildView', 'defaults', 'paramDefaults', 'classNameFallback'];
+const SPEC_KEYS = ['version', 'kind', 'protected', 'params', 'steps', 'objectFlow', 'visualModel', 'visualModels', 'result', 'authoring', 'cache', 'publish', 'execution', 'endpoint', 'cmdbBuildView', 'defaults', 'paramDefaults', 'classNameFallback', 'reportExports'];
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const CHECKPOINT_TRANSIENT = ['proposalId', 'deterministicSpecHash', 'source', 'sourceSignature', 'signature', 'resumeId', 'resume', 'expiresAt'];
 const CONFIG_KEYS = new Set(['runtime', 'runtimeConfig', 'credentials', 'llm', 'mcp', 'apiKey', 'authorization', 'headers', 'accessToken', 'password']);
@@ -110,6 +111,8 @@ function portableSpec(spec) {
   if (spec.version !== 1) fail('Unsupported template DSL version.');
   if (spec.protected !== undefined && typeof spec.protected !== 'boolean') fail('Invalid protected template flag.');
   if (spec.protected === true) fail('Protected templates are not portable.');
+  const reportIssue = validateReportFunctions(spec)[0];
+  if (reportIssue) fail(`${reportIssue.path}: ${reportIssue.message}`);
   if (spec.execution !== undefined) {
     keys(spec.execution, ['requireSourceRestriction'], '$.template.spec.execution', []);
     if (Object.hasOwn(spec.execution, 'requireSourceRestriction') && typeof spec.execution.requireSourceRestriction !== 'boolean') {
@@ -218,6 +221,9 @@ function manifest(input) {
   const aliases = new Map();
   const stagePaths = new Set();
   for (const name of ['steps']) if (spec[name] !== undefined && !Array.isArray(spec[name])) fail(`Expected array at $.spec.${name}.`);
+  const reports = (spec.steps || []).flatMap((step, index) => step?.type === 'callReport'
+    ? [{ path: `$.spec.steps[${index}]`, reportCode: step.reportCode, exportName: step.exportName }] : []);
+  if (reports.length) result.reports = reports;
   const flows = [{ flow: spec.objectFlow, path: '$.spec.objectFlow' }];
   const models = Array.isArray(spec.visualModels) ? spec.visualModels.map((flow, index) => ({ flow, path: `$.spec.visualModels[${index}]` })) : [];
   models.push({ flow: spec.visualModel, path: '$.spec.visualModel' });

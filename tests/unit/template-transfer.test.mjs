@@ -106,6 +106,31 @@ function resign(pkg) {
   return pkg;
 }
 
+test('transfer packages preserve report exports and attest executable calls in an optional v1 manifest', () => {
+  const output = { fields: [{ name: 'Code', type: 'string' }], keys: ['Code'] };
+  const child = { code: 'Child', spec: { version: 1,
+    steps: [{ type: 'selectCards', as: 'assets', className: 'Asset' }],
+    reportExports: [{ name: 'assets', source: 'assets', ...output }] } };
+  const leaf = createTemplateTransferPackage(child, options);
+  assert.deepEqual(readTemplateTransferPackage(leaf).spec, child.spec);
+  assert.equal(Object.hasOwn(leaf.dependencies, 'reports'), false);
+  assert.deepEqual(leaf.dependencies, createTemplateTransferPackage({ ...child,
+    spec: { version: 1, steps: child.spec.steps } }, options).dependencies);
+  const call = { type: 'callReport', as: 'imported', reportCode: child.code, exportName: 'assets', bindings: {}, output };
+  const parent = { code: 'Parent', spec: { version: 1, steps: [call], objectFlow: { operations: [call] } } };
+  const pkg = createTemplateTransferPackage(parent, options);
+  assert.deepEqual(pkg.dependencies.reports, [{ path: '$.spec.steps[0]', reportCode: 'Child', exportName: 'assets' }]);
+  assert.deepEqual(readTemplateTransferPackage(pkg).spec, parent.spec);
+  const missing = structuredClone(pkg);
+  delete missing.dependencies.reports;
+  assert.throws(() => readTemplateTransferPackage(resign(missing)), /Dependency manifest mismatch/);
+  const altered = structuredClone(pkg);
+  altered.dependencies.reports[0].reportCode = 'Different';
+  assert.throws(() => readTemplateTransferPackage(resign(altered)), /Dependency manifest mismatch/);
+  assert.throws(() => createTemplateTransferPackage({ ...child, spec: { ...child.spec,
+    reportExports: [{ ...child.spec.reportExports[0], source: 'missing' }] } }, options), invalid);
+});
+
 test('single-file roundtrip preserves current authoring and reviewed payload without source attestation', () => {
   const input = fixture();
   const before = structuredClone(input);

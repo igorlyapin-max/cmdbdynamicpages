@@ -1118,7 +1118,7 @@ paths:
         "403": { description: Нет права изменения шаблона, доступа к данным либо корректного CSRF }
         "404": { description: Не найден шаблон или статический снимок для этих параметров }
         "409": { description: Шаблон или снимок изменился во время операции }
-        "422": { description: Новый снимок не может быть сформирован; прежний не заменён }
+        "422": { description: 'Неполный результат или вызов другого отчёта (snapshot_report_call_unsupported); прежний снимок не заменён.' }
         "503": { description: Операция с хранилищем не подтверждена }
   /cmdbuild/custom-api/templates/{code}/publish:
     parameters:
@@ -1160,6 +1160,8 @@ paths:
           description: Шаблон не найден
         "409":
           description: Отзыв прежней публикации требует сверки
+        "422":
+          description: 'Шаблон вызывает другой отчёт; требуется динамический режим (snapshot_report_call_unsupported).'
         "502":
           description: Не удалось прочитать сохранённый шаблон
         "503":
@@ -1236,7 +1238,7 @@ paths:
                       reason: { type: string, enum: [snapshot_revocation_pending, snapshot_publish_conflict, table_view_expired] }
                       message: { type: string }
         "422":
-          description: Превышен лимит расчёта или индекса, не подтверждена полнота либо не готов D2 mapping
+          description: Превышен лимит расчёта или индекса, не подтверждена полнота, не готов D2 mapping либо шаблон вызывает другой отчёт
           content:
             application/json:
               schema:
@@ -1246,7 +1248,7 @@ paths:
                   - type: object
                     required: [reason, message]
                     properties:
-                      reason: { type: string, enum: [d2_authoring_current_contract_required, publication_d2_mapping_pending] }
+                      reason: { type: string, enum: [d2_authoring_current_contract_required, publication_d2_mapping_pending, snapshot_report_call_unsupported] }
                       message: { type: string }
         "502":
           description: Не удалось прочитать шаблон, Runtime settings (report_runtime_config_unavailable) или данные отчёта; снимок не заменён
@@ -1299,6 +1301,7 @@ paths:
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404": { description: Доступный актуальный снимок не найден }
         "409": { description: Обновление текущего снимка недоступно }
+        "422": { description: 'Общее обновление отчёта с вызовами запрещено (snapshot_report_call_unsupported).' }
         "502": { description: Не удалось прочитать шаблон или подтвердить право публикации (template_permission_check_failed) }
         "503":
           $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
@@ -1359,7 +1362,7 @@ paths:
         "404": { description: Доступный актуальный снимок не найден }
         "409": { description: Режим, сохранённый шаблон или исходный снимок изменился либо версия источника больше не актуальна }
         "422":
-          description: Превышен лимит расчёта или индекса, не подтверждена полнота либо шаблон не готов к пересчёту
+          description: Превышен лимит, не подтверждена полнота либо общее обновление шаблона с вызовом отчёта недоступно
           content:
             application/json:
               schema:
@@ -1371,7 +1374,7 @@ paths:
                     not:
                       required: [diagnostics]
                     properties:
-                      reason: { type: string, enum: [snapshot_refresh_incomplete] }
+                      reason: { type: string, enum: [snapshot_refresh_incomplete, snapshot_report_call_unsupported] }
                       message: { type: string }
         "429": { description: Достигнут предел параллельных вычислений }
         "502":
@@ -3663,6 +3666,22 @@ components:
           required: [classes, directFields, domains, environmentReferences, inspection]
           properties:
             classes: { type: array, maxItems: 50000, description: 'CMDP_INPUT_MAX_COLLECTION_ITEMS по умолчанию 5000; абсолютный предел 50000.', items: { type: object, additionalProperties: true } }
+            reports:
+              type: array
+              minItems: 1
+              maxItems: 50000
+              description: Вызываемые отчёты под тем же кодом в целевом контуре. Спецификация отчёта ограничена 16 шагами вызова.
+              items:
+                type: object
+                required: [path, reportCode, exportName]
+                additionalProperties: false
+                properties:
+                  path: { type: string, pattern: '^\$\.spec\.steps\[(0|[1-9][0-9]*)\]$' }
+                  reportCode: { type: string, pattern: '^[A-Za-z][A-Za-z0-9_]{0,255}$' }
+                  exportName:
+                    type: string
+                    pattern: '^[A-Za-z_][A-Za-z0-9_]{0,255}$'
+                    not: { enum: ['__proto__', constructor, prototype] }
             directFields: { type: array, maxItems: 50000, description: 'CMDP_INPUT_MAX_COLLECTION_ITEMS по умолчанию 5000; абсолютный предел 50000.', items: { type: object, additionalProperties: true } }
             domains: { type: array, maxItems: 50000, description: 'CMDP_INPUT_MAX_COLLECTION_ITEMS по умолчанию 5000; абсолютный предел 50000.', items: { type: object, additionalProperties: true } }
             environmentReferences:

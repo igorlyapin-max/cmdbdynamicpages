@@ -10880,6 +10880,93 @@ test('template transfer validates active creation and inactive-to-active changes
   assert.equal(activated.json.template.active, true);
 });
 
+test('template transfer resolves report exports and rechecks active writes without reading business rows', async (t) => {
+  const fields = [{ name: 'Class', type: 'string' }, { name: '_id', type: 'id' }, { name: 'ReportLabel', type: 'string' }];
+  const output = { className: 'ARM', fields, keys: ['Class', '_id'] };
+  const exported = { name: 'assetRows', source: 'assets', ...output };
+  const leaf = { version: 1, params: { count: { type: 'integer', required: true } },
+    steps: [{ type: 'selectCards', as: 'assets', className: 'ARM', columns: [{ path: 'Code', as: 'ReportLabel' }] }],
+    reportExports: [exported] };
+  const ready = templateCard('ReportLeaf', leaf);
+  const incompatible = templateCard('ReportIncompatible', { ...leaf, reportExports: [
+    { ...exported, fields: [...fields.slice(0, 2), { name: 'ReportLabel', type: 'integer' }] }
+  ] });
+  const nested = templateCard('ReportNested', { ...leaf, steps: [...leaf.steps, { type: 'callReport', as: 'another' }] });
+  const withDefault = templateCard('ReportWithDefault', { ...leaf, defaults: { count: 0 } });
+  const fixture = await transferApiFixture(t, { persistNewTemplates: true, templateCodeFilter: true,
+    templates: [ready, incompatible, nested, withDefault, { ...templateCard('ReportInactive', leaf), Active: false },
+      { ...templateCard('ReportUnreadable', leaf), _can_read: false }, templateCard('ReportSelf', leaf),
+      templateCard('ReportReplacement', leaf), templateCard('ReportDuplicate', leaf), { ...templateCard('ReportDuplicate', leaf), _id: 872 }] });
+  const parent = (reportCode, bindings) => ({ version: 1, params: { parentCount: { type: 'integer', required: true } },
+    steps: [{ type: 'callReport', as: 'imported', reportCode, exportName: exported.name, bindings, output },
+      { type: 'filterRows', as: 'filtered', from: 'imported', filters: [{ column: 'ReportLabel', op: 'equals', value: 'one' }] }],
+    result: { tables: [{ name: 'filtered', columns: ['ReportLabel'] }] } });
+  const leafExport = await fixture.post('export', { template: { code: 'ReportLeaf', spec: leaf } });
+  assert.equal(leafExport.statusCode, 200, leafExport.body);
+  assert.deepEqual(leafExport.json.package.template.spec.reportExports, [exported]);
+
+  for (const [reportCode, bindings, failure, targetCode] of [
+    ['ReportLeaf', { count: { param: 'parentCount' } }],
+    ['ReportWithDefault', {}],
+    ['ReportMissing', {}, 'unavailable'],
+    ['ReportDuplicate', {}, 'unavailable'],
+    ['ReportInactive', {}, 'unavailable'],
+    ['ReportUnreadable', {}, 'unavailable'],
+    ['ReportIncompatible', {}, 'contract_changed'],
+    ['ReportNested', {}, 'nested'],
+    ['ReportSelf', { count: { value: 1 } }, 'nested', 'ReportSelf'],
+    ['ReportLeaf', {}, 'binding_invalid'],
+    ['ReportLeaf', { count: { value: true } }, 'binding_invalid'],
+    ['ReportLeaf', { count: { value: [] } }, 'binding_invalid'],
+    ['ReportLeaf', { removed: { value: 1 }, count: { value: 0 } }, 'binding_invalid']
+  ]) {
+    const exportedCaller = await fixture.post('export', { template: { code: 'PortableCaller', spec: parent(reportCode, bindings) } });
+    assert.equal(exportedCaller.statusCode, 200, exportedCaller.body);
+    const pkg = exportedCaller.json.package;
+    assert.deepEqual(pkg.dependencies.reports, [{ path: '$.spec.steps[0]', reportCode, exportName: exported.name }]);
+    const response = targetCode ? await fixture.post('prepare', { package: pkg, targetCode, mode: 'replace', baseSpecHash: hashJson(leaf) })
+      : await fixture.post('prepare', { package: pkg, mode: 'new' });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(response.json.checks.executionReady, !failure, response.body);
+    if (failure) assert.ok(response.json.checks.issues.some(({ code, path }) =>
+      code === `template_transfer_report_${failure}` && path.startsWith('$.spec.steps[0].')), response.body);
+  }
+  assertTransferReadOnly(fixture.mock);
+
+  const spec = parent('ReportLeaf', { count: { value: 0 } });
+  const payload = await fixture.post('export', { template: { code: 'PortableCaller', spec } });
+  assert.equal(payload.statusCode, 200, payload.body);
+  const replacement = await fixture.post('prepare', { package: payload.json.package, mode: 'replace', targetCode: 'ReportReplacement', baseSpecHash: hashJson(leaf) });
+  assert.equal(replacement.statusCode, 200, replacement.body);
+  assert.equal(replacement.json.checks.executionReady, true, replacement.body);
+  const replacementBody = transferReplacementSaveBody(replacement);
+  const self = await fixture.put('ReportReplacement', { ...replacementBody, spec: parent('ReportReplacement', { count: { value: 0 } }) });
+  assert.equal(self.statusCode, 422, self.body);
+  assert.ok(self.json.issues.some(({ code }) => code === 'template_transfer_report_nested'), self.body);
+  const active = await fixture.create({ code: 'PortableActive', spec, active: true, transferCreate: true });
+  assert.equal(active.statusCode, 201, active.body);
+  const draft = await fixture.create({ code: 'PortableDraft', spec, active: false, transferCreate: true });
+  assert.equal(draft.statusCode, 201, draft.body);
+  ready.Active = false;
+  const before = fixture.mock.requests.length;
+  const blocked = await fixture.put('PortableDraft', { code: 'PortableDraft', spec, active: true });
+  assert.equal(blocked.statusCode, 422, blocked.body);
+  assert.equal(blocked.json.code, 'template_activation_incomplete');
+  assert.ok(blocked.json.errors.some(({ code }) => code === 'template_transfer_report_unavailable'), blocked.body);
+  const stale = await fixture.put('ReportReplacement', replacementBody);
+  assert.equal(stale.statusCode, 422, stale.body);
+  assert.ok(stale.json.issues.some(({ code }) => code === 'template_transfer_report_unavailable'), stale.body);
+  assert.ok(fixture.mock.requests.slice(before).every(({ method }) => method === 'GET'));
+  ready.Active = true;
+  const activated = await fixture.put('PortableDraft', { code: 'PortableDraft', spec, active: true });
+  assert.equal(activated.statusCode, 200, activated.body);
+  assert.equal(activated.json.template.active, true);
+  const replaced = await fixture.put('ReportReplacement', replacementBody);
+  assert.equal(replaced.statusCode, 200, replaced.body);
+  assert.deepEqual(replaced.json.template.spec.steps, spec.steps);
+  assert.equal(fixture.mock.requests.some(({ pathname }) => /\/classes\/ARM\/cards/.test(pathname)), false);
+});
+
 test('template transfer preserves optional source filter policies without a default', async (t) => {
   const fixture = await transferApiFixture(t);
   const filter = { path: 'Code', op: 'equals', valueParam: 'code', caseSensitive: true, skipIfParamMissing: true };

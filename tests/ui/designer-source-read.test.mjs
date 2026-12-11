@@ -34,6 +34,17 @@ async function withDesigner(viewport, locale, run, { catalog, attributes = {} } 
     assert.ok(generated.includes(startup));
     const html = generated.replace(startup, `
       window.hasDesignerAttributes = (name) => state.catalogAttributeLoaded[catalogAttributeLoadKey(name)] === true;
+      window.callReportEditorContract = (operation) => {
+        var spec = state.selectedTemplate.spec;
+        var stage = diagramImportStageRows(spec).find((item) => item.kind === 'callReport');
+        var fields = diagramImportStageFieldOptions(spec, stage.id, 'Owner').map((item) => item.value);
+        try {
+          validateCallReportOperation(operation, spec);
+          return { fields };
+        } catch (error) {
+          return { fields, error: error.message };
+        }
+      };
       window.seedDesigner = (template, section, imported, config, catalog, templates = []) => {
         state.config = { exists: true, runtimeConfig: config };
         state.selectedTemplate = template;
@@ -174,6 +185,28 @@ test('Designer saves an export and binds its called result to a parent parameter
     assert.deepEqual(rebound.output, { ...step.output, fields: changedFields });
     assert.deepEqual(rebound.bindings, step.bindings);
   }, { catalog });
+});
+
+test('Designer offers only exported D2 fields and validates typed call literals', async () => {
+  const fields = [{ name: 'Class', type: 'string' }, { name: '_id', type: 'id' }, { name: 'Site.Code', type: 'string' }];
+  const output = { className: 'Asset', fields, keys: ['Class', '_id'] };
+  const child = { ...template({ id: 1 }), code: 'AssetReport' };
+  child.spec.params.ownerId = { type: 'integer', required: true };
+  child.spec.reportExports = [{ ...output, name: 'assetRows', source: alias }];
+  const binding = { type: 'callReport', purpose: 'objectMatching', as: 'called', reportCode: child.code, exportName: 'assetRows',
+    output, bindings: { ownerId: { value: true } } };
+  const parent = { ...template({ id: 2 }), code: 'DiagramReport' };
+  parent.spec.steps = [binding];
+  parent.spec.result.tables = [{ name: 'called' }];
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    await seed(parent, 'relations', false, 'en', [child, parent]);
+    const rejected = await page.evaluate((operation) => window.callReportEditorContract(operation), binding);
+    assert.deepEqual(rejected.fields, fields.map(({ name }) => name));
+    assert.match(rejected.error, /binding for ownerId/);
+    const corrected = { ...binding, bindings: { ownerId: { value: '17' } } };
+    const accepted = await page.evaluate((operation) => window.callReportEditorContract(operation), corrected);
+    assert.equal(accepted.error, undefined);
+  }, { catalog: { classes: [{ name: 'Asset', attributes: [{ name: 'Owner', type: 'string' }] }] } });
 });
 
 test('Designer infers the card class of a semi-join export from the left selection', async () => {
