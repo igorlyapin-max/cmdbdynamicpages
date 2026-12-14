@@ -3,6 +3,7 @@ import test from 'node:test';
 import { prepareReportClassAccess } from '../../scripts/report-class-access.mjs';
 import { buildLargeTableIndex } from '../../scripts/report-table-pages.mjs';
 import { buildResultDiagrams } from '../../scripts/dev-proxy-server.mjs';
+import { compileObjectFlowToSpec } from '../../scripts/assistant-object-flow.mjs';
 
 const entry = (name, properties = {}) => ({ name, active: true, _can_read: true, ...properties });
 const field = (name, properties = {}) => ({ ...entry(name), type: 'string', ...properties });
@@ -70,6 +71,23 @@ test('composed proof treats the export as opaque and proves the anchored selecti
   assert.equal((await run(spec([call, compilerAnchor]), {}, 'permissionOnly', false, true)).ok, true);
   const blocked = fixture({ attrs: { Workstation: [field('Code', denied)] } });
   assert.equal((await blocked.run(template, {}, 'permissionOnly', false, true)).denied, true);
+});
+
+test('a selection anchored on earlier rows requires both the driving and target fields', async () => {
+  const step = { ...select, className: 'Contact', as: 'linked', from: 'items',
+    filters: [{ path: 'Code', op: 'equals', valueExpression: '${previous.Code}' }] };
+  const template = spec([select, step], { name: 'linked', columns: ['Description'] });
+  const proof = await fixture().run(template);
+  assert.equal(proof.ok, true);
+  assert.deepEqual(proof.dependencies.classes, ['Asset', 'Contact']);
+  assert.deepEqual(proof.fields.filter(([, , , structural]) => structural), [
+    ['Asset', 'Code', true, true], ['Contact', 'Code', true, true]
+  ]);
+  for (const name of ['Asset', 'Contact']) {
+    const restricted = fixture({ attrs: { [name]: [field('Code', denied), field('Description')] } });
+    assert.equal((await restricted.run(template, {}, 'visibilityHash')).denied, true);
+  }
+  assert.equal((await fixture().run(spec([select, { ...step, from: 'unknown' }]))).ok, false);
 });
 
 test('proof uses effective filter bindings and class metadata, never samples cards', async () => {
@@ -157,7 +175,7 @@ test('domain expansion validates direction, endpoint descendants and projected o
   assert.equal(full.ok, true, JSON.stringify(full));
   assert.deepEqual(full.dependencies, { classes: ['Asset', 'Site', 'Workstation'], domains: ['RunsAt'] });
   const unconfirmed = await fixture({ domains: { RunsAt: { ...domain, _can_read: undefined } } }).run(template);
-  assert.deepEqual(unconfirmed, { ok: false, reason: 'metadata_unconfirmed', denied: false });
+  assert.deepEqual(unconfirmed, { ok: false, reason: 'metadata_permission_unconfirmed', denied: false });
   const { run } = fixture({ domains: { RunsAt: domain }, attrs: { Asset: [field('Code'), field('Description', denied)] } });
   assert.deepEqual(await run(template), { ok: false, reason: 'display_fields_unconfirmed', denied: true });
   assert.deepEqual((await run(template, {}, 'visibilityHash')).hiddenColumnsByTable, { relations: ['SourceDescription'] });
@@ -364,4 +382,192 @@ test('unsupported dataflow, implicit outputs, and serialization ambiguity fail c
   assert.deepEqual(await run(spec(), {}, 'privateUser'), { ok: false, reason: 'unsupported_mode', denied: false });
   const raw = fixture({ attrs: { Asset: [field('Code'), field('IndirectClass'), field('IndirectId')] } });
   assert.deepEqual(await raw.run(spec()), { ok: false, reason: 'field_path_unconfirmed', denied: false });
+});
+
+test('Designer presentation proves row groups and cell links at both named and local scopes', async () => {
+  const settings = { titleAlign: 'left', splitSubtables: true, hideGroupColumn: true, groupBy: 'Code',
+    groupTitleColumnLabel: 'Code', groupTitleTemplate: '${Code}', rowGroupBy: ['Code'], sortColumn: '', sortDirection: 'asc',
+    columnLinks: {} };
+  const named = { name: 'items', mode: 'table', title: 'Assets', ...settings };
+  const template = spec([{ ...select, filters: [{ path: 'Code', op: 'matches', regexExpression: '^A', scope: 'include' }] }]);
+  template.result = { tables: [{ ...table, mode: 'table', presentation: settings }], emptyText: 'Empty',
+    permissionDeniedText: 'Denied', presentation: { outputMode: 'tables', emptyText: 'Empty', permissionDeniedText: 'Denied',
+      fontSize: 'normal', density: 'compact', zebra: false, filters: true, sortable: false, tables: [named] } };
+  const { run } = fixture({ attrs: { Asset: [field('Code'), field('Description'), field('Secret', denied)] } });
+  assert.deepEqual((await run(template)).executionSpec, template);
+  const link = { mode: 'link', target: 'blank', urlTemplate: '/card/${row.Description}', textTemplate: '${mysource.value}' };
+  settings.columnLinks = { Code: link };
+  assert.ok((await run(template)).fields.some(([, name, , structural]) => name === 'Description' && structural));
+  for (const location of [settings, named]) {
+    for (const extra of [{ rowGroupBy: ['Code', 'Secret'] }, { sortColumn: 'Secret' }, { groupBy: 'Secret' },
+      { columnLinks: { Secret: { mode: 'auto' } } }, { columnLinks: { Code: { ...link, urlTemplate: '/${row.Secret}' } } },
+      { columnLinks: { Code: { ...link, textTemplate: '${row.Secret}' } } }]) {
+      const prior = { ...location };
+      Object.assign(location, extra);
+      assert.deepEqual(await run(template, {}, 'visibilityHash'), { ok: false, reason: 'structural_field_unconfirmed', denied: true });
+      Object.assign(location, prior);
+    }
+  }
+});
+
+const other = { ...select, className: 'Contact', as: 'people' };
+const pair = { left: 'Code', right: 'Description' };
+const operation = { purpose: 'objectMatching', from: 'items', with: 'people', as: 'combined' };
+const combinedTable = { name: 'combined', columns: ['Description'] };
+const structuralDenied = { ok: false, reason: 'structural_field_unconfirmed', denied: true };
+
+test('compiled match and semi-join require both operands; matched display columns follow the right prefix', async () => {
+  for (const type of ['match', 'semiJoin']) {
+    const compiled = compileObjectFlowToSpec({ version: 1, steps: [], result: { tables: [] } }, {
+      version: 1, selections: [select, other].map(({ as, className }) => ({ alias: as, name: as, className,
+        columns: ['Code', 'Description'], rules: [{ action: 'include', path: '_id', op: 'exists' }] })),
+      operations: [{ ...operation, type, ruleJoin: 'all', rightPrefix: 'My contacts.',
+        rules: [{ action: 'include', operator: 'equals', leftColumn: 'Code', rightColumn: 'Description' }] }],
+      publishedAlias: 'combined'
+    });
+    const template = spec(compiled.steps, type === 'match'
+      ? { ...combinedTable, columns: ['Description', 'My contacts.Code'] } : combinedTable);
+    const proof = await fixture().run(template);
+    assert.equal(proof.ok, true, JSON.stringify(proof));
+    for (const [name, key] of [['Asset', 'Code'], ['Contact', 'Description']]) {
+      assert.ok(proof.fields.some(([cls, field, , required]) => cls === name && field === key && required));
+      const attrs = { [name]: [field(key, denied)] };
+      assert.deepEqual(await fixture({ attrs }).run(template, {}, 'visibilityHash'), structuralDenied);
+    }
+    if (type === 'match') {
+      const attrs = { Contact: [field('Code', denied), field('Description')] };
+      assert.deepEqual((await fixture({ attrs }).run(template, {}, 'visibilityHash')).hiddenColumnsByTable,
+        { combined: ['My contacts.Code'] });
+      const match = template.steps.at(-1);
+      match.rightPrefix = 'Right_';
+      template.result.tables[0].columns = ['Right_Code'];
+      const collision = { Asset: [field('Code'), field('Right_Code')] };
+      assert.equal((await fixture({ attrs: collision }).run(template)).reason, 'field_path_unconfirmed');
+    }
+  }
+});
+
+test('relation matching proves the driver identity, comparison row and domain target, retaining only the driver', async () => {
+  const domains = { At: entry('At', { source: 'Asset', destination: 'Site' }) };
+  const step = { ...operation, type: 'existsRelatedRows', domain: 'At', targetClass: 'Site', direction: 'source',
+    rules: [{ leftColumn: 'Code', rightColumn: 'Description', operator: 'equals' }], columns: ['Description'] };
+  const template = spec([select, other, step], combinedTable);
+  const proof = await fixture({ domains }).run(template);
+  assert.equal(proof.ok, true, JSON.stringify(proof));
+  assert.deepEqual(proof.dependencies, { classes: ['Asset', 'Contact', 'Site', 'Workstation'], domains: ['At'] });
+  assert.ok(proof.fields.some(([name, key, , required]) => name === 'Asset' && key === 'Description' && !required));
+  for (const [name, key] of [['Asset', '_id'], ['Contact', 'Code'], ['Workstation', 'Description']]) {
+    const attrs = { [name]: [field(key, denied)] };
+    assert.deepEqual(await fixture({ domains, attrs }).run(template, {}, 'visibilityHash'), structuralDenied);
+  }
+});
+
+test('paged matched results trace prefixed selector and aggregation columns to the right input', async () => {
+  const step = { ...operation, type: 'matchRows', rightPrefix: 'My contacts.',
+    rules: [{ leftColumn: 'Code', rightColumn: 'Code' }] };
+  const columns = ['Code', 'My contacts.Description'];
+  const selector = { kind: 'result', source: 'combined', idField: 'My contacts._id',
+    labelField: 'My contacts.Description', matchField: 'My contacts._id' };
+  const attrs = { Contact: [field('Code'), field('Description', denied)] };
+  for (const largeTable of [{ mode: 'key', selector }, { mode: 'all', groupKeys: ['My contacts.Description'] }]) {
+    const template = spec([select, other, step], { ...combinedTable, columns, presentation: { largeTable } });
+    assert.equal((await fixture().run(template)).ok, true);
+    assert.deepEqual(await fixture({ attrs }).run(template, {}, 'visibilityHash'), structuralDenied);
+  }
+});
+
+test('set operations prove both keys, union follows both sources and common output keys', async () => {
+  for (const type of ['intersectRows', 'differenceRows', 'unionRows']) {
+    const step = { ...operation, type, on: [pair], distinct: true, caseSensitive: false };
+    const template = spec([select, other, step], combinedTable);
+    const proof = await fixture().run(template);
+    assert.equal(proof.ok, true, JSON.stringify(proof));
+    for (const [name, key] of [['Asset', 'Code'], ['Contact', 'Description']]) {
+      const attrs = { [name]: [field(key, denied)] };
+      assert.deepEqual(await fixture({ attrs }).run(template, {}, 'visibilityHash'), structuralDenied);
+    }
+    step.on = [{ ...pair, output: 'CommonId' }];
+    template.result.tables[0] = { ...combinedTable, columns: ['CommonId', 'Description'] };
+    assert.equal((await fixture().run(template)).ok, type === 'unionRows');
+    step.on[0].output = 'Code';
+    assert.equal((await fixture().run(template)).ok, false);
+  }
+  const union = { ...operation, type: 'unionRows', on: ['Class', '_id'] };
+  const attrs = { Contact: [field('Code'), field('Description', denied)] };
+  const template = spec([select, other, union], { ...combinedTable, columns: ['Code', 'Description'] });
+  assert.deepEqual((await fixture({ attrs }).run(template, {}, 'visibilityHash')).hiddenColumnsByTable,
+    { combined: ['Description'] });
+  template.result.tables[0].presentation = { rowGroupBy: ['Description'] };
+  assert.deepEqual(await fixture({ attrs }).run(template, {}, 'visibilityHash'), structuralDenied);
+});
+
+test('class, domain and attribute permissions require positive boolean evidence; explicit denial wins', async () => {
+  const nested = { _can_read: undefined, permissions: { _can_read: true } };
+  const domains = { At: entry('At', { source: 'Asset', destination: 'Site', ...nested }) };
+  const expand = { type: 'expandRelations', as: 'linked', from: 'items', domain: 'At', targetClass: 'Site' };
+  const template = spec([select, expand], { ...table, name: 'linked' });
+  const classes = [entry('Asset', nested), entry('Site', nested)];
+  const attrs = { Site: [field('Code', nested)] };
+  assert.equal((await fixture({ classes, attrs, domains }).run(template)).ok, true);
+  const unknown = { ok: false, reason: 'metadata_permission_unconfirmed', denied: false };
+  for (const properties of [{ active: undefined }, { active: 'true' }, { _can_read: undefined }, { _can_read: 'false' },
+    { permissions: { _can_read: 1 } }, { permissions: 'read' }]) {
+    assert.deepEqual(await fixture({ classes: [entry('Asset', properties)] }).run(spec()), unknown);
+    const missing = { Asset: [field('Code', properties)] };
+    assert.deepEqual(await fixture({ attrs: missing }).run(spec(), {}, 'visibilityHash'), unknown);
+    const domain = entry('At', { source: 'Asset', destination: 'Site', ...properties });
+    assert.deepEqual(await fixture({ domains: { At: domain } }).run(template), unknown);
+  }
+  const conflict = { permissions: denied };
+  assert.deepEqual(await fixture({ attrs: { Asset: [field('Code'), { name: 'Unprojected', active: true }] } }).run(spec()), unknown);
+  assert.deepEqual(await fixture({ classes: [entry('Asset', conflict)] }).run(spec()),
+    { ok: false, reason: 'access_denied', denied: true });
+  assert.deepEqual(await fixture({ attrs: { Asset: [field('Code', conflict)] } }).run(spec()),
+    { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+});
+
+const page = (data, total, start) => ({ ok: true, statusCode: 200, json: { success: true, data, meta: { total, start } } });
+
+test('metadata paging follows actual offsets on service, public and attribute lists without changing the proof', async () => {
+  const domains = { At: entry('At', { source: 'Asset', destination: 'Site' }) };
+  const classes = [entry('Asset'), entry('Site'), entry('Workstation', { parent: 'Site' })];
+  const template = spec([select, { type: 'expandRelations', from: 'items', as: 'linked', domain: 'At', targetClass: 'Site' }],
+    { name: 'linked', columns: ['Description'] });
+  const full = await fixture({ classes, domains }).run(template);
+  assert.equal(full.ok, true);
+  const { run, paths } = fixture({ classes, domains, override: (url) => {
+    const items = url.pathname.endsWith('/classes') ? classes :
+      url.pathname.endsWith('/attributes') ? [field('Code'), field('Description')] : null;
+    if (!items) return;
+    const start = Number(url.searchParams.get('start'));
+    return page(items.slice(start, start + 1), String(items.length), start);
+  } });
+  assert.deepEqual(await run(template), full);
+  assert.equal(paths.filter((path) => path.endsWith('&start=2')).length, 2);
+  assert.ok(paths.some((path) => path.endsWith('/Workstation/attributes?scope=service&limit=1000&start=1')));
+});
+
+test('metadata paging rejects missing, repeated, conflicting or empty continuations and proves late denials', async () => {
+  const paged = (next) => fixture({ override: (url) => url.pathname.endsWith('/attributes') &&
+    (url.searchParams.has('start') ? next : page([field('Description')], 2, 0)) });
+  for (const next of [page([], 2, 1), page([field('description')], 2, 1), page([field('Code')], 3, 1),
+    page([field('Code')], 2, 0), page([field('Code')], undefined, 1), page([field('Code')], '2.0', 1)]) {
+    assert.deepEqual(await paged(next).run(spec()), { ok: false, reason: 'metadata_unconfirmed', denied: false });
+  }
+  assert.deepEqual(await paged(page([field('Code', denied)], 2, 1)).run(spec()),
+    { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+});
+
+test('proof propagates caller execution limits and deadlines unchanged, including on continued reads', async () => {
+  for (const properties of [{ code: 'report_execution_limit' }, { code: 'draft_preview_timeout' },
+    { code: 'table_result_incomplete' }, { reportLimits: [{ name: 'maxRestCalls' }] }]) {
+    const failure = Object.assign(new Error('request stopped'), properties);
+    const { run } = fixture({ override: (url) => {
+      if (url.searchParams.has('start')) throw failure;
+      return page([entry('Asset')], 2, 0);
+    } });
+    await assert.rejects(run(spec()), (error) => error === failure);
+  }
+  const unavailable = fixture({ override: () => { throw new Error('upstream unavailable'); } });
+  assert.deepEqual(await unavailable.run(spec()), { ok: false, reason: 'metadata_unconfirmed', denied: false });
 });

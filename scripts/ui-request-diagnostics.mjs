@@ -208,7 +208,7 @@ export function createUiRequestDiagnostics() {
   function reportLimitFields(input) {
     const source = object(input);
     if (typeof source.table !== 'string' ||
-        !['selector', 'rows', 'index', 'commit'].includes(source.phase) ||
+        !['access', 'selector', 'rows', 'index', 'commit'].includes(source.phase) ||
         !['limit_exceeded', 'completeness_unconfirmed', 'deadline_exceeded', 'row_limit_configuration_conflict'].includes(source.reason)) return null;
     const item = { phase: source.phase, reason: source.reason };
     for (const key of ['table', 'stepAlias', 'stepType', 'limitName', 'configKey', 'sourceAlias', 'sourceLabel', 'stepLabel']) {

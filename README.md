@@ -286,7 +286,7 @@ http://127.0.0.1:8093/cmdbuild/dynamicpages/ui/run/ProbeClassesByAttributeType?r
 
 `json` is not a template input variable and cannot be declared in `spec.params`. Permissions, cache keys, static snapshots, and refresh cooldown behavior stay the same as for the HTML runtime view.
 On the protected path, an authorized empty result returns HTTP `200`, `success: true`, empty `tables[].rows`, and the configured `emptyText`. Runtime JSON reports an invalid or expired session as `401` (`cmdbuild_session_invalid`), denied access to the technical schema as `403` (`technical_schema_access_denied`), and an explicit denial during a business-data read as `403` (`data_access_denied`), without partial results. Use the `X-Request-ID` response header to correlate the failure with structured logs. If CMDBuild masks a denial as `404`, it may be reported as a general execution error.
-Runtime template execution uses a Redis-backed cache with in-memory fallback when Redis is unavailable in dev. The default `spec.cache` mode is `permissionOnly`, which shares a result within the same technical root/endpoint/template/params after a lightweight probe confirms access to the classes and attributes actually used by the template. This mode assumes row-level CMDBuild scope does not differ between users. Use `visibilityHash` when row-level scope can differ, or `privateUser` to isolate the cache by CMDBuild user/session scope. A probe that is incomplete or does not establish cache eligibility prevents both cache reads and writes. The runtime instead reads directly under the current session with the same execution limits. A successful direct run in this case returns `cache.status=bypass` and `cache.reason=access_probe_unconfirmed`. The executor builds a used-field dependency map and avoids materializing unrelated card attributes in `selectCards`.
+Dynamic reports use separate source, result and short-lived view caches. The default assumes a class or domain grant covers every card or relation. For narrower rights, set `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=0` before startup and leave shared source classes empty. See [cache operations](docs/runbook.md).
 Cache TTL is a template setting. Manual refresh cooldown is a system Runtime setting stored in `Cst_QueryToolConfig.RuntimeConfigJson.runtimeCache.refreshCooldownSec`. The runtime page keeps cache controls compact: the table header shows the title on the left and search plus a `⟳` refresh icon on the right; the icon tooltip contains cache age/expiry, refresh countdown, backend, and scope details.
 Designer preview is separate from the saved runtime cache: `Visualize in editor` runs `/draft/preview` against the current draft and does not read the final runtime result cache. `Refresh cache and show` calls saved-template `POST run` with `forceRefresh=true`, requesting a rebuild without the user cooldown if the access probe confirms cache eligibility. It requires CSRF; iframe/read-only `GET run` cannot bypass the timer.
 For cross-origin iframe experiments, the dev reverse proxy can rewrite CMDBuild `Set-Cookie` headers with `CMDBDYNAMIC_PROXY_COOKIE_SAMESITE=None` and `CMDBDYNAMIC_PROXY_COOKIE_SECURE=true`. The recommended local iframe setup is the nginx same-origin proxy below, so this rewrite is normally not needed.
@@ -724,15 +724,15 @@ Templates can also define runtime-cache behavior:
     "scopeMode": "permissionOnly",
     "probeMode": "usedFieldsOnly",
     "shareMode": "endpoint",
-    "ttlSeconds": 600,
+    "ttlSeconds": 2160000,
     "allowManualRefresh": true
   }
 }
 ```
 
-`ttlSeconds` defines how long the runtime result is cached. The Designer displays and edits it in whole seconds. The default for new templates and the built-in `CmdbBuildView` spec is `600` seconds. Existing saved TTL values are not rewritten. The default change does not affect published static snapshots or the system refresh cooldown (`runtimeCache.refreshCooldownSec`).
+Designer shows hours (default and maximum: 600). Spec stores seconds in `ttlSeconds`. Existing TTLs, published snapshots and `runtimeCache.refreshCooldownSec` are not rewritten.
 
-`permissionOnly` is the default endpoint-shared mode. It probes only the CMDBuild classes and attributes that the template actually uses in filters, matching, final data, and visualization. `visibilityHash` additionally hashes visible card ids before sharing a cached result. `privateUser` keeps the cache per CMDBuild user/session. `disabled` turns result caching off for the template.
+`permissionOnly` shares compatible results after checking required classes, domains and fields. `visibilityHash` separates visible field sets, not card IDs. `privateUser` isolates caches per user/session; `disabled` turns runtime caching off.
 
 Designer uses a two-level navigation menu for templates, visual design, checks, settings, and help. The top of each Designer route has a sticky contextual action bar: page-level buttons such as apply, save, run, publish, diagnostics, and settings actions stay at the top instead of at the bottom of long forms. It does not show the CMDBuild session block, technical-schema bootstrap block, inline guide, or class-name probe on the main screen. If runtime URL parameters do not provide `className`, advanced JSON users can still store a fallback value in:
 

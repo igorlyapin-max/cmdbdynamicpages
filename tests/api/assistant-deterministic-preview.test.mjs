@@ -9149,6 +9149,8 @@ test('large tables page 400 options, 4000 linked rows and 6000 unrestricted rows
   let sourceVersion = '';
   const mock = await startMockCmdbuild(t, {
     templateCodeFilter: true,
+    configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
+      RuntimeConfigJson: JSON.stringify({ executionLimits: { executionTimeoutMs: 30000 } }) }],
     templates: [templateCard('PagedKey', keyed), templateCard('PagedAll', unscoped), templateCard('PagedSnapshot', snapshotSpec),
       templateCard('PagedPersonal', personalSpec)],
     async responseOverride(url) {
@@ -9181,7 +9183,7 @@ test('large tables page 400 options, 4000 linked rows and 6000 unrestricted rows
   const before = readRows();
   const initial = await report('PagedKey');
   assert.equal(initial.statusCode, 200, initial.body);
-  assert.deepEqual(initial.json.tableView, { kind: 'dynamic', pageSize: 50 });
+  assert.deepEqual(initial.json.tableView, { kind: 'dynamic', pageSize: 50, executionTimeoutMs: 30000 });
   assert.deepEqual(initial.json.result.tables[0].rows, []);
   const options = await page('PagedKey', { op: 'options' });
   assert.equal(options.statusCode, 200, options.body);
@@ -10940,6 +10942,25 @@ test('template transfer resolves report exports and rechecks active writes witho
   assert.equal(replacement.statusCode, 200, replacement.body);
   assert.equal(replacement.json.checks.executionReady, true, replacement.body);
   const replacementBody = transferReplacementSaveBody(replacement);
+  const mismatched = parent('ReportLeaf', { count: { param: 'parentCount' } });
+  mismatched.params.parentCount.type = 'boolean';
+  const mismatchExport = await fixture.post('export', { template: { code: 'TypeMismatch', spec: mismatched } });
+  assert.equal(mismatchExport.statusCode, 200, mismatchExport.body);
+  const mismatchPrepare = await fixture.post('prepare', { package: mismatchExport.json.package, mode: 'new' });
+  assert.equal(mismatchPrepare.statusCode, 200, mismatchPrepare.body);
+  assert.equal(mismatchPrepare.json.checks.executionReady, false);
+  const mismatchDraft = await fixture.create({ code: 'TypeMismatch', spec: mismatched, active: false, transferCreate: true });
+  assert.equal(mismatchDraft.statusCode, 201, mismatchDraft.body);
+  const beforeMismatch = fixture.mock.requests.length;
+  const mismatchActivation = await fixture.put('TypeMismatch', { code: 'TypeMismatch', spec: mismatched, active: true });
+  const mismatchReplacement = await fixture.put('ReportReplacement', { ...replacementBody, spec: mismatched });
+  assert.equal(mismatchActivation.statusCode, 422, mismatchActivation.body);
+  assert.equal(mismatchReplacement.statusCode, 422, mismatchReplacement.body);
+  for (const issues of [mismatchPrepare.json.checks.issues, mismatchActivation.json.errors, mismatchReplacement.json.issues]) {
+    assert.ok(issues.some(({ path, code }) => path === '$.spec.steps[0].bindings.count' &&
+      code === 'template_transfer_report_binding_invalid'), JSON.stringify(issues));
+  }
+  assert.ok(fixture.mock.requests.slice(beforeMismatch).every(({ method }) => method === 'GET'));
   const self = await fixture.put('ReportReplacement', { ...replacementBody, spec: parent('ReportReplacement', { count: { value: 0 } }) });
   assert.equal(self.statusCode, 422, self.body);
   assert.ok(self.json.issues.some(({ code }) => code === 'template_transfer_report_nested'), self.body);
@@ -12578,6 +12599,8 @@ async function startBackend(t, port, cmdbuildOrigin, envOverrides = {}) {
       PROXY_HOST: '127.0.0.1',
       PROXY_PORT: String(port),
       CMDBUILD_ORIGIN: cmdbuildOrigin,
+      // This fixture serves session-specific relations and does not grant class-wide access.
+      CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0',
       CMDBDYNAMIC_REDIS_ENABLED: 'false',
       CMDBDYNAMIC_HEALTH_REDIS_REQUIRED: 'false',
       CMDBDYNAMICPAGES_CSRF_SECRET: 'preview-test-csrf-secret',

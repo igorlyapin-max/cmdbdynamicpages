@@ -72,7 +72,7 @@ async function upstream(t, templates, read, userForToken = (token) => token) {
     } else if (path.endsWith('/classes')) {
       data = ['Asset', 'Hidden', 'Target'].map((name) => ({ name, description: name, active: true }));
     } else if (path.endsWith('/attributes')) {
-      data = ['Code', 'Description'].map((name) => ({ name, type: 'string', active: true }));
+      data = ['Code', 'Description'].map((name) => ({ name, type: 'string', active: true, _can_read: true }));
     }
     const meta = total === null ? {} : { total: total ?? (Array.isArray(data) ? data.length : 1) };
     res.writeHead(status, { 'content-type': 'application/json' });
@@ -91,6 +91,8 @@ async function backend(t, upstreamOrigin, redisOrigin, env = {}) {
   const child = spawn(process.execPath, ['scripts/dev-proxy-server.mjs'], { env: {
     ...process.env, PROXY_HOST: '127.0.0.1', PROXY_PORT: String(port), NODE_ENV: 'test',
     CMDBUILD_ORIGIN: upstreamOrigin, CMDBDYNAMIC_REDIS_ENABLED: String(Boolean(redisOrigin)),
+    // The baseline fixture models per-card restrictions. Class-wide fixtures opt into the product default.
+    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0',
     CMDBDYNAMIC_REDIS_REQUIRED: String(Boolean(redisOrigin)), CMDBDYNAMIC_HEALTH_REDIS_REQUIRED: 'false',
     ...(redisOrigin ? { CMDBDYNAMIC_REDIS_URL: redisOrigin, CMDBDYNAMIC_REDIS_KEY_PREFIX: 'publication-test' } : {}),
     CMDBDYNAMICPAGES_CSRF_SECRET: 'fixture-only-csrf', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'silent', ...env
@@ -197,6 +199,11 @@ async function redisFixture(t) {
   const command = ([op, key, ...args]) => {
     switch (op) {
       case 'PING': return 'PONG';
+      case 'INCR': {
+        const order = (values.get(key) || 0) + 1;
+        values.set(key, order);
+        return order;
+      }
       case 'GET': return values.get(key);
       case 'MGET': return [key, ...args].map((item) => values.get(item));
       case 'MSET': {
@@ -227,7 +234,8 @@ async function redisFixture(t) {
           values.set(state, argv[1]);
           return 1;
         }
-        if (state.includes(':report-source-epoch:')) {
+        if (state.includes(':report-page:v1:lease:')) return values.get(state) === argv[0] ? remove([state]) : 0;
+        if (state.includes(':report-source-epoch:') || state.includes(':runtime-viewer-refresh:')) {
           const old = values.get(state);
           const now = Date.now();
           const last = Number(old?.split(':')[0] || 0);
@@ -279,24 +287,32 @@ async function redisFixture(t) {
             }
             return [JSON.stringify(cached), cached.retainUntil];
           }
-          assert.equal(argv.length, count === 2 ? 7 : 4);
+          assert.equal(argv.length, count === 2 ? (argv[7] === 'ordered' ? 8 : 7) : 4);
           if (count === 2 && values.get(value) !== argv[6]) return 'superseded';
+          if (!argv[3]) {
+            sourceEntries.delete(entryKey);
+            return 'entry_too_large';
+          }
           const proposed = JSON.parse(argv[3]);
           if (count === 2) proposed.retainUntil = Number(argv[4]);
-          if (alive && cached.startedAt >= proposed.startedAt) return 'superseded';
+          if (alive && !proposed.readOrder && cached.startedAt >= proposed.startedAt) return 'superseded';
           sourceEntries.set(entryKey, proposed);
           sourceEvents.push('store');
           return 'stored';
         }
         if (state.includes(':runtime-result-generation:')) {
-          if (count === 2) {
+          if (count === 2 || count === 3) {
             assert.match(key, /SADD[\s\S]*PTTL[\s\S]*SET[\s\S]*return generation/);
-            const generation = argv[2] === '1' ? argv[0] : values.get(state) || argv[0];
+            const generation = argv[2] === '1' ? argv[0] + (count === 3 ? ':' + command(['INCR', index]) : '') : values.get(state) || argv[0];
             add(value, argv[3]);
             values.set(state, generation);
             return generation;
           }
-          assert.equal(count, 4);
+          if (count === 5) {
+            assert.match(key, /redis\.call\('GET', KEYS\[5\]\) ~= ARGV\[8\] then return 0/);
+            if (values.get(args[5]) !== argv[7]) return 0;
+          }
+          assert.ok(count === 4 || count === 5);
           assert.match(key, /GET[\s\S]*return 0[\s\S]*SADD[\s\S]*SET/);
           if (values.get(state) !== argv[0]) return 0;
           if (argv[5] === '1') {
@@ -1249,6 +1265,50 @@ test('paged snapshot publication ignores retained diagram mappings only in table
   }
   assert.equal(sourceReads, readsAfterPublish, 'the configuration conflict must not read source data');
   assert.equal(redis.commits.length, commitsBefore, 'the configuration conflict must not commit a snapshot');
+});
+
+test('hidden titles survive static publication and dynamic runs without removing subtable keys', async (t) => {
+  const redis = await redisFixture(t);
+  const specs = {};
+  for (const paged of [false, true]) {
+    const presentation = { hideTitle: true, ...(paged ? PAGED.presentation :
+      { splitSubtables: true, groupBy: 'Code', hideGroupColumn: true }) };
+    const spec = { version: 1, steps: [SELECT], result: {
+      tables: [{ name: 'items', title: '', columns: ['Code', 'Description'], presentation }],
+      presentation: { tables: [{ name: 'items', title: 'Previous title' }] }
+    } };
+    specs['Dynamic' + paged] = spec;
+    specs['Static' + paged] = { ...spec, publish: STATIC };
+  }
+  const mock = await upstream(t, specs, (url) => {
+    if (url.pathname.endsWith('/classes/Asset/cards')) return { data: [{ _id: 1, Code: 'Group A', Description: 'Item' }] };
+  });
+  const request = await backend(t, mock, redis.origin);
+  for (const [code, spec] of Object.entries(specs)) {
+    const paged = Boolean(spec.result.tables[0].presentation.largeTable);
+    if (spec.publish) {
+      const published = await publish(request, code, spec);
+      assert.equal(published.status, 200, JSON.stringify(published.json));
+    }
+    const path = (spec.publish ? '/public-snapshots/' : '/templates/') + code;
+    const options = spec.publish ? {} : { token: 'reader' };
+    const run = await request(path + '/run?cmdpTableShell=1', options);
+    assert.equal(run.status, 200, JSON.stringify(run.json));
+    const [table] = run.json.result.tables;
+    assert.equal(table.title, '', code);
+    assert.equal(table.presentation.hideTitle, true, code);
+    if (paged) {
+      const query = { table: 'items', op: 'rows', limit: 5, snapshotRevision: run.json.tableView.snapshotRevision };
+      const page = await request(path + '/table-page?cmdpTable=' + encodeURIComponent(JSON.stringify(query)), options);
+      assert.equal(page.status, 200, JSON.stringify(page.json));
+      assert.equal(page.json.table.title, '', code);
+      assert.equal(page.json.table.presentation.hideTitle, true, code);
+    } else {
+      assert.equal(table.presentation.hideGroupColumn, true);
+      assert.deepEqual(table.columns, ['Code', 'Description']);
+      assert.equal(table.rows[0].Code, 'Group A');
+    }
+  }
 });
 
 test('paged all-mode links stay row-aligned in public snapshots and dynamic views', async (t) => {
@@ -2846,22 +2906,256 @@ test('personal refresh timing out at the final recheck neither returns a view no
   assert.equal(redis.commits.length, 1, 'only the initial publication wrote to Redis');
 });
 
+for (const size of [5000, 15000]) test('verified runtime shares a full ' + size + '-row index across workers', async (t) => {
+  const redisUrl = process.env.CMDP_TEST_CALL_REPORT_REDIS_URL || (await redisFixture(t)).origin;
+  const records = Array.from({ length: size }, (_, i) => ({ _id: i + 1, Code: 'item-' + (i + 1) }));
+  const spec = { version: 1, cache: { ttlSeconds: 60 }, steps: [SELECT], result: { tables: [PAGED] } };
+  let lists = 0;
+  let deny = false;
+  const origin = await upstream(t, { Paged: spec, Other: spec }, (url, token) => {
+    const path = url.pathname;
+    if (path.endsWith('/sessions/current')) return { data: { username: token, role: 'role-' + token } };
+    if (path.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{ _id: 1, Code: ROOT, RootCode: ROOT, Active: true,
+      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxPagedRows: 15000, maxSelectionScanRowsMax: 15000,
+        maxSelectionScanRowsDefault: 15000 } }) }] };
+    if (path.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: !deny } };
+    if (path.endsWith('/Asset/cards')) {
+      lists++;
+      const start = Number(url.searchParams.get('start') || 0);
+      return { data: records.slice(start, start + Number(url.searchParams.get('limit') || size)), total: size };
+    }
+  });
+  const env = { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: undefined, CMDBDYNAMIC_REDIS_KEY_PREFIX: 'test-' + randomUUID() };
+  const workers = [await backend(t, origin, redisUrl, env), await backend(t, origin, redisUrl, env)];
+  const page = (i, code = 'Paged', args = {}) => togglePage(workers[i % 2], 'templates', code,
+    { offset: i, limit: 10, ...args }, { token: 'viewer-' + i });
+  const started = performance.now();
+  const batch = await Promise.all(Array.from({ length: 10 }, (_, i) => page(i)));
+  const coldMs = Math.round(performance.now() - started);
+  for (const [i, response] of batch.entries()) {
+    assert.equal(response.status, 200, JSON.stringify(response.json).slice(0, 600));
+    assert.equal(response.json.total, size);
+    assert.equal(response.json.table.rows[0].Code, records[i].Code);
+    assert.equal(response.json.pageCache.scope, 'endpoint');
+  }
+  assert.equal(batch.filter(({ json }) => json.pageCache.status === 'built').length, 1, JSON.stringify(batch[0].json.pageCache));
+  assert.equal(new Set(batch.map(({ json }) => json.viewId)).size, 10);
+  const coldLists = lists;
+  assert.equal(coldLists, 2 * size / 1000, 'one full scan and its consistency check, not one per viewer');
+  const repeatedAt = performance.now();
+  const repeated = await Promise.all(Array.from({ length: 10 }, (_, i) => page(i)));
+  const repeatedMs = Math.round(performance.now() - repeatedAt);
+  for (const [i, response] of repeated.entries()) {
+    assert.equal(response.status, 200);
+    assert.equal(response.json.pageCache.status, 'hit');
+    assert.deepEqual(response.json.table.rows, batch[i].json.table.rows);
+  }
+  assert.equal(lists, coldLists, 'access checks must not issue card-list reads');
+  const warmAt = performance.now();
+  const warm = await page(11, 'Paged', { sort: 'Code', search: 'item-1', offset: 0 });
+  assert.equal(warm.json.pageCache.status, 'hit');
+  assert.equal(warm.json.pageCache.rows, size);
+  assert.equal(warm.json.pageCache.sourceStatus, 'not_read');
+  assert.equal(warm.json.pageCache.dependencies.classes, 1);
+  assert.ok(warm.json.pageCache.bytes > size);
+  assert.equal(warm.json.manifest, undefined);
+  const warmMs = Math.round(performance.now() - warmAt);
+  const other = await page(12, 'Other');
+  assert.equal(other.json.pageCache.status, 'built');
+  assert.equal(other.json.pageCache.sourceStatus, 'hit');
+  assert.equal(lists, coldLists);
+  assert.ok(Date.parse(other.json.tableCache.expiresAt) <= Date.parse(warm.json.tableCache.expiresAt));
+  t.diagnostic(`${size} synthetic cards: ten cold viewers ${coldMs} ms/${coldLists} lists, ten warm viewers ${repeatedMs} ms/0 lists, warm viewer ${warmMs} ms/0 lists`);
+  const mismatch = await page(2, 'Paged', { viewId: batch[0].json.viewId });
+  assert.equal(mismatch.status, 409);
+  assert.equal(mismatch.json.recoverable, undefined);
+  const missing = await page(2, 'Paged', { viewId: randomUUID() });
+  assert.equal(missing.status, 409);
+  assert.equal(missing.json.recoverable, true);
+  const cleared = await workers[1]('/templates/Paged/cache/clear', { method: 'POST', token: 'editor',
+    body: { expectedSpecHash: specHash(spec) } });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.json));
+  const stale = await page(0, 'Paged', { viewId: batch[0].json.viewId });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.table, undefined);
+  deny = true;
+  const forbidden = await page(14);
+  assert.equal(forbidden.status, 403);
+  assert.equal(forbidden.json.table, undefined);
+});
+
+test('verified runtime refresh isolates parameters and invalidates dependent results across templates', async (t) => {
+  const redisUrl = process.env.CMDP_TEST_CALL_REPORT_REDIS_URL || (await redisFixture(t)).origin;
+  const spec = { version: 1, cache: { ttlSeconds: 60 }, params: { card: { type: 'integer', default: 1 } },
+    steps: [{ ...SELECT, filters: [{ path: '_id', op: 'equals', valueParam: 'card' }] }], result: { tables: [TABLE] } };
+  const lists = [];
+  let version = 'old';
+  const origin = await upstream(t, { Main: spec, Neighbor: spec }, (url) => {
+    if (url.pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (url.pathname.endsWith('/Asset/cards')) {
+      const id = Number(JSON.parse(url.searchParams.get('filter')).attribute.simple.value[0]);
+      lists.push(id);
+      return { data: [{ _id: id, Code: version + id }] };
+    }
+  });
+  const request = await backend(t, origin, redisUrl, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: undefined,
+    CMDBDYNAMIC_REDIS_KEY_PREFIX: 'test-' + randomUUID() });
+  const run = async (name, card, extra = '') => {
+    const response = await request('/templates/' + name + '/run?json=1' + (card ? '&card=' + card : '') + extra, { token: 'editor' });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    return response.json;
+  };
+  const first = await run('Main');
+  assert.equal(first.cache.status, 'miss');
+  assert.equal(first.cache.refreshAllowed, true);
+  assert.equal(first.cache.manifest, undefined);
+  assert.equal((await run('Main', 1)).cache.status, 'hit');
+  assert.equal((await run('Main', 2)).cache.status, 'miss');
+  assert.equal((await run('Neighbor', 1)).cache.sourceStatus, 'hit');
+  version = 'new';
+  const refresh = await request('/templates/Main/run', { method: 'POST', token: 'editor',
+    body: { params: { card: 1 }, forceRefresh: true } });
+  assert.equal(refresh.status, 200, JSON.stringify(refresh.json));
+  assert.equal(refresh.json.result.tables[0].rows[0].Code, 'new1');
+  assert.equal((await run('Main')).cache.status, 'hit');
+  const neighbor = await run('Neighbor', 1);
+  assert.equal(neighbor.tables[0].rows[0].Code, 'new1');
+  assert.equal(neighbor.cache.sourceStatus, 'hit');
+  assert.equal((await run('Main', 2)).cache.status, 'hit');
+  assert.equal((await run('Main', 2)).tables[0].rows[0].Code, 'old2');
+  assert.deepEqual(lists, [1, 2, 1]);
+  const clear = await request('/templates/Main/cache/clear', { method: 'POST', token: 'editor', body: { expectedSpecHash: specHash(spec) } });
+  assert.equal(clear.status, 200, JSON.stringify(clear.json));
+  assert.equal((await run('Main', 2)).tables[0].rows[0].Code, 'new2');
+  assert.equal((await run('Neighbor', 1)).cache.status, 'hit');
+  assert.deepEqual(lists, [1, 2, 1, 2]);
+});
+
+test('verified access budget exhaustion is not a permission change', async (t) => {
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] } };
+  const origin = await upstream(t, { Checked: spec }, (url) => {
+    if (url.pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{ _id: 1, Code: ROOT, RootCode: ROOT, Active: true,
+      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault: 6, maxRestCallsMax: 6 } }) }] };
+    if (url.pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (url.pathname.endsWith('/Asset/cards')) return { data: rows('current') };
+  });
+  const request = await backend(t, origin, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const result = await request('/templates/Checked/run?json=1', { token: 'reader' });
+  assert.equal(result.status, 422, JSON.stringify(result.json).slice(0, 500));
+  const limit = result.json.diagnostics.limits[0];
+  assert.equal(limit.phase, 'access');
+  assert.equal(limit.limitName, 'maxRestCalls');
+  assert.equal(limit.effectiveLimit, 6);
+  assert.equal(limit.observed, 6);
+  assert.equal(Object.values(limit.restCallsByOperation).reduce((a, b) => a + b), 6);
+});
+
+test('verified unknown flags cannot reuse another reader and private refresh tolerates absent metadata totals', async (t) => {
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] } };
+  const redis = await redisFixture(t);
+  const origin = await upstream(t, { Checked: spec, Personal: { ...spec, cache: { scopeMode: 'privateUser' } } }, (url, token) => {
+    if (url.pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: token !== 'denied' } };
+    if (url.pathname.endsWith('/Asset/attributes')) return {
+      data: [{ name: 'Code', type: 'string', active: true, ...(token === 'unknown' ? {} : { _can_read: true }) }],
+      total: token === 'private' ? null : 1
+    };
+    if (url.pathname.endsWith('/Asset/cards')) return { data: rows(token) };
+  });
+  const request = await backend(t, origin, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = (name, token) => request('/templates/' + name + '/run?json=1', { token });
+  assert.equal((await run('Checked', 'first')).json.cache.status, 'miss');
+  const unproved = await run('Checked', 'unknown');
+  assert.equal(unproved.status, 200, JSON.stringify(unproved.json));
+  assert.equal(unproved.json.cache.resultStatus, 'bypass');
+  assert.equal(unproved.json.tables[0].rows[0].Code, 'unknown');
+  const fresh = await request('/templates/Personal/run', { token: 'private', method: 'POST', body: { refresh: true } });
+  assert.equal(fresh.status, 200, JSON.stringify(fresh.json));
+  assert.equal(fresh.json.result.tables[0].rows[0].Code, 'private');
+  assert.equal(fresh.json.cache.allowManualRefresh, true);
+  assert.equal(fresh.json.cache.status, 'refresh');
+  assert.equal(fresh.json.cache.resultStatus, 'bypass');
+  assert.equal((await run('Personal', 'denied')).status, 403);
+});
+
+test('paged refresh expires session-only views even when metadata prevents result caching', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = { version: 1, steps: [SELECT], result: { tables: [PAGED] } };
+  let marker = 'old';
+  const origin = await upstream(t, { Paged: spec }, (url) => {
+    if (url.pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (url.pathname.endsWith('/Asset/attributes')) return { data: [{ name: 'Code', type: 'string', active: true }], total: 1 };
+    if (url.pathname.endsWith('/Asset/cards')) return { data: rows(marker) };
+  });
+  const request = await backend(t, origin, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const page = (viewId) => togglePage(request, 'templates', 'Paged', { viewId }, { token: 'editor' });
+  const first = await page();
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.equal(first.json.pageCache.reason, 'metadata_permission_unconfirmed');
+  assert.ok(first.json.viewId);
+  assert.equal((await page(first.json.viewId)).json.pageCache.status, 'view');
+  marker = 'new';
+  const fresh = await request('/templates/Paged/run?cmdpTableShell=1', {
+    token: 'editor', method: 'POST', body: { forceRefresh: true }
+  });
+  assert.equal(fresh.status, 200, JSON.stringify(fresh.json));
+  assert.equal((await page(first.json.viewId)).status, 409);
+  assert.equal((await page()).json.table.rows[0].Code, 'new');
+  assert.ok(![...redis.values.keys()].some((key) => key.includes(':runtime:')));
+});
+
+test('verified result cannot be published by a worker which lost the page lease', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] } };
+  let lease;
+  const origin = await upstream(t, { Checked: spec }, (url) => {
+    if (url.pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (url.pathname.endsWith('/Asset/cards')) {
+      lease = [...redis.values.keys()].find((key) => key.includes(':report-page:v1:lease:'));
+      if (lease) redis.values.set(lease, 'next-worker');
+      return { data: rows('current') };
+    }
+  });
+  const request = await backend(t, origin, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const result = await request('/templates/Checked/run?json=1', { token: 'editor' });
+  assert.equal(result.status, 200, JSON.stringify(result.json));
+  assert.ok(lease);
+  assert.equal(redis.values.get(lease), 'next-worker');
+  assert.equal(result.json.cache.resultStatus, 'bypass');
+  assert.ok(![...redis.values.keys()].some((key) => key.includes(':runtime:')));
+});
+
+test('verified refresh cannot acknowledge an unconfirmed source fence', async (t) => {
+  const spec = { version: 1, steps: [SELECT], result: { tables: [TABLE] } };
+  const redis = await redisFixture(t);
+  const origin = await upstream(t, { Checked: spec }, (url) => {
+    if (url.pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (url.pathname.endsWith('/Asset/cards')) return { data: rows('current') };
+  });
+  const request = await backend(t, origin, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  assert.equal((await request('/templates/Checked/run?json=1', { token: 'editor' })).json.cache.status, 'miss');
+  redis.faults.sourceUnavailable = true;
+  const failed = await request('/templates/Checked/run', { method: 'POST', token: 'editor', body: { forceRefresh: true } });
+  assert.equal(failed.status, 503, JSON.stringify(failed.json));
+  assert.equal(failed.json.diagnostics.runtimeStorage.phase, 'source_cache');
+  assert.equal(failed.json.reason, 'runtime_cache_unavailable');
+  assert.equal(failed.json.result, undefined);
+});
+
 test('class access cache rechecks metadata without reading cards on a warm hit', async (t) => {
   const spec = { version: 1, cache: { scopeMode: 'permissionOnly' },
     steps: [SELECT], result: { tables: [TABLE] } };
   const redis = await redisFixture(t);
   const reads = [];
   let denied = false;
-  let revokedWhileReading = false;
+  let revokedProbes = 0;
   let marker = 'before-policy';
   const mock = await upstream(t, { ClassProof: spec, RevokedBuild: spec }, (url, token) => {
     if (url.pathname.endsWith('/classes/Asset')) {
-      return (denied && token === 'second') || (revokedWhileReading && token === 'revoked') ? { status: 403 }
+      return (denied && token === 'second') || (token === 'revoked' && ++revokedProbes > 1) ? { status: 403 }
         : { data: { name: 'Asset', active: true, _can_read: true, prototype: false } };
     }
     if (url.pathname.endsWith('/classes/Asset/cards')) {
       reads.push(token);
-      if (token === 'revoked') revokedWhileReading = true;
       return { data: rows(marker) };
     }
   });
@@ -3955,6 +4249,59 @@ test('source read pushes typed AND before pagination and keeps both OR branches 
 });
 
 const optionalCardId = { cardId: { type: 'integer', required: false } };
+
+test('Extraction and Run select the same IDs for literal and parameter Code, with draft-only filter evidence', async (t) => {
+  const input = 'Directum RX';
+  const { request, reads } = await sourceReadFixture(t, { cards: () => [
+    { _id: 1, Code: input }, { _id: 2, Code: input.toUpperCase() }, { _id: 3, Code: 'Other' }
+  ] });
+  const preview = async (spec, extraction, params, parameterOverrides) => {
+    const response = await request('/draft/preview' + (extraction ? '?includeDiagrams=false&extractionSource=items' : ''), {
+      token: 'editor', method: 'POST', body: { template: { code: 'GroupReport', spec }, params, parameterOverrides }
+    });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    return response.json.result;
+  };
+  for (const caseSensitive of [true, false]) {
+    for (const operand of [{ value: input }, { valueExpression: '${param.is}' }]) {
+      const spec = sourceSpec([{ ...SELECT, filters: [{ path: 'Code', op: 'equals', caseSensitive, ...operand }] }],
+        { requireSourceRestriction: false });
+      spec.result.tables[0].columns = ['_id', 'Code'];
+      spec.params = { is: { type: 'string', required: true, default: 'Old' } };
+      const ids = (result) => result.tables[0].rows.map((row) => Number(row._id));
+      const run = await preview(spec, false, { is: input });
+      const extracted = await preview(spec, true, { is: input }, ['is']);
+      assert.deepEqual(ids(run), caseSensitive ? [1] : [1, 2]);
+      assert.deepEqual(ids(extracted), ids(run));
+      assert.equal(run.trace[0].sourceRead.filters, undefined);
+      assert.deepEqual(reads.at(-1).terms, caseSensitive ? [['Code', input]] : []);
+      const [condition] = extracted.trace[0].sourceRead.filters;
+      assert.equal(condition.execution, caseSensitive ? 'upstream_and_local' : 'local');
+      assert.equal(condition.evaluated, caseSensitive ? 1 : 3);
+      assert.equal(condition.matched, ids(run).length);
+      if (operand.valueExpression) {
+        assert.equal(condition.origin, 'input');
+        assert.equal(condition.showInput, true);
+        assert.equal(condition.parameterName, 'is');
+      }
+    }
+  }
+  const spec = sourceSpec([{ ...SELECT, filters: [
+    { path: 'Code', op: 'equals', valueExpression: '${param.is}', skipIfParamMissing: true },
+    { path: 'Code', op: 'equals', valueParam: 'accessToken' }
+  ] }], { requireSourceRestriction: false });
+  spec.params = { is: { type: 'string', required: false }, accessToken: { type: 'string', required: true } };
+  const result = await preview(spec, true, { accessToken: input }, ['accessToken']);
+  const [skipped, masked] = result.trace[0].sourceRead.filters;
+  assert.equal(skipped.execution, 'skipped');
+  assert.equal(skipped.evaluated, 0);
+  assert.equal(masked.showInput, undefined);
+  assert.equal(masked.length, undefined);
+  assert.equal(JSON.stringify(result.trace).includes(input), false);
+  spec.params.is.default = input;
+  const fallback = await preview(spec, true, { is: input, accessToken: input }, ['accessToken']);
+  assert.equal(fallback.trace[0].sourceRead.filters[0].origin, 'default');
+});
 
 test('selectCards optional parameter: omits missing include rules before AND and OR REST pushdown', async (t) => {
   const { reads, draft } = await sourceReadFixture(t, { cards: () => [

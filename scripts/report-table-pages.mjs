@@ -14,7 +14,7 @@ const OPERATIONS = ['options', 'rows', 'details'];
 const RESERVED_FIELDS = new Set(['__proto__', 'prototype', 'constructor', '__cmdpRowIndex']);
 const TABLE_TEXT_FIELDS = ['name', 'title', 'titleParam', 'label', 'mode', 'view', 'emptyText'];
 const PRESENTATION_FIELDS = [
-  'title', 'titleAlign', 'density', 'fontSize', 'zebra', 'sortable', 'filters', 'sortColumn', 'sortDirection',
+  'title', 'hideTitle', 'titleAlign', 'density', 'fontSize', 'zebra', 'sortable', 'filters', 'sortColumn', 'sortDirection',
   'groupBy', 'groupTitleColumnLabel', 'groupTitleTemplate', 'splitSubtables'
 ];
 
@@ -249,7 +249,7 @@ function contractError(code, message, indexBudget) {
 
 // matchValues and groupValues are private, row-aligned values from before projection.
 export function buildLargeTableIndex(table, optionRows = [], {
-  matchValues, groupValues, resolveCellLinks, maxRows = LARGE_TABLE_ROW_BUDGET
+  matchValues, groupValues, resolveCellLinks, maxRows = LARGE_TABLE_ROW_BUDGET, metrics
 } = {}) {
   const rawConfig = table?.presentation?.largeTable;
   if (rawConfig == null) return null;
@@ -330,8 +330,15 @@ export function buildLargeTableIndex(table, optionRows = [], {
       return value;
     };
     const scopes = selector ? Object.entries(byKey) : [['all', indexedRows.map((_, index) => index)]];
-    for (const [key, indexes] of scopes) {
-      if (indexes.length) groupsByScope[key] = buildGroups(indexedRows, indexes, columns, config, accountReduction, resolveCellLinks);
+    const started = metrics && performance.now();
+    try {
+      for (const [key, indexes] of scopes) {
+        if (!indexes.length) continue;
+        groupsByScope[key] = buildGroups(indexedRows, indexes, columns, config, accountReduction, resolveCellLinks);
+        if (metrics) metrics.groups = (metrics.groups || 0) + groupsByScope[key].summaries.length;
+      }
+    } finally {
+      if (metrics) metrics.timings.aggregationMs = performance.now() - started;
     }
   }
 

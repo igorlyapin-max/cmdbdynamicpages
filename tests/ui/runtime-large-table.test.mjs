@@ -16,7 +16,7 @@ const last = source.indexOf('\nfunction isCollectionLimitedAuthoringRequest(', f
 assert.ok(first >= 0 && last > first);
 const escapeSource = source.slice(source.indexOf('function htmlEscape('), source.indexOf('function extractDesignerSection('));
 const shellSource = source.slice(first, last).replace('  function reportLimitSummary(diagnostic) {',
-  '  window.reportLimitTest = { summary: reportLimitSummary, fields: renderExecutionLimitFields, view: renderViewLargeTable, actionResult: renderActionResult };\n' +
+  '  window.reportLimitTest = { summary: reportLimitSummary, fields: renderExecutionLimitFields, view: renderViewLargeTable, actionResult: renderActionResult, cache: renderCacheEditor };\n' +
   '  function reportLimitSummary(diagnostic) {');
 // Render the actual embedded script and stylesheet without starting the backend.
 const shellBindings = Object.fromEntries([...shellSource.matchAll(/(?<!\\)\$\{(?:JSON\.stringify\()?([A-Z][A-Z0-9_]+)\b/g)].map(([, name]) => [name, 1]));
@@ -28,6 +28,7 @@ Object.assign(shellBindings, {
   LARGE_TABLE_DEFAULT_PAGE_SIZE,
   LARGE_TABLE_MAX_PAGE_SIZE,
   DRAFT_PREVIEW_TIMEOUT_MS: 5000,
+  DRAFT_PREVIEW_UI_GRACE_MS: 5000,
   REPORT_EXECUTION_CAPS,
   REPORT_ROW_LIMITS: { ordinary: 1800, paged: 8000, recommendedOrdinary: 2000, recommendedPaged: 10000 },
   DEFAULT_EMPTY_RESULT_TEXT: 'Nothing to display.',
@@ -67,7 +68,7 @@ function waitForRefreshReceipt(page) {
   return page.waitForResponse((response) => new URL(response.url()).pathname === refreshReceiptPath);
 }
 
-function assertRefreshReceipt(calls, primary, outcome, phase, reason, related) {
+function assertRefreshReceipt(calls, primary, outcome, phase, reason, related, timing) {
   assert.match(primary.refreshId, uuid);
   assert.equal(primary.requestId, primary.refreshId);
   const receipts = calls.filter((call) => call.path === refreshReceiptPath && call.refreshId === primary.refreshId);
@@ -76,7 +77,7 @@ function assertRefreshReceipt(calls, primary, outcome, phase, reason, related) {
   assert.equal(receipt.method, 'POST');
   assert.equal(receipt.params.root, 'Root_A');
   assert.equal(receipt.csrf, 'fixture');
-  assert.deepEqual(receipt.body, { outcome, phase, reason, ...(related ? { httpRequestId: related.requestId } : {}) });
+  assert.deepEqual(receipt.body, { outcome, phase, reason, ...(related ? { httpRequestId: related.requestId } : {}), ...timing });
   const requests = calls.filter((call) => call.refreshId === primary.refreshId);
   assert.ok(requests.every((call) => uuid.test(call.requestId)));
   assert.equal(new Set(requests.map(({ requestId }) => requestId)).size, requests.length);
@@ -99,10 +100,15 @@ async function assertVisibleInWidth(locator, width) {
   assert.ok(bounds && bounds.width > 0 && bounds.height > 0 && bounds.x >= 0 && bounds.x + bounds.width <= width);
 }
 
-async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresent = false, locale = 'en', viewport = { width: 1280, height: 900 }, embedded = false, fixedTime, respond }, run) {
+async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresent = false, locale = 'en', viewport = { width: 1280, height: 900 },
+  embedded = false, fixedTime, pauseClock = false, respond }, run) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/google-chrome' });
   try {
     const page = await browser.newPage({ viewport });
+    if (pauseClock) {
+      await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+      await page.clock.pauseAt(new Date('2026-01-01T00:01:00Z'));
+    }
     if (fixedTime !== undefined) await page.clock.setFixedTime(fixedTime);
     page.setDefaultTimeout(5000);
     const errors = [];
@@ -119,11 +125,13 @@ async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresen
       const headers = route.request().headers();
       const call = { path: url.pathname, method: route.request().method(), params: Object.fromEntries(url.searchParams),
         refreshId: headers['x-cmdp-refresh-id'], requestId: headers['x-request-id'], csrf: headers['x-cmdbdynamicpages-csrf'],
+        pageTimeoutMs: headers['x-cmdp-page-timeout-ms'],
         query: wire === null ? null : JSON.parse(wire), body: route.request().postData() ? route.request().postDataJSON() : null };
       calls.push(call);
       if (call.path.endsWith('/csrf')) return route.fulfill({ json: { success: true, token: 'fixture' } });
       if (call.path === refreshReceiptPath) return route.fulfill({ status: 202, json: { success: true } });
       const answer = await respond(call);
+      if (answer.delayMs) await page.clock.fastForward(answer.delayMs);
       if (answer.abort) return route.abort('failed');
       await route.fulfill({ status: answer.status || 200, json: answer.body || answer, headers: answer.headers }).catch((error) => {
         if (!/aborted|closed|interception/i.test(error.message)) throw error;
@@ -384,6 +392,46 @@ test('Viewer scroll: paging keeps the first row readable in a short iframe', asy
   });
 });
 
+test('Viewer scroll: short last page restores the header and usable refresh control', async () => {
+  const rows = Array.from({ length: 50 }, (_, i) => 'Row ' + i);
+  await withViewer({ kind: 'dynamic', embedded: true, viewport: { width: 390, height: 840 }, respond({ query }) {
+    if (query) return rowPage(query, query.offset ? ['Last row'] : rows, {
+      total: 51, viewId: 'view', pageCache: query.offset ? { status: 'view', sourceStatus: 'not_read' } :
+        { status: 'bypass', reason: 'metadata_unconfirmed', sourceStatus: 'bypass', sourceReason: 'access' }
+    });
+    const shell = shellPayload({ kind: 'dynamic', pageSize: 50 }, [all], { cache: { enabled: true, status: 'ready' } });
+    shell.result.diagrams = [];
+    return shell;
+  } }, async (viewer, calls, page) => {
+    const grid = viewer.locator('[data-viewer-rows]');
+    const header = viewer.locator('[data-viewer-header]');
+    await grid.getByText('Row 0', { exact: true }).waitFor();
+    const notice = viewer.locator('[data-large-status]').filter({ hasText: 'not saved to the cache' });
+    await assertVisibleInWidth(notice, 390);
+    await header.getByRole('button', { name: 'Refresh', exact: true }).focus();
+    assert.match(await viewer.getByRole('tooltip').innerText(), /Class metadata could not be verified/);
+    await grid.focus();
+    await page.keyboard.press('PageDown');
+    await viewer.locator('[data-viewer-header][data-collapsed]').waitFor({ state: 'attached' });
+    await action(viewer, 'rows-next').click();
+    await grid.getByText('Last row', { exact: true }).waitFor();
+    assert.equal(await notice.count(), 0);
+    assert.equal(await grid.evaluate((node) => node.scrollHeight <= node.clientHeight), true);
+    await viewer.waitForFunction(() => {
+      const header = document.querySelector('[data-viewer-header]');
+      return !header.hasAttribute('data-collapsed') && header.getBoundingClientRect().top >= 0;
+    });
+    await assertVisibleInWidth(header.getByRole('heading', { name: 'Report' }), 390);
+    const refresh = header.getByRole('button', { name: 'Refresh', exact: true });
+    await assertVisibleInWidth(refresh, 390);
+    assert.equal(await refresh.evaluate((button) => {
+      const rect = button.getBoundingClientRect();
+      return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    }), true);
+    assert.deepEqual(calls.filter(({ query }) => query).map(({ query }) => query.offset), [0, 50]);
+  });
+});
+
 test('public paged cells use the resolved link for the current row and do not revive unresolved links', async () => {
   const pageTable = {
     ...all,
@@ -545,11 +593,15 @@ test('report limit controls and remediation use deployment values in both locale
           stepAlias: 'internal_alias', stepLabel: 'Step label', requested: 5000, effectiveLimit: 1800,
           rowLimitMode: 'ordinary', rowLimitCauses: ['ordinaryCeiling'], canUseLargeTable: true };
         return {
+          access: window.reportLimitTest.summary({ diagnostics: { limits: [{ phase: 'access', reason: 'limit_exceeded',
+            limitName: 'maxRestCalls', effectiveLimit: 100, observed: 101 }] } }),
           ordinary: window.reportLimitTest.summary({ diagnostics: { limits: [{ ...ordinary, phase: 'selector' }, ordinary] } }),
           paged: window.reportLimitTest.summary({ diagnostics: { limits: [{ ...ordinary, reason: 'limit_exceeded',
             rowLimitMode: 'paged', rowLimitCauses: ['pagedCeiling'], effectiveLimit: 8000, observed: 8001, canUseLargeTable: false }] } })
         };
       });
+      assert.match(summary.access, locale === 'ru' ? /Проверка прав доступа к классам/ : /Class access check/);
+      assert.match(summary.access, /101/);
       assert.match(summary.ordinary, source);
       assert.match(summary.ordinary, action);
       assert.match(summary.ordinary, clear);
@@ -653,6 +705,83 @@ for (const scenario of cacheTooltipCases) {
 }
 
 for (const locale of ['ru', 'en']) {
+  test(`Cache settings describe matching permissions for both shared modes (${locale})`, async () => {
+    await withViewer({ mode: 'designer', locale, respond: () => ({ success: true }) }, async (page) => {
+      await page.evaluate(() => document.body.insertAdjacentHTML('beforeend', window.reportLimitTest.cache({ spec: {} })));
+      const editor = page.locator('#cmdp-cache-editor');
+      const notice = editor.locator('.notice');
+      await assertVisibleInWidth(notice, 1280);
+      const help = await notice.innerText();
+      for (const mode of ['permissionOnly', 'visibilityHash']) {
+        assert.ok(help.includes(await editor.locator('option[value="' + mode + '"]').textContent()));
+      }
+      assert.match(help, locale === 'ru' ? /классы, поля и домены.*независимо от роли/u : /classes, fields and domains.*roles differ/u);
+      assert.equal(await editor.locator('.warning').count(), 0);
+      assert.doesNotMatch(await editor.innerText(), /построчн|record-level|прежних прав|earlier access|CMDBDYNAMIC_/iu);
+    });
+  });
+
+  test(`Refresh tooltip separates result, sources and table cache evidence (${locale})`, async () => {
+    const now = Date.now();
+    const hours = (count) => new Date(now + count * 3600000).toISOString();
+    const ru = locale === 'ru';
+    const cache = { enabled: true, status: 'refresh', resultStatus: 'built', rows: 4, bytes: 312,
+      configuredScopeMode: 'permissionOnly', scope: 'endpoint',
+      generatedAt: hours(-1), expiresAt: hours(4), sourceStatus: 'mixed', sourceReason: 'row_budget',
+      sourceCreatedAt: hours(-3), sourceExpiresAt: hours(1) };
+    await withViewer({ kind: 'dynamic', locale, fixedTime: now, viewport: { width: 390, height: 840 }, respond: ({ query: q }) => {
+      if (!q) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [ordinary, all], { cache });
+      return rowPage(q, ['Table row ' + q.offset], {
+        total: 2, viewId: 'index', tableCache: { createdAt: hours(-1), expiresAt: hours(3) },
+        pageCache: q.offset ? { status: 'view', scope: 'endpoint', sourceStatus: 'not_read', rows: 0, bytes: 0 } :
+          { status: 'built', scope: 'per-user', rows: 27, bytes: 8192, sourceStatus: 'hit',
+            sourceCreatedAt: hours(-5), sourceExpiresAt: hours(2) }
+      });
+    } }, async (page, calls) => {
+      await page.getByText('Table row 0', { exact: true }).waitFor();
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      const pages = tooltip.locator('[data-runtime-table-cache-status]');
+      const baseline = calls.length;
+      await refresh.focus();
+      await assertVisibleInWidth(tooltip, 390);
+      const bounds = await tooltip.boundingBox();
+      assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 840);
+      const text = await tooltip.innerText();
+      assert.match(text, ru ? /Кэш готового результата: Общий кэш/u : /Report result cache: Shared cache/u);
+      assert.match(text, ru ? /Готовый результат: Рассчитано заново и сохранено в кэше.*Строк: 4.*Байт: 312/u :
+        /Report result: Recalculated and cached.*Rows: 4.*Bytes: 312/u);
+      assert.match(text, ru ? /Источники отчёта: Источники использовали разные режимы.*Превышен лимит строк/u :
+        /Report sources: Different sources used different cache modes.*Source row limit exceeded/u);
+      const expires = (n) => new RegExp((ru ? 'Кэш истекает через ' : 'Cache expires in ') + n);
+      const age = (n) => new RegExp((ru ? 'Данные закэшированы ' : 'Data cached ') + n);
+      assert.match(await tooltip.locator('[data-runtime-cache-live-age]').innerText(), age(1));
+      assert.match(await tooltip.locator('[data-runtime-cache-live-source]').innerText(), age(3));
+      assert.match(await tooltip.locator('[data-runtime-cache-live-expires]').innerText(), expires(4));
+      assert.match(await tooltip.locator('[data-runtime-cache-live-source]').innerText(), expires(1));
+      assert.match(await tooltip.locator('[data-runtime-table-cache-timing]').innerText(), expires(3));
+      const status = await pages.innerText();
+      assert.match(status, ru ? /Таблица: Рассчитано заново.*Персональный кэш.*Строк: 27.*Байт: 8\s?192/u :
+        /Table: Recalculated and cached.*Personal cache.*Rows: 27.*Bytes: 8,192/u);
+      assert.match(status, ru ? /Исходные данные: Загружено из кэша/u : /Source data: Loaded from cache/u);
+      assert.match(status, expires(2));
+      assert.match(status, age(5));
+      assert.doesNotMatch(text, /per-user|endpoint|mixed|row_budget|permissionOnly/);
+      await page.clock.setFixedTime(new Date(hours(1)));
+      await tooltip.locator('[data-runtime-cache-live-source]').filter({ hasText: ru ? /Срок действия кэша истёк/u : /Cache has expired/u }).waitFor();
+      assert.match(await pages.innerText(), expires(1));
+      assert.match(await pages.innerText(), age(6));
+      assert.match(await tooltip.locator('[data-runtime-cache-live-source]').innerText(), age(4));
+      assert.equal(calls.length, baseline);
+      await page.keyboard.press('Escape');
+      await action(page, 'rows-next').click();
+      await page.getByText('Table row 1', { exact: true }).waitFor();
+      await refresh.focus();
+      assert.match(await pages.innerText(), ru ? /Общий кэш.*Строк: 0.*Байт: 0/u : /Shared cache.*Rows: 0.*Bytes: 0/u);
+      assert.doesNotMatch(await pages.innerText(), /27|192/u);
+    });
+  });
+
   test(`Refresh tooltip shows confirmed table cache age and expiry (${locale})`, async () => {
     const now = Date.now();
     const hour = 3600000;
@@ -662,7 +791,8 @@ for (const locale of ['ru', 'en']) {
       if (!query) return shellPayload({ kind: 'dynamic' }, [all, uncached], {
         cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer' }
       });
-      return query.table === all.name && !query.search ? rowPage(query, ['Cached row'], { tableCache }) :
+      return query.table === all.name && !query.search ? rowPage(query, ['Cached row'], { tableCache,
+        pageCache: { status: 'hit', sourceStatus: 'not_read' } }) :
         rowPage(query, [query.search ? 'Fresh row' : 'Uncached row']);
     } }, async (page, calls) => {
       await page.getByText('Cached row', { exact: true }).waitFor();
@@ -672,6 +802,10 @@ for (const locale of ['ru', 'en']) {
       const baseline = calls.length;
       await refresh.focus();
       const text = await timing.innerText();
+      const cacheStatus = await page.locator('[data-runtime-table-cache-status]').innerText();
+      assert.match(cacheStatus, locale === 'ru' ? /Загружено из кэша/u : /Loaded from cache/u);
+      assert.match(cacheStatus, locale === 'ru' ? /Повторного чтения не было/u : /No new source read/u);
+      assert.match(cacheStatus, locale === 'ru' ? /Состояние кэша не получено/u : /Cache status not received/u);
       assert.match(text, locale === 'ru' ? /Данные закэшированы 2.*назад.*Кэш истекает через 3\s*ч/u :
         /Data cached 2.*ago.*Cache expires in 3\s*hr/u);
       assert.ok(text.startsWith(all.name + ': '));
@@ -783,6 +917,79 @@ for (const locale of ['ru', 'en']) {
   });
 }
 
+for (const locale of ['en', 'ru']) {
+  test(`Viewer refresh stays available after bypass and announces uncached success (${locale})`, async () => {
+    const release = deferred();
+    const ru = locale === 'ru';
+    const now = Date.now();
+    let count = 0;
+    try {
+      await withViewer({ kind: 'dynamic', locale, fixedTime: now, async respond({ params }) {
+        if (params.refresh === '1') {
+          count++;
+          await release.promise;
+        }
+        return shellPayload(undefined, [{ ...ordinary, rows: [{ value: 'Version ' + count }] }], {
+          cache: { enabled: true, allowManualRefresh: count < 2, status: count ? 'refresh' : 'bypass',
+            resultStatus: 'bypass', reason: 'unsupported_plan', sourceStatus: 'bypass', sourceReason: 'access',
+            ...(count === 1 ? { nextRefreshAllowedAt: new Date(now + 3000).toISOString() } : {}) }
+        });
+      } }, async (page) => {
+        const button = page.locator('[data-action="runtime-refresh"]');
+        const tooltip = page.locator('[data-runtime-cache-tooltip]');
+        const notice = page.locator('[data-runtime-cache-notice]');
+        await assertVisibleInWidth(notice, 1280);
+        assert.equal(await button.isEnabled(), true);
+        await button.focus();
+        assert.match(await tooltip.innerText(), ru ? /проверить все зависимости/ : /dependencies cannot be verified/);
+        await Promise.all([page.waitForRequest((request) => new URL(request.url()).searchParams.get('refresh') === '1'),
+          button.press('Enter')]);
+        assert.equal(await button.isDisabled(), true);
+        assert.match(await tooltip.innerText(), ru ? /Обновляется/ : /Refreshing/);
+        await button.press('Enter');
+        assert.equal(count, 1);
+        release.resolve();
+        await page.getByText('Version 1', { exact: true }).waitFor();
+        await assertVisibleInWidth(notice, 1280);
+        assert.match(await notice.innerText(), ru ? /не сохранён в кэше/ : /not saved to the cache/);
+        assert.equal(await button.evaluate((node) => document.activeElement === node), true);
+        assert.equal(await button.isDisabled(), true);
+        assert.match(await tooltip.innerText(), ru ? /Обновление доступно через/ : /Refresh is available in/);
+        await page.clock.setFixedTime(now + 4000);
+        await page.locator('[data-action="runtime-refresh"][aria-disabled="false"]').waitFor();
+        await button.press('Enter');
+        await page.getByText('Version 2', { exact: true }).waitFor();
+        assert.equal(await button.isDisabled(), true);
+        assert.match(await tooltip.innerText(), ru ? /Ручное обновление отключено/ : /Manual refresh is disabled/);
+        assert.equal(count, 2);
+      });
+    } finally { release.resolve(); }
+  });
+}
+
+test('Refresh tooltip explains a bypassed result without offering a disabled refresh', async () => {
+  const cache = { enabled: false, configuredScopeMode: 'visibilityHash', status: 'refresh', resultStatus: 'bypass',
+    reason: 'unavailable', scope: 'endpoint', sourceStatus: 'bypass', sourceReason: 'result_only' };
+  await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [ordinary], { cache }) }, async (page, calls) => {
+    await page.getByText('Ordinary row', { exact: true }).waitFor();
+    const refresh = page.locator('[data-action="runtime-refresh"]');
+    const baseline = calls.length;
+    await refresh.focus();
+    const tooltip = page.getByRole('tooltip');
+    await assertVisibleInWidth(tooltip, 1280);
+    const text = await tooltip.innerText();
+    assert.match(text, /Report result cache: Not used/);
+    assert.match(text, /Why: Cache unavailable or write not confirmed/);
+    assert.match(text, /Report result: Cache not used/);
+    assert.match(text, /Report sources: Cache not used\. Caching is configured for the result/);
+    assert.match(text, /Manual refresh is disabled/);
+    assert.doesNotMatch(text, /Shared cache|Refresh is available|Recalculated/);
+    assert.equal(await refresh.getAttribute('aria-disabled'), 'true');
+    await refresh.press('Enter');
+    assert.equal(calls.length, baseline);
+  });
+});
+
 test('Refresh tooltip localizes a recalculated personal result and Escape keeps focus', async () => {
   const cache = { enabled: true, status: 'miss', scope: 'per-user', scopeMode: 'privateUser',
     configuredScopeMode: 'permissionOnly', resultScopeReason: 'relation_visibility' };
@@ -871,6 +1078,128 @@ for (const [paged, revoked] of [[false, 401], [true, 403], [true, 409]]) test(`$
     assert.equal(new Set(calls.filter(({ params }) => params.refresh === '1').map(({ refreshId }) => refreshId)).size, 6);
   });
 });
+
+const initialExecutionMs = 20_000;
+const refreshedExecutionMs = 35_000;
+const initialPageMs = initialExecutionMs + shellBindings.DRAFT_PREVIEW_UI_GRACE_MS;
+const refreshedPageMs = refreshedExecutionMs + shellBindings.DRAFT_PREVIEW_UI_GRACE_MS;
+
+function timedTableViewer({ expireInitial, expireRefresh } = {}) {
+  const selector = { kind: 'result', source: 'regions', idField: 'id', labelField: 'name', matchField: 'region' };
+  const index = (version) => buildLargeTableIndex({
+    ...keyed, presentation: { largeTable: { mode: 'key', selector } },
+    rows: Array.from({ length: 5000 }, (_, i) => ({ region: 42, value: version + ' row ' + (i + 1) }))
+  }, [{ id: 42, name: 'North' }]);
+  const initial = index('Original');
+  const updated = index('Updated');
+  return { kind: 'dynamic', pauseClock: true, respond({ params, query, refreshId }) {
+    if (!query) {
+      const refresh = params.refresh === '1';
+      const executionTimeoutMs = refresh ? refreshedExecutionMs : initialExecutionMs;
+      const body = shellPayload({ kind: 'dynamic', pageSize: 50, executionTimeoutMs }, [keyed],
+        { cache: { enabled: true, status: refresh ? 'refresh' : 'ready' } });
+      return refresh ? { body, headers: capturedRefreshHeaders } : body;
+    }
+    const page = tablePageResult(refreshId ? updated : initial, query);
+    if (query.op === 'rows') page.viewId = refreshId ? 'updated-view' : 'original-view';
+    // Deliver a valid page one millisecond before the deadline, or let the browser timer fire first.
+    const expires = query.op === (refreshId ? expireRefresh : expireInitial);
+    const delayMs = (refreshId ? refreshedPageMs : initialPageMs) - (expires ? 0 : 1);
+    return { body: page, delayMs };
+  } };
+}
+
+async function selectTimedTable(page) {
+  await action(page, 'picker').click();
+  await page.getByRole('button', { name: 'North', exact: true }).click();
+  await assertVisibleInWidth(page.getByRole('cell', { name: 'Original row 1', exact: true }), 1280);
+}
+
+async function assertPageTimeout(page, call, timeoutMs) {
+  assert.equal(call.pageTimeoutMs, String(timeoutMs));
+  assert.match(call.requestId, uuid);
+  const alert = page.getByRole('alert');
+  await assertVisibleInWidth(alert, 1280);
+  const message = await alert.innerText();
+  assert.ok(message.includes(`The browser timed out after ${timeoutMs / 1000} s.`), message);
+  assert.ok(message.includes('Request ID: ' + call.requestId), message);
+}
+
+test('Viewer page timeout: automatic rows use the report cap when tableView omits executionTimeoutMs', async () => {
+  const timeoutMs = REPORT_EXECUTION_CAPS.executionTimeoutMs + shellBindings.DRAFT_PREVIEW_UI_GRACE_MS;
+  await withViewer({ kind: 'dynamic', pauseClock: true, respond: ({ query }) => query
+    ? { body: rowPage(query, ['Automatic row'], { viewId: 'auto' }), delayMs: timeoutMs - 1 }
+    : shellPayload({ kind: 'dynamic' }, [all])
+  }, async (page, calls) => {
+    await assertVisibleInWidth(page.getByRole('cell', { name: 'Automatic row' }), 1280);
+    assert.equal(calls.find(({ query }) => query?.op === 'rows').pageTimeoutMs, String(timeoutMs));
+  });
+});
+
+test('Viewer page timeout: initial and refreshed options and rows survive delays over 15 s on a 5000-row report', async () => {
+  await withViewer(timedTableViewer(), async (page, calls) => {
+    await selectTimedTable(page);
+    const range = page.getByText('1–50 of 5000', { exact: true });
+    await assertVisibleInWidth(range, 1280);
+    await Promise.all([waitForRefreshReceipt(page), page.getByRole('button', { name: 'Refresh', exact: true }).click()]);
+    const primary = calls.find(({ params }) => params.refresh === '1');
+    const pages = calls.filter(({ path }) => path.endsWith('/table-page'));
+    assert.deepEqual(pages.map(({ query, refreshId, pageTimeoutMs }) => [query.op, refreshId, pageTimeoutMs]), [
+      ['options', undefined, String(initialPageMs)], ['rows', undefined, String(initialPageMs)],
+      ['options', primary.refreshId, String(refreshedPageMs)], ['rows', primary.refreshId, String(refreshedPageMs)]
+    ]);
+    assertRefreshReceipt(calls, primary, 'display_replaced', 'render', 'none');
+    await assertVisibleInWidth(page.getByRole('cell', { name: 'Updated row 1', exact: true }), 1280);
+    await assertVisibleInWidth(range, 1280);
+    assert.equal(await page.getByRole('cell').count(), 50);
+    assert.equal(await page.getByRole('alert').count(), 0);
+  });
+});
+
+for (const op of ['options', 'rows']) {
+  test(`Viewer page timeout: initial ${op} shows the browser deadline and request ID`, async () => {
+    await withViewer(timedTableViewer({ expireInitial: op }), async (page, calls) => {
+      const picker = action(page, 'picker');
+      if (op === 'rows') await picker.click();
+      const trigger = op === 'options' ? picker : page.getByRole('button', { name: 'North', exact: true });
+      const [failed] = await Promise.all([
+        page.waitForEvent('requestfailed', (request) => tableQuery(request)?.op === op),
+        trigger.click()
+      ]);
+      assert.match(failed.failure().errorText, /abort/i);
+      const call = calls.find(({ query }) => query?.op === op);
+      await assertPageTimeout(page, call, initialPageMs);
+      await assertVisibleInWidth(action(page, op + '-retry'), 1280);
+      assert.equal(calls.some(({ path }) => path === refreshReceiptPath), false);
+    });
+  });
+
+  test(`Viewer page timeout: refresh ${op} reports request_timeout and preserves the displayed page`, async () => {
+    await withViewer(timedTableViewer({ expireRefresh: op }), async (page, calls) => {
+      await selectTimedTable(page);
+      const old = page.getByRole('cell', { name: 'Original row 1', exact: true });
+      await old.evaluate((cell) => { cell.dataset.retained = 'yes'; });
+      const [failed] = await Promise.all([
+        page.waitForEvent('requestfailed', (request) => tableQuery(request)?.op === op),
+        waitForRefreshReceipt(page),
+        page.getByRole('button', { name: 'Refresh', exact: true }).click()
+      ]);
+      assert.match(failed.failure().errorText, /abort/i);
+      const primary = calls.find(({ params }) => params.refresh === '1');
+      const children = calls.filter((call) => call.query && call.refreshId === primary.refreshId);
+      assert.deepEqual(children.map(({ query }) => query.op), op === 'options' ? ['options'] : ['options', 'rows']);
+      const child = children.at(-1);
+      assertRefreshReceipt(calls, primary, 'display_preserved', op, 'request_timeout', child,
+        { clientTimeoutMs: refreshedPageMs, clientDurationMs: refreshedPageMs });
+      await assertPageTimeout(page, child, refreshedPageMs);
+      assert.equal(await page.locator('[data-runtime-refresh-id]').innerText(), primary.refreshId);
+      await assertVisibleInWidth(old, 1280);
+      assert.equal(await old.getAttribute('data-retained'), 'yes');
+      assert.equal(await action(page, 'picker').innerText(), 'North');
+      assert.equal(await page.getByRole('cell', { name: /^Updated row/ }).count(), 0);
+    });
+  });
+}
 
 test('dynamic refresh commits active pages together and clears visible data on table-page access change', async () => {
   const failedPage = deferred();
@@ -1284,6 +1613,74 @@ test('diagram-only output does not mount or load paged tables', async () => {
   });
 });
 
+test('Viewer presentation: hideTitle keeps ordinary and paged regions named and controls visible', async () => {
+  const regular = { ...ordinary, title: 'Local inventory', presentation: { hideTitle: true } };
+  const paged = grouped(all);
+  paged.title = 'Full inventory';
+  paged.presentation.hideTitle = true;
+  await withViewer({ kind: 'dynamic', respond: ({ query }) => query
+    ? rowPage(query, ['Paged row'], { viewId: 'view' })
+    : shellPayload({ kind: 'dynamic' }, [regular, paged])
+  }, async (page) => {
+    const regions = page.getByRole('region', { name: /\S/ });
+    const local = regions.and(page.locator('[data-viewer-rows]'));
+    const remote = regions.and(page.locator('[data-large-table]'));
+    const rows = remote.getByRole('group', { name: /\S/ }).and(remote.locator('[data-viewer-rows]'));
+    await assertVisibleInWidth(local.getByText('Ordinary row'), 1280);
+    assert.equal(await local.getAttribute('tabindex'), '0');
+    await assertVisibleInWidth(page.locator('[data-result-filter]'), 1280);
+    await assertVisibleInWidth(local.getByRole('button', { name: /Value/ }), 1280);
+    await assertVisibleInWidth(rows.getByText('Paged row'), 1280);
+    assert.equal(await rows.getAttribute('tabindex'), '0');
+    await assertVisibleInWidth(viewGroup(remote), 1280);
+    await assertVisibleInWidth(remote.getByRole('searchbox', { name: 'Search table' }), 1280);
+    await assertVisibleInWidth(action(remote, 'sort'), 1280);
+    await assertVisibleInWidth(action(remote, 'rows-next'), 1280);
+    const titles = page.locator('[data-result-table] h3').or(page.getByText(regular.title)).or(page.getByText(paged.title));
+    // Playwright also considers a clipped 1px screen-reader label visible.
+    const visibleTitles = await titles.filter({ visible: true }).evaluateAll((nodes) =>
+      nodes.filter((node) => node.offsetWidth > 1 && node.offsetHeight > 1).map((node) => node.textContent));
+    assert.deepEqual(visibleTitles, []);
+  });
+});
+
+test('Viewer presentation: hideGroupColumn keeps subtitles, row links, sorting and filtering in split tables', async () => {
+  const report = { ...ordinary, columns: ['site', 'value', 'rank'], columnLabels: { site: 'Site', value: 'Value', rank: 'Rank' },
+    presentation: { splitSubtables: true, groupBy: 'site', hideGroupColumn: true, groupTitleTemplate: 'Site: ${site}',
+      columnLinks: { value: { mode: 'link', urlTemplate: '/inventory/${row.site}/${row.value}' } } },
+    rows: [{ site: 'West', value: 'Bravo', rank: 1 }, { site: 'West', value: 'Alpha', rank: 2 },
+      { site: 'East', value: 'Charlie', rank: 3 }] };
+  await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [report]) }, async (page) => {
+    const groups = page.locator('[data-result-group]');
+    const west = groups.filter({ hasText: 'Site: West' });
+    await assertVisibleInWidth(west.getByText('Site: West', { exact: true }), 1280);
+    await assertVisibleInWidth(groups.getByText('Site: East', { exact: true }), 1280);
+    assert.deepEqual(await groups.locator('th').allTextContents(), ['Value', 'Rank', 'Value', 'Rank']);
+    assert.deepEqual(await groups.locator('td').allTextContents(), ['Bravo', '1', 'Alpha', '2', 'Charlie', '3']);
+    assert.equal(await west.getByRole('link', { name: 'Alpha' }).getAttribute('href'), '/inventory/West/Alpha');
+    const rank = west.getByRole('button', { name: /Rank/ });
+    assert.equal(await rank.getAttribute('data-column-index'), '1');
+    await rank.click();
+    assert.deepEqual(await west.getByRole('link').allTextContents(), ['Alpha', 'Bravo']);
+    const filter = page.locator('[data-result-filter]');
+    await filter.fill('bravo');
+    assert.deepEqual(await groups.getByRole('cell').allTextContents(), ['Bravo', '1']);
+    assert.equal(await groups.getByText('Site: East').isVisible(), false);
+    await filter.fill('east');
+    assert.deepEqual(await groups.getByRole('cell').allTextContents(), ['Charlie', '3']);
+  });
+});
+
+test('Viewer presentation: hideGroupColumn retains the only column and the default title', async () => {
+  const report = { ...ordinary, presentation: { splitSubtables: true, groupBy: 'value', hideGroupColumn: true } };
+  await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [report]) }, async (page) => {
+    await assertVisibleInWidth(page.getByRole('heading', { name: report.title, exact: true }), 1280);
+    const group = page.locator('[data-result-group]');
+    await assertVisibleInWidth(group.getByRole('columnheader', { name: /Value/ }), 1280);
+    await assertVisibleInWidth(group.getByRole('cell', { name: 'Ordinary row' }), 1280);
+  });
+});
+
 test('paged tables use global, named and local flags in the same order as final tables', async () => {
   const named = table('Named', 'all');
   const local = { ...table('Local', 'all'), presentation: { largeTable: { mode: 'all' }, filters: false, sortable: true } };
@@ -1430,6 +1827,156 @@ test('dynamic grouped view reuses its index when switching and aborts obsolete r
   } finally {
     pendingSummary.resolve();
   }
+});
+
+const expiredView = { status: 409, body: { reason: 'table_view_expired', recoverable: true } };
+
+for (const rows of [false, true]) test('dynamic expiry restores the requested ' + (rows ? 'rows' : 'summary') + ' page once', async () => {
+  const key = 'typed:&+/';
+  await withViewer({ kind: 'dynamic', respond: ({ query: q }) => {
+    if (!q) return shellPayload({ kind: 'dynamic', pageSize: 3 }, [grouped(keyed)]);
+    if (q.op === 'options') return { items: [{ key, label: 'Selected object' }], total: 1, offset: 0, limit: q.limit };
+    if (q.offset && q.viewId === 'old') return expiredView;
+    const viewId = q.viewId || (q.offset ? 'new' : 'old');
+    return rowPage(q, [[viewId, q.view || 'summary', q.offset, q.search, q.sort].join(' ').trim()], {
+      viewId, total: 9, ...(q.offset && !q.viewId ? { selectedOption: { key, label: 'Updated object' } } : {})
+    });
+  } }, async (page, calls) => {
+    const region = page.getByRole('region', { name: keyed.name });
+    const search = region.getByRole('searchbox', { name: 'Search table' });
+    const cell = (name) => region.getByRole('cell', { name, exact: true });
+    const mode = rows ? 'rows' : 'summary';
+    await action(region, 'picker').click();
+    await action(region, 'option').click();
+    await cell('old summary 0').waitFor();
+    await search.fill('needle');
+    await cell('old summary 0 needle').waitFor();
+    await action(region, 'sort').click();
+    await cell('old summary 0 needle value').waitFor();
+    if (rows) await viewButton(viewGroup(region), 'rows', 'Rows').click();
+    await cell('old ' + mode + ' 0 needle value').waitFor();
+    const before = calls.length;
+    await action(region, 'rows-next').press('Enter');
+    await assertVisibleInWidth(cell('new ' + mode + ' 3 needle value'), 1280);
+    const base = { table: keyed.name, key, op: 'rows', offset: 3, limit: 3, search: 'needle', sort: 'value', direction: 'asc' };
+    assert.deepEqual(calls.slice(before).map(({ query }) => query), [
+      { ...base, viewId: 'old', ...(rows ? { view: 'rows' } : {}) }, base,
+      ...(rows ? [{ ...base, view: 'rows', viewId: 'new' }] : [])
+    ]);
+    for (const { params } of calls.slice(before)) assert.deepEqual(params, { ...calls[before].params, cmdpTable: params.cmdpTable });
+    assert.equal(await action(region, 'picker').innerText(), 'Updated object');
+    assert.equal(await search.inputValue(), 'needle');
+    assert.equal(await region.locator('[aria-sort="ascending"]').count(), 1);
+    assert.equal(await region.locator('[data-large-view="' + mode + '"]').getAttribute('aria-pressed'), 'true');
+    assert.equal(await action(region, 'reopen').count(), 0);
+    await action(region, 'rows-next').click();
+    await cell('new ' + mode + ' 6 needle value').waitFor();
+    assert.equal(calls.at(-1).query.viewId, 'new');
+  });
+});
+
+test('dynamic expiry does not recover twice if the new Rows index also expires', async () => {
+  let builds = 0;
+  await withViewer({ kind: 'dynamic', respond: ({ query: q }) => {
+    if (!q) return shellPayload({ kind: 'dynamic' }, [grouped(all)]);
+    if (q.viewId) return expiredView;
+    return rowPage(q, ['Summary'], { viewId: 'index-' + ++builds });
+  } }, async (page, calls) => {
+    await page.getByRole('cell', { name: 'Summary' }).waitFor();
+    await viewButton(viewGroup(page), 'rows', 'Rows').press('Enter');
+    await assertVisibleInWidth(action(page, 'reopen'), 1280);
+    assert.deepEqual(calls.slice(1).map(({ query }) => [query.viewId, query.view]), [
+      [undefined, undefined], ['index-1', 'rows'], [undefined, undefined], ['index-2', 'rows']
+    ]);
+  });
+});
+
+test('dynamic expiry during refresh keeps one refresh transaction and commits only the requested rows', async () => {
+  let builds = 0;
+  await withViewer({ kind: 'dynamic', respond: ({ query: q, refreshId }) => {
+    if (!q) return { headers: capturedRefreshHeaders, body: shellPayload({ kind: 'dynamic' }, [grouped(all)], {
+      cache: { enabled: true, status: refreshId ? 'refresh' : 'ready' }
+    }) };
+    if (!refreshId) return rowPage(q, [q.view ? 'Old rows' : 'Old summary'], { viewId: 'old' });
+    if (!q.view) return rowPage(q, ['New summary'], { viewId: 'fresh-' + ++builds });
+    return q.viewId === 'fresh-1' ? expiredView : rowPage(q, ['New rows'], { viewId: q.viewId });
+  } }, async (page, calls) => {
+    await page.getByRole('cell', { name: 'Old summary' }).waitFor();
+    await viewButton(viewGroup(page), 'rows', 'Rows').click();
+    await page.getByRole('cell', { name: 'Old rows' }).waitFor();
+    await Promise.all([waitForRefreshReceipt(page), page.locator('[data-action="runtime-refresh"]').click()]);
+    await assertVisibleInWidth(page.getByRole('cell', { name: 'New rows' }), 1280);
+    const primary = calls.filter(({ params }) => params.refresh === '1');
+    assert.equal(primary.length, 1);
+    assertRefreshReceipt(calls, primary[0], 'display_replaced', 'render', 'none');
+    assert.deepEqual(calls.filter(({ query, refreshId }) => query && refreshId === primary[0].refreshId)
+      .map(({ query }) => [query.view, query.viewId]), [
+      [undefined, undefined], ['rows', 'fresh-1'], [undefined, undefined], ['rows', 'fresh-2']
+    ]);
+  });
+});
+
+test('dynamic expiry cancels the intermediate Summary when a newer search wins', async () => {
+  const pending = deferred();
+  try {
+    await withViewer({ kind: 'dynamic', respond: async ({ query: q }) => {
+      if (!q) return shellPayload({ kind: 'dynamic', viewId: 'old' }, [grouped(all)]);
+      if (q.viewId === 'old' && q.view) return expiredView;
+      if (!q.viewId && !q.search) {
+        await pending.promise;
+        return rowPage(q, ['Obsolete summary'], { viewId: 'obsolete' });
+      }
+      return rowPage(q, [q.view ? 'New rows' : 'Original summary'], { viewId: q.viewId || 'current' });
+    } }, async (page, calls) => {
+      await page.getByRole('cell', { name: 'Original summary' }).waitFor();
+      const [request] = await Promise.all([
+        page.waitForRequest((req) => tableQuery(req)?.op === 'rows' && !tableQuery(req).viewId),
+        viewButton(viewGroup(page), 'rows', 'Rows').click()
+      ]);
+      const cancelled = page.waitForEvent('requestfailed', (req) => req === request);
+      await page.getByRole('searchbox', { name: 'Search table' }).fill('new');
+      assert.match((await cancelled).failure().errorText, /abort/i);
+      pending.resolve();
+      await assertVisibleInWidth(page.getByRole('cell', { name: 'New rows' }), 1280);
+      assert.equal(calls.some(({ query }) => query?.viewId === 'obsolete'), false);
+      assert.deepEqual(calls.at(-1).query, { table: all.name, op: 'rows', view: 'rows', viewId: 'current',
+        search: 'new', limit: LARGE_TABLE_DEFAULT_PAGE_SIZE, offset: 0 });
+    });
+  } finally {
+    pending.resolve();
+  }
+});
+
+test('dynamic expiry requires the exact reason, a boolean opt-in and an existing view', async () => {
+  const failures = new Map([
+    ['Not recoverable', { reason: 'table_view_expired', recoverable: false }],
+    ['Wrong type', { reason: 'table_view_expired', recoverable: 'true' }],
+    ['Code only', { code: 'table_view_expired', recoverable: true }],
+    ['Other conflict', { reason: 'runtime_cache_generation_changed', recoverable: true }]
+  ]);
+  const tables = Array.from(failures.keys(), (name) => table(name, 'all'));
+  await withViewer({ kind: 'dynamic', respond: ({ query }) => query ?
+    { status: 409, body: failures.get(query.table) } : shellPayload({ kind: 'dynamic', viewId: 'current' }, tables)
+  }, async (page, calls) => {
+    for (const { name } of tables) await action(page.getByRole('region', { name, exact: true }), 'reopen').waitFor();
+    assert.equal(calls.length, tables.length + 1);
+  });
+  await withViewer({ kind: 'dynamic', respond: ({ query }) => query ? expiredView : shellPayload({ kind: 'dynamic' }, [all]) },
+    async (page, calls) => {
+      await action(page, 'reopen').waitFor();
+      assert.equal(calls.length, 2);
+    });
+});
+
+test('dynamic expiry cannot override an access denial', async () => {
+  await withViewer({ kind: 'dynamic', respond: ({ query }) => query
+    ? { status: 409, body: { ...expiredView.body, permissionDenied: true } }
+    : shellPayload({ kind: 'dynamic', viewId: 'current' }, [ordinary, all])
+  }, async (page, calls) => {
+    await assertVisibleInWidth(page.getByRole('alert'), 1280);
+    assert.equal(await page.locator('[data-result-table]').count(), 0);
+    assert.equal(calls.length, 2);
+  });
 });
 
 test('dynamic grouped view resets on key change and does not calculate automatically after expiry', async () => {
@@ -1609,7 +2156,8 @@ test('an expired keyed view recovers after selecting the same object from refres
   }
 });
 
-test('a dependent rows error resets the selector owner and preserves independent results', async () => {
+for (const retry of [false, true]) test('a dependent rows error resets the selector owner and preserves independent results' +
+  (retry ? ' after view expiry' : ''), async () => {
   const width = 1280;
   const key = 'k_' + 'A'.repeat(43);
   const block = { ...grouped(table('Dependent rows', 'all')), viewerBlock: 'table-2', viewerSelectors: [keyed.name] };
@@ -1627,6 +2175,7 @@ test('a dependent rows error resets the selector owner and preserves independent
         awaitingSelection: !q.selections.length
       }]);
     }
+    if (q.table === block.name && expire && retry && q.viewId) return expiredView;
     if (q.table === block.name && expire) return { status: 404, body: {
       reason: 'table_key_unavailable', diagnostics: { selectorOwner: { table: keyed.name, parameter: 'choice' } }
     } };
@@ -1652,6 +2201,12 @@ test('a dependent rows error resets the selector owner and preserves independent
     assert.equal(await dependent.locator('[data-large-rows]').textContent(), '');
     assert.equal(await independent.getAttribute('data-retained'), 'yes');
     assert.equal(optionsReads, 1, 'recovery must not open the picker automatically');
+    if (retry) {
+      const rebuilt = calls.filter(({ query }) => query?.table === block.name).at(-1).query;
+      assert.equal(rebuilt.viewId, undefined);
+      assert.equal(rebuilt.view, undefined);
+      assert.deepEqual(rebuilt.selections, [[keyed.name, key]]);
+    }
 
     expire = false;
     await choose.press('Enter');

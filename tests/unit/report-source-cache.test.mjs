@@ -1,0 +1,233 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import test from 'node:test';
+import { prepareReportClassAccess } from '../../scripts/report-class-access.mjs';
+import { areReportSourceVersionsCurrent } from '../../scripts/report-source-redis.mjs';
+import {
+  createVerifiedSourceCache, dependencyMapWithHash, executeExpandRelations, executeSelectCards, verifiedSourceRefsCurrent
+} from '../../scripts/dev-proxy-server.mjs';
+
+const limits = { maxRows: 10, maxClasses: 10, maxRestCalls: 100, maxRelationsPerCard: 5 };
+const select = { type: 'selectCards', as: 'items', className: 'Asset' };
+const expand = { type: 'expandRelations', as: 'sites', from: 'items', domain: 'At', targetClass: 'Site' };
+const table = { name: 'items', columns: ['Code'] };
+const relation = { _id: 7, _domain: 'At', _sourceType: 'Asset', _sourceId: 1, _destinationType: 'Site', _destinationId: 2 };
+const response = (data, total = data?.length) => ({ ok: true, statusCode: 200,
+  json: { success: true, data, meta: { total } } });
+
+// Keep the real Redis codec, including key hashing, timestamps and version fences.
+function sourceStore() {
+  const entries = new Map();
+  const leases = new Map();
+  let sequence = 0;
+  const command = async ([op, script, count, key, ...args]) => {
+    if (op === 'INCR') return ++sequence;
+    if (op === 'SET') {
+      if (leases.has(script)) return null;
+      leases.set(script, count);
+      return 'OK';
+    }
+    assert.equal(op, 'EVAL');
+    if (key.includes(':lease:')) return Number(leases.get(key) === args[0] && leases.delete(key));
+    if (script.includes('version ~= ARGV[i + 1]')) {
+      return Number(args.every((id, i) => i % 2 || entries.get(id)?.version === args[i + 1]));
+    }
+    if (count === 2) {
+      const [lease, id, , , payload, , , token] = args;
+      assert.equal(leases.get(lease), token);
+      const data = JSON.parse(payload);
+      if (entries.get(id)?.readOrder >= data.readOrder) return 'superseded';
+      entries.set(id, data);
+      return 'stored';
+    }
+    const entry = entries.get(args[0]);
+    if (!entry || entry.freshUntil <= Date.now()) return null;
+    if (script.includes('return version')) return entry.startedAt < args[1] ? null : entry.version;
+    if (args[2] && args[2] !== entry.version || entry.startedAt < args[3]) return null;
+    return [JSON.stringify(entry), entry.retentionCap];
+  };
+  return { command, entries };
+}
+
+function fixture() {
+  const store = sourceStore();
+  const metadata = (name) => ({ name, active: true, _can_read: true });
+  const fields = ['Code', 'Description'].map((name) => ({ ...metadata(name), type: 'string' }));
+  const classes = ['Asset', 'Site', 'Other'].map(metadata);
+  const data = {
+    attributes: { Asset: [...fields, { ...metadata('SiteId'), type: 'reference', targetClass: 'Site' }], Site: fields, Other: fields },
+    list: response([{ _id: 1, Code: 'first', SiteId: 2 }]), relations: response([relation]),
+    card: response({ _id: 2, Code: 'related' })
+  };
+  const reads = { lists: 0, relations: 0, cards: 0 };
+  const upstream = async (path) => {
+    const route = path.split('?')[0];
+    if (route.endsWith('/classes')) return response(classes);
+    if (route.endsWith('/attributes')) return response(data.attributes[route.split('/').at(-2)]);
+    if (route.endsWith('/domains/At')) return response({ ...metadata('At'), source: 'Asset', destination: 'Site' });
+    if (route.endsWith('/Asset/cards')) { reads.lists++; return data.list; }
+    if (route.endsWith('/Asset/cards/1/relations')) { reads.relations++; return data.relations; }
+    if (route.endsWith('/Site/cards/2')) { reads.cards++; return data.card; }
+    const item = classes.find(({ name }) => route.endsWith('/classes/' + name));
+    assert.ok(item, path);
+    return response(item);
+  };
+  const create = async ({ mode = 'permissionOnly', user = 'one', role = 'A', tenant = 'demo', ttlSeconds = 60,
+    steps = [select], tables = [table], code = 'First', ...options } = {}) => {
+    const spec = { version: 1, steps, result: { tables } };
+    const proof = mode === 'privateUser' ? null : await prepareReportClassAccess({ spec, mode, request: upstream });
+    if (proof) assert.equal(proof.ok, true, proof.reason);
+    const state = createVerifiedSourceCache('session-' + user, 'root', { code, spec }, { username: user, role, tenant },
+      { enabled: true, scopeMode: mode, ttlSeconds, shareMode: mode === 'privateUser' ? 'user' : 'endpoint' },
+      { proof, deadlineAt: Date.now() + 2000, ...options });
+    state.command = store.command;
+    const request = Object.assign((path) => upstream(path), {
+      reportSourceCache: state, getRestCallBreakdown: () => ({ ...reads }), maxRelationsPerCard: limits.maxRelationsPerCard
+    });
+    const dependencies = dependencyMapWithHash(proof?.executionSpec || spec);
+    return {
+      state,
+      select: (step = steps[0]) => executeSelectCards(request, step, {}, {}, limits, dependencies, new Set(), false, null, [], { cache: state }),
+      expand: () => executeExpandRelations(request, expand, {}, { items: { rows: [{ Class: 'Asset', _id: 1 }] } }, limits)
+    };
+  };
+  return { create, data, reads, store };
+}
+
+test('verified lists share across reports, policies and roles but not across permissions, filters or tenants', async () => {
+  const { create, data, reads, store } = fixture();
+  data.list.json.data[0].NotInSchema = 'unproved';
+  const first = await create();
+  assert.equal((await first.select()).rows[0].Code, 'first');
+  const extra = { ...select, as: 'extra', className: 'Other' };
+  const second = await create({ steps: [select, extra], code: 'Second', role: 'B', user: 'two', mode: 'visibilityHash' });
+  assert.equal((await second.select()).rows[0].Code, 'first');
+  assert.deepEqual(second.state.reads, new Set(['hit']));
+  assert.equal(second.state.skipResultCache, false);
+  assert.deepEqual(first.state.refs, second.state.refs);
+  assert.equal(first.state.refs.size, 1);
+  assert.match([...first.state.refs.keys()][0], /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(JSON.stringify([...store.entries.values()]), /unproved|session-one/);
+  await (await create({ tenant: 'other' })).select();
+  const filtered = { ...select, filters: [{ path: '_id', op: 'equals', value: 1 }] };
+  await (await create({ steps: [filtered] })).select();
+  data.attributes.Asset[1] = { ...data.attributes.Asset[1], _can_read: false };
+  data.list.json.data[0].Description = 'unproved';
+  const limited = await create();
+  await limited.select();
+  assert.equal(limited.state.skipResultCache, false);
+  assert.deepEqual(limited.state.reads, new Set(['miss']));
+  assert.doesNotMatch(JSON.stringify([...store.entries.values()]), /unproved/);
+  assert.equal(reads.lists, 4);
+});
+
+test('privateUser needs no proof, isolates sessions, and cannot populate an attested source', async () => {
+  const { create, reads } = fixture();
+  const mode = 'privateUser';
+  await (await create({ mode })).select();
+  await (await create({ mode, code: 'Second' })).select();
+  await (await create({ mode, user: 'two' })).select();
+  await (await create()).select();
+  assert.equal(reads.lists, 3);
+});
+
+test('the consumer TTL is measured from the scan, not from a hit; generation and epoch invalidate independently', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const { create, reads, store } = fixture();
+  const start = Date.now();
+  await (await create({ ttlSeconds: 1 })).select();
+  assert.equal([...store.entries.values()][0].retentionCap, start + 600 * 3600_000);
+  t.mock.timers.tick(1100);
+  const longer = await create({ ttlSeconds: 10 });
+  await longer.select();
+  assert.equal(longer.state.expiresAt, start + 10_000);
+  assert.equal(reads.lists, 1);
+  await (await create({ ttlSeconds: 1 })).select();
+  const refreshOrder = await store.command(['INCR']);
+  // All reads on either side of this fence share a wall-clock millisecond.
+  await (await create({ refreshOrder })).select();
+  await (await create({ refreshOrder })).select();
+  const templateEpoch = randomUUID();
+  await (await create({ templateEpoch })).select();
+  await (await create({ templateEpoch })).select();
+  assert.equal(reads.lists, 4);
+});
+
+const related = { steps: [select, expand], tables: [{ name: 'sites', columns: ['Code'] }] };
+
+test('a reference path preserves the id without sharing unproved nested attributes or labels', async () => {
+  const { create, data, reads, store } = fixture();
+  data.attributes.Site = [{ name: 'Code', active: true, _can_read: true, type: 'string' }];
+  data.list.json.data[0].SiteId = { _id: 2, _description: 'unproved', Private: 'unproved' };
+  data.list.json.data[0]._SiteId_description = 'unproved';
+  const path = { ...select, columns: ['SiteId.Code'] };
+  for (const user of ['one', 'two']) {
+    const report = await create({ user, steps: [path], tables: [{ ...table, columns: ['SiteId.Code'] }] });
+    assert.equal((await report.select()).rows[0]['SiteId.Code'], 'related');
+    assert.equal(report.state.skipResultCache, false);
+  }
+  assert.deepEqual(reads, { lists: 1, relations: 0, cards: 1 });
+  assert.doesNotMatch(JSON.stringify([...store.entries.values()]), /unproved/);
+});
+
+test('complete relations and Reference reads share versions; refreshing one list leaves unrelated versions intact', async () => {
+  const { create, data, reads, store } = fixture();
+  const cold = await create(related);
+  await cold.select();
+  assert.equal((await cold.expand()).rows[0].Code, 'related');
+  assert.equal(cold.state.refs.size, 3);
+  const warm = await create({ ...related, user: 'two', role: 'B' });
+  await warm.select();
+  assert.equal((await warm.expand()).rows[0].Code, 'related');
+  assert.deepEqual(warm.state.refs, cold.state.refs);
+  const refresh = await create({ ...related, refresh: true });
+  data.list = response([{ _id: 1, Code: 'refreshed', SiteId: 2 }]);
+  await refresh.select();
+  assert.equal((await refresh.select()).rows[0].Code, 'refreshed');
+  const current = (refs) => areReportSourceVersionsCurrent(store.command, cold.state.namespace, refs);
+  const refs = [...cold.state.refs];
+  assert.equal(await current(refs), false);
+  assert.equal(await current(refs.slice(1)), true);
+  assert.equal(await current([...refresh.state.refs]), true);
+  const path = { ...select, columns: ['SiteId.Code'] };
+  const reference = await create({ steps: [path], tables: [{ ...table, columns: ['SiteId.Code'] }] });
+  assert.equal((await reference.select()).rows[0]['SiteId.Code'], 'related');
+  assert.deepEqual(reads, { lists: 2, relations: 1, cards: 1 });
+});
+
+test('absent proof, partial or conflicting reads, and Redis failure do not publish a result', async () => {
+  for (const scenario of ['missing-proof', 'no-total', 'truncated', 'domain', 'related-id', 'redis']) {
+    const { create, data, reads } = fixture();
+    const { state, select, expand } = await create({ ...related, ...(scenario === 'missing-proof' ? { proof: null } : {}) });
+    if (scenario === 'no-total') delete data.list.json.meta.total;
+    if (scenario === 'truncated') data.relations.json.meta.total = 3;
+    if (scenario === 'domain') data.relations.json.data[0] = { ...relation, _domain: 'Other' };
+    if (scenario === 'related-id') data.card.json.data._id = 99;
+    if (scenario === 'redis') state.command = async () => { throw new Error('offline'); };
+    if (['truncated', 'domain', 'related-id'].includes(scenario)) await expand();
+    else await select();
+    assert.equal(state.skipResultCache, true, scenario);
+    assert.equal(state.reads.has('bypass'), true, scenario);
+    if (scenario === 'truncated' || scenario === 'related-id') {
+      // A complete card remains reusable independently of a truncated relation page, and vice versa.
+      assert.equal(state.refs.size, 1, scenario);
+      await (await create(related)).expand();
+      assert.equal(reads.relations, scenario === 'truncated' ? 2 : 1);
+      assert.equal(reads.cards, scenario === 'related-id' ? 2 : 1);
+    } else assert.equal(state.refs.size, 0, scenario);
+  }
+});
+
+test('a full version budget does not fail execution or issue a check larger than Redis accepts', async () => {
+  const { create } = fixture();
+  const { state, select } = await create();
+  for (let i = 0; i < 1024; i++) state.refs.set(String(i).padStart(64, '0'), randomUUID());
+  assert.equal((await select()).rows[0].Code, 'first');
+  assert.equal(state.refs.size, 1024);
+  assert.equal(state.skipResultCache, true);
+  assert.equal(await verifiedSourceRefsCurrent([], Date.now() + 1000), true);
+  assert.equal(await verifiedSourceRefsCurrent([...state.refs], Date.now() - 1), false);
+  assert.equal(await verifiedSourceRefsCurrent([...state.refs, ['f'.repeat(64), randomUUID()]]), false);
+  assert.equal(await verifiedSourceRefsCurrent([...state.refs, ['0'.repeat(64), randomUUID()]]), false);
+  assert.equal(await verifiedSourceRefsCurrent([['non-opaque-key', randomUUID()]]), false);
+});

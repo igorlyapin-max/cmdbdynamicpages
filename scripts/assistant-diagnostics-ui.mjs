@@ -4,11 +4,13 @@ export function createAssistantDiagnosticsUi(deps) {
     ru: {
       title: 'Захват диагностики', off: 'Выключено', basic: 'Основная', verbose: 'Подробная', mode: 'Режим захвата',
       apply: 'Применить режим', refresh: 'Обновить', clear: 'Удалить записи', search: 'Найти записи', request: 'Request ID / ID обновления', template: 'Шаблон',
-      scope: 'Записываются операции Assistant и обновление отчётов. Обновление отчёта не сохраняет строки, значения параметров или тела HTTP.',
+      scope: 'Записываются операции Assistant, обновления отчётов и ошибки загрузки страниц таблиц. В диагностике отчётов нет строк, значений параметров и тел HTTP.',
+      details: 'Детали группы', pageTrace: 'Диагностика страницы таблицы', refreshStatus: 'Обновить статус',
+      request_timeout: 'Истекло время ожидания браузера',
       reportTrace: 'Диагностика обновления отчёта', browserUnconfirmed: 'Подтверждение от браузера не получено.',
       run: 'Пересчёт отчёта', snapshot: 'Обновление снимка', options: 'Варианты выбора', dependents: 'Зависимые блоки', rows: 'Страница строк', browser: 'Результат на экране',
       completed: 'Выполнено сервером', in_progress: 'Сервер выполняет запрос', rejected: 'Запрос отклонён', incomplete: 'Результат неполный', refresh_wait: 'Пауза между обновлениями',
-      response_not_sent: 'Ответ не сформирован', refresh_not_acknowledged: 'Пересчёт не подтверждён',
+      response_not_sent: 'Соединение закрыто до отправки ответа', refresh_not_acknowledged: 'Пересчёт не подтверждён',
       commit_unknown: 'Результат записи неизвестен', display_replaced: 'Данные на экране заменены', display_preserved: 'Сохранены прежние данные на экране',
       display_cleared: 'Отчёт недоступен на экране', display_unconfirmed: 'Отображение новых данных не подтверждено',
       access_denied: 'Нет доступа к данным', cancelled: 'Обновление прервано',
@@ -26,7 +28,9 @@ export function createAssistantDiagnosticsUi(deps) {
     en: {
       title: 'Diagnostic capture', off: 'Off', basic: 'Basic', verbose: 'Verbose', mode: 'Capture mode',
       apply: 'Apply mode', refresh: 'Refresh', clear: 'Delete records', search: 'Find records', request: 'Request ID / Refresh ID', template: 'Template',
-      scope: 'Captures Assistant operations and report refreshes. Report refresh traces do not store rows, parameter values or HTTP bodies.',
+      scope: 'Captures Assistant operations, report refreshes and table page failures. Report traces do not store rows, parameter values or HTTP bodies.',
+      details: 'Group details', pageTrace: 'Table page diagnostics', refreshStatus: 'Refresh status',
+      request_timeout: 'Browser timeout',
       reportTrace: 'Report refresh diagnostics', browserUnconfirmed: 'Confirmation from the browser was not received.',
       run: 'Report execution', snapshot: 'Snapshot refresh', options: 'Selector options', dependents: 'Dependent blocks', rows: 'Table page', browser: 'Displayed result',
       completed: 'Completed on the server', in_progress: 'Running on the server', rejected: 'Request rejected', incomplete: 'Incomplete result', refresh_wait: 'Refresh cooldown',
@@ -61,14 +65,13 @@ export function createAssistantDiagnosticsUi(deps) {
   const path = (suffix) => deps.apiPrefix + '/assistant/diagnostics/' + suffix;
   const query = () => '?root=' + encodeURIComponent(sync());
   const id = (trace) => String(trace && (trace.id || trace.traceId) || '');
-  const reportStage = (trace) => typeof trace?.action === 'string' && trace.action.startsWith('report-refresh.')
-    ? trace.action.slice('report-refresh.'.length) : '';
+  const reportStage = (trace) => /^report-(?:refresh|page)\.(\w+)$/.exec(trace?.action)?.[1] || '';
   const reportResult = (trace) => [
     trace.statusCode ? 'HTTP ' + trace.statusCode : '',
     text(trace.refreshOutcome || trace.status || ''),
     trace.snapshotOutcome && trace.snapshotOutcome !== 'not_applicable'
       ? text(trace.snapshotOutcome === 'unknown' ? 'snapshotUnknown' : trace.snapshotOutcome) : '',
-    trace.refreshCode
+    trace.refreshCode === 'request_timeout' ? text(trace.refreshCode) : trace.refreshCode
   ].filter(Boolean).join(' · ');
   function redraw() {
     if (typeof document === 'undefined') return;
@@ -111,7 +114,8 @@ export function createAssistantDiagnosticsUi(deps) {
     const traceId = id(trace);
     const spans = Array.isArray(trace.spans) ? trace.spans : [];
     const partial = trace.truncated || trace.capture?.truncated || trace.capture?.omitted || trace.diagnostics?.truncated || trace.diagnostics?.omitted || trace.omissions?.length;
-    return '<section data-assistant-debug-trace="' + e(traceId) + '"><h4>' + e(text(reportStage(trace) ? 'reportTrace' : 'trace')) + '</h4>'
+    const title = trace.action?.startsWith('report-page.') ? 'pageTrace' : reportStage(trace) ? 'reportTrace' : 'trace';
+    return '<section data-assistant-debug-trace="' + e(traceId) + '"><h4>' + e(text(title)) + '</h4>'
       + '<p class="code-inline">' + e(String(trace.requestId || traceId)) + '</p>'
       + (partial ? '<p class="notice warning">' + e(text('partial')) + '</p>' : '')
       + (['running', 'in_progress'].includes(trace.status) ? '<p role="status">' + e(text('progress')) + '</p>' : '')
@@ -131,7 +135,7 @@ export function createAssistantDiagnosticsUi(deps) {
       + [['Off', 'off'], ['Basic', 'basic'], ['Verbose', 'verbose']].map(([value, key]) => '<option value="' + value + '"' + (ui.mode === value ? ' selected' : '') + '>' + e(text(key)) + '</option>').join('')
       + '</select></label></div><div class="toolbar"><button type="button" data-action="assistant-debug-apply"' + (ui.busy ? ' disabled' : '') + '>' + e(text('apply')) + '</button>'
       + '<button type="button" data-action="assistant-debug-save-policy"' + (ui.busy ? ' disabled' : '') + '>' + e(text('savePolicy')) + '</button>'
-      + '<button type="button" data-action="assistant-debug-status"' + (ui.busy ? ' disabled' : '') + '>' + e(text('refresh')) + '</button>'
+      + '<button type="button" data-action="assistant-debug-status"' + (ui.busy ? ' disabled' : '') + '>' + e(text('refreshStatus')) + '</button>'
       + '<button type="button" class="danger" data-action="assistant-debug-clear"' + (ui.busy ? ' disabled' : '') + '>' + e(text('clear')) + '</button></div>'
       + '<p role="status">' + e(ui.busy ? text('loading') : status ? text(mode === 'Verbose' && active ? 'verbose' : mode === 'Basic' && active ? 'basic' : 'off') + (status.activeUntil ? ' · ' + text('until') + ': ' + status.activeUntil : '') : text('unknown')) + '</p>'
       + (status ? '<p class="muted">' + e(text('stored') + ': ' + String(status.storedBytes ?? status.storageBytes ?? '—') + (status.evictedCount === undefined ? '' : ' · ' + text('evicted') + ': ' + String(status.evictedCount))) + '</p>' : '')
@@ -142,7 +146,7 @@ export function createAssistantDiagnosticsUi(deps) {
       + '<div class="table-wrap" style="max-width:100%;min-width:0;overflow-x:auto"><table class="compact"><thead><tr>' + ['time', 'request', 'template', 'phase', 'status'].map((key) => '<th>' + e(text(key)) + '</th>').join('') + '<th></th></tr></thead><tbody>'
       + (ui.traces.length ? ui.traces.map((trace) => '<tr><td>' + e(String(trace.startedAt || '')) + '</td><td class="code-inline">' + e(String(trace.requestId || '')) + '</td><td>' + e(String(trace.templateCode || '')) + '</td><td>' + e(reportStage(trace) ? text(reportStage(trace)) : String(trace.action || trace.phase || '')) + '</td><td>' + e(reportStage(trace) ? reportResult(trace) : String(trace.statusCode || trace.status || '')) + '</td><td><button type="button" data-action="assistant-debug-open" data-trace-id="' + e(id(trace)) + '">' + e(text('open')) + '</button></td></tr>').join('') : '<tr><td colspan="6">' + e(text('empty')) + '</td></tr>')
       + '</tbody></table></div>' + (ui.searchedRequestId && ui.searchedRequestId === ui.requestId &&
-        ui.traces.some((trace) => reportStage(trace)) && !ui.traces.some((trace) => reportStage(trace) === 'browser')
+        ui.traces.some((trace) => trace.action?.startsWith('report-refresh.')) && !ui.traces.some((trace) => reportStage(trace) === 'browser')
         ? '<p role="status">' + e(text('browserUnconfirmed')) + '</p>' : '') + renderTrace(ui.trace);
   }
   function render(policyFields = '') {

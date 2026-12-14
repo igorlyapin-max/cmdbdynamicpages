@@ -14,6 +14,7 @@ const names = [
   'stageTemplateTransfer', 'exportTemplateTransfer', 'handleTemplateTransferChange', 'captureTemplateEditorSnapshot',
   'saveTemplate', 'saveTemplateSnapshot', 'readEditorPayload', 'runtimeSettingsScope', 'runtimeSettingsScopeIsCurrent',
   'readTemplateCode', 'readTemplateDescription', 'readTemplateActive', 'renderTemplateEditor', 'renderTemplateCopySelector',
+  'renderReportExportEditor', 'renderReportExportRows', 'readReportExportRows', 'validateReportExports', 'reportExportTypes',
   'stagedTemplateTransfer', 'templateVersionOwner', 'templateVersionOwnerIsCurrent', 'fetchVersions', 'loadVersion', 'renderVersions',
   'clearDraftExecutionState', 'selectedExtractionSource', 'renderActionButton', 'publishModelForSpec',
   'templateWriteKey', 'templateWritePending', 'templateTransferActionState', 'templateSaveBlockTitle', 'templateSavedInactive', 'templatePublishBlockTitle',
@@ -120,6 +121,7 @@ function firstResultTable(spec) { return spec.result?.tables?.[0] || {}; }
 function finalResultTableForSpec(spec) { return firstResultTable(spec); }
 function finalBaseResultAlias(spec) { return getStoredVisualModel(spec, 'viewComposer')?.source?.alias || firstResultTable(spec).name || ''; }
 function resultTablesForSpec(spec) { return spec.result?.tables || []; }
+function reportExportSources(spec) { return { stages: [], tables: resultTablesForSpec(spec) }; }
 function renderExtractionResultOptions(value, spec, tables, options) {
   return renderColumnSelectOptions(options ? options.map(option => option.name) : [...new Set([value, ...(tables || []).map(table => table.name)])], value);
 }

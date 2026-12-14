@@ -1423,7 +1423,9 @@ paths:
               properties:
                 outcome: { type: string, enum: [display_replaced, display_preserved, display_cleared, display_unconfirmed, access_denied, cancelled, refresh_wait] }
                 phase: { type: string, enum: [run, options, dependents, rows, snapshot, render] }
-                reason: { type: string, enum: [http_error, network_error, unexpected_response, none] }
+                reason: { type: string, enum: [http_error, network_error, request_timeout, unexpected_response, none] }
+                clientTimeoutMs: { type: integer, minimum: 0, maximum: 2147483647 }
+                clientDurationMs: { type: integer, minimum: 0, maximum: 2147483647 }
                 httpRequestId: { type: string, format: uuid }
       responses:
         "202":
@@ -1448,13 +1450,15 @@ paths:
       - $ref: "#/components/parameters/RuntimeSnapshotParams"
       - $ref: "#/components/parameters/RuntimeTableRequest"
       - $ref: "#/components/parameters/ReportRefreshId"
+      - $ref: "#/components/parameters/PageTimeout"
     get:
       x-flow-id: OAPI60
       tags: [runtime]
       summary: Искать варианты и читать страницу таблицы под текущей сессией
       description: >
-        Для таблиц с presentation.largeTable. Динамический расчёт запускается
-        при чтении первой страницы; дальнейшие страницы и детали читаются по
+        Для таблиц с presentation.largeTable. При чтении первой страницы
+        проверяются права и готовый индекс; при промахе выполняется расчёт.
+        Дальнейшие страницы и детали читаются по
         viewId, привязанному к сессии, версии шаблона, параметрам и ключу.
         Для динамического результата selections передаёт пары [имя таблицы,
         ключ из options] селекторов, от которых зависит таблица. При открытии
@@ -1472,7 +1476,16 @@ paths:
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404":
           $ref: "#/components/responses/RuntimeViewerNotFound"
-        "409": { description: Приватный просмотр истёк или больше не соответствует запросу }
+        "409":
+          description: Просмотр истёк или больше не соответствует запросу. Только recoverable=true разрешает повторное открытие без viewId.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reason: { type: string }
+                  message: { type: string }
+                  recoverable: { type: boolean }
         "422":
           $ref: "#/components/responses/RuntimeTableBudgetExceeded"
         "429": { description: Заняты слоты выполнения }
@@ -1484,13 +1497,16 @@ paths:
       - $ref: "#/components/parameters/RuntimeSnapshotParams"
       - $ref: "#/components/parameters/RuntimeTableRequest"
       - $ref: "#/components/parameters/ReportRefreshId"
+      - $ref: "#/components/parameters/PageTimeout"
     get:
       x-flow-id: OAPI61
       tags: [runtime]
       security: []
       summary: Искать варианты и читать страницу из опубликованного снимка
       description: >
-        Не вызывает CMDBuild. Доступна только автоматически выбранная или
+        Чтение снимка не зависит от CMDBuild. При активном захвате для записи
+        ошибки вне обновления отдельно проверяется сессия, если передана cookie.
+        Доступна только автоматически выбранная или
         явно назначенная итоговая таблица. Ревизия открытого снимка
         проверяется для строк, вариантов селектора и раскрываемых деталей.
       responses:
@@ -1927,8 +1943,10 @@ paths:
         Assistant capture применяется только к Extraction: includeDiagrams=false,
         непустой extractionSource и без executionScope=diagrams. Trace scope задаётся
         query-параметром root и кодом черновика (в том числе template.code).
-        Verbose trace хранит структурное описание и счётчики, но не параметры,
-        карточки или тексты ошибок выполнения.
+        В Extraction result.trace[].sourceRead.filters содержит сведения о маршруте
+        и локальных проверках условий selectCards (до 64 условий на запрос).
+        Basic хранит структуру и счётчики, Verbose также типы и признаки значений
+        без текста параметров, карточек и сообщений ошибок выполнения.
       security:
         - cmdbuildCookie: []
           csrfHeader: []
@@ -2797,6 +2815,26 @@ components:
               limit: { type: integer, minimum: 1, maximum: 100 }
               incomplete: { type: boolean }
               viewId: { type: string }
+              pageCache:
+                type: object
+                description: Фактический способ подготовки страницы. view означает повторное чтение подготовленной таблицы, не обязательно из Redis.
+                required: [status]
+                properties:
+                  status: { type: string, enum: [built, hit, bypass, view, snapshot] }
+                  reason: { type: string, enum: [access, unsupported_plan, disabled, incomplete, unavailable, size, composed, source_only, metadata_permission_unconfirmed, metadata_unconfirmed] }
+                  sourceStatus: { type: string, enum: [hit, miss, bypass, mixed, not_read] }
+                  sourceReason: { type: string, enum: [disabled, result_only, unavailable, no_source, source_restriction_policy, row_budget, incomplete_source, not_stored] }
+                  sourceCreatedAt: { type: string, format: date-time, description: Время чтения самого раннего из использованных источников L1 }
+                  sourceExpiresAt: { type: string, format: date-time }
+                  bytes: { type: integer, minimum: 0 }
+                  rows: { type: integer, minimum: 0 }
+                  scope: { type: string, enum: [endpoint, per-user] }
+                  dependencies:
+                    type: object
+                    properties:
+                      classes: { type: integer, minimum: 0 }
+                      domains: { type: integer, minimum: 0 }
+                      fields: { type: integer, minimum: 0 }
               tableCache:
                 type: object
                 description: Время записи и истечения подтверждённого кэша результата динамической таблицы. Не является сроком жизни viewId.
@@ -3242,6 +3280,12 @@ components:
         type: string
         pattern: "^[A-Za-z][A-Za-z0-9_]*$"
         example: Cst_QueryTool
+    PageTimeout:
+      name: X-CMDP-Page-Timeout-Ms
+      in: header
+      required: false
+      description: Бюджет ожидания Viewer для диагностики. Не меняет лимиты сервера.
+      schema: { type: integer, minimum: 1, maximum: 2147483647 }
     ReportRefreshId:
       name: X-CMDP-Refresh-ID
       in: header
@@ -3556,7 +3600,7 @@ components:
           description: Имя итоговой таблицы, в том числе при расчёте её селектора. Пустая строка означает диагностику отчёта в целом.
         phase:
           type: string
-          enum: [selector, rows, index, commit]
+          enum: [access, selector, rows, index, commit]
           description: >
             selector — варианты выбора, rows — расчёт отчёта или строк постраничной
             таблицы, index — индекс таблицы,
@@ -4109,6 +4153,7 @@ components:
           properties:
             kind: { type: string, enum: [dynamic, public, personal] }
             pageSize: { type: integer, minimum: 1, maximum: 100 }
+            executionTimeoutMs: { type: integer, description: Лимит выполнения динамической страницы без клиентского запаса времени. }
             snapshotRevision: { type: string }
             viewId: { type: string }
         template:
@@ -5246,6 +5291,12 @@ components:
       type: object
       required: [spec]
       properties:
+        parameterOverrides:
+          type: array
+          maxItems: 50000
+          items:
+            type: string
+          description: Имена параметров с ручным вводом для диагностики Extraction. Не влияют на выполнение.
         spec:
           type: object
           x-input-collection-policy: full-spec

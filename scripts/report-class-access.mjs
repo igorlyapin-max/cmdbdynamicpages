@@ -3,6 +3,7 @@ import { resolveTemplateParameters } from './template-parameters.mjs';
 import { normalizeLargeTablePresentation } from './report-table-pages.mjs';
 import { validateEdgeAggregation } from './diagram-edge-aggregation.mjs';
 import { validReportFunctionOutput } from './report-functions.mjs';
+import { isCommonUnionOutputAvailable } from './assistant-object-flow.mjs';
 
 const REST = '/cmdbuild/services/rest/v3';
 const FIELD = /^[\p{L}_][\p{L}\p{N}_]*$/u;
@@ -11,9 +12,14 @@ const CARD_FIELDS = new Set(['Class', '_id', 'Id']);
 const RELATION_FIELDS = new Set(['SourceClass', 'SourceId', 'Domain',
   'RelationId', 'RelationDirection', 'RelationSourceSide', 'RelatedClass', 'RelatedId', 'RelatedReadStatus']);
 const FILTER_KEYS = ['path', 'column', 'attribute', 'field', 'op', 'operator', 'value', 'values', 'valueParam',
-  'valuesParam', 'valueExpression', 'skipIfParamMissing', 'scope', 'caseSensitive', 'compareById', 'compareAs', 'negate'];
+  'valuesParam', 'valueExpression', 'regexExpression', 'regex', 'skipIfParamMissing', 'scope', 'caseSensitive', 'compareById', 'compareAs', 'negate'];
 const OPERATORS = new Set(['equals', 'notEquals', 'in', 'notIn', 'contains', 'notContains', 'startsWith', 'endsWith',
-  'gt', 'gte', 'lt', 'lte', 'exists', 'notExists', 'isIpv4', 'isIpv4Network', 'ipv4InNetwork']);
+  'gt', 'gte', 'lt', 'lte', 'exists', 'notExists', 'isIpv4', 'isIpv4Network', 'ipv4InNetwork', 'matches']);
+const MATCH_OPERATORS = new Set(['equals', 'notEquals', 'contains', 'regexMatch', 'ipv4InCidr', 'ipv4InRange',
+  'ipv4CidrOverlaps', 'ipv4CidrContains']);
+const MATCH_KEYS = ['with', 'rules', 'where', 'caseSensitive'];
+// Self-matches can double the number of output columns at every step.
+const MAX_PROOF_COLUMNS = 10000;
 const BASIC_STEP = ['type', 'as', 'label', 'purpose', 'managedBy', 'limit'];
 const SELECT_STEP = [...BASIC_STEP, 'className', 'classNameParam', 'filters', 'where', 'filterJoin', 'columns',
   'cardColumns', 'outputColumns', 'scanLimit', 'deduplicateCards', 'dedupeCards'];
@@ -25,7 +31,8 @@ const EXPAND_STEP = [...BASIC_STEP, 'from', 'domain', 'domainParam', 'targetClas
 const LOOKS = ['title', 'titleAlign', 'density', 'fontSize', 'zebra', 'sortable', 'filters', 'sortDirection'];
 const TABLE = [...LOOKS, 'name', 'columns', 'columnLabels', 'published', 'label', 'emptyText', 'titleParam', 'mode', 'view', 'presentation',
   'sortColumn', 'groupBy', 'rowGroups'];
-const TABLE_PRESENTATION = [...LOOKS, 'sortColumn', 'groupBy', 'rowGroups'];
+const TABLE_PRESENTATION = [...LOOKS, 'mode', 'hideTitle', 'hideGroupColumn', 'sortColumn', 'groupBy', 'rowGroups',
+  'splitSubtables', 'groupTitleColumnLabel', 'groupTitleTemplate', 'rowGroupBy', 'columnLinks'];
 const DIAGRAM_FIELDS = {
   nodeMappings: ['id', 'label', 'code', 'group', 'parent', 'href'],
   groupMappings: ['id', 'label', 'code', 'parent'],
@@ -75,11 +82,20 @@ function oneOf(object, keys) {
 }
 
 function deniedMetadata(value) {
-  return value?._can_read === false || value?.permissions?._can_read === false;
+  return value?._can_read === false || value?.permissions?._can_read === false ||
+    value?.canRead === false || value?.permissions?.canRead === false;
+}
+
+function confirmMetadata(value, requireRead = true) {
+  if (deniedMetadata(value)) return;
+  const flags = [value._can_read, value.permissions?._can_read];
+  if (typeof value.active !== 'boolean' || value.permissions !== undefined && !record(value.permissions) ||
+      flags.some((flag) => flag !== undefined && typeof flag !== 'boolean') ||
+      requireRead && value.active && !flags.includes(true)) fail('metadata_permission_unconfirmed');
 }
 
 function attributeShape(attribute) {
-  return [attribute?.active !== false, !deniedMetadata(attribute), attribute?.type ?? null,
+  return [attribute.active === true, !deniedMetadata(attribute), attribute?.type ?? null,
     attribute?.targetClass ?? attribute?.targetType ?? null, attribute?.lookupType ?? null,
     attribute?.multiple === true || attribute?.multiValued === true];
 }
@@ -92,15 +108,43 @@ function sorted(values) {
   return [...values].sort(compare);
 }
 
-function catalogMap(items, check) {
-  const map = new Map();
-  const folded = new Set();
-  for (const item of items) {
-    if (!record(item) || !check(item.name) || folded.has(item.name.toLowerCase())) fail('metadata_unconfirmed');
-    folded.add(item.name.toLowerCase());
-    map.set(item.name, item);
-  }
-  return map;
+function pageNumber(value) {
+  if (typeof value === 'string' && /^\d+$/.test(value)) value = Number(value);
+  if (!Number.isSafeInteger(value) || value < 0) fail('metadata_unconfirmed');
+  return value;
+}
+
+function matchingPairs(step) {
+  const rules = step[oneOf(step, ['rules', 'where'])];
+  if (!Array.isArray(rules) || !rules.length || ![undefined, 'all', 'any'].includes(step.ruleJoin)) fail();
+  return rules.map((rule) => {
+    only(rule, ['action', 'scope', 'negate', 'not', 'operator', 'op', 'left', 'right',
+      'leftColumn', 'leftField', 'leftRegex', 'rightColumn', 'rightField', 'rightRegex']);
+    const operator = oneOf(rule, ['operator', 'op']);
+    if (operator && !MATCH_OPERATORS.has(rule[operator])) fail();
+    const side = (key) => {
+      const binding = oneOf(rule, [key, key + 'Column', key + 'Field']);
+      let name = rule[binding];
+      if (binding === key) {
+        only(name, ['column', 'field', 'path', 'regex']);
+        name = name[oneOf(name, ['column', 'field', 'path'])];
+      }
+      if (typeof name !== 'string' || !name || name !== name.trim()) fail();
+      return name;
+    };
+    return { left: side('left'), right: side('right') };
+  });
+}
+
+function setPairs(on) {
+  const keys = Array.isArray(on) ? on : [on];
+  if (!keys.length) fail();
+  return keys.map((item) => {
+    if (typeof item === 'string') item = { left: item, right: item };
+    only(item, ['left', 'right', 'output']);
+    if (![item.left, item.right].every((key) => typeof key === 'string' && key && key === key.trim())) fail();
+    return item;
+  });
 }
 
 /**
@@ -116,8 +160,8 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     if (typeof request !== 'function' || spec?.version !== 1 || !Array.isArray(spec.steps) || !spec.steps.length ||
         !Array.isArray(tableSpecs) || !Array.isArray(diagramSpecs) || !tableSpecs.length && !diagramSpecs.length ||
         spec.result.specialRenderer || spec.specialRenderer || spec.kind === 'cmdbBuildView') fail();
-    only(spec.result, ['tables', 'diagrams', 'presentation', 'emptyText', 'title']);
-    if (spec.result.presentation) only(spec.result.presentation, ['outputMode', 'tables', 'emptyText', 'title']);
+    only(spec.result, ['tables', 'diagrams', 'presentation', 'emptyText', 'permissionDeniedText', 'title']);
+    if (spec.result.presentation) only(spec.result.presentation, [...LOOKS, 'outputMode', 'tables', 'emptyText', 'permissionDeniedText']);
     if (diagramSpecs.length && verifiedD2 !== true) fail('diagram_access_unconfirmed');
     if (!diagramSpecs.length && spec.result.presentation?.outputMode === 'diagrams') fail();
     const values = resolveTemplateParameters(spec, params).values;
@@ -131,30 +175,56 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     let partial = false;
     let removedProjection = false;
     let catalog;
-    const read = async (path, array = false) => {
+    const read = async (path) => {
       const response = await request(REST + path);
       if ([401, 403].includes(response?.statusCode)) fail('access_denied', true);
       if (!response?.ok || response.json?.success === false) fail('metadata_unconfirmed');
-      const { data, meta } = response.json || {};
-      if (!array) {
-        if (!record(data)) fail('metadata_unconfirmed');
-      } else if (!Array.isArray(data) || !((typeof meta?.total === 'number' && Number.isSafeInteger(meta.total)) ||
-        (typeof meta?.total === 'string' && /^\d+$/.test(meta.total))) || Number(meta.total) !== data.length || data.length > 1000) {
-        fail('metadata_unconfirmed');
-      }
+      return response.json || {};
+    };
+    const detail = async (path, name) => {
+      const { data } = await read(path);
+      if (deniedMetadata(data)) fail('access_denied', true);
+      if (!record(data) || data.name !== name) fail('metadata_unconfirmed');
+      confirmMetadata(data);
+      if (!data.active) fail('metadata_unconfirmed');
       return data;
     };
+    const readList = async (path, kind) => {
+      const attributes = kind === 'attributes';
+      const check = attributes ? fieldName : technicalName;
+      const items = new Map();
+      const folded = new Set();
+      let total;
+      do {
+        // CMDBuild may cap pages below the requested limit. Advance by actual rows.
+        const start = items.size;
+        const { data, meta } = await read(start ? path + '&start=' + start : path);
+        const reported = pageNumber(meta?.total);
+        if (!Array.isArray(data) || data.length > 1000 || start + data.length > reported ||
+            total !== undefined && reported !== total || !data.length && reported > start ||
+            meta.start !== undefined && pageNumber(meta.start) !== start) fail('metadata_unconfirmed');
+        total = reported;
+        for (const item of data) {
+          if (!record(item) || !check(item.name) || folded.has(item.name.toLowerCase())) fail('metadata_unconfirmed');
+          folded.add(item.name.toLowerCase());
+          items.set(item.name, item);
+          // A catalog entry only establishes topology. Class detail must independently grant read.
+          confirmMetadata(item, attributes);
+          if (!attributes && item.prototype !== undefined && typeof item.prototype !== 'boolean') fail('metadata_unconfirmed');
+        }
+      } while (items.size < total);
+      return items;
+    };
     const readCatalog = async () => {
-      if (!catalog) catalog = catalogMap(await read('/classes?scope=service&detailed=true&limit=1000', true), technicalName);
+      if (!catalog) catalog = await readList('/classes?scope=service&detailed=true&limit=1000', 'classes');
       return catalog;
     };
     const classInfo = async (name) => {
       if (!technicalName(name)) fail();
       if (classes.has(name)) return classes.get(name);
-      const data = await read(`/classes/${encodeURIComponent(name)}?scope=service`);
-      if (deniedMetadata(data) || deniedMetadata(catalog?.get(name))) fail('access_denied', true);
-      if (data.name !== name || data.active !== true || data._can_read !== true) fail('metadata_unconfirmed');
-      const fields = catalogMap(await read(`/classes/${encodeURIComponent(name)}/attributes?scope=service&limit=1000`, true), fieldName);
+      if (deniedMetadata(catalog?.get(name))) fail('access_denied', true);
+      await detail(`/classes/${encodeURIComponent(name)}?scope=service`, name);
+      const fields = await readList(`/classes/${encodeURIComponent(name)}/attributes?scope=service&limit=1000`, 'attributes');
       classes.set(name, fields);
       return fields;
     };
@@ -186,7 +256,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     const direct = async (name, field, structural) => {
       const fields = await classInfo(name);
       const attribute = fields.get(field);
-      const allowed = CARD_FIELDS.has(field) && !attribute || Boolean(attribute && attribute.active !== false && !deniedMetadata(attribute));
+      const allowed = CARD_FIELDS.has(field) && !attribute || Boolean(attribute?.active === true && !deniedMetadata(attribute));
       const key = JSON.stringify([name, field]);
       usedFields.set(key, [name, field, allowed, structural || usedFields.get(key)?.[3] === true]);
       if (!allowed && (structural || mode === 'permissionOnly')) {
@@ -197,10 +267,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     const domainInfo = async (name) => {
       if (!technicalName(name)) fail();
       if (domains.has(name)) return domains.get(name);
-      const data = await read(`/domains/${encodeURIComponent(name)}`);
-      if (deniedMetadata(data)) fail('access_denied', true);
-      if (data.name !== name || data.active !== true ||
-          (data._can_read !== true && data.permissions?._can_read !== true)) fail('metadata_unconfirmed');
+      const data = await detail(`/domains/${encodeURIComponent(name)}`, name);
       await readCatalog();
       const side = async (key, disabledKey) => {
         if (!technicalName(data[key]) || !catalog.has(data[key])) fail('domain_endpoints_unconfirmed');
@@ -274,6 +341,15 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     };
     const resolveColumn = async (source, field, structural) => {
       if (typeof field !== 'string' || !field) fail();
+      if (source.inputs) {
+        const origins = source.inputs.get(field);
+        if (!origins || structural && source.sparse.has(field)) fail('field_path_unconfirmed');
+        let allowed = true;
+        for (const [input, key] of origins) {
+          if (!await resolveColumn(input, key, structural)) allowed = false;
+        }
+        return allowed;
+      }
       if (source.reportFields) {
         if (!source.reportFields.has(field)) fail('field_path_unconfirmed');
         return true;
@@ -303,16 +379,28 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         const field = filter[oneOf(filter, ['path', 'column', 'attribute', 'field'])];
         if (typeof field !== 'string' || !field) fail();
         let name;
-        const input = oneOf(filter, ['value', 'values', 'valueParam', 'valuesParam', 'valueExpression', ...PREVIOUS_FIELD_KEYS]);
+        const input = oneOf(filter, ['value', 'values', 'valueParam', 'valuesParam', 'valueExpression', 'regexExpression', 'regex', ...PREVIOUS_FIELD_KEYS]);
+        if (op === 'matches' || ['regexExpression', 'regex'].includes(input)) {
+          if (step.type !== 'selectCards' || op !== 'matches' || !['regexExpression', 'regex'].includes(input) ||
+              typeof filter[input] !== 'string' || filter.skipIfParamMissing ||
+              filter[input].replace(/\$\{param\.[A-Za-z_][A-Za-z0-9_]*\}/g, '').includes('${')) fail();
+          await pathProof(source.names, field, true);
+          continue;
+        }
         const previous = PREVIOUS_FIELD_KEYS.includes(input) ? [filter[input]]
           : input === 'valueExpression' && typeof filter[input] === 'string'
             ? PREVIOUS_FIELD_EXPRESSION.exec(filter[input])?.slice(1) : undefined;
         if (previous) {
           const type = anchor?.reportFields?.get(previous[0]);
           const comparesId = filter.compareAs === 'id' || CARD_FIELDS.has(field) && field !== 'Class';
-          if (!ANCHOR_FIELD_TYPES.has(type) || type === 'reference' && !comparesId ||
-              !['equals', 'in'].includes(op) || ![undefined, false].includes(filter.negate) ||
+          if (!anchor || !['equals', 'in'].includes(op) || ![undefined, false].includes(filter.negate) ||
               ![undefined, 'include'].includes(filter.scope) || filter.skipIfParamMissing || !fieldName(field)) fail('field_path_unconfirmed');
+          if (anchor.reportFields) {
+            if (!ANCHOR_FIELD_TYPES.has(type) || type === 'reference' && !comparesId) fail('field_path_unconfirmed');
+          } else {
+            if (!fieldName(previous[0])) fail();
+            await resolveColumn(anchor, previous[0], true);
+          }
           await pathProof(source.names, field, true);
           continue;
         }
@@ -331,7 +419,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         }
         if (!unary && (missing || (Array.isArray(value) ? !value.length || value.some((v) => !scalar(v)) : !scalar(value)))) fail();
         if (step.type === 'filterRows') {
-          if ((!source.reportFields && !fieldName(field)) || !Object.hasOwn(filter, 'column') && !Object.hasOwn(filter, 'field')) fail();
+          if ((!source.reportFields && !source.inputs && !fieldName(field)) || !Object.hasOwn(filter, 'column') && !Object.hasOwn(filter, 'field')) fail();
           await resolveColumn(source, field, true);
         } else await pathProof(source.names, field, true);
       }
@@ -356,6 +444,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     const addProjections = async (step, output, source, keys) => {
       const key = oneOf(step, keys);
       if (!key) return;
+      if (Array.isArray(step[key]) && !step[key].length) return;
       const projections = list(Array.isArray(step[key]) ? [...new Set(step[key])] : step[key],
         (value) => typeof value === 'string' || record(value));
       const keep = [];
@@ -376,6 +465,69 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       else delete output[key];
     };
 
+    const rowColumns = (source) => {
+      if (source.inputs) return new Set(source.inputs.keys());
+      if (source.reportFields) return new Set(source.reportFields.keys());
+      const columns = new Set([...CARD_FIELDS, 'Code', 'Description', ...source.projections.keys()]);
+      if (!source.relation || source.fetchRelated) {
+        for (const name of source.names) for (const key of classes.get(name).keys()) columns.add(key);
+      }
+      if (source.relation) {
+        for (const key of [...RELATION_FIELDS, 'SourceCode', 'SourceDescription']) columns.add(key);
+        if (source.origin) for (const key of rowColumns(source.origin)) {
+          if (!['Class', '_id', 'Code', 'Description'].includes(key)) columns.add(source.prefix + key);
+        }
+      }
+      return columns;
+    };
+    const provePairs = async (left, right, pairs) => {
+      if (!left || !right) fail();
+      for (const pair of pairs) {
+        await resolveColumn(left, pair.left, true);
+        await resolveColumn(right, pair.right, true);
+      }
+    };
+    // Keep provenance per output, including both origins of common union keys.
+    // Flatten earlier operations so shared subtrees are not traversed exponentially.
+    const mergedRows = (step, left, right, pairs) => {
+      const union = step.type === 'unionRows';
+      const prefix = union ? '' : step.rightPrefix ?? step.with + '_';
+      if (!union && (typeof prefix !== 'string' || !prefix.trim() || prefix.startsWith('__'))) fail();
+      const inputs = new Map();
+      const sparse = new Set();
+      const add = (output, source, key) => {
+        const entries = inputs.get(output) || [];
+        for (const [origin, field] of source.inputs?.get(key) || [[source, key]]) {
+          if (!entries.some(([item, name]) => item === origin && name === field)) entries.push([origin, field]);
+        }
+        inputs.set(output, entries);
+        if (inputs.size > MAX_PROOF_COLUMNS) fail();
+        if (source.sparse?.has(key)) sparse.add(output);
+      };
+      const leftColumns = rowColumns(left);
+      const rightColumns = rowColumns(right);
+      for (const key of leftColumns) {
+        // Runtime collision suffixes depend on the actual row shape.
+        if (!union && key.startsWith(prefix)) fail('field_path_unconfirmed');
+        add(key, left, key);
+      }
+      for (const key of rightColumns) add(prefix + key, right, key);
+      if (union) {
+        const used = new Set(inputs.keys());
+        for (const key of used) if (!leftColumns.has(key) || !rightColumns.has(key)) sparse.add(key);
+        for (const pair of pairs) if (pair.output !== undefined) {
+          if (!isCommonUnionOutputAvailable(pair, true, used) || !leftColumns.has(pair.left) ||
+              !rightColumns.has(pair.right) || RELATION_FIELDS.has(pair.output) || /Class$/.test(pair.output)) {
+            fail('field_path_unconfirmed');
+          }
+          used.add(pair.output);
+          add(pair.output, left, pair.left);
+          add(pair.output, right, pair.right);
+        }
+      }
+      return { names: sorted(new Set([...left.names, ...right.names])), inputs, sparse };
+    };
+
     for (const [index, step] of spec.steps.entries()) {
       const output = executionSpec.steps[index];
       if (!record(step) || !fieldName(step.as) || aliases.has(step.as)) fail();
@@ -388,9 +540,9 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           reportFields: new Map(step.output.fields.map(({ name, type }) => [name, type])) };
         evidence.push(['report_call', step]);
       } else if (step.type === 'selectCards') {
-        only(step, allowReportCalls ? [...SELECT_STEP, 'from'] : SELECT_STEP);
+        only(step, [...SELECT_STEP, 'from']);
         const anchor = step.from === undefined ? undefined : aliases.get(step.from);
-        if (step.from !== undefined && !anchor?.reportFields) fail('field_path_unconfirmed');
+        if (step.from !== undefined && !anchor) fail('field_path_unconfirmed');
         source = { names: await branch(operand(step, 'className', 'classNameParam')), projections: new Map() };
         await proveFilters(step, source, anchor);
         await addProjections(step, output, source, ['columns', 'cardColumns', 'outputColumns']);
@@ -399,6 +551,23 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         source = aliases.get(step.from);
         if (!source) fail();
         await proveFilters(step, source);
+      } else if (step.type === 'matchRows' || step.type === 'semiJoinRows') {
+        only(step, [...BASIC_STEP, 'from', ...MATCH_KEYS, step.type === 'matchRows' ? 'rightPrefix' : 'ruleJoin']);
+        const left = aliases.get(step.from);
+        const right = aliases.get(step.with);
+        const pairs = matchingPairs(step);
+        await provePairs(left, right, pairs);
+        source = step.type === 'matchRows' ? mergedRows(step, left, right, pairs) : left;
+        evidence.push([step.type, step.from, step.with, pairs, step.rightPrefix]);
+      } else if (['unionRows', 'differenceRows', 'intersectRows'].includes(step.type)) {
+        only(step, [...BASIC_STEP, 'from', 'with', 'on', 'caseSensitive', 'distinct']);
+        const left = aliases.get(step.from);
+        const right = aliases.get(step.with);
+        const pairs = setPairs(step.on);
+        if (step.type !== 'unionRows' && pairs.some((pair) => pair.output !== undefined)) fail();
+        await provePairs(left, right, pairs);
+        source = step.type === 'unionRows' ? mergedRows(step, left, right, pairs) : left;
+        evidence.push([step.type, step.from, step.with, pairs]);
       } else if (step.type === 'enrichRows' && step.purpose === 'viewComposer') {
         only(step, [...BASIC_STEP, 'from', 'columns']);
         source = aliases.get(step.from);
@@ -412,23 +581,24 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
               (multiMode !== undefined && !['join', 'rows'].includes(multiMode)) ||
               (separator !== undefined && typeof separator !== 'string') ||
               (emptyRow !== undefined && typeof emptyRow !== 'boolean') ||
-              (source.projections.has(path) && source.projections.get(path) !== path)) fail('field_path_unconfirmed');
+              (source.projections?.has(path) && source.projections.get(path) !== path)) fail('field_path_unconfirmed');
           seen.add(path);
           // Row expansion or omission changes the population and is not display-only.
           if (await resolveColumn(source, path, multiMode === 'rows' || emptyRow === false)) kept.push(column);
           else { partial = true; removedProjection = true; }
         }
         output.columns = kept;
-      } else if (step.type === 'expandRelations') {
-        only(step, EXPAND_STEP);
+      } else if (step.type === 'expandRelations' || step.type === 'existsRelatedRows') {
+        const exists = step.type === 'existsRelatedRows';
+        only(step, exists ? [...EXPAND_STEP, ...MATCH_KEYS] : EXPAND_STEP);
         const origin = aliases.get(step.from);
-        if (!origin || origin.relation || origin.reportFields) fail();
+        if (!origin || origin.relation || origin.reportFields || origin.inputs) fail();
         const direction = { direct: 'source', inverse: 'destination' }[step.direction] || step.direction || 'both';
         if (!['source', 'destination', 'both'].includes(direction)) fail();
         const selected = list(operand(step, 'domain', 'domainParam'), technicalName);
         const targetNames = list(operand(step, 'targetClass', 'targetClassParam'), technicalName);
         const targets = new Set();
-        const publicCatalog = catalogMap(await read('/classes?limit=1000&detailed=true', true), technicalName);
+        const publicCatalog = await readList('/classes?limit=1000&detailed=true', 'classes');
         const topology = (items) => sorted(items.keys()).map((name) => {
           const item = items.get(name);
           return [name, item.parent || '', item.active === true, item.prototype === true, deniedMetadata(item)];
@@ -453,15 +623,55 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         source = { names: sorted(names), projections: new Map(), relation: true, driver: origin, prefix,
           fetchRelated: step.fetchRelated !== false, ...(step.includeSource !== false ? { origin } : {}) };
         if (!source.fetchRelated && oneOf(step, ['columns', 'relatedColumns'])) fail();
-        await addProjections(step, output, source, ['columns', 'relatedColumns']);
+        if (exists) {
+          if (step.relatedColumns !== undefined || source.fetchRelated === false ||
+              step.columns !== undefined && !Array.isArray(step.columns)) fail();
+          const pairs = matchingPairs(step);
+          for (const field of ['Class', '_id']) await resolveColumn(origin, field, true);
+          for (const field of new Set([...(step.columns || []), ...pairs.map((pair) => pair.right)])) {
+            if (RELATION_FIELDS.has(field) || ['SourceCode', 'SourceDescription'].includes(field) ||
+                source.origin && field.startsWith(prefix)) fail('field_path_unconfirmed');
+            source.projections.set(field, field);
+            await pathProof(source.names, field, true);
+          }
+          guardCardRowMetadata(source);
+          await provePairs(aliases.get(step.with), source, pairs);
+          evidence.push([step.type, step.from, step.with, source.names, pairs]);
+          source = origin;
+        } else await addProjections(step, output, source, ['columns', 'relatedColumns']);
       } else fail();
-      if (step.type !== 'filterRows' && !source.reportFields) guardCardRowMetadata(source);
+      if (step.type !== 'filterRows' && !source.reportFields && !source.inputs) guardCardRowMetadata(source);
       aliases.set(step.as, source);
       evidence.push([step.as, step.type, source.names]);
     }
 
     const provePresentation = async (settings, source) => {
       for (const key of ['sortColumn', 'groupBy']) if (settings[key]) await resolveColumn(source, settings[key], true);
+      if (settings.rowGroupBy !== undefined) {
+        const columns = typeof settings.rowGroupBy === 'string' ? settings.rowGroupBy.split(',') : settings.rowGroupBy;
+        if (!Array.isArray(columns)) fail();
+        for (const column of columns) {
+          if (typeof column !== 'string') fail();
+          if (column.trim()) await resolveColumn(source, column.trim(), true);
+        }
+      }
+      if (settings.columnLinks !== undefined) {
+        if (!record(settings.columnLinks)) fail();
+        for (const [column, link] of Object.entries(settings.columnLinks)) {
+          only(link, ['mode', 'target', 'urlTemplate', 'textTemplate']);
+          if (!['auto', 'text', 'link'].includes(link.mode) || ![undefined, 'blank', 'self'].includes(link.target)) fail();
+          await resolveColumn(source, column, true);
+          for (const template of [link.urlTemplate, link.textTemplate]) {
+            if (template === undefined) continue;
+            if (typeof template !== 'string' || template.replace(/\$\{[^{}]+\}/g, '').includes('${')) fail();
+            for (const [, token] of template.matchAll(/\$\{([^{}]+)\}/g)) {
+              const key = token.trim();
+              if (key.startsWith('row.')) await resolveColumn(source, key.slice(4), true);
+              else if (!/^(?:mysource|params?)\.[\p{L}_][\p{L}\p{N}_]*$/u.test(key)) fail();
+            }
+          }
+        }
+      }
       if (settings.rowGroups !== undefined) {
         if (!Array.isArray(settings.rowGroups)) fail();
         for (const group of settings.rowGroups) {
@@ -472,6 +682,8 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         }
       }
     };
+    const knownColumn = (source, field) => fieldName(field) || source.inputs?.has(field) ||
+      source.projections?.has(field) || source.reportFields?.has(field);
     const presentationTables = spec.result.presentation?.tables ?? [];
     if (!Array.isArray(presentationTables)) fail();
     const tables = new Set();
@@ -492,19 +704,19 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           for (const reduction of paged.reductions || []) only(reduction, ['column', 'kind', 'fields', 'separator']);
           const aggregateFields = new Set([...config.groupKeys, ...config.reductions.flatMap(({ column, fields }) => [column, ...(fields || [])])]);
           for (const field of aggregateFields) {
-            if (!fieldName(field) || !table.columns.includes(field)) fail('aggregate_fields_unconfirmed');
+            if (!knownColumn(source, field) || !table.columns.includes(field)) fail('aggregate_fields_unconfirmed');
             await resolveColumn(source, field, true);
           }
           if (aggregateFields.size) evidence.push(['table_aggregate', table.name, config.groupKeys,
             config.reductions.map(({ kind, column, fields }) => [kind, column, fields || []])]);
           if (paged.mode === 'key') {
-            const selector = paged.selector;
-            only(selector, ['kind', 'source', 'idField', 'labelField', 'matchField', 'parameter']);
-            if (![selector.idField, selector.labelField, selector.matchField].every(fieldName) ||
-                selector.parameter !== undefined && (!fieldName(selector.parameter) || !record(spec.params?.[selector.parameter]))) fail();
+            only(paged.selector, ['kind', 'source', 'idField', 'labelField', 'matchField', 'parameter']);
+            const selector = config.selector;
+            if (selector.parameter !== undefined && (!fieldName(selector.parameter) || !record(spec.params?.[selector.parameter]))) fail();
             const options = selector.kind === 'class' ? { names: await branch(selector.source), projections: new Map() }
               : selector.kind === 'result' && aliases.get(selector.source);
-            if (!options) fail();
+            if (!options || !knownColumn(options, selector.idField) || !knownColumn(options, selector.labelField) ||
+                !knownColumn(source, selector.matchField)) fail();
             await resolveColumn(options, selector.idField, true);
             await resolveColumn(options, selector.labelField, true);
             await resolveColumn(source, selector.matchField, true);
@@ -637,6 +849,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           }
           if (mapping.dataProfile) only(mapping.dataProfile, ['name', 'className', 'includeSourceRef', 'fields']);
           const source = mapping.from ? aliases.get(mapping.from) : null;
+          if (source?.inputs) fail('diagram_access_unconfirmed');
           const acceptsField = source?.reportFields ? (field) => source.reportFields.has(field) : fieldName;
           const required = family === 'edgeMappings' ? ['source', 'target'] : ['id'];
           if (required.some((key) => !acceptsField(mapping.fields[key]))) fail('diagram_access_unconfirmed');
@@ -686,10 +899,14 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       const fields = classes.get(name);
       return [name, sorted(fields.keys()).map((field) => [field, ...attributeShape(fields.get(field))])];
     });
+    const fields = sorted(usedFields.keys()).map((key) => usedFields.get(key));
     const shapeHash = createHash('sha256').update(JSON.stringify([2, dependencies, evidence, classShape, domainShape,
-      sorted(usedFields.keys()).map((key) => usedFields.get(key)), [...hidden]])).digest('hex');
-    return { ok: true, shapeHash, dependencies, hiddenColumnsByTable, executionSpec, partial };
+      fields, [...hidden]])).digest('hex');
+    return { ok: true, shapeHash, dependencies, fields, fieldCount: fields.length, hiddenColumnsByTable, executionSpec, partial,
+      sourceAccess: { classShape, domainShape } };
   } catch (error) {
+    if (error?.reportLimits || ['report_execution_limit', 'table_result_incomplete', 'draft_preview_timeout',
+      'execution_cancelled'].includes(error?.code)) throw error;
     return error?.classProof || { ok: false, reason: 'metadata_unconfirmed', denied: false };
   }
 }

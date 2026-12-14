@@ -77,6 +77,7 @@ test('publish and refresh preserve flat limit evidence without admitting unknown
   const catalogLimit = { table: 'items', phase: 'selector', observed: 0,
     reason: 'completeness_unconfirmed', limitHit: false, truncated: true };
   const timeout = { table: '', phase: 'index', unit: 'milliseconds', reason: 'deadline_exceeded', timeout: true };
+  const access = { table: '', phase: 'access', limitName: 'maxRestCalls', effectiveLimit: 6, observed: 6, reason: 'limit_exceeded' };
   const commit = { table: '', phase: 'commit', unit: 'milliseconds', reason: 'deadline_exceeded', elapsedMs: 61000 };
   const depth = { table: 'items', phase: 'rows', limitName: 'maxTraversalDepth', unit: 'hops',
     effectiveLimit: 5, requested: 6, reason: 'limit_exceeded' };
@@ -86,9 +87,9 @@ test('publish and refresh preserve flat limit evidence without admitting unknown
     const diagnostic = api.response(result({ code: 'table_result_incomplete', requestId: 'server-body-id', diagnostics: { omittedCount: 4, limits: [
       { ...rowLimit, rowLimitCauses: [...rowLimit.rowLimitCauses, 'fixture-secret'],
         rawBody: 'fixture-secret', message: 'fixture-secret', details: [catalogLimit] },
-      { ...malformed, elapsedMs: -1 }, timeout, commit, depth, { ...rowLimit, phase: 'fixture-secret' }, null, { ...rowLimit, reason: 'fixture-secret' }
+      { ...malformed, elapsedMs: -1 }, timeout, commit, depth, access, { ...rowLimit, phase: 'fixture-secret' }, null, { ...rowLimit, reason: 'fixture-secret' }
     ] } }), { ...context, phase });
-    assert.deepEqual(diagnostic.diagnostics.limits, [rowLimit, { ...catalogLimit, stepAlias: '[REDACTED]' }, timeout, commit, depth]);
+    assert.deepEqual(diagnostic.diagnostics.limits, [rowLimit, { ...catalogLimit, stepAlias: '[REDACTED]' }, timeout, commit, depth, access]);
     assert.equal(diagnostic.serverRequestId, 'server-body-id');
     assert.equal(diagnostic.diagnostics.omittedCount, 4);
     const report = api.serialize(diagnostic);

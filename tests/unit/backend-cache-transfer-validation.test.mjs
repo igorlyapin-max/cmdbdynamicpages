@@ -4,7 +4,29 @@ import http from 'node:http';
 import https from 'node:https';
 import test from 'node:test';
 import { compileObjectFlowToSpec } from '../../scripts/assistant-object-flow.mjs';
-import { executeTemplateRunWithCache, validateTemplateTransferTarget } from '../../scripts/dev-proxy-server.mjs';
+import { reportRefreshServerEvidence, validateTemplateTransferTarget } from '../../scripts/dev-proxy-server.mjs';
+
+// Exercise the per-card probe independently of the default class-wide policy.
+const configuredPolicy = process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE;
+process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE = '0';
+const { executeTemplateRunWithCache } = await import('../../scripts/dev-proxy-server.mjs?per-card-probe');
+
+test('report capture records only cache counters and known states, not keys or dependencies', () => {
+  for (const mode of ['Basic', 'Verbose']) {
+    const result = reportRefreshServerEvidence({ status: { mode }, phase: 'run',
+      cacheDecisions: { accessConfirmed: 2, generationsRotated: 1, sourcesRetired: 1, secret: 'private-value' } }, 200, {
+      success: true, cache: { status: 'refresh', resultStatus: 'built', scope: 'endpoint', sourceStatus: 'miss',
+        key: 'private-key', bytes: 810, rows: 12, dependencies: { classes: 2, domains: 1, fields: 4, names: ['private-class'] },
+        params: { selector: 'private-input' } }
+    });
+    assert.deepEqual(result.resultCache, { status: 'built', scope: 'endpoint', sourceStatus: 'miss',
+      bytes: 810, rows: 12, dependencies: { classes: 2, domains: 1, fields: 4 } });
+    assert.deepEqual(result.cacheDecisions, { accessConfirmed: 2, generationsRotated: 1, sourcesRetired: 1 });
+    assert.doesNotMatch(JSON.stringify(result), /private-/);
+  }
+});
+if (configuredPolicy === undefined) delete process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE;
+else process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE = configuredPolicy;
 
 const rest = '/cmdbuild/services/rest/v3';
 const root = 'Cst_QueryTool';

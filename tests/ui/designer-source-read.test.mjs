@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { chromium } from 'playwright';
+import { prepareReportClassAccess } from '../../scripts/report-class-access.mjs';
 import { defaultRuntimeConfig, executeExpandRelations, executeMatchRows, executeSelectCards, executeUnionRows, renderDynamicPagesShell, scopeRuntimeD2Download } from '../../scripts/dev-proxy-server.mjs';
 
 const origin = 'https://designer-source-read.test';
@@ -587,6 +588,118 @@ test('Manual edits rebuild the local draft across Designer sections without send
   }, { catalog });
 });
 
+test('Designer keeps an empty table title and a hidden subtable key across sections, save and reopen', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const source = template({ id: 1, parameterized: false });
+  const columns = ['Code', 'Description'];
+  source.spec.result.tables[0].columns = columns;
+  source.spec.result.presentation = { tables: [{ name: 'assetsView', title: 'Old title' }] };
+  await withDesigner(viewport, 'ru', async ({ page, seed, reply }) => {
+    const save = async () => {
+      const response = page.waitForResponse((res) => res.request().method() === 'PUT');
+      await action(page, 'save-template').click();
+      return (await (await response).json()).template;
+    };
+    const title = page.locator('#cmdp-view-title');
+    const visual = (key) => page.locator('[data-visualization-field="' + key + '"]');
+    await seed(source, 'final-view');
+    await title.fill('   ');
+    await section(page, 'visualization').click();
+    assert.equal(await visual('title').inputValue(), '');
+    const hide = visual('hideGroupColumn');
+    await assertVisible(hide, viewport.width);
+    assert.equal(await hide.isChecked(), false);
+    assert.equal(await hide.isDisabled(), true);
+    await visual('splitSubtables').check();
+    assert.equal(await hide.isDisabled(), true);
+    const picker = page.locator('[data-catalog-field-picker]').filter({ has: visual('groupBy') });
+    await action(picker, 'catalog-field-picker-toggle').click();
+    await picker.locator('[data-catalog-field-picker-search]').fill('Code');
+    await picker.locator('[role="option"][data-catalog-field-picker-value="Code"]').click();
+    await hide.check();
+    const saved = await save();
+    const [table] = saved.spec.result.tables;
+    assert.equal(table.title, '');
+    assert.equal(table.presentation.hideTitle, true);
+    assert.equal(table.presentation.hideGroupColumn, true);
+    assert.equal(table.presentation.groupBy, 'Code');
+    assert.deepEqual(table.columns, columns);
+    assert.equal(saved.spec.result.presentation.tables[0].title, undefined);
+    await seed(saved, 'final-view');
+    assert.equal(await title.inputValue(), '');
+    await section(page, 'visualization').click();
+    assert.equal(await visual('title').inputValue(), '');
+    assert.equal(await hide.isChecked(), true);
+    reply({ success: true, result: { tables: [{ ...table, rows: [{ Code: 'North', Description: 'Router' }] }] } });
+    await section(page, 'run').click();
+    await action(page, 'visualize-editor').click();
+    await assertVisible(page.getByRole('cell', { name: 'Router' }), viewport.width);
+    assert.equal(await page.locator('[data-result-table] h3').count(), 0);
+    assert.equal(await page.locator('[data-result-group] th').count(), 1);
+    assert.match(await page.locator('.result-subtitle').innerText(), /North/);
+    await section(page, 'visualization').click();
+    await visual('title').fill('Inventory');
+    await visual('splitSubtables').uncheck();
+    assert.equal(await hide.isDisabled(), true);
+    await section(page, 'final-view').click();
+    assert.equal(await title.inputValue(), 'Inventory');
+    const updated = await save();
+    assert.equal(updated.spec.result.tables[0].title, 'Inventory');
+    assert.equal(updated.spec.result.tables[0].presentation.hideTitle, undefined);
+    assert.equal(updated.spec.result.tables[0].presentation.hideGroupColumn, undefined);
+    assert.equal(updated.spec.visualModels.find((model) => model.mode === 'viewComposer').output.title, 'Inventory');
+  }, { catalog: { limits: { includeAttributes: true }, classes: [
+    { name: 'Asset', attributes: columns.map((name) => ({ name, type: 'string' })) }
+  ] } });
+});
+
+test('Designer saved visualization passes the runtime cache proof for ordinary and paged tables', async () => {
+  const metadata = (name) => ({ name, active: true, _can_read: true });
+  const attributes = ['Code', 'Description'].map((name) => ({ ...metadata(name), type: 'string' }));
+  const request = async (path) => {
+    const data = path.includes('/attributes') ? attributes : path.includes('/classes/Asset') ? metadata('Asset') : [metadata('Asset')];
+    return { ok: true, json: { data, meta: { total: data.length } } };
+  };
+  await withDesigner({ width: 1280, height: 900 }, 'ru', async ({ page, seed }) => {
+    for (const mode of [undefined, 'all']) {
+      const source = template({ id: 1, mode, parameterized: false });
+      source.spec.steps[0].filters = [];
+      source.spec.result.tables[0].columns = ['Code', 'Description'];
+      await seed(source, 'visualization');
+      await page.locator('[data-visualization-field="title"]').fill('Inventory');
+      await page.locator('[data-visualization-field="title"]').blur();
+      const saving = page.waitForResponse((response) => response.request().method() === 'PUT');
+      await action(page, 'save-template').click();
+      const { spec } = (await saving).request().postDataJSON();
+      assert.equal(spec.result.tables[0].title, 'Inventory');
+      assert.equal(spec.result.tables[0].presentation.largeTable?.mode, mode);
+      for (const policy of ['permissionOnly', 'visibilityHash']) {
+        const proof = await prepareReportClassAccess({ spec, request, mode: policy, params: {} });
+        assert.equal(proof.ok, true, JSON.stringify({ reason: proof.reason, steps: spec.steps, result: spec.result }));
+        assert.deepEqual(proof.dependencies.classes, ['Asset']);
+      }
+    }
+  }, { catalog: { limits: { includeAttributes: true }, classes: [{ name: 'Asset', attributes }] } });
+});
+
+test('Designer explains unavailable subtable key hiding for single-column and paged tables', async () => {
+  const viewport = { width: 390, height: 844 };
+  await withDesigner(viewport, 'ru', async ({ page, seed }) => {
+    for (const mode of [undefined, 'all']) {
+      const source = template({ id: 1, mode, parameterized: false });
+      const table = source.spec.result.tables[0];
+      if (mode) table.columns = ['Code', 'Description'];
+      Object.assign(table.presentation ||= {}, { splitSubtables: true, groupBy: 'Code' });
+      await seed(source, 'visualization');
+      const hide = page.locator('[data-visualization-field="hideGroupColumn"]');
+      assert.equal(await hide.isDisabled(), true);
+      const reason = page.locator('#cmdp-hide-group-reason');
+      await assertVisible(reason, viewport.width);
+      assert.match(await reason.innerText(), mode ? /Постраничный режим/ : /единственную колонку/);
+    }
+  });
+});
+
 test('Object group saves the changed Source rows while preserving Object matching', async () => {
   const source = template({ id: 1 });
   source.spec.steps.unshift({ type: 'selectCards', as: 'anchors', className: 'Asset', limit: 10 });
@@ -734,6 +847,191 @@ test('Object groups explain case-sensitive filters and round-trip them through e
     await expression.fill('17');
     assert.match(await hint.innerText(), /Can be sent to CMDBuild/);
   }, { catalog });
+});
+
+const groupCatalog = { limits: { includeAttributes: true }, classes: [
+  { name: 'Group', attributes: [{ name: 'Code', type: 'string' }] }
+] };
+const groupTable = { name: 'groups', title: 'Groups', columns: ['Code'] };
+const groupTemplate = { id: 1, active: true, code: 'group-report', description: 'Group report', spec: {
+  version: 1,
+  params: { is: { type: 'string', default: 'Old' } },
+  steps: [{ type: 'selectCards', className: 'Group', as: groupTable.name,
+    filters: [{ path: 'Code', op: 'equals', valueExpression: '${param.is}' }] }],
+  result: { tables: [groupTable] }
+} };
+const groupPreview = (Code) => ({ success: true, result: { tables: [{ ...groupTable, rows: [{ Code }] }] } });
+
+test('Designer shares Run parameters with Extraction and resets to the current schema default', async () => {
+  const viewport = { width: 1280, height: 900 };
+  await withDesigner(viewport, 'en', async ({ page, seed, calls, reply }) => {
+    await seed(groupTemplate, 'run');
+    const field = page.locator('[data-run-param-field="is"]');
+    const details = page.locator('details#cmdp-extraction-params');
+    const extractionField = details.locator('[data-run-param-field="is"]');
+    const row = page.getByRole('cell', { name: 'Directum RX', exact: true });
+    const previews = () => calls.filter(({ pathname }) => pathname === api + '/draft/preview');
+
+    assert.equal(await field.inputValue(), 'Old');
+    await field.fill('Directum RX');
+    reply(groupPreview('Directum RX'));
+    await action(page, 'visualize-editor').click();
+    await assertVisible(row, viewport.width);
+    const run = previews()[0].body;
+    assert.deepEqual(run.params, { is: 'Directum RX' });
+    assert.deepEqual(run.template.spec.steps[0], groupTemplate.spec.steps[0]);
+    assert.equal(run.template.spec.params.is.default, 'Old');
+    assert.equal(await field.inputValue(), 'Directum RX');
+
+    await section(page, 'extraction').click();
+    await details.locator('summary').click();
+    await assertVisible(extractionField, viewport.width);
+    assert.equal(await extractionField.inputValue(), 'Directum RX');
+    await action(page, 'extract-template').click();
+    await assertVisible(row, viewport.width);
+    assert.equal(previews().length, 2);
+    const extraction = previews()[1].body;
+    assert.deepEqual(extraction.params, run.params);
+    assert.deepEqual(extraction.template.spec.steps[0].filters, run.template.spec.steps[0].filters);
+    assert.equal(extraction.template.spec.params.is.default, 'Old');
+
+    await extractionField.fill('Changed');
+    await assertVisible(page.locator('[data-extraction-state="stale"]'), viewport.width);
+    assert.equal(await row.count(), 0);
+    await section(page, 'run').click();
+    assert.equal(await field.inputValue(), 'Changed');
+    assert.equal(await row.count(), 0, 'Run must not show the previous result for changed parameters');
+    await action(page, 'reset-run-params').click();
+    assert.equal(await field.inputValue(), 'Old');
+
+    await section(page, 'params').click();
+    const param = page.locator('[data-param-row]').filter({ has: page.locator('[data-param-field="name"][value="is"]') });
+    await param.locator('[data-param-field="default"]').fill('Revised');
+    await section(page, 'extraction').click();
+    if (!await extractionField.isVisible()) await details.locator('summary').click();
+    assert.equal(await extractionField.inputValue(), 'Revised');
+    await extractionField.fill('Override');
+    await action(details, 'reset-run-params').click();
+    assert.equal(await extractionField.inputValue(), 'Revised');
+    reply(groupPreview('Revised'));
+    await action(page, 'extract-template').click();
+    await assertVisible(page.getByRole('cell', { name: 'Revised', exact: true }), viewport.width);
+    assert.deepEqual(previews()[2].body.params, { is: 'Revised' });
+    assert.equal(previews()[2].body.template.spec.params.is.default, 'Revised');
+  }, { catalog: groupCatalog });
+});
+
+test('Mobile Extraction shows condition evidence, preserves typed inputs and resets an example-only field', async () => {
+  const viewport = { width: 390, height: 844 };
+  await withDesigner(viewport, 'ru', async ({ page, seed, calls, reply }) => {
+    const source = structuredClone(groupTemplate);
+    source.spec.params = { is: { type: 'string', example: 'Example' }, enabled: { type: 'boolean', default: true },
+      limit: { type: 'integer', default: 1 } };
+    await seed(source, 'extraction');
+    const panel = page.locator('#cmdp-extraction-params');
+    await panel.locator('summary').click();
+    const input = (name) => panel.locator('[data-run-param-field="' + name + '"]');
+    await assertVisible(input('is'), viewport.width);
+    await action(panel, 'reset-run-params').click();
+    assert.equal(await input('is').inputValue(), '');
+    await input('enabled').selectOption('false');
+    await input('limit').fill('0');
+    await input('is').fill('Directum RX');
+    const params = { is: 'Directum RX', enabled: false, limit: 0 };
+    const response = groupPreview(params.is);
+    response.params = params;
+    response.result.trace = [{ as: 'groups', type: 'selectCards', sourceRead: {
+      mode: 'broad', upstreamCount: 3, localCount: 1,
+      filters: [{ conditionIndex: 1, parameterName: 'is', field: 'Code', operator: 'equals', caseSensitive: false,
+        origin: 'input', execution: 'local', evaluated: 3, matched: 1, showInput: true }]
+    } }];
+    reply(response);
+    await action(page, 'extract-template').click();
+    const evidence = page.locator('[data-extraction-conditions]');
+    await evidence.locator('summary').click();
+    assert.match(await evidence.innerText(), /Code .*\$\{param\.is\}/);
+    assert.match(await evidence.innerText(), /Directum RX/);
+    assert.match(await evidence.innerText(), /Введено пользователем/);
+    assert.match(await evidence.innerText(), /3 \/ 1/);
+    await assertVisible(evidence, viewport.width);
+    const sent = calls.find(({ pathname }) => pathname.endsWith('/draft/preview')).body;
+    assert.deepEqual(sent.params, params);
+    assert.deepEqual(sent.parameterOverrides.sort(), ['enabled', 'is', 'limit']);
+    await section(page, 'run').click();
+    await action(page, 'visualize-editor').click();
+    await assertVisible(page.getByRole('cell', { name: params.is, exact: true }), viewport.width);
+    assert.deepEqual(calls.filter(({ pathname }) => pathname.endsWith('/draft/preview'))[1].body.params, params);
+  }, { catalog: groupCatalog });
+});
+
+test('Missing required numbers allow navigation but still block execution, and late refresh cannot replace new inputs', async () => {
+  const viewport = { width: 1280, height: 900 };
+  await withDesigner(viewport, 'en', async ({ page, seed, calls }) => {
+    const source = structuredClone(groupTemplate);
+    source.spec.params.count = { type: 'integer', required: true };
+    await seed(source, 'extraction');
+    await action(page, 'extract-template').click();
+    assert.equal(calls.some(({ pathname }) => pathname.endsWith('/draft/preview')), false);
+    await section(page, 'run').click();
+    const count = page.locator('[data-run-param-field="count"]');
+    await assertVisible(count, viewport.width);
+    await count.fill('1');
+    const url = origin + api + '/templates/group-report/run**';
+    const gate = Promise.withResolvers();
+    await page.route(url, async (route) => {
+      await gate.promise;
+      await route.fulfill({ json: groupPreview('Old') });
+    });
+    try {
+      const pending = page.waitForRequest(url);
+      await action(page, 'force-refresh-editor').click();
+      assert.deepEqual((await pending).postDataJSON().params, { is: 'Old', count: 1 });
+      await page.locator('[data-run-param-field="is"]').fill('Directum RX');
+      const response = page.waitForResponse(url);
+      gate.resolve();
+      await (await response).finished();
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await page.getByRole('cell', { name: 'Old', exact: true }).count(), 0);
+      assert.equal(await page.locator('[data-run-param-field="is"]').inputValue(), 'Directum RX');
+    } finally {
+      gate.resolve();
+    }
+  }, { catalog: groupCatalog });
+});
+
+test('Designer ignores a delayed Extraction response after a parameter edit', async () => {
+  const viewport = { width: 1280, height: 900 };
+  await withDesigner(viewport, 'en', async ({ page, seed, reply }) => {
+    await seed(groupTemplate, 'extraction');
+    const details = page.locator('details#cmdp-extraction-params');
+    const field = details.locator('[data-run-param-field="is"]');
+    const stale = page.locator('[data-extraction-state="stale"]');
+    const preview = origin + api + '/draft/preview**';
+    const gate = Promise.withResolvers();
+    await page.route(preview, async (route) => {
+      await gate.promise;
+      await route.fallback();
+    }, { times: 1 });
+    await details.locator('summary').click();
+    reply(groupPreview('Old'));
+    try {
+      const pending = page.waitForRequest(preview);
+      await action(page, 'extract-template').click();
+      assert.deepEqual((await pending).postDataJSON().params, { is: 'Old' });
+      await field.fill('Directum RX');
+      await assertVisible(stale, viewport.width);
+      const response = page.waitForResponse(preview);
+      gate.resolve();
+      await (await response).finished();
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      await assertVisible(stale, viewport.width);
+      assert.equal(await page.getByRole('cell', { name: 'Old', exact: true }).count(), 0);
+      assert.equal(await field.inputValue(), 'Directum RX');
+      assert.equal(await action(page, 'extract-template').isEnabled(), true);
+    } finally {
+      gate.resolve();
+    }
+  }, { catalog: groupCatalog });
 });
 
 test('Designer offers optional-parameter skipping per rule and preserves it on save and reopen', async () => {

@@ -97,14 +97,14 @@ test('Assistant browser deadline follows the configured MCP timeout with backend
   assert.match(proxySource, /CMDP_D2_IMPORT_ASSISTANT_CHECKPOINT_MAX_BYTES/);
   assert.match(proxySource, /await cacheDelete\('assistant-diagram-mapping', mappingCheckpointOptions\.key/);
 
-  const previewHelperStart = proxySource.indexOf('function reportRequestTimeoutMs(snapshotMutation)');
+  const previewHelperStart = proxySource.indexOf('function reportRequestTimeoutMs(snapshotMutation, executionTimeoutMs)');
   const previewHelperEnd = proxySource.indexOf('function publicSnapshotRunPath', previewHelperStart);
   const previewHelperSource = proxySource.slice(previewHelperStart, previewHelperEnd);
   assert.ok(previewHelperStart >= 0, 'Draft preview timeout helper is missing.');
   assert.match(previewHelperSource, /executionLimitCap\('executionTimeoutMs'\)/);
   assert.match(previewHelperSource, /state\.config\?\.runtimeConfig\?\.executionLimits\?\.executionTimeoutMs/);
   assert.match(previewHelperSource, /boot\.draftPreviewUiGraceMs/);
-  assert.match(previewHelperSource, /boundedReportSetting\(configured, cap, cap\) \+ grace/);
+  assert.match(previewHelperSource, /boundedReportSetting\(executionTimeoutMs, boundedReportSetting\(configured, cap, cap\), cap\) \+ grace/);
   assert.match(previewHelperSource, /function requestDraftPreview\(path, template, params, requestId, owner\)/);
   assert.match(previewHelperSource, /validateUiResponse\(result, 'preview'\)/);
   assert.match(previewHelperSource, /timeoutMs: draftPreviewRequestTimeoutMs\(\)/);
@@ -2652,7 +2652,7 @@ test('shared relation limit controls explicit and deep relation reads', () => {
   assert.doesNotMatch(relationSource, /step\.limit/);
   assert.match(pathSource, /pathCache\.maxRelationsPerCard/);
   assert.match(pathSource, /pathCache\.relationLimitReached = true/);
-  assert.match(pathSource, /readExecutionRelations\([^\n]+, readLimit\)/);
+  assert.match(pathSource, /readExecutionRelations\([^\n]+, readLimit, domainName, relationLimit\)/);
   assert.match(relationSource, /readExecutionRelations\([^\n]+, relationReadLimit\)/);
   assert.match(proxySource.slice(requestStart, pathStart), /relations\?limit=\$\{readLimit\}/);
 });

@@ -120,8 +120,14 @@ const PUT_SOURCE = `${REDIS_TIME}
   local retainUntil = tonumber(retainArg)
   local payload = ARGV[4]
   if KEYS[2] and redis.call('GET', KEYS[2]) ~= ARGV[7] then return 'superseded' end
-  if #payload > ${MAX_ENTRY_BYTES} then return 'entry_too_large' end
-  if freshUntil <= now then return 'expired' end
+  -- A completed verified read supersedes the previous UUID even if the
+  -- replacement cannot be retained. Only the current lease holder can retire it.
+  local function notStored(reason)
+    if KEYS[2] and ARGV[8] == 'ordered' then redis.call('HDEL', key, dataField, metaField) end
+    return reason
+  end
+  if payload == '' or #payload > ${MAX_ENTRY_BYTES} then return notStored('entry_too_large') end
+  if freshUntil <= now then return notStored('expired') end
 
   -- Probe with a field that is never stored, before HSET can leave unexpiring data.
   local probe = redis.pcall('HPEXPIREAT', key, retainArg, 'FIELDS', 1, 'source-expiry-probe')
@@ -143,7 +149,7 @@ const PUT_SOURCE = `${REDIS_TIME}
       elseif field == dataField then
         local prior = redis.call('HGET', key, meta)
         local priorStartedAt = tonumber(prior) or tonumber(string.match(prior, '^(%d+):'))
-        superseded = priorStartedAt and priorStartedAt >= startedAt
+        superseded = ARGV[8] ~= 'ordered' and priorStartedAt and priorStartedAt >= startedAt
       else
         count = count + 1
         bytes = bytes + redis.call('HSTRLEN', key, field)
@@ -155,7 +161,7 @@ const PUT_SOURCE = `${REDIS_TIME}
   end
   if #retired > 0 then redis.call('HDEL', key, unpack(retired)) end
   if superseded then return 'superseded' end
-  if count > ${MAX_ENTRIES} or bytes > ${MAX_NAMESPACE_BYTES} then return 'capacity' end
+  if count > ${MAX_ENTRIES} or bytes > ${MAX_NAMESPACE_BYTES} then return notStored('capacity') end
 
   redis.call('HSET', key, metaField, metadata, dataField, payload)
   local expiry = redis.pcall('HPEXPIREAT', key, retainArg, 'FIELDS', 2, dataField, metaField)
@@ -251,11 +257,13 @@ export async function putReportSource(redisCommand, namespace, key, entry, fresh
       if (!isNonEmptyString(leaseToken)) throw new TypeError('Report source lease requires a token.');
       keys.push(sourceLeaseKey(hash, id));
       args.push(leaseToken);
+      if (Number.isSafeInteger(entry.readOrder) && entry.readOrder > 0) args.push('ordered');
     }
   }
   const payload = JSON.stringify(record);
-  if (Buffer.byteLength(payload) > MAX_ENTRY_BYTES) return 'entry_too_large';
-  const result = await redisCommand(['EVAL', PUT_SOURCE, keys.length, ...keys, id, startedAt, freshUntil, payload, ...args]);
+  const tooLarge = Buffer.byteLength(payload) > MAX_ENTRY_BYTES;
+  if (tooLarge && args[3] !== 'ordered') return 'entry_too_large';
+  const result = await redisCommand(['EVAL', PUT_SOURCE, keys.length, ...keys, id, startedAt, freshUntil, tooLarge ? '' : payload, ...args]);
   if (!PUT_RESULTS.has(result)) throw new Error('Invalid Redis report source write result.');
   return result;
 }

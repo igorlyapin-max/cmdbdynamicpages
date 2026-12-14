@@ -6,7 +6,7 @@ import { compileObjectFlowToSpec } from '../../scripts/assistant-object-flow.mjs
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
 import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostics-ui.mjs';
 import { defaultRuntimeConfig, DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS, renderDynamicPagesShell } from '../../scripts/dev-proxy-server.mjs';
-import { resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
+import { coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
 import { initializeCmdbModelView } from '../../src/special-renderers/cmdb-model-view-client.mjs';
 
@@ -27,7 +27,7 @@ function clientScript() {
   assert.ok(start >= 0 && end > start, 'generated client boundaries must exist');
   const constants = {
     initializeCmdbModelView,
-    createUiRequestDiagnostics, createAssistantDiagnosticsUi, resolveTemplateParameters, staticSnapshotParamPairs,
+    createUiRequestDiagnostics, createAssistantDiagnosticsUi, coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs,
     renderViewLargeExecutionHelpers: bindViewLargeExecutionHelpers(source),
     DEFAULT_EMPTY_RESULT_TEXT: 'empty', DEFAULT_PERMISSION_DENIED_TEXT: 'denied', DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS,
     ...clientVersionConstants(source),
@@ -2434,6 +2434,10 @@ test('Diagnostics resolves report refresh stages from one ID and distinguishes t
     await search([...stages, { id: 'trace-browser', requestId: id, templateCode: 'report',
       action: 'report-refresh.browser', refreshOutcome: 'display_preserved' }]);
     await page.getByText('Сохранены прежние данные на экране').waitFor();
+    assert.equal(await page.getByText('Подтверждение от браузера не получено.').count(), 0);
+    await search([{ id: 'trace-page', requestId: id, templateCode: 'report',
+      action: 'report-page.rows', refreshOutcome: 'response_not_sent' }]);
+    await page.getByText('Соединение закрыто до отправки ответа').waitFor();
     assert.equal(await page.getByText('Подтверждение от браузера не получено.').count(), 0);
   });
 });

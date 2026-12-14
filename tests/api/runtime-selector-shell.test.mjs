@@ -39,6 +39,8 @@ function deferred() {
 
 async function redisFixture(t) {
   const epochs = new Map();
+  const verifiedSources = new Map();
+  let sequence = 0;
   const templateEpochs = new Map();
   const templateMutations = new Map();
   const resultGenerations = new Map();
@@ -86,6 +88,21 @@ async function redisFixture(t) {
           epoch ||= `0:${id}`;
           if (action !== '0') epochs.set(key, epoch);
           socket.write('*3\r\n' + bulk(epoch) + bulk(status) + ':' + wait + '\r\n');
+        } else if (command === 'EVAL' && key.includes(':verified:source-v1:')) {
+          const args = parts.slice(3 + Number(parts[2]));
+          const entry = verifiedSources.get(args[0]);
+          if (key.includes(':lease:')) socket.write(':1\r\n');
+          else if (parts[1].includes('version ~= ARGV[i + 1]')) {
+            const current = args.every((id, i) => i % 2 || verifiedSources.get(id)?.version === args[i + 1]);
+            socket.write(current ? ':1\r\n' : ':0\r\n');
+          } else if (parts[2] === '2') {
+            verifiedSources.set(args[0], { ...JSON.parse(args[3]), retainUntil: Number(args[4]) });
+            socket.write(bulk('stored'));
+          } else if (parts[1].includes('return version')) {
+            socket.write(entry && entry.startedAt >= Number(args[1] || 0) ? bulk(entry.version) : '$-1\r\n');
+          } else if (entry && entry.startedAt >= Number(args[3] || 0) && (!args[2] || entry.version === args[2])) {
+            socket.write('*2\r\n' + bulk(JSON.stringify(entry)) + ':' + entry.retainUntil + '\r\n');
+          } else socket.write('$-1\r\n');
         } else if (command === 'EVAL' && key.includes(':source-v1:') && parts.length === 8) {
           if (faults.delayedStore) setTimeout(() => socket.write(bulk('stored')), 1100).unref();
           else socket.write(bulk('stored'));
@@ -93,15 +110,15 @@ async function redisFixture(t) {
           generationWrites++;
           const count = Number(parts[2]);
           const args = parts.slice(3 + count);
-          if (count === 2) {
+          if (count === 2 || count === 3) {
             const [token, , rotate, logicalId] = args;
-            const generation = rotate === '1' ? token : resultGenerations.get(key) || token;
+            const generation = rotate === '1' ? token + (count === 3 ? ':' + ++sequence : '') : resultGenerations.get(key) || token;
             if (!generationIndexes.has(parts[4])) generationIndexes.set(parts[4], new Set());
             generationIndexes.get(parts[4]).add(logicalId);
             resultGenerations.set(key, generation);
             socket.write(bulk(generation));
           } else {
-            assert.equal(count, 4);
+            assert.ok(count === 4 || count === 5);
             if (faults.exportStore) { socket.write('-ERR fixture store unavailable\r\n'); continue; }
             const [generation, payload, , , , touch] = args;
             const storageKey = parts[4];
@@ -147,6 +164,7 @@ async function redisFixture(t) {
             socket.write(bulk(JSON.stringify({ ...entry, expiresAt: faults.exportExpiresAt })));
           } else socket.write(bulk(payload));
         } else if (command === 'PING') socket.write('+PONG\r\n');
+        else if (command === 'INCR') socket.write(':' + ++sequence + '\r\n');
         else if (command === 'SET') socket.write('+OK\r\n');
         else if (command === 'SADD' || command === 'EXPIRE') socket.write(':1\r\n');
         else socket.write('$-1\r\n');
@@ -228,7 +246,7 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
   const writes = [];
   let configUnavailable = false;
   let options = [{ _id: 1, Code: 'Off', Enabled: false }, { _id: 2, Code: 'On', Enabled: true }];
-  const attributes = [{ name: 'Code', type: 'string' }, { name: 'Enabled', type: 'boolean' }]
+  const attributes = [{ name: 'Code', type: 'string' }, { name: 'Enabled', type: 'boolean' }, { name: 'Description', type: 'string' }]
     .map((definition) => ({ ...definition, active: true, _can_read: true }));
   const upstream = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://fixture');
@@ -463,7 +481,7 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
     } : table) }
   };
   const templates = { [name]: spec, PersonalShell: { ...spec, cache: { shareMode: 'user' } },
-    PartialShell: partialSpec, LegacyGrouped: groupedSpec, ExpiringShell: { ...spec, cache: { ttlSeconds: 1 } },
+    PartialShell: partialSpec, LegacyGrouped: groupedSpec, ExpiringShell: { ...spec, cache: { ttlSeconds: 2 } },
     ResultSelector: independentSelectorSpec };
   const reads = [];
   const upstreamPaths = [];
@@ -526,7 +544,8 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
     return result.body;
   };
 
-  assert.equal(ok(await shell()).cache.status, 'miss');
+  const initialShell = ok(await shell());
+  assert.equal(initialShell.cache.status, 'miss', JSON.stringify([initialShell.cache, initialShell.result.trace]));
   assert.equal(ok(await shell({}, 'two')).cache.status, 'hit');
   assert.deepEqual(reads, ['Independent']);
   for (const token of ['one', 'two']) assert.equal(ok(await shell({}, token, 'PersonalShell')).cache.status, 'miss');
@@ -555,7 +574,8 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
   const cached = ok(await page(rows, 'two'));
   assert.deepEqual(cached.table.rows, [{ Code: 'Disabled asset' }]);
   assert.notEqual(cached.viewId, first.viewId, 'an index hit mints a new session-bound view');
-  assert.equal(reads.filter((item) => item === 'Asset').length, 3, 'dependents and each paged index have separate cache entries');
+  assert.equal(reads.filter((item) => item === 'Asset').length, 2,
+    'the dependent table and its paged index reuse the same source; a different selector filter is separate');
   assert.equal((await page({ ...rows, viewId: first.viewId }, 'two')).status, 409);
   const beforePaging = upstreamPaths.length;
   const beforeFenceWrites = redis.generationWrites;
@@ -567,6 +587,17 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
   assert.ok(upstreamPaths.slice(beforePaging).every((path) => /\/(?:sessions\/current|Cst_QueryTemplate\/cards)$/.test(path)));
   assert.equal(redis.generationWrites, beforeFenceWrites, 'paging must not touch or rotate any result generation');
   assert.ok(first.tableCache, 'the initial persisted index reports tableCache');
+  const { bytes, rows: count, dependencies } = first.pageCache;
+  assert.ok(bytes > 0 && dependencies.classes > 0 && dependencies.fields > 0);
+  assert.equal(count, 1);
+  const { sourceCreatedAt, sourceExpiresAt } = first.pageCache;
+  assert.ok(Date.parse(sourceCreatedAt) <= Date.now());
+  const evidence = { bytes, rows: count, dependencies, scope: 'endpoint', sourceCreatedAt, sourceExpiresAt };
+  assert.equal(first.pageCache.status, 'built');
+  assert.equal(first.pageCache.sourceStatus, 'hit');
+  assert.ok(Date.parse(first.pageCache.sourceExpiresAt) > Date.now());
+  assert.deepEqual(cached.pageCache, { ...evidence, status: 'hit', sourceStatus: 'not_read' });
+  assert.deepEqual(nextPage.pageCache, { ...evidence, status: 'view', sourceStatus: 'not_read' });
   const { createdAt, expiresAt } = first.tableCache;
   for (const [field, value] of Object.entries({ createdAt, expiresAt })) {
     assert.equal(typeof value, 'string', `tableCache.${field} must be an ISO timestamp`);
@@ -586,6 +617,7 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
   const bypass = ok(await page(rows, 'two', name, { noCache: '1' }));
   assert.deepEqual(bypass.table.rows, cached.table.rows);
   assert.equal(Object.hasOwn(bypass, 'tableCache'), false, 'noCache omits tableCache even with a persisted index');
+  assert.equal(bypass.pageCache.reason, 'disabled');
 
   const partialQuery = (query, token) => page({ op: 'rows', table: 'dependentPaged', ...query }, token,
     'PartialShell', { snapshotParams: JSON.stringify([['chosen', false]]) });
@@ -723,9 +755,13 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
 
   const shortPage = (query = {}) => page({ ...rows, selections: [], ...query }, 'one', 'ExpiringShell', pageParams);
   const short = ok(await shortPage());
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  assert.equal(ok(await shortPage({ viewId: short.viewId })).viewId, short.viewId);
-  await new Promise((resolve) => setTimeout(resolve, 550));
+  const shortExpiry = Date.parse(short.tableCache.expiresAt);
+  assert.ok(shortExpiry > Date.now());
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, shortExpiry - Date.now() - 1500)));
+  const shortNext = ok(await shortPage({ viewId: short.viewId }));
+  assert.equal(shortNext.viewId, short.viewId);
+  assert.equal(shortNext.tableCache.expiresAt, short.tableCache.expiresAt);
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, shortExpiry - Date.now() + 50)));
   assert.equal((await shortPage({ viewId: short.viewId })).status, 409, 'paging does not extend reported view lifetime');
   assert.deepEqual(redis.sourceEpochs, []);
 });
@@ -871,8 +907,9 @@ test('callReport and standalone follow the latest compatible executable export',
   const first = reportCallResult(await run('AssetCaller', inputs));
   assert.deepEqual(first.tables[0].rows, [{ Code: 'Enabled asset' }]);
   const firstCalls = reads.length;
-  reportCallResult(await run('AssetExport', [['childEnabled', true]]));
-  assert.ok(reads.length > firstCalls, 'the standalone table keeps the complete source needed by its renderer');
+  const standalone = reportCallResult(await run('AssetExport', [['childEnabled', true]]));
+  assert.equal(standalone.tables[0].rows[0].Code, 'Enabled asset');
+  assert.equal(reads.length, firstCalls, 'a standalone table can reuse the same verified source as an export');
 
   templates.AssetExport = { ...child, steps: [select('assets', 'Asset', [{ path: 'Enabled', op: 'equals', value: false }])] };
   const updated = reportCallResult(await run('AssetCaller', inputs));
@@ -921,12 +958,15 @@ test('callReport reports the child limit without consuming the parent allowance'
 });
 
 test('callReport keeps the permission REST budget separate from data reads', async (t) => {
-  const { run } = await startReportCallFixture(t, { restLimit: 4 });
-  const report = reportCallResult(await run('LiteralCaller'));
+  const { run, classChecks } = await startReportCallFixture(t, { restLimit: 4 });
+  const report = reportCallResult(await run('LiteralCaller', [], { maxRestCalls: '1' }));
   const { reportCall } = report.trace.find(({ as }) => as === 'imported');
   assert.ok(reportCall.restCalls > 0 && reportCall.accessRestCalls > 0);
   assert.equal(reportCall.restLimit, 4);
-  assert.equal(reportCall.accessRestLimit, 8);
+  assert.equal(classChecks.length, 3, 'pre-read, post-read and parent publication proofs');
+  assert.equal(reportCall.accessRestLimit, 3 * reportCall.restLimit);
+  assert.ok(reportCall.accessRestCalls > 2 * reportCall.restLimit && reportCall.accessRestCalls <= reportCall.accessRestLimit);
+  assert.equal(report.limits.restCalls, 0);
   assert.ok(reportCall.restCalls + reportCall.accessRestCalls > 4);
 });
 
@@ -1079,6 +1119,28 @@ test('callReport refresh acknowledges only the newly read result, bypassing the 
 
 test('callReport refresh rotates the export in real Redis', { skip: !process.env.CMDP_TEST_CALL_REPORT_REDIS_URL }, async (t) => {
   await assertFreshReportCall(t, process.env.CMDP_TEST_CALL_REPORT_REDIS_URL);
+});
+
+test('callReport reuses verified sources and refreshes dependent exports only for the changed filter', async (t) => {
+  const { run, reads, cards, templates, child, callReport } = await startReportCallFixture(t);
+  templates.OtherExport = { ...child, cache: { scopeMode: 'visibilityHash' } };
+  templates.OtherCaller = { ...templates.AssetCaller, steps: [{ ...callReport, reportCode: 'OtherExport' }] };
+  const read = async (code, enabled, args) => reportCallResult(await run(code, [['parentEnabled', enabled]], args));
+  const cache = (result) => result.trace.find(({ reportCall }) => reportCall).reportCall.cache;
+  assert.equal(cache(await read('AssetCaller', true)), 'miss');
+  assert.equal(cache(await read('AssetCaller', false)), 'miss');
+  const warm = reads.length;
+  assert.equal(cache(await read('OtherCaller', true)), 'miss');
+  assert.equal(reads.length, warm, 'a different export can reuse the same verified source');
+  cards[1].Code = 'Updated asset';
+  assert.equal(cache(await read('OtherCaller', true, { refresh: '1' })), 'miss');
+  const refreshed = reads.length;
+  assert.ok(refreshed > warm);
+  const changed = await read('AssetCaller', true);
+  assert.equal(cache(changed), 'miss');
+  assert.deepEqual(changed.tables[0].rows, [{ Code: 'Updated asset' }]);
+  assert.equal(cache(await read('AssetCaller', false)), 'hit');
+  assert.equal(reads.length, refreshed);
 });
 
 test('callReport accepts an empty selection and rejects a silently truncated catalog', async (t) => {

@@ -415,6 +415,19 @@ test('real Redis: leases admit one owner and a late release cannot delete a succ
   assert.equal(await putReportSource(command, namespace, 'other', makeEntry(startedAt), freshUntil, { version: otherVersion }), 'stored');
   assert.equal(await areReportSourceVersionsCurrent(command, namespace, [['entry', version], ['other', otherVersion]]), true);
   assert.equal(await areReportSourceVersionsCurrent(command, namespace, [['entry', version], ['other', version]]), false);
+  const ordered = { ...makeEntry(startedAt), readOrder: 12 };
+  const updated = randomUUID();
+  assert.equal(await putReportSource(command, namespace, 'entry', ordered, freshUntil,
+    { version: updated, leaseToken: 'successor' }), 'stored', 'same millisecond refresh must replace the source');
+  const oversized = { ...ordered, readOrder: 13, value: 'z'.repeat(8 * 1024 * 1024) };
+  assert.equal(await putReportSource(command, namespace, 'entry', oversized, freshUntil,
+    { leaseToken: winner }), 'superseded');
+  assert.equal(await getReportSourceVersion(command, namespace, 'entry'), updated);
+  assert.equal(await putReportSource(command, namespace, 'entry', oversized, freshUntil,
+    { leaseToken: 'successor' }), 'entry_too_large');
+  assert.equal(await getReportSourceVersion(command, namespace, 'entry'), null);
+  assert.equal(await areReportSourceVersionsCurrent(command, namespace, [['entry', updated]]), false);
+  assert.equal(await getReportSourceVersion(command, namespace, 'other'), otherVersion);
   assert.equal(await releaseReportSourceLease(command, namespace, 'entry', 'successor'), true);
   assert.equal(await releaseReportSourceLease(command, namespace, 'entry', 'successor'), false);
   assert.equal(await putReportSource(command, namespace, 'entry', makeEntry(startedAt + 1), freshUntil,

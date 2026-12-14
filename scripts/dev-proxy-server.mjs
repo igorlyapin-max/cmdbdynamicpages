@@ -49,17 +49,19 @@ import { buildLargeTableIndex, encodeLargeTableKey, LARGE_TABLE_ROW_BUDGET as RE
   validateLargeTablePresentation as validateLargeTable } from './report-table-pages.mjs';
 import { createUiRequestDiagnostics } from './ui-request-diagnostics.mjs';
 import { createAssistantDiagnosticsUi } from './assistant-diagnostics-ui.mjs';
-import { DEFAULT_ASSISTANT_DIAGNOSTICS, normalizeAssistantDiagnosticsPolicy, redactAssistantDiagnosticValue, createAssistantDiagnosticsStore, createAssistantCaptureController } from './assistant-diagnostics.mjs';
+import { DEFAULT_ASSISTANT_DIAGNOSTICS, normalizeAssistantDiagnosticsPolicy, redactAssistantDiagnosticValue, isAssistantCredentialKey, createAssistantDiagnosticsStore, createAssistantCaptureController } from './assistant-diagnostics.mjs';
 import { purgeAssistantDiagnostics } from './assistant-diagnostics-maintenance.mjs';
 import { createTemplateTransferPackage, readTemplateTransferPackage, templateTransferDependencies,
   isTemplateTransferReferenceId, templateTransferReferenceEntries, templateTransferTargetRevision,
   templateTransferTableSelectorBindings } from './template-transfer.mjs';
 import { coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs } from './template-parameters.mjs';
 import { prepareReportClassAccess } from './report-class-access.mjs';
+import { storePageEntry, loadPageEntry, withCacheFlight } from './report-page-storage.mjs';
 import { runtimeRowIdentity, runtimeRowValue, runtimeSemanticKey, setRuntimeRowSemantics, setRuntimeRowValue,
   inheritRuntimeRowSemantics, mergeRuntimeRowSemantics, deriveRuntimeRowSemantics } from './runtime-row-semantics.mjs';
 import { areReportSourceVersionsCurrent, getReportSource, getReportSourceVersion, putReportSource, releaseReportSourceLease,
   reportSnapshotCommitScript, reportSourceVersionCheckArgs, takeReportSourceLease } from './report-source-redis.mjs';
+import { relationSourceAccess, reportSourceAccess } from './report-source-cache.mjs';
 
 const APPLICATION_BUILD_IDENTITY = readApplicationBuildIdentity();
 const APPLICATION_BUILD = publicApplicationBuildIdentity(APPLICATION_BUILD_IDENTITY);
@@ -422,6 +424,8 @@ const runtimeRelationCacheGenerations = new Map();
 const reportTableViews = new Map();
 const REPORT_TABLE_VIEW_TTL_MS = 120000;
 const REPORT_TABLE_VIEW_MAX_BYTES = 64 * 1024 * 1024;
+const REPORT_DYNAMIC_INDEX_MAX_BYTES = 64 * 1024 * 1024;
+const REPORT_DYNAMIC_VIEWS_MAX_BYTES = 2 * REPORT_DYNAMIC_INDEX_MAX_BYTES;
 const runtimeResultInFlight = new Map();
 const runtimeCacheTemplateIndex = new Map();
 const staticSnapshotCache = new Map();
@@ -8741,13 +8745,13 @@ async function renderD2ArtifactsForDiagrams(diagrams, deadlineAt = 0, executionT
       const diagram = current.diagram;
       if (!diagram || !diagram.d2 || typeof diagram.d2.source !== 'string' || !diagram.d2.source.trim()) continue;
       assertExecutionDeadline(deadlineAt, executionTimeoutMs);
-      const key = composedCache && hashJson([composedCache.scope, renderOptionsHash, d2LayoutForDiagram(diagram), diagram.d2.source]);
+      const key = composedCache && composedCache.expiresAt > Date.now() &&
+        hashJson([composedCache.scope, composedCache.versions, renderOptionsHash, d2LayoutForDiagram(diagram), diagram.d2.source]);
       let rendered = key && !composedCache.refresh ? memoryGet(composedD2RenderCache, key) : null;
       if (!rendered) {
         rendered = await renderD2SourceToSvg(diagram.d2.source, diagram, deadlineAt, executionTimeoutMs);
         if (key && rendered.rendered && Buffer.byteLength(rendered.content || '') <= 2 * 1024 * 1024) {
-          memorySet(composedD2RenderCache, key, rendered, composedCache.ttlMs);
-          while (composedD2RenderCache.size > 16) composedD2RenderCache.delete(composedD2RenderCache.keys().next().value);
+          composedCache.pending.set(key, rendered);
         }
       }
       const embeddedSvg = rendered.rendered
@@ -8950,7 +8954,7 @@ function makeRedisIncident(error, operation) {
     cause,
     failedAt: new Date().toISOString(),
     ...(cause === 'timeout' && Number.isFinite(failure.timeoutMs) ? { timeoutMs: failure.timeoutMs } : {}),
-    operation: ['DEL', 'EVAL', 'EXPIRE', 'GET', 'MGET', 'MSET', 'PING', 'SADD', 'SET', 'SMEMBERS', 'TIME', 'tls_ca'].includes(operation)
+    operation: ['DEL', 'EVAL', 'EXPIRE', 'GET', 'INCR', 'MGET', 'MSET', 'PING', 'SADD', 'SET', 'SMEMBERS', 'TIME', 'tls_ca'].includes(operation)
       ? operation : 'other'
   };
 }
@@ -9053,6 +9057,7 @@ async function redisCommand(parts, options = {}) {
     let dispatched = false;
     let nextCommand = 0;
     let buffer = Buffer.alloc(0);
+    let capacity;
     const socket = config.tls
       ? tls.connect(tlsOptions)
       : net.createConnection({ host: config.host, port: config.port });
@@ -9128,7 +9133,19 @@ async function redisCommand(parts, options = {}) {
     socket.on('data', (chunk) => {
       if (settled) return;
       try {
-        buffer = Buffer.concat([buffer, chunk]);
+        // Do not recopy a multi-megabyte Redis response for each TCP fragment.
+        if (!buffer.length) {
+          buffer = chunk;
+          capacity = null;
+        } else {
+          const length = buffer.length + chunk.length;
+          if (!capacity || capacity.length < length || capacity.byteOffset !== buffer.byteOffset) {
+            capacity = Buffer.allocUnsafe(Math.max(length, 2 * buffer.length));
+            buffer.copy(capacity);
+          }
+          chunk.copy(capacity, buffer.length);
+          buffer = capacity.subarray(0, length);
+        }
         if (commit) {
           const parsed = parseRedisReply(buffer);
           if (!parsed) return;
@@ -9946,7 +9963,8 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
         stage: 'apply',
         code: assistantApplyTraceCode(statusCode, payload),
         ...(capture.trace.mode === 'Verbose' ? capture.applyCounts : {})
-      } : undefined;
+      } : capture.extractionSource && capture.trace.mode === 'Basic'
+        ? assistantExtractionMetadata(payload) : undefined;
       finishAssistantSpan(capture.bffSpan, { response, statusCode, metadata }, capture);
       capture.trace.statusCode = statusCode;
       capture.trace.status = statusCode >= 400 ? 'error' : 'completed';
@@ -10211,8 +10229,24 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     #cmdp-template-list th:nth-child(1){width:32%}#cmdp-template-list th:nth-child(2){width:19%}#cmdp-template-list th:nth-child(3){width:12%}#cmdp-template-list th:nth-child(4){width:21%}
     #cmdp-template-list button{max-width:100%;white-space:normal}#cmdp-template-list .table-sort::after{content:none}
     #cmdp-template-list .table-sort:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.template-sort-indicator{display:inline-block;width:1ch;color:var(--muted)}
+    .result-table-header>.result-table-actions:only-child{margin-inline-start:auto}
+    .settings-grid.subtable-settings{align-items:start;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))}
+    .subtable-settings .checkbox input{width:auto;flex:none;margin:2px 2px 0 0}
+    .subtable-settings .field-label-row{justify-content:flex-start}
+    .subtable-settings .checkbox-list{min-width:0}
+    @media(max-width:600px){.subtable-settings .checkbox{min-height:44px;align-items:center!important}.subtable-settings .checkbox-list{gap:0}}
+    #cmdp-extraction-params,[data-extraction-conditions]{min-width:0;margin:8px 0;overflow-wrap:anywhere}
+    #cmdp-extraction-params summary,[data-extraction-conditions] summary{cursor:pointer;padding:8px 0;font-weight:600}
+    [data-extraction-conditions] code{white-space:pre-wrap;overflow-wrap:anywhere}
+    .run-param-row{overflow-wrap:anywhere}.run-param-value{min-width:0}
+    @media(max-width:600px){.run-param-row{grid-template-columns:minmax(0,1fr)}.run-param-row input,.run-param-row select,[data-action="reset-run-params"]{min-height:44px}}
     @media(max-width:700px){#cmdp-template-list th,#cmdp-template-list td{padding-inline:3px}#cmdp-template-list .table-sort{min-height:44px}}
-    .runtime-cache-tooltip{top:100%;min-width:0;width:min(320px,calc(100vw - 24px));max-width:none;box-sizing:border-box;overflow-wrap:anywhere}
+    .runtime-cache-tooltip{top:100%;min-width:0;width:min(360px,calc(100vw - 24px));max-width:none;max-height:60vh;overflow:auto;overscroll-behavior:contain;box-sizing:border-box;overflow-wrap:anywhere}
+    .runtime-cache-tooltip>span+span,.runtime-cache-tooltip div:not(:empty){margin-top:4px}
+    .runtime-viewer-header .runtime-cache-control{margin-inline-start:auto}
+    .runtime-cache-button.refreshing{animation:none}.runtime-cache-button.refreshing>span{animation:cmdp-spin 1s linear infinite}
+    @media(prefers-reduced-motion:reduce){.runtime-cache-button.refreshing>span{animation:none}}
+    @media(max-width:700px){.runtime-viewer-header .runtime-cache-button{width:44px;height:44px}}
     .runtime-cache-tooltip span{white-space:normal}.runtime-cache-control[data-cache-tooltip-dismissed] .runtime-cache-tooltip{display:none}
     @media(max-width:700px){.runtime-cache-tooltip{position:fixed;inset:auto 12px 12px;width:auto;max-height:60vh;overflow:auto}}
     .runtime-viewer-header{position:sticky;top:0;z-index:24;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--line);background:var(--panel);transition:transform 140ms ease}
@@ -10964,28 +10998,29 @@ function dynamicPagesClientScript() {
       snapshotCheckFailed: 'Could not check the current snapshot.',
       snapshotOpenCurrent: 'Open current snapshot',
       cacheEditor: 'Caching',
-      cacheHelp: 'Controls result sharing and retention for this template endpoint. User refresh wait is a system Runtime setting.',
+      cacheHelp: 'Choose who can reuse the result and how long it is kept. The refresh interval is a system setting.',
       cacheEnabled: 'Enable runtime cache',
       cacheScopeMode: 'Access mode',
-      cachePermissionOnly: 'Permission only, endpoint shared',
+      cachePermissionOnly: 'Permission checks only',
       cacheVisibilityHash: 'Check field visibility',
       cachePrivateUser: 'Private per user',
       cacheDisabled: 'Disabled',
       cacheTtlHours: 'Template cache TTL, hours',
-      cacheTtlHoursHelp: '600 hours is 25 days. Cached data or earlier access results can remain until refresh or expiry.',
+      cacheTtlHoursHelp: '600 hours is 25 days. Cached data can remain until refresh or expiry.',
       cacheAllowManualRefresh: 'Allow manual refresh',
       cacheApply: 'Apply cache settings',
       cacheApplied: 'Cache settings applied to Spec JSON.',
-      cachePermissionOnlyHelp: 'Fast default: a user can reuse the endpoint cache after a lightweight probe of the classes and attributes used by the template.',
-      cachePermissionOnlyWarning: 'Use Permission only only when source cards have no record-level ACL. For record-level ACL choose Visibility hash or Private per user.',
-      cacheVisibilityHashHelp: 'Share a cached result only when matching data and field visibility is confirmed.',
-      cachePrivateUserHelp: 'Safest: result cache is isolated by CMDBuild user/session scope.',
+      cacheSharedAccessHelp: 'Both "{permissions}" and "{visibility}" check access to the classes, fields and domains used by the report. Users with the same verified permissions share the cache even if their roles differ.',
+      cachePrivateUserHelp: 'A private cache keeps results separate for each CMDBuild user.',
       deleteTemplate: 'Delete',
       deleteTemplateConfirm: 'Delete template {code}?',
       templateDeleted: 'Template deleted.',
       noTemplates: 'No templates.',
       runParamsJson: 'Run params JSON',
       runInputValues: 'Input values',
+      extractionParams: 'Input parameters',
+      resetRunParams: 'Restore defaults',
+      extractionParamsChanged: 'Parameters changed. Run extraction again.',
       runInputValuesHelp: 'Test input is built from the variables declared in Input variables.',
       runParamValue: 'Value',
       noInputVariables: 'No input variables are declared yet.',
@@ -11414,7 +11449,7 @@ function dynamicPagesClientScript() {
       visualizationRowGrouping: 'Row grouping',
       visualizationSource: 'Table',
       visualizationTitle: 'Table title',
-      visualizationTitleHelp: 'You can use runtime parameters inside the title as $' + '{param.city}, for example Routers in $' + '{param.city}.',
+      visualizationTitleHelp: 'Leave blank to hide the title or use parameters, e.g. Routers in $' + '{param.city}.',
       visualizationTitleAlign: 'Title alignment',
       visualizationAlignLeft: 'Left',
       visualizationAlignCenter: 'Center',
@@ -11434,6 +11469,11 @@ function dynamicPagesClientScript() {
       visualizationRuntimeFiltersHelp: 'Shows a browser-side search field above the runtime table. It searches only rows already returned to the page.',
       visualizationSortable: 'Sortable columns',
       visualizationSplitSubtables: 'Split into subtables',
+      visualizationHideGroupColumn: 'Hide the split column in subtables',
+      visualizationHideGroupColumnHelp: 'The column still defines subtables and their headings. Its values remain available for links and expressions.',
+      visualizationHideGroupColumnPaged: 'Paged tables do not split into subtables.',
+      visualizationHideGroupColumnSingle: 'The only column cannot be hidden. Add another column in Final data.',
+      visualizationHideGroupColumnMode: 'Key/value mode does not split into subtables.',
       visualizationGroupBy: 'Split by column',
       visualizationGroupTitle: 'Subtable title',
       visualizationGroupTitleHelp: 'Defaults to the selected split column token, for example $' + '{Selection2.city}; add static text around it if needed.',
@@ -11555,6 +11595,20 @@ function dynamicPagesClientScript() {
       sourceReadUnspecified: 'Not set (previous behavior)',
       sourceReadDefault: 'Require source restriction (default)',
       sourceReadTitle: 'Source reads',
+      conditionDiagnostics: 'Selection filter diagnostics',
+      conditionExecution: 'Execution',
+      conditionCounts: 'Evaluated / matched locally',
+      conditionLocation_pending: 'Not evaluated',
+      conditionLocation_skipped: 'Skipped',
+      conditionLocation_local: 'Local',
+      conditionLocation_upstream_and_local: 'CMDBuild + local check',
+      conditionLocation_mixed: 'Some requests filtered by CMDBuild + local check',
+      conditionOrigin_input: 'Entered by user',
+      conditionOrigin_missing: 'Not set',
+      conditionNegate: 'NOT',
+      conditionOmitted: 'Additional conditions not shown: {count}',
+      conditionHidden: 'Hidden',
+      conditionWhitespace: 'Check whitespace',
       sourceReadMode: 'Read mode',
       sourceReadUpstream: 'Read from CMDBuild',
       sourceReadLocal: 'Kept locally',
@@ -11914,6 +11968,7 @@ function dynamicPagesClientScript() {
       snapshotReloadFailed: 'Could not reload the snapshot.',
       snapshotRefreshLimited: 'The report could not be fully calculated within the execution limits.',
       snapshotReportCallUnsupported: 'This report calls another report. Select dynamic publication instead of a static snapshot.',
+      reportLimitPhase_access: 'Class access check',
       reportLimitPhase_selector: 'Selector options',
       reportLimitPhase_rows: 'Report rows',
       reportLimitPhase_index: 'Table index',
@@ -11988,6 +12043,8 @@ function dynamicPagesClientScript() {
       largeTableRowsView: 'Rows',
       largeTableIncomplete: 'The table is incomplete. Execution limits were reached.',
       largeTableError: 'Could not load the table data.',
+      largeTableTimeout: 'The browser timed out after {seconds} s. Check the time limit in Execution settings.',
+      largeTableHttpError: 'Server response: HTTP {status}.',
       largeTableRetry: 'Retry',
       largeTableSnapshotExpired: 'The snapshot has changed or expired. Reload the snapshot.',
       largeTableViewExpired: 'This table view has expired. Reopen the table.',
@@ -12002,20 +12059,57 @@ function dynamicPagesClientScript() {
       runtimeCacheBackend: 'Storage',
       runtimeCacheConfiguredMode: 'Template setting',
       runtimeCacheResultMode: 'Report result cache',
+      runtimeCacheResultStatus: 'Report result',
+      runtimeCacheSources: 'Report sources',
       runtimeCacheReason: 'Why',
       runtimeCacheSharedResult: 'Shared cache',
       runtimeCachePrivateResult: 'Personal cache',
       runtimeCacheNoResult: 'Not used',
+      runtimeResultNotStored: 'Report completed. The result was not saved to the cache.',
+      runtimeTableNotStored: 'Table ready. The result was not saved to the cache.',
       runtimeCacheReasonConfiguredPrivate: 'Personal cache is selected in the template.',
-      runtimeCacheReasonRelation: 'This report reads relations. Class access does not establish that users see the same relations.',
+      runtimeCacheReasonRelation: 'This report reads relations. The server used a personal cache for this result.',
       runtimeCacheReasonSharedSource: 'Source data may be shared, but the finished report is kept per user.',
       runtimeCacheReasonVisibility: 'Matching data and field visibility could not be confirmed.',
-      runtimeCacheReasonVerifiedClassAccess: 'Current access rights to the report classes were also verified.',
+      runtimeCacheReasonVerifiedClassAccess: 'Current access rights to the report classes were also verified, including access to fields and domains.',
       runtimeCacheReasonRelationRecheck: 'Relations are read again with the current session; the complete report is not reused.',
       runtimeCacheReasonSourceRestriction: 'The result cache cannot verify access without an unfiltered read, which this template forbids.',
       runtimeCacheReasonAccess: 'Access to the cached result could not be confirmed.',
-      runtimeCachePermissionMode: 'Permission checks only',
       runtimeCachePaged: 'Pages use the prepared table without reading the cards again. When the report opens, the table may be loaded from the cache.',
+      pageCacheRows: 'Table',
+      pageCacheOptions: 'Options',
+      pageCacheSources: 'Source data',
+      pageCacheRowCount: 'Rows: {count}',
+      pageCacheBytes: 'Bytes: {count}',
+      pageCache_unknown: 'Cache status not received',
+      pageCache_bypass: 'Cache not used',
+      pageCache_hit: 'Loaded from cache',
+      pageCache_built: 'Recalculated and cached',
+      pageCache_miss: 'Read again and cached',
+      pageCache_view: 'From the prepared table',
+      pageCache_not_read: 'No new source read',
+      pageCache_mixed: 'Different sources used different cache modes',
+      pageCache_disabled: 'Caching disabled',
+      pageCache_access: 'Shared cache scope not confirmed',
+      pageCache_active_tenant_unconfirmed: 'The active tenant could not be verified',
+      pageCache_metadata_unconfirmed: 'Class metadata could not be verified',
+      pageCache_metadata_permission_unconfirmed: 'Access to class metadata could not be verified',
+      pageCache_diagram_access_unconfirmed: 'Access to diagram data could not be verified',
+      pageCache_domain_endpoints_unconfirmed: 'The classes linked by the domain could not be verified',
+      pageCache_fields_unconfirmed: 'Access to the required fields could not be verified',
+      pageCache_unsupported_mode: 'The selected mode does not support caching',
+      pageCache_unsupported_plan: 'The report uses operations whose dependencies cannot be verified for caching',
+      pageCache_unavailable: 'Cache unavailable or write not confirmed',
+      pageCache_size: 'Table exceeds the cache entry size limit',
+      pageCache_incomplete: 'Incomplete result cannot be cached',
+      pageCache_source_only: 'Only source caching applies',
+      pageCache_composed: 'Called reports cache their own results',
+      pageCache_result_only: 'Caching is configured for the result, not individual sources',
+      pageCache_no_source: 'No separate source cache used',
+      pageCache_source_restriction_policy: 'Skipped by the source restriction policy',
+      pageCache_row_budget: 'Source row limit exceeded',
+      pageCache_incomplete_source: 'Incomplete source data',
+      pageCache_not_stored: 'Source data was not stored',
       runtimeCacheKey: 'Cache key',
       runtimeCacheManualDisabled: 'Manual refresh is disabled',
       d2DownloadSource: 'Download D2 source',
@@ -12756,28 +12850,29 @@ function dynamicPagesClientScript() {
       snapshotCheckFailed: 'Не удалось проверить текущий снимок.',
       snapshotOpenCurrent: 'Открыть текущий снимок',
       cacheEditor: 'Кэширование',
-      cacheHelp: 'Управляет шарингом и временем хранения результата для этого endpoint шаблона. Ожидание перед refresh задается в системных Runtime-настройках.',
-      cacheEnabled: 'Включить runtime-кэш',
+      cacheHelp: 'Выберите, кто может использовать результат и как долго он хранится. Интервал между обновлениями задаётся в системных настройках.',
+      cacheEnabled: 'Включить кэширование',
       cacheScopeMode: 'Режим доступа',
-      cachePermissionOnly: 'Только проверка прав, общий endpoint',
+      cachePermissionOnly: 'Только проверка прав',
       cacheVisibilityHash: 'Проверка видимости полей',
       cachePrivateUser: 'Персонально на пользователя',
       cacheDisabled: 'Отключено',
       cacheTtlHours: 'Время кэша шаблона, часы',
-      cacheTtlHoursHelp: '600 часов — это 25 суток. Данные или результаты прежних прав могут сохраняться до обновления кэша или истечения срока.',
+      cacheTtlHoursHelp: '600 часов — это 25 суток. Данные могут храниться в кэше до обновления или истечения срока.',
       cacheAllowManualRefresh: 'Разрешить ручное обновление',
       cacheApply: 'Применить настройки кэша',
       cacheApplied: 'Настройки кэша применены к Spec JSON.',
-      cachePermissionOnlyHelp: 'Быстрый режим по умолчанию: пользователь получает endpoint-cache после легкого probe по классам и атрибутам, которые реально использует шаблон.',
-      cachePermissionOnlyWarning: 'Режим «Только проверка прав» используйте только без построчных ACL на карточках. При построчных ACL выберите Visibility hash или персональный кэш.',
-      cacheVisibilityHashHelp: 'Кэш отчёта используется совместно, только если подтверждена одинаковая видимость данных и полей.',
-      cachePrivateUserHelp: 'Самый безопасный режим: кэш результата изолирован по пользователю/сессии CMDBuild.',
+      cacheSharedAccessHelp: 'В режимах «{permissions}» и «{visibility}» проверяются права на классы, поля и домены отчёта. Пользователи с одинаковыми подтверждёнными правами используют общий кэш независимо от роли.',
+      cachePrivateUserHelp: 'Персональный кэш хранит результаты отдельно для каждого пользователя CMDBuild.',
       deleteTemplate: 'Удалить',
       deleteTemplateConfirm: 'Удалить шаблон {code}?',
       templateDeleted: 'Шаблон удален.',
       noTemplates: 'Шаблонов нет.',
       runParamsJson: 'Параметры запуска JSON',
       runInputValues: 'Значения входных переменных',
+      extractionParams: 'Входные параметры',
+      resetRunParams: 'Восстановить значения по умолчанию',
+      extractionParamsChanged: 'Параметры изменены. Выполните извлечение повторно.',
       runInputValuesHelp: 'Тестовый ввод строится из переменных, объявленных в разделе Входные переменные.',
       runParamValue: 'Значение',
       noInputVariables: 'Входные переменные пока не объявлены.',
@@ -13206,7 +13301,7 @@ function dynamicPagesClientScript() {
       visualizationRowGrouping: 'Группировка строк',
       visualizationSource: 'Таблица',
       visualizationTitle: 'Заголовок таблицы',
-      visualizationTitleHelp: 'Можно использовать входные параметры внутри заголовка: $' + '{param.city}, например Маршрутизаторы города $' + '{param.city}.',
+      visualizationTitleHelp: 'Оставьте поле пустым, чтобы скрыть заголовок. Можно использовать параметры, например Маршрутизаторы города $' + '{param.city}.',
       visualizationTitleAlign: 'Выравнивание заголовка',
       visualizationAlignLeft: 'Слева',
       visualizationAlignCenter: 'По центру',
@@ -13226,6 +13321,11 @@ function dynamicPagesClientScript() {
       visualizationRuntimeFiltersHelp: 'Показывает над таблицей результата поиск в браузере. Он ищет только по строкам, уже полученным на страницу.',
       visualizationSortable: 'Сортировка по столбцам',
       visualizationSplitSubtables: 'Разбивать на подтаблицы',
+      visualizationHideGroupColumn: 'Скрывать колонку разбиения в подтаблицах',
+      visualizationHideGroupColumnHelp: 'Значение колонки формирует подтаблицы и их заголовки, но не повторяется в строках. Оно остаётся доступным для ссылок и выражений.',
+      visualizationHideGroupColumnPaged: 'Постраничный режим не поддерживает разбиение на подтаблицы.',
+      visualizationHideGroupColumnSingle: 'Нельзя скрыть единственную колонку. Добавьте ещё одну в разделе «Итоговые данные».',
+      visualizationHideGroupColumnMode: 'В режиме «ключ-значение» нет разбиения на подтаблицы.',
       visualizationGroupBy: 'Разбить по колонке',
       visualizationGroupTitle: 'Заголовок подтаблицы',
       visualizationGroupTitleHelp: 'По умолчанию используется токен выбранной колонки, например $' + '{Выборка2.city}; при необходимости добавьте вокруг него статический текст.',
@@ -13347,6 +13447,20 @@ function dynamicPagesClientScript() {
       sourceReadUnspecified: 'Не задана (прежнее поведение)',
       sourceReadDefault: 'Требовать ограничение источника (по умолчанию)',
       sourceReadTitle: 'Чтение источников',
+      conditionDiagnostics: 'Диагностика условий выборки',
+      conditionExecution: 'Выполнение',
+      conditionCounts: 'Проверено / совпало локально',
+      conditionLocation_pending: 'Не выполнялось',
+      conditionLocation_skipped: 'Пропущено',
+      conditionLocation_local: 'Локально',
+      conditionLocation_upstream_and_local: 'CMDBuild + локальная проверка',
+      conditionLocation_mixed: 'Часть запросов с фильтром CMDBuild + локальная проверка',
+      conditionOrigin_input: 'Введено пользователем',
+      conditionOrigin_missing: 'Не задано',
+      conditionNegate: 'НЕ',
+      conditionOmitted: 'Не показано условий: {count}',
+      conditionHidden: 'Скрыто',
+      conditionWhitespace: 'Проверьте пробелы',
       sourceReadMode: 'Режим чтения',
       sourceReadUpstream: 'Прочитано из CMDBuild',
       sourceReadLocal: 'Оставлено после обработки',
@@ -13706,6 +13820,7 @@ function dynamicPagesClientScript() {
       snapshotReloadFailed: 'Не удалось перечитать снимок.',
       snapshotRefreshLimited: 'Не удалось полностью рассчитать отчёт в пределах лимитов выполнения.',
       snapshotReportCallUnsupported: 'Этот отчёт вызывает другой отчёт. Выберите динамический режим вместо статического снимка.',
+      reportLimitPhase_access: 'Проверка прав доступа к классам',
       reportLimitPhase_selector: 'Варианты выбора',
       reportLimitPhase_rows: 'Строки отчёта',
       reportLimitPhase_index: 'Индекс таблицы',
@@ -13780,6 +13895,8 @@ function dynamicPagesClientScript() {
       largeTableRowsView: 'Строки',
       largeTableIncomplete: 'Таблица неполная: достигнуты лимиты выполнения.',
       largeTableError: 'Не удалось загрузить данные таблицы.',
+      largeTableTimeout: 'Превышено время ожидания ответа браузером: {seconds} с. Проверьте лимит времени в разделе «Настройки выполнения».',
+      largeTableHttpError: 'Ответ сервера: HTTP {status}.',
       largeTableRetry: 'Повторить',
       largeTableSnapshotExpired: 'Снимок изменился или истёк. Перечитайте снимок.',
       largeTableViewExpired: 'Срок действия результата истёк. Откройте таблицу заново.',
@@ -13794,20 +13911,57 @@ function dynamicPagesClientScript() {
       runtimeCacheBackend: 'Хранилище',
       runtimeCacheConfiguredMode: 'Настройка шаблона',
       runtimeCacheResultMode: 'Кэш готового результата',
+      runtimeCacheResultStatus: 'Готовый результат',
+      runtimeCacheSources: 'Источники отчёта',
       runtimeCacheReason: 'Почему',
       runtimeCacheSharedResult: 'Общий кэш',
       runtimeCachePrivateResult: 'Персональный кэш',
       runtimeCacheNoResult: 'Не используется',
+      runtimeResultNotStored: 'Отчёт выполнен. Результат не сохранён в кэше.',
+      runtimeTableNotStored: 'Таблица подготовлена. Результат не сохранён в кэше.',
       runtimeCacheReasonConfiguredPrivate: 'В шаблоне выбран персональный кэш.',
-      runtimeCacheReasonRelation: 'Отчёт читает связи. Доступ к классу не подтверждает, что разные пользователи видят одни и те же связи.',
+      runtimeCacheReasonRelation: 'Отчёт читает связи. Для этого результата сервер использовал персональный кэш.',
       runtimeCacheReasonSharedSource: 'Исходные данные могут быть общими, но готовый отчёт хранится отдельно для каждого пользователя.',
       runtimeCacheReasonVisibility: 'Не удалось подтвердить одинаковую видимость данных и полей у разных пользователей.',
-      runtimeCacheReasonVerifiedClassAccess: 'Дополнительно подтверждены текущие права на классы отчёта.',
+      runtimeCacheReasonVerifiedClassAccess: 'Дополнительно подтверждены текущие права на классы отчёта, их поля и домены.',
       runtimeCacheReasonRelationRecheck: 'Связи перечитываются под текущей сессией; готовый отчёт не переиспользуется.',
       runtimeCacheReasonSourceRestriction: 'Для проверки доступа к кэшу результата нужна выборка без фильтра, которую шаблон запрещает.',
       runtimeCacheReasonAccess: 'Не удалось подтвердить доступ к данным из кэша результата.',
-      runtimeCachePermissionMode: 'Только проверка прав',
       runtimeCachePaged: 'Страницы берутся из подготовленной таблицы без повторного чтения карточек. При открытии отчёта таблица может быть загружена из кэша.',
+      pageCacheRows: 'Таблица',
+      pageCacheOptions: 'Варианты',
+      pageCacheSources: 'Исходные данные',
+      pageCacheRowCount: 'Строк: {count}',
+      pageCacheBytes: 'Байт: {count}',
+      pageCache_unknown: 'Состояние кэша не получено',
+      pageCache_bypass: 'Кэш не использовался',
+      pageCache_hit: 'Загружено из кэша',
+      pageCache_built: 'Рассчитано заново и сохранено в кэше',
+      pageCache_miss: 'Прочитано заново и сохранено в кэше',
+      pageCache_view: 'Из подготовленной таблицы',
+      pageCache_not_read: 'Повторного чтения не было',
+      pageCache_mixed: 'Источники использовали разные режимы кэша',
+      pageCache_disabled: 'Кэширование отключено',
+      pageCache_access: 'Не подтверждены условия общего доступа к кэшу',
+      pageCache_active_tenant_unconfirmed: 'Не удалось подтвердить текущую организацию',
+      pageCache_metadata_unconfirmed: 'Не удалось проверить метаданные классов',
+      pageCache_metadata_permission_unconfirmed: 'Не удалось подтвердить доступ к метаданным классов',
+      pageCache_diagram_access_unconfirmed: 'Не удалось подтвердить доступ к данным диаграммы',
+      pageCache_domain_endpoints_unconfirmed: 'Не удалось проверить классы, связанные доменом',
+      pageCache_fields_unconfirmed: 'Не удалось подтвердить доступ к необходимым полям',
+      pageCache_unsupported_mode: 'Выбранный режим не поддерживает кэширование',
+      pageCache_unsupported_plan: 'Для операций отчёта не удалось проверить все зависимости кэша',
+      pageCache_unavailable: 'Кэш недоступен или запись не подтверждена',
+      pageCache_size: 'Таблица превышает допустимый размер записи в кэше',
+      pageCache_incomplete: 'Неполный результат нельзя сохранить в кэше',
+      pageCache_source_only: 'Кэширование предусмотрено только для исходных данных',
+      pageCache_composed: 'Вызванные отчёты кэшируют результаты отдельно',
+      pageCache_result_only: 'Кэширование настроено для результата, а не отдельных источников',
+      pageCache_no_source: 'Отдельный кэш источников не применялся',
+      pageCache_source_restriction_policy: 'Кэш пропущен из-за ограничений источника',
+      pageCache_row_budget: 'Превышен лимит строк кэша источника',
+      pageCache_incomplete_source: 'Источник прочитан не полностью',
+      pageCache_not_stored: 'Исходные данные не сохранены',
       runtimeCacheKey: 'Ключ кэша',
       runtimeCacheManualDisabled: 'Ручное обновление отключено',
       d2DownloadSource: 'Скачать D2 source',
@@ -14021,6 +14175,9 @@ function dynamicPagesClientScript() {
     lastDraftPreviewOk: false,
     builderKind: 'classes',
     runParams: {},
+    runParamOverrides: new Map(),
+    extractionParamsOpen: false,
+    extractionParamsChanged: false,
     message: null,
     assistantLastTraceDiagnostic: null,
     result: null,
@@ -14051,6 +14208,9 @@ function dynamicPagesClientScript() {
   document.addEventListener('input', function (event) { assistantDiagnosticsUi.handleInput(event); captureRuntimeSettingsInput(event); });
   document.addEventListener('change', function (event) { assistantDiagnosticsUi.handleInput(event); captureRuntimeSettingsInput(event); });
   document.addEventListener('toggle', function (event) { assistantDiagnosticsUi.handleToggle(event); }, true);
+  document.addEventListener('toggle', function (event) {
+    if (event.target.id === 'cmdp-extraction-params' && event.target.isConnected) state.extractionParamsOpen = event.target.open;
+  }, true);
 
   var designerRoot = state.root;
   Object.defineProperty(state, 'root', {
@@ -14899,6 +15059,7 @@ function dynamicPagesClientScript() {
       headers: { Accept: 'application/json', 'X-Request-ID': requestContext.requestId }
     };
     if (options.refreshId) fetchOptions.headers['X-CMDP-Refresh-ID'] = options.refreshId;
+    if (options.tablePage) fetchOptions.headers['X-CMDP-Page-Timeout-Ms'] = String(timeoutMs);
     if (options.body !== undefined) {
       fetchOptions.headers['Content-Type'] = 'application/json';
       try { fetchOptions.body = JSON.stringify(options.body); }
@@ -15010,12 +15171,12 @@ function dynamicPagesClientScript() {
       : (retrying ? (correction ? 'Исправляется сопоставление объектов D2.' : 'Повторно сопоставляются объекты D2.') : 'Сопоставление объектов выполняется. После проверки будет запущено сопоставление связей.');
   }
 
-  function reportRequestTimeoutMs(snapshotMutation) {
+  function reportRequestTimeoutMs(snapshotMutation, executionTimeoutMs) {
     var cap = executionLimitCap('executionTimeoutMs') || Number(boot.draftPreviewTimeoutMs || 60000);
     var configured = state.config?.runtimeConfig?.executionLimits?.executionTimeoutMs;
     var grace = snapshotMutation ? 10000 : Math.max(1000, Number(boot.draftPreviewUiGraceMs || 5000));
     if (state.config?.active === false || configured < 1000) configured = undefined;
-    return boundedReportSetting(configured, cap, cap) + grace;
+    return boundedReportSetting(executionTimeoutMs, boundedReportSetting(configured, cap, cap), cap) + grace;
   }
 
   function draftPreviewRequestTimeoutMs() {
@@ -15029,7 +15190,8 @@ function dynamicPagesClientScript() {
       ...(owner && owner.action === 'extract-template' ? { action: 'designer.extraction', phase: 'extraction' } : {}),
       requestId: requestId,
       owner: owner,
-      body: { template: template, params: params }
+      body: { template: template, params: params,
+        ...(owner?.action === 'extract-template' ? { parameterOverrides: Array.from(state.runParamOverrides.keys()) } : {}) }
     }).then(function (result) {
       return validateUiResponse(result, 'preview');
     });
@@ -15163,7 +15325,59 @@ function dynamicPagesClientScript() {
     return readJson('cmdp-result-schema', fallback || selected.resultSchema || {});
   }
 
-  function readRunParams() {
+  function invalidateParameterResults() {
+    if (state.extractionPreview || state.extractionOperation) state.extractionParamsChanged = true;
+    clearDraftExecutionState();
+    // Keep the input and its caret mounted during edits, even on a pending request.
+    var output = document.getElementById('cmdp-extraction-output');
+    if (output && state.extractionParamsChanged) {
+      output.innerHTML = '<div class="notice" role="status" data-extraction-status data-extraction-state="stale">' +
+        escapeHtml(t('extractionParamsChanged')) + '</div>';
+      var button = document.querySelector('[data-action="extract-template"]');
+      if (button && !assistantFlowApplyPending()) {
+        button.disabled = false;
+        button.removeAttribute('aria-disabled');
+        button.removeAttribute('aria-busy');
+      }
+    }
+    if (state.designerSection === 'run') document.getElementById('cmdp-result-section')?.remove();
+  }
+
+  function editRunParameter(field) {
+    var name = field.getAttribute('data-run-param-field');
+    if (!name) return;
+    var fallback = field.getAttribute('data-run-param-default');
+    if (field.value === '' && fallback !== '') state.runParamOverrides.delete(name);
+    else state.runParamOverrides.set(name, field.value);
+    state.runParams = { ...state.runParams, [name]: field.value === '' ? fallback : field.value };
+    invalidateParameterResults();
+    refreshTemplateLaunchUrl();
+  }
+
+  function reconcileRunParameters(spec, reset) {
+    var values = getRunParamsFromSpec(spec);
+    if (reset) state.runParamOverrides.clear();
+    var defaults = resolveTemplateParameters(spec).values;
+    state.runParamOverrides.forEach(function (value, name) {
+      if (!Object.hasOwn(spec.params || {}, name) || (value === '' && Object.hasOwn(defaults, name))) state.runParamOverrides.delete(name);
+      else values[name] = value;
+    });
+    state.runParams = values;
+  }
+
+  function restoreRunDefaults() {
+    var spec = state.selectedTemplate.spec;
+    state.runParamOverrides.clear();
+    state.runParams = resolveTemplateParameters(spec).values;
+    getParamRows(spec).forEach(function (row) {
+      if (!Object.hasOwn(state.runParams, row.name) && row.example !== '') state.runParamOverrides.set(row.name, '');
+    });
+    invalidateParameterResults();
+    state.message = null;
+    renderDesigner();
+  }
+
+  function readRunParams(allowIncomplete) {
     var fields = Array.prototype.slice.call(document.querySelectorAll('[data-run-param-field]'));
     if (fields.length) {
       var params = {};
@@ -15173,9 +15387,10 @@ function dynamicPagesClientScript() {
         var required = field.getAttribute('data-run-param-required') === 'true';
         var defaultValue = field.getAttribute('data-run-param-default');
         if (!name) return;
-        var value = coerceRunParamValue(name, type, field.value, required, defaultValue);
+        var value = coerceRunParamValue(name, type, field.value, required && !allowIncomplete, defaultValue);
         if (value !== undefined) params[name] = value;
       });
+      state.runParams = Object.assign({}, params);
       return params;
     }
     return readJson('cmdp-params', state.runParams || {});
@@ -15232,7 +15447,7 @@ function dynamicPagesClientScript() {
       if (!liveSection && document.querySelectorAll('[data-param-row]').length) {
         var specData = readSpecWithParamEditor();
         updateSelectedFromEditor(specData.spec);
-        state.runParams = Object.assign({}, specData.examples || {}, state.runParams || {});
+        reconcileRunParameters(specData.spec);
       }
       if (!liveSection && document.querySelectorAll('[data-view-column-row]').length) {
         state.viewComposerDraft = captureViewComposerDraftFromDom();
@@ -15268,7 +15483,7 @@ function dynamicPagesClientScript() {
       if (hasField('cmdp-schema-description')) state.schemaDescriptionDraft = readValue('cmdp-schema-description');
       if (hasField('cmdp-schema-parent')) state.schemaParentDraft = readValue('cmdp-schema-parent') || 'Class';
       if (document.querySelectorAll('[data-schema-class-role]').length) state.schemaClassDrafts = readSchemaClassDraftsFromDom();
-      if (hasField('cmdp-params') || document.querySelectorAll('[data-run-param-field]').length) state.runParams = readRunParams();
+      if (hasField('cmdp-params') || document.querySelectorAll('[data-run-param-field]').length) state.runParams = readRunParams(true);
       return true;
     } catch (error) {
       setUiError(error);
@@ -16145,9 +16360,11 @@ function dynamicPagesClientScript() {
     var selection = getDataSelectionStep(spec);
     state.builderKind = builder.kind;
     state.selectedClass = getSpecClassFallback(spec) || builder.className || builder.referenceClass || relation.targetClass || selection.className || state.selectedClass || '';
-    if (options.replaceRunParams || !state.runParams || Object.keys(state.runParams).length === 0) {
-      state.runParams = getRunParamsFromSpec(spec);
+    if (options.replaceRunParams) {
+      state.extractionParamsChanged = false;
+      state.extractionParamsOpen = false;
     }
+    reconcileRunParameters(spec, options.replaceRunParams);
     if (!options.preserveAssistantState) {
       state.templateDirty = false;
       invalidateAssistantObjectFlowRequests();
@@ -22693,6 +22910,7 @@ function dynamicPagesClientScript() {
   }
 
   function runParamValueForRow(row) {
+    if (state.runParamOverrides.has(row.name)) return state.runParamOverrides.get(row.name);
     var params = state.runParams || {};
     if (Object.prototype.hasOwnProperty.call(params, row.name)) return params[row.name];
     if (row.defaultValue !== undefined && row.defaultValue !== null && row.defaultValue !== '') return row.defaultValue;
@@ -22730,12 +22948,24 @@ function dynamicPagesClientScript() {
       '</div>';
   }
 
-  function renderRunParamsEditor(selected) {
-    var rows = getParamRows((selected && selected.spec) || defaultSpec()).filter(function (row) { return row.name; });
+  function renderRunParamsEditor(selected, extraction) {
+    var spec = (selected && selected.spec) || defaultSpec();
+    var rows = getParamRows(spec).filter(function (row) { return row.name; });
+    if (!rows.length && extraction) return '';
+    var defaults = resolveTemplateParameters(spec).values;
+    rows.forEach(function (row) {
+      if (Object.hasOwn(defaults, row.name)) row.defaultValue = defaults[row.name];
+    });
+    var controls = rows.length ? '<div class="run-param-list">' + rows.map(renderRunParamRow).join('') + '</div>' : '';
+    if (rows.length && (extraction || state.designerSection === 'run')) {
+      controls += '<div class="toolbar">' + renderActionButton('reset-run-params', t('resetRunParams'), { type: 'button' }) + '</div>';
+    }
+    if (extraction) return '<details class="help-details" id="cmdp-extraction-params"' + (state.extractionParamsOpen ? ' open' : '') +
+      '><summary>' + t('extractionParams') + '</summary>' + controls + '</details>';
     return [
       '<section class="section" id="cmdp-run-params-editor"><h2>' + t('runInputValues') + '</h2>',
       '<p class="muted">' + t('runInputValuesHelp') + '</p>',
-      rows.length ? '<div class="run-param-list">' + rows.map(renderRunParamRow).join('') + '</div>' : '<div class="notice">' + t('noInputVariables') + '</div>',
+      controls || '<div class="notice">' + t('noInputVariables') + '</div>',
       '</section>'
     ].join('');
   }
@@ -22909,8 +23139,9 @@ function dynamicPagesClientScript() {
       '<div class="form">',
       '<label class="checkbox"><input id="cmdp-cache-enabled" type="checkbox" ' + (cache.enabled ? 'checked' : '') + '> ' + t('cacheEnabled') + '</label>',
       '<label>' + t('cacheScopeMode') + '<select id="cmdp-cache-scope-mode">' + renderCacheScopeOptions(cache.scopeMode) + '</select></label>',
-      '<div class="notice warning">' + escapeHtml(t('cachePermissionOnlyWarning')) + '</div>',
-      '<div class="notice">' + escapeHtml(t('cachePermissionOnlyHelp')) + '<br>' + escapeHtml(t('cacheVisibilityHashHelp')) + '<br>' + escapeHtml(t('cachePrivateUserHelp')) + '</div>',
+      '<div class="notice">' + escapeHtml(t('cacheSharedAccessHelp', {
+        permissions: t('cachePermissionOnly'), visibility: t('cacheVisibilityHash')
+      })) + '<br>' + escapeHtml(t('cachePrivateUserHelp')) + '</div>',
       '<div class="row">',
       '<label>' + t('cacheTtlHours') + '<input id="cmdp-cache-ttl-hours" type="number" aria-describedby="cmdp-cache-ttl-help" min="' + (1 / 3600) + '" max="' + MAX_TEMPLATE_CACHE_TTL_HOURS + '" step="any" value="' + escapeHtml(cache.ttlHours) + '"></label>',
       '<label class="checkbox"><input id="cmdp-cache-allow-manual-refresh" type="checkbox" ' + (cache.allowManualRefresh ? 'checked' : '') + '> ' + t('cacheAllowManualRefresh') + '</label>',
@@ -23214,6 +23445,7 @@ function dynamicPagesClientScript() {
       '</div>'
     ].join('');
     restoreManualDraftFields();
+    app.querySelectorAll('[data-visualization-row-detail]').forEach(syncSubtableColumnControl);
     updateManualDraftStatus();
     app.querySelectorAll('[data-cmdp-model-view]').forEach(function (view) { initializeCmdbModelView(view); });
     restoreRuntimeSettingsFields();
@@ -24076,6 +24308,7 @@ function dynamicPagesClientScript() {
     var selected = state.selectedTemplate || {};
     return uiDiagnosticIsCurrent({ owner: operation.owner }, true)
       && operation.templateId === selected.id && operation.baseSpecHash === selected.specHash
+      && operation.paramsFingerprint === stableClientJsonStringify(state.runParams || {})
       && operation.specFingerprint === stableClientJsonStringify(spec);
   }
 
@@ -24090,6 +24323,7 @@ function dynamicPagesClientScript() {
     var result = extractionResultForDraft(spec, source);
     if (!source) return { kind: 'no-source', text: t('extractionNoSource') };
     if (extractionIsRunning()) return { kind: 'running', text: t('extractionRunning', { source: name }) };
+    if (!result && state.extractionParamsChanged) return { kind: 'stale', text: t('extractionParamsChanged') };
     if (!result) return { kind: 'not-started', text: t('extractionNotStarted') };
     var sourceReads = extractionSourceReads(result, spec);
     if (!result.ok) return { kind: 'error', text: t('extractionFailed', { reason: result.errorText }), diagnostic: result.diagnostic, sourceReads: sourceReads };
@@ -24173,6 +24407,44 @@ function dynamicPagesClientScript() {
       }) }, config(selectedStep));
   }
 
+  function renderExtractionConditions(result, spec) {
+    var trace = result?.json?.result?.trace;
+    if (!Array.isArray(trace)) return '';
+    var operators = objectGroupOperatorOptions();
+    var sections = trace.map(function (stage) {
+      var read = stage.sourceRead;
+      if (!Array.isArray(read?.filters)) return '';
+      var rows = read.filters.map(function (item) {
+        var operator = operators.find(function (option) { return option.value === item.operator; });
+        var expression = item.parameterName ? '$' + '{param.' + item.parameterName + '}' : '';
+        var condition = [item.exclude ? t('objectGroupExclude') + ':' : '', item.field,
+          item.negate ? t('conditionNegate') : '', operator?.label, expression].filter(Boolean).join(' ');
+        var value = '';
+        if (item.parameterName) {
+          var origin = item.origin === 'default' ? t('paramDefault') : item.origin === 'example'
+            ? t('paramExample') : t('conditionOrigin_' + item.origin);
+          var shown = item.showInput && Object.hasOwn(result.json.params || {}, item.parameterName)
+            ? JSON.stringify(result.json.params[item.parameterName]) : t('conditionHidden');
+          value = (item.origin === 'missing' ? '' : '<code>' + escapeHtml(shown) + '</code>') +
+            '<div class="muted">' + escapeHtml(origin) + '</div>' +
+            (item.outerWhitespace || item.unusualWhitespace ? '<strong>' + t('conditionWhitespace') + '</strong>' : '');
+        }
+        return '<tr><td>' + escapeHtml(t('sourceReadCondition', { index: item.conditionIndex }) + ': ' + condition) +
+          '</td><td>' + value + '</td><td>' + t(item.caseSensitive ? 'yes' : 'no') +
+          '</td><td>' + escapeHtml(t('conditionLocation_' + item.execution)) +
+          '</td><td>' + escapeHtml(item.evaluated + ' / ' + item.matched) + '</td></tr>';
+      }).join('');
+      return '<h3>' + escapeHtml(userFacingResultLabel(stage.as, spec)) + '</h3>' +
+        '<p class="muted">' + escapeHtml(t('sourceReadUpstream') + ': ' + read.upstreamCount + ' · ' + t('sourceReadLocal') + ': ' + read.localCount) + '</p>' +
+        (rows ? '<div class="table-wrap"><table class="compact"><thead><tr><th>' + t('attribute') +
+          '</th><th>' + t('runParamValue') + '</th><th>' + t('objectGroupCaseSensitive') + '</th><th>' + t('conditionExecution') +
+          '</th><th>' + t('conditionCounts') + '</th></tr></thead><tbody>' + rows + '</tbody></table></div>' : '') +
+        (read.omittedFilters ? '<p>' + escapeHtml(t('conditionOmitted', { count: read.omittedFilters })) + '</p>' : '');
+    }).join('');
+    return sections ? '<details class="help-details" data-extraction-conditions><summary>' + t('conditionDiagnostics') +
+      '</summary>' + sections + '</details>' : '';
+  }
+
   function renderExtractionEditor(selected) {
     var spec = (selected && selected.spec) || defaultSpec();
     var specTables = spec && spec.result && Array.isArray(spec.result.tables) ? spec.result.tables : [];
@@ -24192,17 +24464,19 @@ function dynamicPagesClientScript() {
       (status.kind === 'error' ? renderUiErrorDiagnostics(status.diagnostic) : '');
     return [
       '<section class="section" id="cmdp-extraction-editor"><h2>' + t('extractionEditor') + '</h2>',
+      renderRunParamsEditor(selected, true),
       invalidStoredFlow ? '<div class="notice warning" role="status" data-object-flow-invalid>' + escapeHtml(t('assistantFlowStoredFlowInvalid')) + '</div>' : '',
       recoveredLabels ? '<div class="notice warning" role="status" data-object-flow-recovery>' + escapeHtml(t('assistantFlowOutputManifestRecovered')) + '</div>' : '',
       '<div class="row">',
       resultOptions.length ? '<label>' + t('extractionResultSource') + '<select id="cmdp-extraction-source"' + (status.kind === 'apply-pending' ? ' disabled' : '') + '>' + options + '</select><span class="muted">' + escapeHtml(t('extractionResultSourceHelp')) + '</span></label>' : '',
       '</div>',
-      '<div class="notice' + (status.kind === 'error' ? ' error' : status.kind === 'missing-result' || status.kind === 'limited' ? ' warning' : '') + '" data-extraction-status data-extraction-state="' + status.kind + '" role="status" aria-live="polite">' + escapeHtml(status.text) + '</div>',
+      '<div id="cmdp-extraction-output"><div class="notice' + (status.kind === 'error' ? ' error' : status.kind === 'missing-result' || status.kind === 'limited' ? ' warning' : '') + '" data-extraction-status data-extraction-state="' + status.kind + '" role="status" aria-live="polite">' + escapeHtml(status.text) + '</div>',
       renderExtractionSourceReads(status.sourceReads),
+      renderExtractionConditions(extractionResultForDraft(spec, source), spec),
       renderReportCallBudgets(status.reportCalls),
       technical,
       status.table && status.table.rows.length ? renderPlainDataTable(status.table, spec) : '',
-      '</section>'
+      '</div></section>'
     ].join('');
   }
 
@@ -28844,10 +29118,13 @@ function dynamicPagesClientScript() {
     var visual = getStoredVisualModel(spec, 'viewComposer');
     var table = finalResultTableForSpec(spec, true) || firstResultTable(spec);
     var largeTable = inferStoredViewLargeTable(spec);
+    var named = spec.result?.presentation?.tables?.find?.(function (item) { return item?.name === table.name; });
+    var hideTitle = (table.presentation?.hideTitle ?? named?.hideTitle) === true;
+    var title = hideTitle ? '' : named?.title || table.presentation?.title || table.title || visual?.output?.title || table.label || '';
     if (visual) {
       return {
         sourceAlias: visual.source && visual.source.alias || finalSourceAlias || '',
-        title: visual.output && visual.output.title || '',
+        title: title,
         mode: visual.output && visual.output.mode || 'table',
         showOnly: true,
         largeTable: largeTable,
@@ -28861,7 +29138,7 @@ function dynamicPagesClientScript() {
     }) : [];
     return {
       sourceAlias: finalSourceAlias || table.name || '',
-      title: table.title || table.label || '',
+      title: title,
       mode: table.mode || table.view || 'table',
       showOnly: true,
       largeTable: largeTable,
@@ -29561,7 +29838,7 @@ function dynamicPagesClientScript() {
     var name = table.name || settings.name || '';
     var columns = Array.isArray(table.columns) ? table.columns : [];
     var columnOptions = visualizationColumnOptions(table, spec);
-    var title = displayTitleForResult(name, settings.title || table.title || table.label || '');
+    var title = settings.hideTitle === true ? '' : displayTitleForResult(name, settings.title || table.title || table.label || '');
     var titleAlign = normalizeTitleAlign(settings.titleAlign || (table.presentation && table.presentation.titleAlign) || table.titleAlign || 'left');
     var sortDirection = settings.sortDirection === 'desc' ? 'desc' : 'asc';
     var splitSubtables = Boolean(settings.splitSubtables || settings.groupBy);
@@ -29570,7 +29847,8 @@ function dynamicPagesClientScript() {
     if (savedGroupTitle === groupTitleToken('value')) savedGroupTitle = '';
     var groupTitleTemplate = savedGroupTitle || defaultGroupTitle;
     return [
-      '<div class="visual-table-panel" data-visualization-row data-visualization-row-detail>',
+      '<div class="visual-table-panel" data-visualization-row data-visualization-row-detail' +
+        (table.presentation?.largeTable ? ' data-paged-table' : '') + (columnOptions.length < 2 ? ' data-single-column' : '') + '>',
       '<div class="visual-table-heading"><h3>' + escapeHtml(userFacingResultLabel(name, spec) || t('visualizationSource')) + '</h3><span class="muted">' + escapeHtml(String(columns.length)) + ' ' + escapeHtml(t('columnsCount')) + '</span></div>',
       '<input type="hidden" data-visualization-field="name" value="' + escapeHtml(name) + '">',
       '<div class="visual-table-subblock">',
@@ -29594,8 +29872,13 @@ function dynamicPagesClientScript() {
       '</div>',
       '<div class="visual-table-subblock">',
       '<h4>' + t('visualizationSubtables') + '</h4>',
-      '<div class="settings-grid">',
+      '<div class="settings-grid subtable-settings"><div class="checkbox-list">',
       '<label class="checkbox checkbox-stacked"><input data-visualization-field="splitSubtables" type="checkbox" ' + (splitSubtables ? 'checked' : '') + '> <span><strong>' + t('visualizationSplitSubtables') + '</strong></span></label>',
+      '<div class="field-label-row"><label class="checkbox checkbox-stacked">' +
+        '<input data-visualization-field="hideGroupColumn" type="checkbox" disabled' + (settings.hideGroupColumn === true ? ' checked' : '') +
+        ' aria-describedby="cmdp-hide-group-reason"><span>' + t('visualizationHideGroupColumn') + '</span></label>' +
+        renderFieldHelp('cmdp-hide-group', t('visualizationHideGroupColumn'), t('visualizationHideGroupColumnHelp'), true) +
+        '</div><span class="muted" id="cmdp-hide-group-reason" hidden></span></div>',
       '<label>' + t('visualizationGroupBy') + renderVisualizationColumnPicker('data-visualization-field="groupBy"', settings.groupBy || '', name, columnOptions) + '</label>',
       '<label>' + t('visualizationGroupTitle') + '<input data-visualization-field="groupTitleTemplate" data-default-group-title-template="' + escapeHtml(defaultGroupTitle) + '" value="' + escapeHtml(groupTitleTemplate) + '"><span class="muted">' + escapeHtml(t('visualizationGroupTitleHelp')) + '</span></label>',
       '</div></div>',
@@ -29788,7 +30071,9 @@ function dynamicPagesClientScript() {
 
   function runtimeCacheStatusLabel(cache) {
     if (!cache) return '';
+    if (cache.resultStatus) return cacheEvidenceText(cache.resultStatus);
     if (cache.status === 'hit') return t('runtimeCacheHit');
+    if (cache.status === 'built' || cache.status === 'disabled') return cacheEvidenceText(cache.status);
     if (cache.status === 'joined') return t('runtimeCacheJoined');
     if (cache.status === 'snapshot-hit') return t('runtimeSnapshotHit');
     if (cache.status === 'snapshot-miss') return t('runtimeSnapshotMiss');
@@ -29821,20 +30106,73 @@ function dynamicPagesClientScript() {
       ? t('runtimeCacheAge', { time: formatCacheTime(now - createdMs, Math.floor) }) : '';
   }
 
+  function runtimeSourceTiming(createdAt, expiresAt, now) {
+    return [runtimeCacheAgeText(Date.parse(createdAt || ''), now),
+      runtimeCacheExpiryText(Date.parse(expiresAt || ''), now)].filter(Boolean).join('. ');
+  }
+
+  function cacheEvidenceKey(value) {
+    if (['aggregate_fields_unconfirmed', 'display_fields_unconfirmed', 'field_path_unconfirmed', 'structural_field_unconfirmed'].includes(value)) {
+      return 'pageCache_fields_unconfirmed';
+    }
+    var key = 'pageCache_' + value;
+    return Object.hasOwn(I18N.en, key) ? key : 'pageCache_unknown';
+  }
+
+  function cacheEvidenceText(status, reason) {
+    function label(value) {
+      return t(cacheEvidenceKey(value));
+    }
+    return [label(status), reason && reason !== status ? label(reason) : ''].filter(Boolean).join('. ');
+  }
+
+  function runtimeCacheScopeLabel(scope) {
+    return scope === 'endpoint' ? t('runtimeCacheSharedResult') : scope === 'per-user' ? t('runtimeCachePrivateResult') : '';
+  }
+
+  function runtimeCacheVolume(info) {
+    var volume = [];
+    if (Number.isSafeInteger(info.rows) && info.rows >= 0) volume.push(t('pageCacheRowCount', { count: info.rows.toLocaleString(state.language) }));
+    if (Number.isSafeInteger(info.bytes) && info.bytes >= 0) volume.push(t('pageCacheBytes', { count: info.bytes.toLocaleString(state.language) }));
+    return volume.join('. ');
+  }
+
   function updatePagedRuntimeCacheTiming(now) {
     var container = document.querySelector('[data-runtime-table-cache-timing]');
     if (!container) return;
     var tables = runtimeLargeTables || [];
-    var lines = tables.flatMap(function (item) {
-      if (item.view.kind !== 'dynamic') return [];
-      var timing = item.page?.tableCache;
-      var createdMs = Date.parse(timing?.createdAt || '');
-      var expiresMs = Date.parse(timing?.expiresAt || '');
-      if (!Number.isFinite(createdMs) || !Number.isFinite(expiresMs) || expiresMs <= createdMs) return [];
-      var label = tables.length > 1 ? (item.page.table.title || item.table.title || item.table.name) + ': ' : '';
-      return [label + runtimeCacheAgeText(createdMs, now) + '. ' + runtimeCacheExpiryText(expiresMs, now) + '.'];
+    var statuses = tables.flatMap(function (item) {
+      if (item.view.kind !== 'dynamic' || item.awaitingSelection) return [];
+      var page = item.page || item.options;
+      if (item.keyed && !item.selection && !page) return [];
+      var info = page?.pageCache;
+      var title = tables.length > 1 ? item.table.title || item.table.name : t('pageCacheRows');
+      var prefix = item.page ? title : t('pageCacheOptions') + (tables.length > 1 ? ' (' + title + ')' : '');
+      if (!info) return page?.tableCache ? [] : [title + ': ' + t('pageCache_unknown')];
+      var details = [cacheEvidenceText(info.status, info.reason), runtimeCacheScopeLabel(info.scope), runtimeCacheVolume(info)];
+      var lines = [prefix + ': ' + details.filter(Boolean).join('. ')];
+      var timing = runtimeSourceTiming(info.sourceCreatedAt, info.sourceExpiresAt, now);
+      if (info.sourceStatus || info.sourceReason || timing) lines.push(t('pageCacheSources') + ': ' +
+        cacheEvidenceText(info.sourceStatus, info.sourceReason) + (timing ? '. ' + timing : ''));
+      return lines;
     });
-    if (container.children.length === lines.length && lines.every(function (line, index) {
+    updateCacheLines(document.querySelector('[data-runtime-table-cache-status]'), statuses);
+    var lines = tables.flatMap(function (item) {
+      if (item.view.kind !== 'dynamic' || item.awaitingSelection) return [];
+      var page = item.page || item.options;
+      var createdMs = Date.parse(page?.tableCache?.createdAt || page?.pageCache?.createdAt || '');
+      var expiresMs = Date.parse(page?.tableCache?.expiresAt || page?.pageCache?.expiresAt || '');
+      if (!Number.isFinite(expiresMs) || expiresMs <= createdMs) return [];
+      var label = tables.length > 1 ? (item.page?.table?.title || item.table.title || item.table.name) + ': ' : '';
+      if (!item.page) label += t('pageCacheOptions') + ': ';
+      var age = runtimeCacheAgeText(createdMs, now);
+      return [label + (age ? age + '. ' : '') + runtimeCacheExpiryText(expiresMs, now) + '.'];
+    });
+    updateCacheLines(container, lines);
+  }
+
+  function updateCacheLines(container, lines) {
+    if (!container || container.children.length === lines.length && lines.every(function (line, index) {
       return container.children[index].textContent === line;
     })) return;
     container.replaceChildren.apply(container, lines.map(function (line) {
@@ -29844,16 +30182,15 @@ function dynamicPagesClientScript() {
     }));
   }
 
-  function runtimeCacheTooltipHtml(cache, refreshText, expiresText, ageText) {
+  function runtimeCacheTooltipHtml(cache, refreshText, expiresText, ageText, now) {
     var generated = cache.generatedAt || cache.publishedAt;
     var html = [];
-    var configured = { permissionOnly: 'runtimeCachePermissionMode', privateUser: 'cachePrivateUser',
+    var configured = { permissionOnly: 'cachePermissionOnly', privateUser: 'cachePrivateUser',
       visibilityHash: 'cacheVisibilityHash', disabled: 'cacheDisabled' }[cache.configuredScopeMode];
     var paged = cache.resultScopeReason === 'paged_viewer';
-    var resultMode = cache.scope === 'disabled' || cache.scopeMode === 'disabled' || cache.status === 'bypass'
-      ? 'runtimeCacheNoResult'
-      : cache.scopeMode === 'privateUser' || cache.scope === 'per-user' ? 'runtimeCachePrivateResult'
-        : cache.scope === 'endpoint' ? 'runtimeCacheSharedResult' : '';
+    var resultMode = cache.scope === 'disabled' || cache.scopeMode === 'disabled' || (cache.resultStatus || cache.status) === 'bypass'
+      ? t('runtimeCacheNoResult')
+      : runtimeCacheScopeLabel(cache.scope) || (cache.scopeMode === 'privateUser' ? t('runtimeCachePrivateResult') : '');
     var reason = { configured_private: 'runtimeCacheReasonConfiguredPrivate', relation_visibility: 'runtimeCacheReasonRelation',
       shared_source_scope: 'runtimeCacheReasonSharedSource', visibility_unconfirmed: 'runtimeCacheReasonVisibility',
       verified_class_access: 'runtimeCacheReasonVerifiedClassAccess',
@@ -29863,47 +30200,60 @@ function dynamicPagesClientScript() {
       html.push('<span>' + escapeHtml(t(label)) + ': ' + escapeHtml(value) + '</span>');
     }
     if (typeof configured === 'string') line('runtimeCacheConfiguredMode', t(configured));
-    if (paged) {
-      html.push('<span>' + escapeHtml(t('runtimeCachePaged')) + '</span>');
-    } else {
-      if (resultMode) line('runtimeCacheResultMode', t(resultMode));
-      if (typeof reason === 'string') line('runtimeCacheReason', t(reason));
+    if (paged) html.push('<span>' + escapeHtml(t('runtimeCachePaged')) + '</span>');
+    if (!paged || cache.resultStatus) {
+      if (resultMode) line('runtimeCacheResultMode', resultMode);
+      if (cache.reason && cacheEvidenceKey(cache.reason) !== 'pageCache_unknown') line('runtimeCacheReason', cacheEvidenceText(cache.reason));
+      else if (typeof reason === 'string') line('runtimeCacheReason', t(reason));
       var status = runtimeCacheStatusLabel(cache);
-      if (status) html.push('<span>' + escapeHtml(status) + '</span>');
+      if (status) line('runtimeCacheResultStatus', [status, runtimeCacheVolume(cache)].filter(Boolean).join('. '));
     }
     if (ageText) html.push('<span data-runtime-cache-live-age>' + escapeHtml(ageText) + '</span>');
     else if (generated) html.push('<span>' + escapeHtml(t('runtimeCacheGeneratedAt')) + ': ' + escapeHtml(generated) + '</span>');
     if (expiresText) html.push('<span data-runtime-cache-live-expires>' + escapeHtml(expiresText) + '</span>');
-    if (refreshText) html.push('<span data-runtime-cache-live-wait>' + escapeHtml(refreshText) + '</span>');
+    var timing = runtimeSourceTiming(cache.sourceCreatedAt, cache.sourceExpiresAt, now);
+    if (cache.sourceStatus || cache.sourceReason || timing) {
+      html.push('<span>' + escapeHtml(t('runtimeCacheSources')) + ': ' +
+        escapeHtml(cacheEvidenceText(cache.sourceStatus, cache.sourceReason)) +
+        (timing ? '. <span data-runtime-cache-live-source data-created="' + escapeHtml(cache.sourceCreatedAt || '') +
+          '" data-expires="' + escapeHtml(cache.sourceExpiresAt || '') + '">' + escapeHtml(timing) + '</span>' : '') + '</span>');
+    }
+    if (!runtimeManualRefreshAllowed(cache)) html.push('<span>' + escapeHtml(t('runtimeCacheManualDisabled')) + '</span>');
+    else if (refreshText) html.push('<span data-runtime-cache-live-wait>' + escapeHtml(refreshText) + '</span>');
     if (cache.backend) html.push('<span>' + escapeHtml(t('runtimeCacheBackend')) + ': ' + escapeHtml(cache.backend) + '</span>');
     if (cache.key) html.push('<span>' + escapeHtml(t('runtimeCacheKey')) + ': ' + escapeHtml(cache.key) + '</span>');
-    if (cache.allowManualRefresh === false) html.push('<span>' + escapeHtml(t('runtimeCacheManualDisabled')) + '</span>');
-    html.push('<div data-runtime-table-cache-timing></div>');
+    html.push('<div data-runtime-table-cache-status></div><div data-runtime-table-cache-timing></div>');
     return html.join('');
+  }
+
+  function runtimeManualRefreshAllowed(cache) {
+    return cache.allowManualRefresh === true || (cache.allowManualRefresh === undefined && cache.enabled === true);
   }
 
   function renderRuntimeCacheControl(result) {
     var cache = result && result.json ? result.json.cache : null;
-    if (!cache || !cache.enabled || boot.mode === 'runtime' && cache.scope === 'staticSnapshot') return '';
+    if (!cache || (!cache.enabled && !cache.resultStatus && !cache.sourceStatus && !runtimeManualRefreshAllowed(cache)) ||
+        boot.mode === 'runtime' && cache.scope === 'staticSnapshot') return '';
     var now = Date.now();
     var nextRefreshMs = Date.parse(cache.nextRefreshAllowedAt || '');
     var expiresMs = Date.parse(cache.expiresAt || '');
-    var createdAt = cache.status === 'hit' && Number.isFinite(expiresMs) ? cache.generatedAt : '';
+    var createdAt = Number.isFinite(expiresMs) && (cache.resultStatus || cache.status) !== 'bypass' ? cache.generatedAt : '';
     var waitMs = Number.isFinite(nextRefreshMs) ? nextRefreshMs - now : 0;
     var refreshText = waitMs > 0
       ? t('runtimeCacheRefreshWait', { time: formatRuntimeDuration(waitMs) })
       : t('runtimeCacheRefreshReady');
     var expiresText = runtimeCacheExpiryText(expiresMs, now);
-    var disabled = waitMs > 0 || state.runtimeRefreshInProgress || cache.allowManualRefresh === false;
+    var manualDisabled = !runtimeManualRefreshAllowed(cache);
+    var disabled = waitMs > 0 || state.runtimeRefreshInProgress || manualDisabled;
     var buttonLabel = state.runtimeRefreshInProgress ? t('runtimeRefreshing') : t('runtimeRefresh');
     return [
       '<span class="runtime-cache-control" data-runtime-cache',
       ' data-next-refresh="' + escapeHtml(cache.nextRefreshAllowedAt || '') + '"',
       ' data-created="' + escapeHtml(createdAt || '') + '"',
       ' data-expires="' + escapeHtml(cache.expiresAt || '') + '">',
-      '<button type="button" class="runtime-cache-button' + (state.runtimeRefreshInProgress ? ' refreshing' : '') + '" data-action="runtime-refresh" data-manual-disabled="' + (cache.allowManualRefresh === false ? 'true' : 'false') + '" data-disabled="' + (disabled ? 'true' : 'false') + '" aria-disabled="' + (disabled ? 'true' : 'false') + '" aria-label="' + escapeHtml(buttonLabel) + '" aria-describedby="cmdp-runtime-cache-tooltip">&#8635;</button>',
+      '<button type="button" class="runtime-cache-button' + (state.runtimeRefreshInProgress ? ' refreshing' : '') + '" data-action="runtime-refresh" data-manual-disabled="' + (manualDisabled ? 'true' : 'false') + '" data-disabled="' + (disabled ? 'true' : 'false') + '" aria-disabled="' + (disabled ? 'true' : 'false') + '" aria-label="' + escapeHtml(buttonLabel) + '" aria-describedby="cmdp-runtime-cache-tooltip"><span aria-hidden="true">&#8635;</span></button>',
       '<span class="runtime-cache-tooltip" id="cmdp-runtime-cache-tooltip" role="tooltip" data-runtime-cache-tooltip>',
-      runtimeCacheTooltipHtml(cache, refreshText, expiresText, runtimeCacheAgeText(Date.parse(createdAt || ''), now)),
+      runtimeCacheTooltipHtml(cache, refreshText, expiresText, runtimeCacheAgeText(Date.parse(createdAt || ''), now), now),
       '</span>',
       '</span>'
     ].join('');
@@ -29938,9 +30288,11 @@ function dynamicPagesClientScript() {
     if (tooltip) {
       var waitNode = tooltip.querySelector('[data-runtime-cache-live-wait]');
       var expiresNode = tooltip.querySelector('[data-runtime-cache-live-expires]');
+      var sourceNode = tooltip.querySelector('[data-runtime-cache-live-source]');
       var ageNode = tooltip.querySelector('[data-runtime-cache-live-age]');
-      if (waitNode) waitNode.textContent = refreshText;
+      if (waitNode) waitNode.textContent = state.runtimeRefreshInProgress ? t('runtimeRefreshing') : refreshText;
       if (expiresNode) expiresNode.textContent = expiresText;
+      if (sourceNode) sourceNode.textContent = runtimeSourceTiming(sourceNode.dataset.created, sourceNode.dataset.expires, now);
       if (ageNode) ageNode.textContent = runtimeCacheAgeText(Date.parse(bar.getAttribute('data-created') || ''), now);
     }
     updatePagedRuntimeCacheTiming(now);
@@ -30304,13 +30656,13 @@ function dynamicPagesClientScript() {
   }
 
   function runtimeViewerBlockNotice(title, message, failed) {
-    return '<div class="result-table-wrap"><div class="result-table-header"><div class="result-table-title"><h3>' +
-      escapeHtml(title) + '</h3></div></div><div class="notice' + (failed ? ' error" role="alert' : '" role="status') + '">' +
+    return '<div class="result-table-wrap">' + resultTableHeader(title, {}) +
+      '<div class="notice' + (failed ? ' error" role="alert' : '" role="status') + '">' +
       escapeHtml(message) + (failed ? ' <button type="button" data-viewer-dependents-retry>' + escapeHtml(t('largeTableRetry')) + '</button>' : '') + '</div></div>';
   }
 
   function renderRuntimeViewerBlock(data, diagram, toolbar, result, index) {
-    var title = data.title || data.name || (diagram ? t('visualizationDiagramDefaultTitle') : '');
+    var title = diagram ? data.title || data.name || t('visualizationDiagramDefaultTitle') : resultTableTitle(data);
     var content = data.accessUnavailable ? runtimeViewerBlockNotice(title, t('runtimeReportBlockUnavailable')) :
       data.awaitingSelection ? runtimeViewerBlockNotice(title, t('runtimeAwaitingSelection')) : diagram ?
       renderResultDiagram(data, toolbar, runtimeD2DownloadPath(result, data, index)) : renderResultTable(data, toolbar, boot.mode === 'runtime');
@@ -30472,7 +30824,7 @@ function dynamicPagesClientScript() {
     var groupBy = presentation.splitSubtables ? (presentation.groupBy || '') : '';
     if (!groupBy) return [{ key: '', rows: rows }];
     var groups = [];
-    var byKey = {};
+    var byKey = Object.create(null);
     rows.forEach(function (row) {
       var key = rowColumnText(row, groupBy) || t('noRows');
       if (!byKey[key]) {
@@ -30568,21 +30920,37 @@ function dynamicPagesClientScript() {
     return { value: value, html: content, groupIndex: groupIndex };
   }
 
+  function resultTableTitle(table, presentation) {
+    if ((presentation || table.presentation)?.hideTitle === true) return '';
+    return displayTitleForResult(table.name, table.title || table.label || '');
+  }
+
+  function resultTableHeader(title, presentation, actions, truncated, id) {
+    if (!title && !truncated && !actions) return '';
+    var heading = title ? '<h3' + (id ? ' id="' + id + '"' : '') + '>' + escapeHtml(title) + '</h3>' : '';
+    return '<div class="result-table-header">' +
+      (heading || truncated ? '<div class="result-table-title"' + titleAlignStyle(presentation, true) + '>' + heading +
+        (truncated ? ' <span class="pill">' + t('truncated') + '</span>' : '') + '</div>' : '') +
+      (actions ? '<div class="result-table-actions">' + actions + '</div>' : '') + '</div>';
+  }
+
   function renderResultTable(table, cacheControlHtml, viewer) {
-    var columns = table.columns || [];
+    var allColumns = table.columns || [];
     var columnLabels = table.columnLabels && typeof table.columnLabels === 'object' ? table.columnLabels : {};
-    var title = displayTitleForResult(table.name, table.title || table.label || '');
+    var title = resultTableTitle(table);
     var mode = table.mode || table.view || 'table';
     var presentation = table.presentation && typeof table.presentation === 'object' ? table.presentation : {};
     var compact = mode === 'compact';
     if (mode === 'keyValue') {
       return '<div class="result-table-wrap" data-result-table>' +
-        '<div class="result-table-header">' +
-        '<div class="result-table-title"' + titleAlignStyle(presentation, true) + '><h3>' + escapeHtml(title) + '</h3>' +
-        (table.truncated ? ' <span class="pill">' + t('truncated') + '</span>' : '') + '</div>' +
-        (cacheControlHtml ? '<div class="result-table-actions">' + cacheControlHtml + '</div>' : '') +
-        '</div>' +
+        resultTableHeader(title, presentation, cacheControlHtml, table.truncated) +
         renderKeyValueTable(table, compact) + '</div>';
+    }
+    // Only the rendered grid uses this projection. Link templates and search need the entire row.
+    var columns = allColumns;
+    if (presentation.splitSubtables && presentation.groupBy && presentation.hideGroupColumn === true && !presentation.largeTable) {
+      var visible = allColumns.filter(function (column) { return column !== presentation.groupBy; });
+      if (visible.length) columns = visible;
     }
     var rows = (table.rows || []).map(function (row, index) {
       return Object.assign({ __cmdpRowIndex: index }, row || {});
@@ -30606,7 +30974,7 @@ function dynamicPagesClientScript() {
     }).join('');
     function renderRows(groupRows) {
       return groupRows.map(function (row, rowIndex) {
-        var filterText = columns.map(function (column) { return rowColumnText(row, column); }).join(' ');
+        var filterText = allColumns.map(function (column) { return rowColumnText(row, column); }).join(' ');
         return '<tr data-result-row data-filter-text="' + escapeHtml(filterText.toLowerCase()) + '">' + columns.map(function (column) {
           var cell = renderResultCell(row, column, table, rowGroupColumns);
           if (cell.groupIndex !== -1) {
@@ -30630,13 +30998,9 @@ function dynamicPagesClientScript() {
       cacheControlHtml || ''
     ].filter(Boolean).join('');
     return '<div class="result-table-wrap" data-result-table>' +
-      '<div class="result-table-header">' +
-      '<div class="result-table-title"' + titleAlignStyle(presentation, true) + '><h3>' + escapeHtml(title) + '</h3>' +
-      (table.truncated ? ' <span class="pill">' + t('truncated') + '</span>' : '') + '</div>' +
-      (actions ? '<div class="result-table-actions">' + actions + '</div>' : '') +
-      '</div>' +
+      resultTableHeader(title, presentation, actions, table.truncated) +
       disabledNotice +
-      (viewer && rows.length ? '<div data-viewer-rows tabindex="0" role="region" aria-label="' + escapeHtml(title) + '">' + tableHtml + '</div>' : tableHtml) + '</div>';
+      (viewer && rows.length ? '<div data-viewer-rows tabindex="0" role="region" aria-label="' + escapeHtml(title || t('visualizationSource')) + '">' + tableHtml + '</div>' : tableHtml) + '</div>';
   }
 
   function loadDesigner(options) {
@@ -30724,7 +31088,8 @@ function dynamicPagesClientScript() {
           String(selectedBeforeReload.specHash || '') === String(state.selectedTemplate.specHash || ''))
       );
       if (state.selectedTemplate) hydrateDesignerStateFromTemplate({
-        replaceRunParams: !state.runParams || Object.keys(state.runParams).length === 0,
+        replaceRunParams: !sameIdentity || String(selectedBeforeReload?.id) !== String(state.selectedTemplate.id) ||
+          selectedBeforeReload?.code !== state.selectedTemplate.code,
         preserveAssistantState: preserveAssistantState
       });
       var redirectedToTemplates = ensureTemplateListOnNewDesignerSession();
@@ -31137,7 +31502,7 @@ function dynamicPagesClientScript() {
       }) : [];
       table = Object.assign({}, table, { groupKeys: groupKeys, reductions: reductions });
     }
-    return Object.assign({}, draft, { title: draft.title || draft.sourceAlias, largeTable: table });
+    return Object.assign({}, draft, { title: String(draft.title || '').trim(), largeTable: table });
   }
 
   function buildViewComposerSpec(model, previousSpec) {
@@ -31213,6 +31578,24 @@ function dynamicPagesClientScript() {
     if (existingOutputTable && existingOutputTable.emptyText) table.emptyText = existingOutputTable.emptyText;
     if (existingOutputTable && existingOutputTable.published) table.published = true;
     var tablePresentation = Object.assign({}, existingOutputTable && existingOutputTable.presentation || {});
+    delete tablePresentation.title;
+    if (model.title) delete tablePresentation.hideTitle;
+    else tablePresentation.hideTitle = true;
+    // Named presentation settings take precedence over the result title at runtime.
+    var storedPresentation = getStoredVisualModel(spec, 'presentation');
+    [spec.result.presentation, storedPresentation?.presentation || storedPresentation].forEach(function (settings) {
+      if (!Array.isArray(settings?.tables)) return;
+      var named = settings.tables.find(function (item) { return item?.name === outputAlias; });
+      if (!named) return;
+      delete named.titleParam;
+      if (model.title) {
+        named.title = model.title;
+        delete named.hideTitle;
+      } else {
+        delete named.title;
+        named.hideTitle = true;
+      }
+    });
     if (model.largeTable) tablePresentation.largeTable = cloneJsonValue(model.largeTable, null);
     else if (model.largeTable === null) delete tablePresentation.largeTable;
     if (Object.keys(tablePresentation).length) table.presentation = tablePresentation;
@@ -31473,8 +31856,9 @@ function dynamicPagesClientScript() {
       var splitField = visualField('splitSubtables');
       var splitSubtables = Boolean(splitField && splitField.checked);
       var groupByField = visualField('groupBy');
-    var groupBy = splitSubtables ? String((groupByField || {}).value || '').trim() : '';
-    var groupTitleColumnLabel = String(groupByField && groupByField.getAttribute && groupByField.getAttribute('data-catalog-field-picker-selected-label') || groupBy || '').trim();
+      var groupBy = splitSubtables ? String((groupByField || {}).value || '').trim() : '';
+      var groupTitleColumnLabel = String(groupByField && groupByField.getAttribute && groupByField.getAttribute('data-catalog-field-picker-selected-label') || groupBy || '').trim();
+      var hideGroupColumn = visualField('hideGroupColumn');
       var groupTitleTemplate = splitSubtables ? String((visualField('groupTitleTemplate') || {}).value || '').trim() : '';
       var sortColumn = String((visualField('sortColumn') || {}).value || '').trim();
       var sortDirection = String((visualField('sortDirection') || {}).value || 'asc').trim() === 'desc' ? 'desc' : 'asc';
@@ -31509,7 +31893,9 @@ function dynamicPagesClientScript() {
       });
       var table = { name: name, mode: mode, titleAlign: titleAlign };
       if (title) table.title = title;
+      else table.hideTitle = true;
       if (splitSubtables) table.splitSubtables = true;
+      if (groupBy && hideGroupColumn?.checked && !hideGroupColumn.disabled) table.hideGroupColumn = true;
       if (groupBy) table.groupBy = groupBy;
       if (groupBy && groupTitleColumnLabel) table.groupTitleColumnLabel = groupTitleColumnLabel;
       if (groupTitleTemplate) table.groupTitleTemplate = groupTitleTemplate;
@@ -31558,13 +31944,21 @@ function dynamicPagesClientScript() {
       var settingsTable = byName[table.name];
       var next = Object.assign({}, table);
       next.mode = settingsTable.mode || next.mode || 'table';
-      if (settingsTable.title) next.title = settingsTable.title;
-      else delete next.title;
+      next.title = settingsTable.hideTitle ? '' : settingsTable.title;
       delete next.titleParam;
+      var composer = getStoredVisualModel(spec, 'viewComposer');
+      if (composer?.output?.alias === table.name) {
+        upsertStoredVisualModel(spec, { ...composer, output: { ...composer.output, title: next.title } });
+      }
+      if (state.viewComposerDraft && viewComposerOutputAliasFromModel(state.viewComposerDraft) === table.name) {
+        state.viewComposerDraft.title = next.title;
+      }
       next.emptyText = settings.emptyText || DEFAULT_EMPTY_RESULT_TEXT;
       next.presentation = {
+        ...(settingsTable.hideTitle ? { hideTitle: true } : {}),
         titleAlign: normalizeTitleAlign(settingsTable.titleAlign),
         splitSubtables: Boolean(settingsTable.splitSubtables),
+        ...(settingsTable.hideGroupColumn ? { hideGroupColumn: true } : {}),
         groupBy: settingsTable.groupBy || '',
         groupTitleColumnLabel: settingsTable.groupTitleColumnLabel || '',
         groupTitleTemplate: settingsTable.groupTitleTemplate || '',
@@ -32948,9 +33342,7 @@ function dynamicPagesClientScript() {
     } else if (section === 'params') {
       var paramDraft = readSpecWithParamEditor();
       spec = paramDraft.spec;
-      var values = Object.assign({}, paramDraft.examples, state.runParams || {});
-      state.runParams = Object.fromEntries(Object.keys(spec.params || {}).filter(function (key) { return Object.hasOwn(values, key); })
-        .map(function (key) { return [key, values[key]]; }));
+      reconcileRunParameters(spec);
     } else if (section === 'selection') {
       spec = upsertDataSelectionStep(spec, readDataSelectionStepFields(true));
     } else if (section === 'cache') {
@@ -33034,7 +33426,7 @@ function dynamicPagesClientScript() {
     try {
       var specData = readSpecWithParamEditor();
       updateSelectedFromEditor(specData.spec);
-      state.runParams = Object.assign({}, specData.examples);
+      reconcileRunParameters(specData.spec);
       clearDraftExecutionState();
       state.message = { type: 'ok', text: t('paramsApplied') };
       renderDesigner();
@@ -33049,6 +33441,7 @@ function dynamicPagesClientScript() {
       var specData = readSpecWithParamEditor();
       updateSelectedFromEditor(specData.spec);
       state.runParams = Object.assign({}, specData.examples);
+      state.runParamOverrides = new Map(Object.entries(specData.examples));
       clearDraftExecutionState();
       state.message = { type: 'ok', text: t('examplesFilled') };
       renderDesigner();
@@ -33155,7 +33548,9 @@ function dynamicPagesClientScript() {
     }
     var draft = state.selectedTemplate || {};
     var operation = { owner: owner, source: source, templateId: draft.id, baseSpecHash: draft.specHash,
+      paramsFingerprint: stableClientJsonStringify(params),
       specFingerprint: stableClientJsonStringify(draft.spec || defaultSpec()) };
+    state.extractionParamsChanged = false;
     state.extractionPreview = null;
     state.extractionOperation = operation;
     state.message = null;
@@ -38100,6 +38495,7 @@ function dynamicPagesClientScript() {
     };
     state.builderKind = kind;
     state.runParams = built.params;
+    state.runParamOverrides.clear();
     state.selectedClass = built.params.className || built.params.referenceClass || state.selectedClass;
     state.objectGroupDraft = null;
     state.relationDraft = null;
@@ -38326,6 +38722,7 @@ function dynamicPagesClientScript() {
   }
 
   function forceRefreshInEditor() {
+    var owner = uiRequestOwner();
     var code = readTemplateCode();
     var params;
     if (!code) {
@@ -38342,15 +38739,18 @@ function dynamicPagesClientScript() {
     }
     request(runtimeRunPath(code, {}, true, true), {
       method: 'POST',
+      owner: owner,
       timeoutMs: reportRequestTimeoutMs(false),
       body: { params: params, refresh: true, forceRefresh: true }
     }).then(function (result) {
+      if (!uiDiagnosticIsCurrent({ owner: owner })) return;
       state.result = result;
       if (result.ok) state.message = { type: 'ok', text: t('forceRefreshRunCompleted') }; else setUiError(createRequestError(result));
       routeUiRequestDiagnostic(result, 'run');
       state.designerSection = 'run';
       renderDesigner();
     }).catch(function (error) {
+      if (!uiDiagnosticIsCurrent({ owner: owner })) return;
       setUiError(error);
       renderDesigner();
     });
@@ -38568,7 +38968,7 @@ function dynamicPagesClientScript() {
       }));
     });
     blocks.forEach(function (block) {
-      block.node.innerHTML = runtimeViewerBlockNotice(block.data.title || block.data.name || '', t('largeTableLoading'));
+      block.node.innerHTML = runtimeViewerBlockNotice(block.diagram ? block.data.title || block.data.name : resultTableTitle(block.data), t('largeTableLoading'));
     });
     paged.forEach(function (other) {
       resetDynamicTableView(other);
@@ -38608,7 +39008,7 @@ function dynamicPagesClientScript() {
         if (!table || !other.node.isConnected) return;
         other.table.title = table.title;
         var heading = other.node.querySelector('.result-table-title h3');
-        if (heading) heading.textContent = displayTitleForResult(table.name, table.title || table.label || '');
+        if (heading) heading.textContent = resultTableTitle(table, other.presentation);
         other.awaitingSelection = table.awaitingSelection;
         if (other.awaitingSelection || other.keyed && !other.selection) showLargeTableAwaiting(other);
         else largeTableRequest(other, 'rows', 0);
@@ -38617,7 +39017,7 @@ function dynamicPagesClientScript() {
       if (runtimeDependentsRequest !== controller) return;
       var message = error.message || t('largeTableError');
       blocks.forEach(function (block) {
-        block.node.innerHTML = runtimeViewerBlockNotice(block.data.title || block.data.name || '', message, true);
+        block.node.innerHTML = runtimeViewerBlockNotice(block.diagram ? block.data.title || block.data.name : resultTableTitle(block.data), message, true);
       });
       paged.forEach(function (other) {
         var status = other.node.querySelector('[data-large-status]');
@@ -38684,11 +39084,11 @@ function dynamicPagesClientScript() {
   function renderLargeTableShell(item, index, toolbar) {
     var id = 'cmdp-large-table-' + index;
     var table = item.table;
+    var title = resultTableTitle(table, item.presentation);
+    var accessibleName = title ? ' aria-labelledby="' + id + '"' : ' aria-label="' + escapeHtml(t('visualizationSource')) + '"';
     if (item.grouped && !item.viewInSnapshotToolbar) toolbar = (toolbar || '') + renderLargeTableViewControl(item, index);
-    return '<section class="result-table-wrap runtime-large-table" data-result-table data-large-table="' + index + '" aria-labelledby="' + id + '">' +
-      '<div class="result-table-header"><div class="result-table-title"' + titleAlignStyle(item.presentation, true) +
-      '><h3 id="' + id + '">' + escapeHtml(displayTitleForResult(table.name, table.title || table.label || '')) + '</h3></div>' +
-      (toolbar ? '<div class="result-table-actions">' + toolbar + '</div>' : '') + '</div>' +
+    return '<section class="result-table-wrap runtime-large-table" data-result-table data-large-table="' + index + '"' + accessibleName + '>' +
+      resultTableHeader(title, item.presentation, toolbar, false, id) +
       '<div class="notice warning" role="status" data-large-report-access hidden></div>' +
       '<div class="runtime-large-controls">' + (item.keyed ? '<div class="runtime-large-selection" data-large-selection>' +
         '<button type="button" data-large-action="picker" aria-expanded="false" aria-controls="' + id + '-picker">' +
@@ -38704,7 +39104,7 @@ function dynamicPagesClientScript() {
         '" placeholder="' + escapeHtml(t('largeTableSearchRows')) + '" value="' + escapeHtml(item.search) + '"></div>' : '') + '</div>' +
       '<div class="runtime-large-message" role="status" data-large-status></div><div data-large-message-action></div>' +
       '<div class="runtime-large-scroll" id="' + id + '-rows" data-large-rows' +
-      (boot.mode === 'runtime' ? ' data-viewer-rows tabindex="0" role="group" aria-labelledby="' + id + '"' : '') +
+      (boot.mode === 'runtime' ? ' data-viewer-rows tabindex="0" role="group"' + accessibleName : '') +
       '></div><div class="runtime-large-pager" data-large-pager></div></section>';
   }
 
@@ -38771,7 +39171,11 @@ function dynamicPagesClientScript() {
     item.page = page;
     updatePagedRuntimeCacheTiming(Date.now());
     showLargeTableReportAccess(item, page.reportAccess);
-    item.node.querySelector('[data-large-status]').textContent = page.incomplete ? t('largeTableIncomplete') : !page.table.rows.length ? t('largeTableNoRows') : '';
+    var message = page.incomplete ? t('largeTableIncomplete') : !page.table.rows.length ? t('largeTableNoRows') : '';
+    if (!page.incomplete && item.view.kind === 'dynamic' && page.pageCache?.status === 'bypass') {
+      message = [message, t('runtimeTableNotStored')].filter(Boolean).join(' ');
+    }
+    item.node.querySelector('[data-large-status]').textContent = message;
     var rows = item.node.querySelector('[data-large-rows]');
     rows.innerHTML = largeTableGrid(item, page);
     if (rows.hasAttribute('data-viewer-rows')) setViewerRowsScroll?.(rows, 0);
@@ -38800,6 +39204,40 @@ function dynamicPagesClientScript() {
     var target = node.querySelector('[data-large-message-action]');
     target.innerHTML = largeTableButton(isPublic ? 'reload' : 'reopen', label, escapeHtml(t(label)));
     if (focus || focusRemoved) target.querySelector('button').focus();
+  }
+
+  function tablePageRequestOptions(item, signal) {
+    return { signal: signal, maxRetries: 0, tablePage: true, timeoutMs: reportRequestTimeoutMs(false, item.view.executionTimeoutMs) };
+  }
+
+  async function requestViewerTablePage(item, op, params, send) {
+    var response = await send(params);
+    if (item.view.kind !== 'dynamic' || op !== 'rows' || !item.viewId || response.status !== 409 ||
+        response.json?.reason !== 'table_view_expired' || response.json.recoverable !== true ||
+        runtimeViewerAccessInvalidated(response)) return response;
+
+    // Only Summary creates an index. Keep it local until the requested page succeeds.
+    var summary = await send(Object.assign({}, params, { viewId: undefined, view: undefined }));
+    if (runtimeViewerAccessInvalidated(summary) || !validLargeTablePage(summary, false)) return summary;
+    var viewId = summary.json.viewId;
+    if (typeof viewId !== 'string' || !viewId) throw new Error(t('diagnosticUnexpectedResponse'));
+    if (params.view !== 'rows') return summary;
+    var rows = await send(Object.assign({}, params, { viewId: viewId }));
+    if (validLargeTablePage(rows, false)) {
+      rows.json.viewId ||= viewId;
+      rows.json.selectedOption ||= summary.json.selectedOption;
+    }
+    return rows;
+  }
+
+  function viewerFailureDetail(response, error, id) {
+    var reason = viewerRefreshFailureReason(response, error);
+    var detail = reason === 'request_timeout'
+      ? t('largeTableTimeout', { seconds: (error.diagnostic?.clientTimeoutMs || error.timeoutMs) / 1000 })
+      : reason === 'network_error' ? t('diagnosticNetworkFailure')
+      : reason === 'http_error' ? reportLimitSummary(response.diagnostic) || t('largeTableHttpError', { status: response.status })
+      : response?.json?.incomplete ? t('largeTableIncomplete') : t('diagnosticUnexpectedResponse');
+    return ' ' + detail + (id ? ' ' + t('runtimeRequestId') + ': ' + id + '.' : '');
   }
 
   function largeTableRequest(item, op, offset) {
@@ -38831,7 +39269,7 @@ function dynamicPagesClientScript() {
     var active = function () {
       return item.node.isConnected && item.pending[op] === controller;
     };
-    function failed(result) {
+    function failed(result, error) {
       if (recoverRuntimeSelector(result, item, focused)) return;
       var reason = result && result.json && result.json.reason;
       var conflict = result && (result.status === 409 || result.status === 410 || item.view.kind === 'public' && result.status === 404);
@@ -38843,7 +39281,9 @@ function dynamicPagesClientScript() {
         keyUnavailable ? t('largeTableKeyUnavailable') :
         result && result.status === 401 ? t('runtimeSessionInvalid') : reason === 'data_access_denied' ? t('runtimeDataAccessDenied') :
         result && result.status === 403 ? t('runtimeTemplateAccessDenied') : t('largeTableError'));
-      message += result && result.requestId ? ' ' + t('runtimeRequestId') + ': ' + result.requestId + '.' : '';
+      var id = result?.requestId || error?.requestId || error?.diagnostic?.clientRequestId;
+      message += message === t('largeTableError') ? viewerFailureDetail(result, error, id) :
+        id ? ' ' + t('runtimeRequestId') + ': ' + id + '.' : '';
       if ((!picker && conflict) || (picker && item.restoringSelection)) {
         showLargeTableRecovery(item, message, recoverViewFocus);
         return;
@@ -38856,7 +39296,10 @@ function dynamicPagesClientScript() {
       var label = conflict ? (item.view.kind === 'public' ? 'snapshotReload' : 'largeTableReopen') : 'largeTableRetry';
       target.innerHTML = largeTableButton(action, label, escapeHtml(t(label)));
     }
-    return request(largeTablePagePath(item, op, params), { signal: controller.signal, maxRetries: 0 }).then(function (response) {
+    return requestViewerTablePage(item, op, params, function (query) {
+      if (!active()) throw viewerRefreshCancelled();
+      return request(largeTablePagePath(item, op, query), tablePageRequestOptions(item, controller.signal));
+    }).then(function (response) {
       if (!active()) return;
       if (item.view.kind === 'dynamic' && runtimeViewerAccessInvalidated(response)) return clearDeniedRuntimeViewer(response);
       if (item.view.kind === 'personal' && runtimeViewerAccessInvalidated(response)) return clearDeniedRuntimeViewer(response, undefined, true);
@@ -38867,6 +39310,7 @@ function dynamicPagesClientScript() {
       }
       if (picker) {
         item.options = page;
+        updatePagedRuntimeCacheTiming(Date.now());
         item.node.querySelector('[data-large-options]').innerHTML = page.items.map(function (option, index) {
           return '<li><button type="button" data-large-action="option" data-large-index="' + index + '" aria-pressed="' +
             Boolean(item.selection && item.selection.key === option.key) + '">' + escapeHtml(option.label) + '</button></li>';
@@ -38875,8 +39319,8 @@ function dynamicPagesClientScript() {
         statusNode.textContent = page.incomplete ? t('largeTableIncomplete') : !page.items.length ? t('largeTableNoOptions') : '';
       } else renderLargeTableRows(item, page);
       return true;
-    }).catch(function () {
-      if (active()) failed();
+    }).catch(function (error) {
+      if (active() && !controller.signal.aborted) failed(null, error);
     }).finally(function () {
       if (!active()) return;
       delete item.pending[op];
@@ -39335,7 +39779,11 @@ function dynamicPagesClientScript() {
     var resize = new ResizeObserver(syncOffsets);
     resize.observe(header);
     resize.observe(app);
-    setViewerRowsScroll = scrollRows;
+    setViewerRowsScroll = function (rows, top) {
+      scrollRows(rows, top);
+      // A short last page has no upward scroll gesture to bring the controls back.
+      if (rows.scrollHeight <= rows.clientHeight && header.hasAttribute('data-collapsed')) showHeader();
+    };
     syncOffsets();
     disposeViewerHeader = function () {
       controller.abort();
@@ -39368,8 +39816,10 @@ function dynamicPagesClientScript() {
       (soleTable && soleTable.viewInSnapshotToolbar ? renderLargeTableViewControl(soleTable, 0) : '') +
       (viewerHeader ? '' : snapshotStatus) + '</div>' : '';
     var title = result.json?.template?.description || result.json?.template?.code || boot.templateCode;
+    var notStored = viewerHeader && !snapshot && (cache?.resultStatus || cache?.status) === 'bypass';
     app.innerHTML = (viewerHeader ? '<div class="runtime-viewer-header" data-viewer-header><h1>' + escapeHtml(title) + '</h1>' +
       snapshotActions + renderRuntimeCacheControl(result) + '</div>' : snapshotActions) +
+      (notStored ? '<div class="notice" role="status" data-runtime-cache-notice>' + escapeHtml(t('runtimeResultNotStored')) + '</div>' : '') +
       accessNotice + (result.ok && result.json?.tableView?.kind === 'dynamic' ? '<div data-viewer-dependent-access></div>' : '') +
       (snapshot ? (viewerHeader ? '<div data-snapshot-status role="status"></div>' : '') +
         '<div data-snapshot-diagnostics hidden></div><div data-snapshot-current-check></div>' : '') +
@@ -39424,14 +39874,20 @@ function dynamicPagesClientScript() {
     var id = primary ? refresh.id : clientRequestId();
     refresh.phase = phase;
     refresh.httpRequestId = id;
+    refresh.clientTimeoutMs = options.timeoutMs;
+    refresh.requestStartedAt = Date.now();
     return request(path, Object.assign({}, options, { requestId: id, refreshId: refresh.id, refreshPrimary: primary ? refresh : null }));
   }
 
   function reportViewerRefresh(refresh, outcome, reason) {
     if (!refresh || refresh.reported) return;
     refresh.reported = true;
-    if (!refresh.captured && !(refresh.sent && !refresh.received && reason === 'network_error')) return;
+    if (!refresh.captured && !(refresh.sent && !refresh.received && ['network_error', 'request_timeout'].includes(reason))) return;
     var body = { outcome: outcome, phase: refresh.phase, reason: reason };
+    if (reason === 'request_timeout') {
+      body.clientTimeoutMs = refresh.clientTimeoutMs;
+      body.clientDurationMs = Math.max(0, Date.now() - refresh.requestStartedAt);
+    }
     if (refresh.httpRequestId) body.httpRequestId = refresh.httpRequestId;
     var query = new URLSearchParams({ root: refresh.root });
     request(apiPrefix + '/templates/' + encodeURIComponent(refresh.code) + '/refresh-diagnostics?' + query.toString(),
@@ -39440,7 +39896,8 @@ function dynamicPagesClientScript() {
 
   function viewerRefreshFailureReason(response, error) {
     if (response) return response.ok ? 'unexpected_response' : 'http_error';
-    return ['request_timeout', 'network_error'].includes(error?.diagnostic?.code) ? 'network_error' : 'unexpected_response';
+    var code = error?.diagnostic?.code || error?.code;
+    return ['request_timeout', 'network_error'].includes(code) ? code : 'unexpected_response';
   }
 
   function viewerRefreshCancelled() {
@@ -39449,6 +39906,10 @@ function dynamicPagesClientScript() {
 
   async function readViewerRefresh(refresh, phase, path, options, validate) {
     var response = await viewerRefreshRequest(refresh, phase, path, Object.assign({ maxRetries: 0 }, options));
+    return validatedViewerRefresh(response, validate);
+  }
+
+  function validatedViewerRefresh(response, validate) {
     if (!response.ok || runtimeViewerAccessInvalidated(response) || !validate(response)) {
       var error = createRequestError(response, response.ok);
       error.refreshResponse = response;
@@ -39457,8 +39918,12 @@ function dynamicPagesClientScript() {
     return response.json;
   }
 
-  function readViewerRefreshPage(refresh, item, op, params, tables, signal) {
-    return readViewerRefresh(refresh, op, largeTablePagePath(item, op, params, tables), { signal: signal }, function (response) {
+  async function readViewerRefreshPage(refresh, item, op, params, tables, signal, controls) {
+    var response = await requestViewerTablePage(item, op, params, function (query) {
+      if (signal?.aborted || controls !== undefined && controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+      return viewerRefreshRequest(refresh, op, largeTablePagePath(item, op, query, tables), tablePageRequestOptions(item, signal));
+    });
+    return validatedViewerRefresh(response, function (response) {
       return validLargeTablePage(response, op === 'options') && !response.json.incomplete;
     });
   }
@@ -39503,7 +39968,7 @@ function dynamicPagesClientScript() {
       }
     }
     function readPage(item, op, params) {
-      return read(readViewerRefreshPage(refresh, item, op, params, tables, controller.signal));
+      return read(readViewerRefreshPage(refresh, item, op, params, tables, controller.signal, controls));
     }
     var selected = activeRuntimeSelections(tables.map(function (item) { return item.table.name; }), null, tables);
     // Build fresh indexes serially: table-page execution shares the server's per-scope limit.
@@ -39682,6 +40147,7 @@ function dynamicPagesClientScript() {
         rendering ? t('runtimeRefreshRenderFailed') : !primary && !denied ? t('runtimeRefreshChildrenFailed') :
           snapshotRefreshError(result || { status: diagnostic && diagnostic.status, diagnostic: diagnostic }, fallback);
       var unconfirmed = rendering && displayBefore !== app.firstElementChild;
+      if (!cancelled && !primary && !denied && !rendering) message += viewerFailureDetail(result, error, refresh.httpRequestId);
       if (!snapshotStatus(message, true, diagnostic, refresh?.id) && refresh) showViewerRefreshNotice(message, true, refresh.id);
       reportViewerRefresh(refresh, cancelled ? 'cancelled' : denied ? 'access_denied' : unconfirmed ? 'display_unconfirmed' : 'display_preserved',
         cancelled ? 'none' : viewerRefreshFailureReason(result, error));
@@ -39807,7 +40273,8 @@ function dynamicPagesClientScript() {
       if (refresh && ![404, 410].includes(result.status) &&
           (!result.ok || result.json?.success !== true || cache?.status !== 'refresh' || !hasResult)) {
         finishRefresh();
-        keepDisplayedResult(t('runtimeCacheRefreshUnavailable'), true, attempt.id);
+        var summary = reportLimitSummary(result.diagnostic);
+        keepDisplayedResult(t('runtimeCacheRefreshUnavailable') + (summary ? ' ' + summary : ''), true, attempt.id);
         return reportViewerRefresh(attempt, 'display_preserved', viewerRefreshFailureReason(result));
       }
       var prepared;
@@ -39826,8 +40293,8 @@ function dynamicPagesClientScript() {
       }
       renderRuntimeIntoApp(result, Boolean(refresh && result.ok), prepared);
       reportViewerRefresh(attempt, result.ok ? 'display_replaced' : 'display_cleared', result.ok ? 'none' : 'http_error');
-      if (focusedRefresh && prepared) {
-        var unavailable = prepared.find(function (item) { return item.refreshKeyUnavailable; });
+      if (focusedRefresh) {
+        var unavailable = prepared?.find(function (item) { return item.refreshKeyUnavailable; });
         var focus = unavailable?.node.querySelector('[data-large-action="choose"]') || app.querySelector('[data-action="runtime-refresh"]');
         focus?.focus({ preventScroll: true });
       }
@@ -39847,7 +40314,8 @@ function dynamicPagesClientScript() {
         var message = cancelled ? 'runtimeRefreshCancelled' : rendering ? 'runtimeRefreshRenderFailed' :
           attempt.phase === 'run' ? 'runtimeCacheRefreshUnavailable' : 'runtimeRefreshChildrenFailed';
         var unconfirmed = rendering && displayBefore !== app.firstElementChild;
-        keepDisplayedResult(t(message), true, attempt.id);
+        var detail = cancelled || rendering ? '' : viewerFailureDetail(response, error, attempt.phase === 'run' ? '' : attempt.httpRequestId);
+        keepDisplayedResult(t(message) + detail, true, attempt.id);
         reportViewerRefresh(attempt, cancelled ? 'cancelled' : unconfirmed ? 'display_unconfirmed' : 'display_preserved', cancelled ? 'none' : reason);
         return;
       }
@@ -39906,6 +40374,22 @@ function dynamicPagesClientScript() {
     var option = select.options && select.selectedIndex >= 0 ? select.options[select.selectedIndex] : null;
     var label = option ? String(option.getAttribute('data-token-label') || option.textContent || '').trim() : '';
     return groupTitleToken(label || value);
+  }
+
+  function syncSubtableColumnControl(row) {
+    var checkbox = row?.querySelector('[data-visualization-field="hideGroupColumn"]');
+    if (!checkbox) return;
+    var split = row.querySelector('[data-visualization-field="splitSubtables"]').checked;
+    var groupBy = row.querySelector('[data-visualization-field="groupBy"]').value;
+    var mode = row.querySelector('[data-visualization-field="mode"]').value;
+    var reason = row.hasAttribute('data-paged-table') ? 'visualizationHideGroupColumnPaged' :
+      mode === 'keyValue' ? 'visualizationHideGroupColumnMode' :
+      split && row.hasAttribute('data-single-column') ? 'visualizationHideGroupColumnSingle' : '';
+    checkbox.disabled = Boolean(reason || !split || !groupBy);
+    if (checkbox.disabled) checkbox.checked = false;
+    var notice = row.querySelector('#cmdp-hide-group-reason');
+    notice.hidden = !reason;
+    notice.textContent = reason ? t(reason) : '';
   }
 
   function updateVisualizationGroupTitleDefault(field) {
@@ -40068,6 +40552,7 @@ function dynamicPagesClientScript() {
     if (action === 'open-assistant-d2') setDesignerSection('diagram-assistant');
     if (action === 'open-diagram-editor') setDesignerSection('diagram');
     if (action === 'open-visualization') setDesignerSection('visualization');
+    if (action === 'reset-run-params') return runUiMutation(restoreRunDefaults);
     if (action === 'visualize-editor') runUiOperation(action, function () { visualizeInEditor(); });
     if (action === 'force-refresh-editor') runUiOperation(action, function () { forceRefreshInEditor(); });
     if (action === 'visualize-external') visualizeExternal();
@@ -40702,9 +41187,7 @@ function dynamicPagesClientScript() {
       applyRenderedTableFilter(event.target);
     }
     if (event.target && event.target.matches && event.target.matches('[data-run-param-field]')) {
-      refreshTemplateLaunchUrl();
-      if (event.target.closest && event.target.closest('#cmdp-assistant-object-flow')) {
-      }
+      editRunParameter(event.target);
     }
     if (event.target && event.target.matches && event.target.matches('[data-object-path-filter-field]')) {
       applyObjectPathFilter(event.target.closest('[data-object-selection]') || document);
@@ -40840,7 +41323,7 @@ function dynamicPagesClientScript() {
       markImportedDiagramChanged();
     }
     if (event.target && event.target.matches && event.target.matches('[data-run-param-field]')) {
-      refreshTemplateLaunchUrl();
+      if (event.target.tagName === 'SELECT') editRunParameter(event.target);
     }
     if (event.target && event.target.matches && event.target.matches('[data-object-path-filter-field]')) {
       applyObjectPathFilter(event.target.closest('[data-object-selection]') || document);
@@ -40890,6 +41373,9 @@ function dynamicPagesClientScript() {
     }
     if (target.matches && target.matches('[data-visualization-field="groupBy"], [data-visualization-field="splitSubtables"]')) {
       updateVisualizationGroupTitleDefault(target);
+    }
+    if (target.matches('[data-visualization-field="groupBy"], [data-visualization-field="splitSubtables"], [data-visualization-field="mode"]')) {
+      syncSubtableColumnControl(target.closest('[data-visualization-row-detail]'));
     }
     if (target.matches && target.matches('input[name="cmdp-output-mode"]')) {
       setDesignerOutputMode(target.value);
@@ -40997,6 +41483,7 @@ function dynamicPagesClientScript() {
       if (assistantFlowApplyPending() || state.extractionSource === target.value) return;
       runUiMutation(function () {
         state.extractionSource = target.value;
+        state.extractionParamsChanged = false;
         state.extractionPreview = null;
         state.extractionOperation = null;
         renderDesigner();
@@ -43782,6 +44269,7 @@ function normalizeDraftTemplateBody(body) {
     description: source.description || source.Description || code,
     active: source.active === undefined ? source.Active !== false : Boolean(source.active),
     spec,
+    parameterOverrides: Array.isArray(container.parameterOverrides) ? container.parameterOverrides : null,
     params: container.params && typeof container.params === 'object' && !Array.isArray(container.params) ? container.params : {}
   };
 }
@@ -44330,9 +44818,9 @@ function runtimeUserCacheScope(sessionData) {
 
 const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 2;
-const REPORT_CLASS_ACCESS_CACHE = process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE === '1';
-const REPORT_CLASS_ACCESS_POLICY = 3;
-const REPORT_RUNTIME_RESULT_VERSION = 2;
+const REPORT_CLASS_ACCESS_CACHE = (process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE ?? '1') === '1';
+const REPORT_CLASS_ACCESS_POLICY = 5;
+const REPORT_RUNTIME_RESULT_VERSION = 4;
 
 function reportCacheTenantConfirmed(sessionData) {
   const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
@@ -44427,6 +44915,85 @@ function createReportSourceCache(authToken, root, template, sessionData, cacheCo
   return options.sharedOnly && !state.shared ? null : state;
 }
 
+const VERIFIED_SOURCE_NAMESPACE = REDIS_KEY_PREFIX + ':verified';
+const VERIFIED_ORDER_KEY = VERIFIED_SOURCE_NAMESPACE + ':order';
+const VERIFIED_SOURCE_RETENTION_MS = MAX_TEMPLATE_CACHE_TTL_SEC * 1000;
+
+export function createVerifiedSourceCache(authToken, root, template, sessionData, cacheConfig,
+  { deadlineAt, proof, refresh = false, refreshOrder = 0, templateEpoch = '' } = {}) {
+  if (!REDIS_ENABLED || !cacheConfig?.enabled || !authToken || templateEpoch === null ||
+      !['permissionOnly', 'visibilityHash', 'privateUser'].includes(cacheConfig.scopeMode)) return null;
+  const session = sanitizeSession(sessionData);
+  const privateUser = cacheConfig.scopeMode === 'privateUser';
+  const perUser = privateUser || cacheConfig.shareMode === 'user';
+  const ttlMs = Math.min(cacheConfig.ttlSeconds * 1000, VERIFIED_SOURCE_RETENTION_MS);
+  const access = privateUser ? null : reportSourceAccess(proof);
+  const confirmed = session && reportCacheTenantConfirmed(sessionData) && (!perUser || session.userId || session.username) &&
+    (privateUser || access) && Number.isSafeInteger(ttlMs) && ttlMs > 0 && Number.isSafeInteger(refreshOrder) && refreshOrder >= 0;
+  // Never bind an attested source to the role, report, result parameters or the consuming report's TTL.
+  const owner = privateUser ? [sha256Hex(authToken), runtimeUserCacheScope(sessionData), sessionData?.rolePrivileges || {}, session?.multigroup]
+    : perUser ? [session?.userId, session?.username] : null;
+  const scope = hashJson(['verified-source-v1', root, reportClassAccessContext(sessionData), owner, templateEpoch]);
+  const refs = new Map();
+  return {
+    scope, ttlMs, expiresAt: Infinity, namespace: VERIFIED_SOURCE_NAMESPACE, refs, reads: new Set(),
+    unavailable: false, skipResultCache: !confirmed,
+    command: (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt }),
+    verified: {
+      scope, refs, deadlineAt, refresh, refreshOrder,
+      access, privateUser, perUser, confirmed: Boolean(confirmed),
+      stepDomains: new Map((proof?.executionSpec?.steps || []).filter((step) => step.type === 'expandRelations' && step.domain)
+        .map((step) => [step.as, normalizeStringList(step.domain)]))
+    }
+  };
+}
+
+export async function verifiedSourceRefsCurrent(refs, deadlineAt) {
+  if (!Array.isArray(refs) || executionDeadlineRemainingMs(deadlineAt) <= 0) return false;
+  if (!refs.every((pair) => Array.isArray(pair) && pair.length === 2 &&
+      typeof pair[0] === 'string' && /^[a-f0-9]{64}$/.test(pair[0]))) return false;
+  return await sharedReportSourcesCurrent(refs, deadlineAt, VERIFIED_SOURCE_NAMESPACE) && executionDeadlineRemainingMs(deadlineAt) > 0;
+}
+
+function verifiedSourceBypass(state, reason) {
+  state.skipResultCache = true;
+  const evidence = { scope: state.verified.perUser ? 'per-user' : 'shared', status: 'bypass', reason, savedRestCalls: 0 };
+  recordPageSourceRead(state, evidence);
+  return evidence;
+}
+
+async function readVerifiedSource(request, state, identity, projection, load, accept) {
+  const { privateUser, confirmed, deadlineAt } = state.verified;
+  request.assertAccess?.();
+  assertExecutionDeadline(deadlineAt, DRAFT_PREVIEW_TIMEOUT_MS);
+  if (!confirmed || !privateUser && !projection || state.unavailable) {
+    const cache = verifiedSourceBypass(state, state.unavailable ? 'redis_unavailable' : 'visibility_unconfirmed');
+    return { value: (await load(false)).value, cache };
+  }
+  const key = hashJson([identity, projection?.shape || null]);
+  if (state.refs.size >= SHARED_REPORT_SOURCE_MAX_REFS && !state.verified.pinnedKeys?.has(key)) {
+    const cache = verifiedSourceBypass(state, 'source_reference_limit');
+    return { value: (await load(false)).value, cache };
+  }
+  const result = await readSharedReportSource(state, key, key, load, accept);
+  request.assertAccess?.();
+  assertExecutionDeadline(deadlineAt, DRAFT_PREVIEW_TIMEOUT_MS);
+  recordPageSourceRead(state, result.cache);
+  return result;
+}
+
+function verifiedCardReadable(card, className, projection) {
+  return card && !Array.isArray(card) && sourceFilterId(card._id) !== null &&
+    card._can_read !== false && card.permissions?._can_read !== false &&
+    (card._type == null || card._type === className) && (!projection || projection.accepts(card));
+}
+
+function verifiedFilterReadable(node, projection) {
+  if (node?.simple) return projection.readable(node.simple.attribute);
+  const children = node?.and || node?.or;
+  return Array.isArray(children) && children.length > 0 && children.every((child) => verifiedFilterReadable(child, projection));
+}
+
 function memoReportSourceProof(state, key, prove) {
   const { probes } = state.shared;
   if (!probes.has(key)) probes.set(key, prove());
@@ -44471,31 +45038,37 @@ function changedSharedReportSource() {
 }
 
 function markSharedReportSourceBypass(state, identity, key) {
-  const shared = state.shared;
+  const shared = state.verified || state.shared;
+  state.skipResultCache = true;
   const unidentifiedPin = !key && state.unavailable && shared.refs.size > (shared.pinnedKeys?.size || 0);
   if (shared.pinnedKeys?.has(identity) || key && shared.refs.has(key) || unidentifiedPin) {
     throw changedSharedReportSource();
   }
   (shared.bypassedKeys ||= new Set()).add(identity);
-  state.skipResultCache = true;
 }
 
 function acceptSharedReportSource(state, identity, key, entry, status) {
-  const shared = state.shared;
+  const shared = state.verified || state.shared;
+  const freshUntil = state.verified ? Math.min(entry.freshUntil, entry.startedAt + state.ttlMs) : entry.freshUntil;
   const pinnedKey = shared.pinnedKeys?.get(identity);
-  if (shared.bypassedKeys?.has(identity) || pinnedKey && pinnedKey !== key || entry.freshUntil <= Date.now() ||
+  if (shared.bypassedKeys?.has(identity) || pinnedKey && pinnedKey !== key || freshUntil <= Date.now() ||
       shared.refs.has(key) && shared.refs.get(key) !== entry.version) {
+    state.skipResultCache = true;
     throw changedSharedReportSource();
+  }
+  if (state.verified && shared.refs.size >= SHARED_REPORT_SOURCE_MAX_REFS && !shared.refs.has(key)) {
+    return { value: entry.value, cache: verifiedSourceBypass(state, 'source_reference_limit') };
   }
   (shared.pinnedKeys ||= new Map()).set(identity, key);
   shared.refs.set(key, entry.version);
   if (shared.refs.size > SHARED_REPORT_SOURCE_MAX_REFS) state.skipResultCache = true;
-  state.expiresAt = Math.min(state.expiresAt, entry.freshUntil);
-  return { value: entry.value, cache: { scope: 'shared', status, savedRestCalls: status === 'hit' ? entry.savedRestCalls : 0,
-    bytes: entry.bytes, ageMs: Math.max(0, Date.now() - entry.startedAt), freshUntil: entry.freshUntil, retainUntil: entry.retainUntil } };
+  state.expiresAt = Math.min(state.expiresAt, freshUntil);
+  state.sourceCreatedAt = Math.min(state.sourceCreatedAt ?? Infinity, entry.startedAt);
+  return { value: entry.value, cache: { scope: shared.perUser ? 'per-user' : 'shared', status, savedRestCalls: status === 'hit' ? entry.savedRestCalls : 0,
+    bytes: entry.bytes, ageMs: Math.max(0, Date.now() - entry.startedAt), freshUntil, retainUntil: entry.retainUntil } };
 }
 
-async function sharedReportSourcesCurrent(refs, deadlineAt) {
+async function sharedReportSourcesCurrent(refs, deadlineAt, namespace = REDIS_KEY_PREFIX) {
   if (!refs?.length) return true;
   if (!REDIS_ENABLED) return false;
   const command = (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt });
@@ -44505,15 +45078,19 @@ async function sharedReportSourcesCurrent(refs, deadlineAt) {
       if (versions.has(key) && versions.get(key) !== version) return false;
       versions.set(key, version);
     }
-    return await areReportSourceVersionsCurrent(command, REDIS_KEY_PREFIX, [...versions]);
-  } catch {
+    return await areReportSourceVersionsCurrent(command, namespace, [...versions]);
+  } catch (error) {
+    if (namespace === VERIFIED_SOURCE_NAMESPACE && !(error instanceof TypeError)) {
+      assertExecutionDeadline(deadlineAt, DRAFT_PREVIEW_TIMEOUT_MS);
+      throw runtimeRelationCacheUnavailable(error, 'source_cache');
+    }
     return false;
   }
 }
 
 async function readSharedReportSource(state, identity, sourceKey, load, accept) {
-  const shared = state.shared;
-  if (!state.sharedOnly && !state.unavailable) {
+  const shared = state.verified || state.shared;
+  if (!state.verified && !state.sharedOnly && !state.unavailable) {
     const epoch = await state.epoch();
     shared.refreshAfter = Math.max(shared.refreshAfter, Number(epoch?.split(':')[0]) || 0);
   }
@@ -44526,20 +45103,32 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept) 
   const bypassed = () => shared.bypassedKeys?.has(identity);
   const bypass = (value, reason) => {
     markBypass();
-    return { value, cache: { scope: 'shared', status: 'bypass', reason, savedRestCalls: 0 } };
+    return { value, cache: { scope: shared.perUser ? 'per-user' : 'shared', status: 'bypass', reason, savedRestCalls: 0 } };
   };
   let rejectedVersion;
+  // Verified sources have a single Redis retention horizon. Each consumer
+  // applies its own freshness window before Redis even loads the payload.
+  const startedAfter = () => shared.refs.has(key) ? undefined : state.verified
+    ? Math.max(0, Date.now() - state.ttlMs + 1) : shared.refreshAfter;
+  const forceRead = () => state.verified?.refresh && !shared.refs.has(key);
   const get = (version = shared.refs.get(key)) => getReportSource(command, namespace, key, {
-    retainForMs: state.ttlMs, expectedVersion: version,
-    startedAfter: shared.refs.has(key) ? undefined : shared.refreshAfter
+    retainForMs: state.verified ? undefined : state.ttlMs, expectedVersion: version, startedAfter: startedAfter()
   });
   const use = (entry) => {
-    if (entry?.version && accept(entry.value)) return acceptSharedReportSource(state, identity, key, entry, 'hit');
-    if (shared.refs.has(key)) throw changedSharedReportSource();
+    if (entry?.version && (!state.verified || entry.readOrder > shared.refreshOrder && entry.startedAt + state.ttlMs > Date.now()) &&
+        accept(entry.value)) return acceptSharedReportSource(state, identity, key, entry, 'hit');
+    if (shared.refs.has(key)) {
+      state.skipResultCache = true;
+      throw changedSharedReportSource();
+    }
     rejectedVersion = entry?.version ?? rejectedVersion;
     return null;
   };
-  const readOwn = async (reason) => {
+  const readOwn = async (reason, error) => {
+    if (state.verified && (shared.refresh || shared.refreshOrder) && reason === 'redis_unavailable') {
+      assertExecutionDeadline(deadline, DRAFT_PREVIEW_TIMEOUT_MS);
+      throw runtimeRelationCacheUnavailable(error, 'source_cache');
+    }
     markBypass();
     assertExecutionDeadline(deadline, DRAFT_PREVIEW_TIMEOUT_MS);
     return bypass((await load()).value, reason);
@@ -44548,10 +45137,10 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept) 
   if (bypassed()) return readOwn('shared_source_bypassed');
   let previous;
   try {
-    previous = await get();
-  } catch {
+    if (!forceRead()) previous = await get();
+  } catch (error) {
     state.unavailable = true;
-    return readOwn('redis_unavailable');
+    return readOwn('redis_unavailable', error);
   }
   const current = use(previous);
   if (current) return current;
@@ -44564,11 +45153,11 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept) 
         ownsLease = await takeReportSourceLease(command, namespace, key, token, Math.max(1, deadline - Date.now()));
         // Contended readers only poll bounded metadata until an eligible version appears.
         const pinned = shared.refs.get(key);
-        const version = await getReportSourceVersion(command, namespace, key, { startedAfter: pinned ? undefined : shared.refreshAfter });
+        const version = !forceRead() && await getReportSourceVersion(command, namespace, key, { startedAfter: startedAfter() });
         if (version && version !== rejectedVersion && (!pinned || pinned === version)) entry = await get(version);
-      } catch {
+      } catch (error) {
         state.unavailable = true;
-        return readOwn('redis_unavailable');
+        return readOwn('redis_unavailable', error);
       }
       const hit = use(entry);
       if (hit) return hit;
@@ -44577,26 +45166,42 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept) 
     }
     assertExecutionDeadline(deadline, DRAFT_PREVIEW_TIMEOUT_MS);
     if (bypassed()) return readOwn('shared_source_bypassed');
+    let readOrder;
+    if (state.verified) {
+      try {
+        readOrder = await command(['INCR', VERIFIED_ORDER_KEY]);
+        if (!Number.isSafeInteger(readOrder) || readOrder <= shared.refreshOrder) throw runtimeRelationCacheUnavailable();
+      } catch (error) {
+        state.unavailable = true;
+        return readOwn('redis_unavailable', error);
+      }
+    }
     const startedAt = Date.now();
-    if (startedAt < shared.refreshAfter) throw changedSharedReportSource();
+    if (!state.verified && startedAt < shared.refreshAfter) {
+      throw changedSharedReportSource();
+    }
     const { value, savedRestCalls, reason } = await load();
     if (reason || !accept(value)) return bypass(value, reason || 'incomplete_source');
+    if (state.verified && startedAt + state.ttlMs <= Date.now()) return bypass(value, 'expired');
     if (bypassed()) return bypass(value, 'shared_source_bypassed');
     const version = crypto.randomUUID();
-    const freshUntil = startedAt + SHARED_REPORT_SOURCE_FRESHNESS_MS;
-    const retentionCap = startedAt + SHARED_REPORT_SOURCE_RETENTION_MS;
+    const freshUntil = startedAt + (state.verified ? VERIFIED_SOURCE_RETENTION_MS : SHARED_REPORT_SOURCE_FRESHNESS_MS);
+    const retentionCap = state.verified ? freshUntil : startedAt + SHARED_REPORT_SOURCE_RETENTION_MS;
     const retainUntil = Math.min(retentionCap, Math.max(freshUntil, startedAt + state.ttlMs));
-    const entry = { value, startedAt, savedRestCalls, version, freshUntil, retentionCap,
+    const entry = { value, startedAt, readOrder, savedRestCalls, version, freshUntil, retentionCap,
       bytes: Buffer.byteLength(JSON.stringify(value)) };
     let stored;
     try {
       stored = await putReportSource(command, namespace, key, entry, freshUntil,
         { retainUntil, retentionCap, version, leaseToken: token });
-    } catch {
+    } catch (error) {
       state.unavailable = true;
+      assertExecutionDeadline(deadline, DRAFT_PREVIEW_TIMEOUT_MS);
+      if (state.verified && (shared.refresh || shared.refreshOrder)) throw runtimeRelationCacheUnavailable(error, 'source_cache');
       return bypass(value, 'redis_unavailable');
     }
     if (stored === 'superseded') throw changedSharedReportSource();
+    if (state.verified && stored !== 'stored') countCacheDecision('sourcesRetired');
     if (stored !== 'stored') return bypass(value, stored);
     return acceptSharedReportSource(state, identity, key, { ...entry, retainUntil }, 'miss');
   } finally {
@@ -45041,7 +45646,7 @@ function runtimeCacheKeyParts(root, template, params, sessionData, executionOpti
 function runtimeCacheMeta(entry, status, now = Date.now(), extra = {}) {
   const lastServedAt = entry.lastServedAt || entry.createdAt;
   const refreshCooldownMs = entry.refreshCooldownMs || RUNTIME_REFRESH_COOLDOWN_MS;
-  const nextRefreshAtMs = lastServedAt + refreshCooldownMs;
+  const nextRefreshAtMs = entry.refreshAt === 0 ? 0 : (entry.refreshAt || lastServedAt) + refreshCooldownMs;
   const cacheScope = entry.cacheScope || 'per-user';
   return {
     enabled: true,
@@ -45055,7 +45660,7 @@ function runtimeCacheMeta(entry, status, now = Date.now(), extra = {}) {
     ageSec: Math.max(0, Math.floor((now - entry.createdAt) / 1000)),
     ttlSec: Math.max(0, Math.ceil((entry.expiresAt - now) / 1000)),
     refreshCooldownSec: Math.ceil(refreshCooldownMs / 1000),
-    nextRefreshAllowedAt: new Date(nextRefreshAtMs).toISOString(),
+    nextRefreshAllowedAt: new Date(nextRefreshAtMs || now).toISOString(),
     refreshAllowed: now >= nextRefreshAtMs,
     allowManualRefresh: entry.allowManualRefresh !== false,
     sharedAcrossUsers: cacheScope === 'endpoint',
@@ -45067,9 +45672,20 @@ function runtimeCacheMeta(entry, status, now = Date.now(), extra = {}) {
   };
 }
 
-function runtimeRelationCacheUnavailable() {
+function countCacheDecision(name) {
+  const counters = requestContext.getStore()?.cacheDecisions;
+  if (counters) counters[name] = (counters[name] || 0) + 1;
+}
+
+function runtimeRelationCacheUnavailable(error, phase = 'result_cache') {
+  if (error?.code === 'draft_preview_timeout') return error;
+  const failure = error?.redisFailure;
+  const cause = ['timeout', 'backoff', 'access_denied', 'connection'].includes(failure?.cause)
+    ? failure.cause : error?.redisError ? 'protocol' : 'unavailable';
+  const storage = { phase, cause, ...assistantTraceCounts(failure, ['timeoutMs', 'retryAfterMs']) };
   return Object.assign(new Error('The runtime cache is temporarily unavailable.'), {
-    statusCode: 503, reason: 'runtime_cache_unavailable', redisRequired: true, reportRefreshStage: 'result_cache'
+    statusCode: 503, reason: 'runtime_cache_unavailable', redisRequired: true, reportRefreshStage: phase,
+    reportRefreshStorage: storage
   });
 }
 
@@ -45078,8 +45694,8 @@ function runtimeRefreshScopeUnavailable() {
     { reportRefreshStage: 'cache_access' });
 }
 
-async function runtimeResultGeneration(indexId, key, ttlMs, rotate = false) {
-  const token = crypto.randomUUID();
+async function runtimeResultGeneration(indexId, key, ttlMs, rotate = false, ordered = false) {
+  const token = rotate ? Date.now() + ':' + crypto.randomUUID() : crypto.randomUUID();
   if (REDIS_ENABLED) {
     try {
       const generation = await redisCommand(['EVAL', `
@@ -45088,16 +45704,19 @@ async function runtimeResultGeneration(indexId, key, ttlMs, rotate = false) {
         if redis.call('PTTL', KEYS[2]) < tonumber(ARGV[2]) then redis.call('PEXPIRE', KEYS[2], ARGV[2]) end
         if ARGV[3] == '1' or not generation then
           generation = ARGV[1]
+          if KEYS[3] then generation = generation .. ':' .. redis.call('INCR', KEYS[3]) end
           redis.call('SET', KEYS[1], generation, 'PX', ARGV[2])
         elseif redis.call('PTTL', KEYS[1]) < tonumber(ARGV[2]) then
           redis.call('PEXPIRE', KEYS[1], ARGV[2])
         end
         return generation`,
-        2, cacheKey('runtime-result-generation', key), cacheKey('runtime-result-generation-index', indexId),
+        ordered ? 3 : 2, cacheKey('runtime-result-generation', key), cacheKey('runtime-result-generation-index', indexId),
+        ...(ordered ? [VERIFIED_ORDER_KEY] : []),
         token, ttlMs, rotate ? 1 : 0, key]);
       if (typeof generation === 'string' && generation) return generation;
-    } catch {
+    } catch (error) {
       // An optional Redis outage can bypass the cache, but cannot create an independent fence.
+      if (rotate || REDIS_REQUIRED) throw runtimeRelationCacheUnavailable(error);
     }
     if (rotate || REDIS_REQUIRED) throw runtimeRelationCacheUnavailable();
     return null;
@@ -45108,11 +45727,12 @@ async function runtimeResultGeneration(indexId, key, ttlMs, rotate = false) {
   return generation;
 }
 
-async function storeRuntimeResultGeneration(indexId, key, generation, storageKey, entry, ttlMs, touch = false) {
+async function storeRuntimeResultGeneration(indexId, key, generation, storageKey, entry, ttlMs, touch = false, lease) {
   if (REDIS_ENABLED) {
     try {
       return await redisCommand(['EVAL', `
         if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        if KEYS[5] and redis.call('GET', KEYS[5]) ~= ARGV[8] then return 0 end
         if ARGV[6] == '1' then
           if redis.call('EXISTS', KEYS[2]) == 0 then return 0 end
         else
@@ -45126,11 +45746,13 @@ async function storeRuntimeResultGeneration(indexId, key, generation, storageKey
         if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[3]) then redis.call('PEXPIRE', KEYS[1], ARGV[3]) end
         redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3])
         return 1`,
-        4, cacheKey('runtime-result-generation', key), cacheKey('runtime', storageKey),
+        lease ? 5 : 4, cacheKey('runtime-result-generation', key), cacheKey('runtime', storageKey),
         cacheKey('runtime-index', indexId), cacheKey('runtime-result-generation-index', indexId),
-        generation, JSON.stringify(entry), ttlMs, storageKey, Math.ceil(ttlMs / 1000) + 60, touch ? 1 : 0, key]) === 1;
-    } catch {
-      if (REDIS_REQUIRED) throw runtimeRelationCacheUnavailable();
+        ...(lease ? [lease.key] : []),
+        generation, JSON.stringify(entry), ttlMs, storageKey, Math.ceil(ttlMs / 1000) + 60, touch ? 1 : 0, key,
+        ...(lease ? [lease.token] : [])]) === 1;
+    } catch (error) {
+      if (REDIS_REQUIRED) throw runtimeRelationCacheUnavailable(error);
       return false;
     }
   }
@@ -45450,13 +46072,14 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
   const enabled = reportClassAccessEnabled(config);
   if ((!enabled && !executionOptions.requireReportExportAccess) ||
       (!executionOptions.liveReportExport && normalizePublishConfig(spec).mode === 'staticSnapshot')) return null;
-  const mode = enabled ? config.scopeMode : 'permissionOnly';
+  const mode = enabled && config.scopeMode === 'visibilityHash' ? 'visibilityHash' : 'permissionOnly';
   const request = createExecutionRequest(authToken, {
     maxRestCalls: executionOptions.maxRestCalls || 250
   }, {
     deadlineAt: executionOptions.executionDeadlineAt,
     deadlineTimeoutMs: executionOptions.executionDeadlineTimeoutMs,
-    restBudget: executionOptions.restBudget
+    restBudget: executionOptions.restBudget, pageMetrics: executionOptions.pageMetrics,
+    limitPhase: 'access'
   });
   const tables = spec.result?.tables || [];
   const diagrams = spec.result?.diagrams || [];
@@ -45471,6 +46094,8 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
     allowReportCalls: executionOptions.allowReportCalls === true,
     verifiedD2: (scoped.result?.diagrams || []).every((item) => verifiedDiagrams.has(item)),
     request(path) {
+      // The proof distinguishes an explicit denial from missing metadata.
+      // Its requests still consume the execution budget.
       if (!metadata.has(path)) metadata.set(path, request(path, { advisory: true }));
       return metadata.get(path);
     }
@@ -45485,6 +46110,7 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
       const steps = new Map();
       const allowedDiagrams = [];
       const hashes = [];
+      const dependencies = { classes: new Map(), domains: new Map(), fields: new Map() };
       let compatible = true;
       let partial = false;
       for (const [kind, blocks] of [['tables', tables], ['diagrams', diagrams]]) {
@@ -45505,6 +46131,12 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
           result[kind].push(candidate.executionSpec.result[kind][0]);
           partial ||= candidate.partial;
           hashes.push([kind, index, candidate.shapeHash]);
+          for (const [name, ...shape] of candidate.sourceAccess.classShape) dependencies.classes.set(name, [name, ...shape]);
+          for (const [name, ...shape] of candidate.sourceAccess.domainShape) dependencies.domains.set(name, [name, ...shape]);
+          for (const field of candidate.fields) {
+            const key = JSON.stringify(field.slice(0, 2));
+            if (!dependencies.fields.has(key) || field[3]) dependencies.fields.set(key, field);
+          }
           if (kind === 'diagrams') allowedDiagrams.push(index);
           for (const step of candidate.executionSpec.steps) {
             if (steps.has(step.as) && hashJson(steps.get(step.as)) !== hashJson(step)) compatible = false;
@@ -45518,11 +46150,15 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
           result.presentation = { ...result.presentation, tables: result.presentation.tables.filter(({ name }) => names.has(name)) };
         }
         proof = { ok: true, shapeHash: hashJson(hashes), partial,
+          sourceAccess: { classShape: [...dependencies.classes.values()], domainShape: [...dependencies.domains.values()] },
+          dependencies: { classes: [...dependencies.classes.keys()], domains: [...dependencies.domains.keys()] },
+          fields: [...dependencies.fields.values()], fieldCount: dependencies.fields.size,
           unavailableBlocks: tables.length + diagrams.length - hashes.length, allowedDiagrams,
           executionSpec: { ...spec, result, steps: spec.steps.map(({ as }) => steps.get(as)).filter(Boolean) } };
       }
     }
   }
+  countCacheDecision(proof.ok ? 'accessConfirmed' : proof.denied ? 'accessDenied' : 'accessUnconfirmed');
   if (!proof.ok) {
     logInfo('runtime.class_access_unconfirmed', { requestId: currentRequestId(), reason: proof.reason, denied: Boolean(proof.denied) });
     if (proof.denied) throw Object.assign(new Error('CMDBuild report dependency access denied.'), { cmdbuildStatus: 403 });
@@ -45539,7 +46175,10 @@ function reportClassAccessNotice(proof) {
 
 async function assertSameReportClassAccess(authToken, spec, params, options, proof) {
   const current = await getReportClassAccess(authToken, spec, params, options);
-  if (!current?.ok || current.shapeHash !== proof.shapeHash) {
+  if (!current?.ok) {
+    throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependency permissions could not be rechecked.', 422);
+  }
+  if (current.shapeHash !== proof.shapeHash) {
     throw snapshotStoreError('report_class_access_changed', 'Report dependency permissions changed during execution. Run the report again.', 409);
   }
 }
@@ -45551,8 +46190,28 @@ async function executeCheckedComposedReport(authToken, scope, params, options, e
   if (proof && !proof.ok) {
     throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
   }
+  const owner = options.reportFunctions;
+  let composedD2Cache;
+  if (proof?.shapeHash && scope.result?.diagrams?.length && !options.skipD2Render &&
+      owner?.template && owner.session && !owner.noCache) {
+    const { root, template, session } = owner;
+    const config = normalizeTemplateCacheConfig(template.spec);
+    const epoch = owner.templateEpoch === undefined ? await readTemplateCacheEpoch(root, template.code) : owner.templateEpoch;
+    if (epoch !== null && config.enabled && reportCacheTenantConfirmed(session)) {
+      const key = runtimeCacheKeyParts(root, template, applyTemplateParamDefaults(scope, params), session, options,
+        {}, config, null, { visibilityHash: proof.shapeHash }, {
+          templateId: template.id, templateSpecHash: template.specHash, updatedAt: template.updatedAt, epoch,
+          classAccess: reportClassAccessContext(session),
+          ...(config.shareMode === 'user' ? { session: sha256Hex(authToken) } : {})
+        }).key;
+      composedD2Cache = { scope: key, epoch, refresh: owner.refresh, versions: [], pending: new Map(),
+        expiresAt: Date.now() + config.ttlSeconds * 1000 };
+    }
+  }
+  const reportCalls = new Map();
   let parentDeadlineAt = options.executionDeadlineAt;
   const value = await execute(proof?.executionSpec || scope, { ...options,
+    composedD2Cache, reportCalls,
     strictDataReads: true, requireReportExportAccess: Boolean(proof), ...(proof ? { reportSourceCache: null } : {}),
     onReportCallDeadlineExtended(deadlineAt) {
       parentDeadlineAt = deadlineAt;
@@ -45562,6 +46221,21 @@ async function executeCheckedComposedReport(authToken, scope, params, options, e
   if (proof) await assertSameReportClassAccess(authToken, scope, params, {
     ...proofOptions, executionDeadlineAt: parentDeadlineAt, restBudget: { calls: 0 }
   }, proof);
+  if (composedD2Cache && composedD2Cache.epoch !== await readTemplateCacheEpoch(owner.root, owner.template.code)) {
+    throw snapshotStoreError('runtime_cache_generation_changed', 'The template cache changed during execution. Run the report again.', 409);
+  }
+  assertExecutionDeadline(parentDeadlineAt, options.executionDeadlineTimeoutMs);
+  const startedAt = Date.now();
+  await recheckReportCalls(reportCalls);
+  if (parentDeadlineAt) options.onReportCallDeadlineExtended?.(parentDeadlineAt + Date.now() - startedAt);
+  // Publish only bare renders after all proofs, never request-specific SVG metadata.
+  if (composedD2Cache) {
+    for (const [key, rendered] of composedD2Cache.pending) {
+      const remaining = composedD2Cache.expiresAt - Date.now();
+      if (remaining > 0) memorySet(composedD2RenderCache, key, rendered, remaining);
+    }
+    while (composedD2RenderCache.size > 16) composedD2RenderCache.delete(composedD2RenderCache.keys().next().value);
+  }
   return { value, proof };
 }
 
@@ -45575,7 +46249,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const cacheMeta = { enabled: configuredCache.enabled, configuredScopeMode: configuredCache.scopeMode,
       allowManualRefresh: configuredCache.allowManualRefresh };
     const ack = refresh && configuredCache.enabled && !options.cacheDisabled
-      ? await acknowledgePagedViewerRefresh({ root, template, cacheConfig: configuredCache, session: sessionData },
+      ? await acknowledgePagedViewerRefresh({ root, template, params, cacheConfig: configuredCache, session: sessionData },
         executionOptions, options.forceRefreshRequested, runtimeCacheConfig.refreshCooldownSec * 1000)
       : null;
     if (ack?.status === 'refresh-wait') return { result: null, cache: { ...cacheMeta, ...ack } };
@@ -45620,15 +46294,37 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   const refresh = forceRefreshRequested || refreshRequested && configuredCache.allowManualRefresh;
   const refreshCooldownMs = runtimeCacheConfig.refreshCooldownSec * 1000;
   const templateEpoch = await readTemplateCacheEpoch(root, template.code);
+  if (refresh && templateEpoch === null && !options.cacheDisabled) throw runtimeRelationCacheUnavailable();
   const classAccess = await getReportClassAccess(authToken, executionSpec, effectiveParams, executionOptions);
-  if (classAccess && !classAccess.ok) {
-    throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
-  }
   const assertCurrentEpoch = async () => {
-    if (templateEpoch !== null && templateEpoch !== await readTemplateCacheEpoch(root, template.code)) {
+    if (templateEpoch === null) return;
+    const currentEpoch = await readTemplateCacheEpoch(root, template.code);
+    if (currentEpoch === null) throw runtimeRelationCacheUnavailable();
+    if (templateEpoch !== currentEpoch) {
       throw snapshotStoreError('runtime_cache_generation_changed', 'The template cache changed during execution. Run the report again.', 409);
     }
   };
+  // A valid report can use an operation that has no provable field lineage yet.
+  // Execute it in this session only, never via the sample-based sharing policy.
+  if (canExecuteWithoutProof(classAccess, configuredCache)) {
+    const ack = refresh && !options.cacheDisabled && await acknowledgePagedViewerRefresh({
+      root, template, params, session: sessionData, cacheConfig: configuredCache
+    }, executionOptions, forceRefreshRequested, refreshCooldownMs);
+    const cache = unverifiedRuntimeMetadata(configuredCache, classAccess.reason);
+    if (ack?.status === 'refresh-wait') return { result: null, cache: { ...cache, ...ack } };
+    const result = await executeTemplateSpec(authToken, template.spec, params, {
+      ...executionOptions, selectionPlan, strictDataReads: true, reportSourceCache: null,
+      ...(executionOptions.reportFunctions ? { reportFunctions: { ...executionOptions.reportFunctions, noCache: true } } : {})
+    });
+    await assertCurrentEpoch();
+    if (refresh && snapshotExecutionIncomplete(result)) {
+      throw snapshotStoreError('snapshot_refresh_incomplete', 'The report did not complete; the result was not refreshed.', 422);
+    }
+    return { result, cache: { ...cache, ...ack, ...(forceRefreshRequested ? { status: 'force-refresh' } : {}) } };
+  }
+  if (classAccess && !classAccess.ok) {
+    throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
+  }
   const tenantUnconfirmed = configuredCache.enabled && configuredCache.shareMode === 'endpoint' && !reportCacheTenantConfirmed(sessionData);
   if (options.cacheDisabled || templateEpoch === null || tenantUnconfirmed) {
     const result = await executeTemplateSpec(authToken, classAccess?.executionSpec || template.spec, params, {
@@ -45640,11 +46336,31 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     }
     await assertCurrentEpoch();
     return { result, cache: tenantUnconfirmed && !options.cacheDisabled ? {
-      enabled: false, configuredScopeMode: configuredCache.scopeMode, status: refresh ? 'refresh' : 'bypass',
-      reason: 'active_tenant_unconfirmed'
+      ...unverifiedRuntimeMetadata(configuredCache, 'active_tenant_unconfirmed'), status: refresh ? 'refresh' : 'bypass'
     } : null };
   }
-  const reportSourceCache = !classAccess && createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
+  if (classAccess) {
+    const viewer = { root, template, params, session: sessionData, cacheConfig: configuredCache,
+      runtimeConfig: runtimeCacheConfig, templateEpoch, refresh };
+    const ack = refresh && await acknowledgePagedViewerRefresh(viewer, executionOptions, forceRefreshRequested, refreshCooldownMs);
+    const common = { configuredScopeMode: configuredCache.scopeMode, allowManualRefresh: configuredCache.allowManualRefresh };
+    if (ack?.status === 'refresh-wait') return { result: null, cache: { enabled: true, ...common, ...ack } };
+    const part = ['report', executionOptions.executionScope || '', executionOptions.includeDiagrams !== false,
+      Boolean(executionOptions.skipD2Render), options.cacheContext || {}];
+    const outcome = await executeVerifiedResult(authToken, executionSpec, effectiveParams, { ...executionOptions, selectionPlan },
+      viewer, part, classAccess, (spec, checked) => executeTemplateSpec(authToken, spec, params, checked),
+      (result) => !snapshotExecutionIncomplete(result) && !result.limitDiagnostics?.some((item) => item.limitHit));
+    await assertCurrentEpoch();
+    const result = cloneJsonValueServer(outcome.value, { tables: [] });
+    if (classAccess.partial || classAccess.unavailableBlocks) result.reportAccess = reportClassAccessNotice(classAccess);
+    if (refresh && snapshotExecutionIncomplete(result)) {
+      throw snapshotStoreError('snapshot_refresh_incomplete', 'The report did not complete; the result was not refreshed.', 422);
+    }
+    const status = refresh ? (forceRefreshRequested ? 'force-refresh' : 'refresh') : outcome.status;
+    const cache = { ...verifiedRuntimeMetadata(outcome, viewer), ...common, ...ack, status };
+    return { result, cache };
+  }
+  const reportSourceCache = createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
     refresh, forceRefresh: forceRefreshRequested, cooldownMs: refreshCooldownMs, deadlineAt: executionOptions.executionDeadlineAt,
     templateEpoch
   });
@@ -45658,7 +46374,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   const dependencyMap = dependencyMapWithHash(executionSpec, selectionPlan);
   const { relationSensitive } = dependencyMap;
   const sharedRelationRebuild = Boolean(relationSensitive && reportSourceCache?.shared);
-  if (!configuredCache.enabled || !classAccess && (restricted || sharedRelationRebuild)) {
+  if (!configuredCache.enabled || restricted || sharedRelationRebuild) {
     const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh);
     if (ack?.status === 'refresh-wait') return waitResult(ack);
     const result = await executeTemplateSpec(authToken, template.spec, params, {
@@ -45681,16 +46397,16 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     };
   }
   // Class/field and visible card probes do not establish relation visibility.
-  let templateCacheConfig = !classAccess && (relationSensitive || reportSourceCache?.shared)
+  let templateCacheConfig = relationSensitive || reportSourceCache?.shared
     ? { ...configuredCache, scopeMode: 'privateUser', shareMode: 'user' }
     : configuredCache;
-  let resultScopeReason = classAccess ? 'verified_class_access' : configuredScopeMode === 'privateUser' ? 'configured_private'
+  let resultScopeReason = configuredScopeMode === 'privateUser' ? 'configured_private'
     : relationSensitive ? 'relation_visibility'
       : reportSourceCache?.shared ? 'shared_source_scope' : undefined;
   const resultScopeMeta = () => ({ configuredScopeMode, ...(resultScopeReason ? { resultScopeReason } : {}) });
-  let accessProbe = classAccess ? { ok: true, visibilityHash: classAccess.shapeHash } : null;
+  let accessProbe;
   try {
-    accessProbe ||= await probeTemplateAccess(authToken, executionSpec, params, executionOptions, dependencyMap,
+    accessProbe = await probeTemplateAccess(authToken, executionSpec, params, executionOptions, dependencyMap,
       reportSourceCache?.shared ? configuredCache : templateCacheConfig, reportSourceCache?.shared ? reportSourceCache : null);
   } catch {
     assertDeadline();
@@ -45739,9 +46455,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   }
   const resultTtlMs = templateCacheConfig.ttlSeconds * 1000;
   const keyParts = runtimeCacheKeyParts(root, template, params, sessionData, executionOptions, runtimeCacheConfig, templateCacheConfig, dependencyMap, accessProbe,
-    { ...options.cacheContext, ...(templateEpoch ? { templateEpoch } : {}), ...(classAccess ? {
-      classAccess: reportClassAccessContext(sessionData)
-    } : {}), ...(reportSourceCache?.shared ? {
+    { ...options.cacheContext, ...(templateEpoch ? { templateEpoch } : {}), ...(reportSourceCache?.shared ? {
       sharedSourceScope: reportSourceCache.shared.scope, sharedResultAuthorization: 2
     } : {}) });
   const indexId = runtimeTemplateIndexId(root, template.code);
@@ -45816,7 +46530,6 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
 
   if (!relationSensitive && !refresh && storageKey && runtimeResultInFlight.has(storageKey)) {
     entry = await runtimeResultInFlight.get(storageKey);
-    if (classAccess) await assertSameReportClassAccess(authToken, executionSpec, effectiveParams, executionOptions, classAccess);
     await assertCurrentEpoch();
     entry.lastServedAt = Date.now();
     return {
@@ -45842,14 +46555,9 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const buildStartedAt = Date.now();
     let result;
     try {
-      result = await executeTemplateSpec(authToken, classAccess?.executionSpec || template.spec, params, {
-        ...executionOptions, dependencyMap, reportSourceCache, selectionPlan,
-        ...(classAccess ? { strictDataReads: true } : {})
+      result = await executeTemplateSpec(authToken, template.spec, params, {
+        ...executionOptions, dependencyMap, reportSourceCache, selectionPlan
       });
-      if (classAccess) {
-        await assertSameReportClassAccess(authToken, executionSpec, effectiveParams, executionOptions, classAccess);
-        if (classAccess.partial || classAccess.unavailableBlocks) result.reportAccess = reportClassAccessNotice(classAccess);
-      }
       await assertCurrentEpoch();
     } catch (error) {
       if (relationSensitive && errorLooksPermissionDenied(error)) await revokeRuntimeRelationCache(keyParts.key);
@@ -45874,9 +46582,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       scopeMode: keyParts.scopeMode,
       dependencyMapHash: keyParts.dependencyMapHash,
       visibilityHash: keyParts.visibilityHash,
-      ...(!classAccess || keyParts.cacheScope !== 'endpoint' ? {
-        userScopeHash: keyParts.userScopeHash, userScope: keyParts.userScope
-      } : {}),
+      userScopeHash: keyParts.userScopeHash, userScope: keyParts.userScope,
       accessProbe: {
         checkedClasses: accessProbe.checkedClasses || [],
         incomplete: Boolean(accessProbe.incomplete || accessProbe.visibilityIncomplete),
@@ -45894,8 +46600,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       allowManualRefresh: templateCacheConfig.allowManualRefresh
     };
     const storageTtlMs = expiresAt - Date.now();
-    const incomplete = classAccess && snapshotExecutionIncomplete(result);
-    if (storageTtlMs <= 0 || incomplete || reportSourceCache?.skipResultCache === true) {
+    if (storageTtlMs <= 0 || reportSourceCache?.skipResultCache === true) {
       newEntry.cacheBackend = cached.backend;
       if (relationSensitive) {
         const current = REDIS_ENABLED ? await runtimeRelationCacheCommand('read', "return redis.call('GET', KEYS[1])",
@@ -46176,6 +46881,19 @@ function requireRuntimeRoot(res, requestUrl) {
     sendJson(res, 400, { success: false, reason: 'invalid_runtime_root', message: error.message });
     return null;
   }
+}
+
+// A URL carries strings, whereas defaults and refresh POSTs can carry typed scalars.
+// Normalize before execution as well as hashing; preserve noncanonical inputs such as "001".
+function normalizeDynamicInputs(spec, params) {
+  const values = { ...params };
+  for (const [name, value] of Object.entries(values)) {
+    const type = spec.params?.[name]?.type;
+    if (typeof value !== 'string' || !['integer', 'number', 'boolean'].includes(type)) continue;
+    try { values[name] = coerceReportParameterValue(type, value); }
+    catch { /* Leave validation of noncanonical values to the execution path. */ }
+  }
+  return values;
 }
 
 function runtimeParamsFromUrl(requestUrl) {
@@ -46661,6 +47379,7 @@ function runtimeResultOutputMode(result) {
 }
 
 function runtimeResultTableTitle(table) {
+  if (table?.presentation?.hideTitle === true) return '';
   return String(table && (table.title || table.label || table.name) || '');
 }
 
@@ -61115,11 +61834,12 @@ function pagedViewerExecutionSpec(spec, options, { includeSelectors = false } = 
 }
 
 function reportClassAccessEnabled(cacheConfig) {
-  return REPORT_CLASS_ACCESS_CACHE && cacheConfig.enabled && ['permissionOnly', 'visibilityHash'].includes(cacheConfig.scopeMode);
+  return REPORT_CLASS_ACCESS_CACHE && cacheConfig.enabled;
 }
 
-function pagedViewerFenceKey({ root, template, cacheConfig, session }) {
+function pagedViewerFenceKey({ root, template, cacheConfig, session, params }) {
   return hashJson(['paged-viewer-generation', REPORT_RUNTIME_RESULT_VERSION, root, template.id, template.code, template.specHash,
+    applyTemplateParamDefaults(template.spec, params || {}),
     reportClassAccessContext(session), cacheConfig.shareMode === 'endpoint' && reportCacheTenantConfirmed(session) ? null : runtimeUserCacheScope(session)]);
 }
 
@@ -61139,9 +61859,9 @@ async function acknowledgePagedViewerRefresh(viewer, options, force, cooldownMs)
         !['refresh', 'refresh-wait'].includes(result) || !Number.isSafeInteger(wait) || wait < 0) throw new Error();
       status = result;
       waitMs = wait;
-    } catch {
+    } catch (error) {
       assertExecutionDeadline(options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
-      throw runtimeRelationCacheUnavailable();
+      throw runtimeRelationCacheUnavailable(error);
     }
   } else {
     const until = memoryGet(runtimeResultCacheGenerations, key)?.until || 0;
@@ -61154,21 +61874,46 @@ async function acknowledgePagedViewerRefresh(viewer, options, force, cooldownMs)
     }
   }
   if (status === 'refresh') {
-    await runtimeResultGeneration(runtimeTemplateIndexId(root, template.code), fenceKey, Math.max(ttlMs, 5 * 60_000), true);
+    await runtimeResultGeneration(runtimeTemplateIndexId(root, template.code), fenceKey, Math.max(ttlMs, 5 * 60_000), true, true);
+    countCacheDecision('generationsRotated');
   }
   assertExecutionDeadline(options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
   return { status, ...(waitMs ? { nextRefreshAllowedAt: new Date(Date.now() + waitMs).toISOString() } : {}) };
 }
 
+async function viewerGenerationEvidence(viewer, options) {
+  const generationTtlMs = Math.max(viewer.cacheConfig.ttlSeconds * 1000, 5 * 60_000);
+  const indexId = runtimeTemplateIndexId(viewer.root, viewer.template.code);
+  const fenceKey = pagedViewerFenceKey(viewer);
+  const generation = !viewer.noCache && viewer.templateEpoch !== null && await waitForExecutionDeadline(
+    runtimeResultGeneration(indexId, fenceKey, generationTtlMs), options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
+  return { generation, fenceKey, generationTtlMs, indexId };
+}
+
 async function assertPagedViewerGeneration(evidence, options) {
   if (!evidence?.generation) return;
   assertExecutionDeadline(options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
+  if (evidence.verifiedRefs?.length && !await verifiedSourceRefsCurrent(evidence.verifiedRefs, options.executionDeadlineAt)) {
+    throw snapshotStoreError('table_view_expired', 'The source changed. Run the report again.', 409);
+  }
   const current = await waitForExecutionDeadline(runtimeResultGeneration(evidence.indexId, evidence.fenceKey, evidence.generationTtlMs),
     options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
   assertExecutionDeadline(options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
+  if (current === null) throw runtimeRelationCacheUnavailable();
   if (current !== evidence.generation) {
     throw snapshotStoreError('table_view_expired', 'The report changed during execution. Run the report again.', 409);
   }
+}
+
+function canExecuteWithoutProof(proof, cache) {
+  return proof && !proof.ok && !proof.denied && (['unsupported_plan', 'metadata_permission_unconfirmed'].includes(proof.reason) ||
+    cache.scopeMode === 'privateUser');
+}
+
+function unverifiedRuntimeMetadata(config, reason) {
+  return { enabled: config.enabled, allowManualRefresh: config.allowManualRefresh,
+    configuredScopeMode: config.scopeMode, status: 'bypass', resultStatus: 'bypass',
+    reason, sourceStatus: 'bypass', sourceReason: 'access' };
 }
 
 async function executePagedViewerPart(authToken, scope, inputParams, options, viewer, part, execute, complete) {
@@ -61176,60 +61921,152 @@ async function executePagedViewerPart(authToken, scope, inputParams, options, vi
   if (hasReportCalls(scope)) return { ...await executeCheckedComposedReport(authToken, scope, params, { ...options,
     reportFunctions: viewer ? { root: viewer.root, template: viewer.template, session: viewer.session,
       noCache: viewer.noCache, refresh: viewer.refresh } : options.reportFunctions
-  }, execute), status: 'bypass' };
+  }, execute), status: 'bypass', cacheReason: 'composed' };
   if (viewer?.template.spec.reportExports?.length) options = { ...options, strictDataReads: true,
     reportFunctions: { root: viewer.root, template: viewer.template, session: viewer.session,
       noCache: viewer.noCache, refresh: viewer.refresh } };
   const proof = viewer && await getReportClassAccess(authToken, scope, params, options);
   if (!proof) return { value: await execute(scope, options) };
+  if (canExecuteWithoutProof(proof, viewer.cacheConfig)) {
+    // A session view must still expire on refresh. Its generation is not an access proof.
+    const access = ['rows', 'options'].includes(part[0])
+      ? { ...await viewerGenerationEvidence(viewer, options), unverified: true } : undefined;
+    const value = await execute(scope, { ...options, strictDataReads: true, reportSourceCache: null });
+    await assertPagedViewerGeneration(access, options);
+    const cacheReason = ['unsupported_plan', 'metadata_permission_unconfirmed', 'metadata_unconfirmed'].includes(proof.reason)
+      ? proof.reason : 'access';
+    return { value, access, status: 'bypass', cacheReason };
+  }
   if (!proof.ok) {
     throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
   }
-  const checkedOptions = { ...options, reportSourceCache: null, strictDataReads: true };
+  return executeVerifiedResult(authToken, scope, params, options, viewer, part, proof, execute, complete);
+}
+
+// The same generation covers a report, its diagrams, options and row indexes.
+// Only the rendered part is in the storage key: sort/search/page operate on that index.
+async function executeVerifiedResult(authToken, scope, params, options, viewer, part, proof, execute, complete) {
   const { root, template, session, cacheConfig, runtimeConfig } = viewer;
   const ttlMs = cacheConfig.ttlSeconds * 1000;
-  const generationTtlMs = Math.max(ttlMs, 5 * 60_000);
-  const indexId = runtimeTemplateIndexId(root, template.code);
-  const fenceKey = pagedViewerFenceKey(viewer);
-  const generation = !viewer.noCache && await runtimeResultGeneration(indexId, fenceKey, generationTtlMs);
-  const access = { shapeHash: proof.shapeHash, partial: proof.partial, params, generation, fenceKey, generationTtlMs, indexId };
-  const tenantUnconfirmed = cacheConfig.shareMode === 'endpoint' && !reportCacheTenantConfirmed(session);
-  const key = generation && !viewer.bypassResult && !tenantUnconfirmed && runtimeCacheKeyParts(root, { ...template, spec: scope }, params, session,
+  const deadlineAt = options.executionDeadlineAt;
+  const wait = (promise) => waitForExecutionDeadline(promise, deadlineAt, options.executionDeadlineTimeoutMs);
+  const fence = await viewerGenerationEvidence(viewer, options);
+  const { generation, fenceKey, indexId } = fence;
+  const user = runtimeUserCacheScope(session);
+  const unconfirmed = !reportCacheTenantConfirmed(session) ||
+    (cacheConfig.shareMode === 'user' && !user.userId && !user.username);
+  const bypass = viewer.noCache || viewer.bypassResult || unconfirmed || viewer.templateEpoch === null;
+  const access = { shapeHash: proof.shapeHash, partial: proof.partial, params, ...fence };
+  const keyParts = !bypass && generation && runtimeCacheKeyParts(root, { ...template, spec: scope }, params, session,
     options, normalizeRuntimeCacheConfig(runtimeConfig), cacheConfig, null, { visibilityHash: proof.shapeHash }, {
-      part, pagedViewerVersion: 1, generation, templateEpoch: viewer.templateEpoch, classAccess: reportClassAccessContext(session),
-      templateId: template.id, templateSpecHash: template.specHash,
-      maxPagedRows: options.maxPagedRows,
-      ...(part[0] === 'shell' ? d2CacheContext() : {})
-    }).key;
-  const recheck = async () => {
-    await assertSameReportClassAccess(authToken, scope, params, checkedOptions, proof);
-    await assertPagedViewerGeneration(access, options);
+      part, generation, templateEpoch: viewer.templateEpoch, classAccess: reportClassAccessContext(session),
+      ...(cacheConfig.scopeMode === 'privateUser' ? { session: sha256Hex(authToken) } : {}),
+      templateId: template.id, templateSpecHash: template.specHash, maxPagedRows: options.maxPagedRows,
+      ...(part[0] === 'shell' || part[0] === 'report' || part[0] === 'diagram' ? d2CacheContext() : {})
+    });
+  const key = keyParts?.key;
+  const storage = { key, namespace: REDIS_KEY_PREFIX, deadlineAt,
+    redis: REDIS_ENABLED ? async (parts) => {
+      try { return await redisCommand(parts, { isolatedReportSource: true, deadlineAt }); }
+      catch (error) {
+        assertExecutionDeadline(deadlineAt, options.executionDeadlineTimeoutMs);
+        throw runtimeRelationCacheUnavailable(error);
+      }
+    } : null };
+  const recheck = async (refs) => {
+    await assertSameReportClassAccess(authToken, scope, params, options, proof);
+    await assertPagedViewerGeneration({ ...access, verifiedRefs: refs }, options);
+    if (viewer.templateEpoch !== null) await assertReportTableEpoch(root, template.code, viewer.templateEpoch,
+      deadlineAt, options.executionDeadlineTimeoutMs);
   };
-  if (key && !viewer.refresh) {
-    const cached = await waitForExecutionDeadline(cacheGetJson('runtime', key, runtimeResultCache),
-      options.executionDeadlineAt, options.executionDeadlineTimeoutMs);
-    if (cached.value?.expiresAt > Date.now()) {
-      await recheck();
-      if (cached.value.expiresAt > Date.now()) return {
-        value: cached.value.value, access, expiresAt: cached.value.expiresAt, proof, status: 'hit',
-        tableCache: pagedTableCacheTiming(cached.value)
-      };
+  const read = async () => {
+    const endRead = startTablePageMetric(options.pageMetrics, 'cacheReadMs');
+    try {
+      const cached = await wait(cacheGetJson('runtime', key, runtimeResultCache));
+      const entry = await wait(loadPageEntry({ ...storage, value: cached.value }));
+      if (entry?.manifest?.shapeHash !== proof.shapeHash || !Array.isArray(entry.refs) ||
+          !await verifiedSourceRefsCurrent(entry.refs, deadlineAt)) return null;
+      await recheck(entry.refs);
+      return entry.expiresAt > Date.now() ? { entry, status: 'hit' } : null;
+    } finally { endRead?.(); }
+  };
+  const build = async (lease) => {
+    const sources = key && createVerifiedSourceCache(authToken, root, template, session, cacheConfig, {
+      deadlineAt, proof, refresh: viewer.refresh, templateEpoch: viewer.templateEpoch,
+      refreshOrder: Number(generation.split(':')[2] || 0)
+    });
+    if (sources) sources.pageMetrics = options.pageMetrics;
+    const prepared = await execute(proof.executionSpec || scope, { ...options, strictDataReads: true, reportSourceCache: sources || null });
+    // The page index already holds every visible row and its link/group metadata.
+    const value = part[0] === 'rows'
+      ? { index: prepared.index, rendered: { truncated: Boolean(prepared.rendered.truncated) }, evidence: prepared.evidence }
+      : prepared;
+    const refs = sources ? [...sources.refs] : [];
+    await recheck(refs);
+    const createdAt = Date.now();
+    const expiresAt = Math.min(createdAt + ttlMs, sources?.expiresAt ?? Infinity, viewer.dependencyExpiry ?? Infinity);
+    const entry = { value, refs, createdAt, expiresAt, bytes: Buffer.byteLength(JSON.stringify(value)),
+      ...(Number.isFinite(sources?.sourceCreatedAt) ? { sourceCreatedAt: new Date(sources.sourceCreatedAt).toISOString(),
+        sourceExpiresAt: new Date(sources.expiresAt).toISOString() } : {}),
+      manifest: { shapeHash: proof.shapeHash, ...proof.dependencies, fields: proof.fields },
+      rows: value.index?.rows?.length ?? value.rendered?.rows?.length ?? value.rows?.length ?? countResultRows(value),
+      ...(part[0] === 'report' ? { contentHash: runtimeResultContentHash(value) } : {}) };
+    let cacheReason = viewer.noCache ? 'disabled' : viewer.bypassResult || unconfirmed ? 'access' :
+      !key || sources?.skipResultCache ? 'unavailable' : 'incomplete';
+    let stored = false;
+    if (key && !sources?.skipResultCache && complete(value) && expiresAt > Date.now()) {
+      stored = await wait(storePageEntry({ ...storage, entry, ttlMs: expiresAt - Date.now(),
+        publish: (payload, remaining) => storeRuntimeResultGeneration(indexId, fenceKey, generation, key, payload, remaining, false, lease) }));
+      cacheReason = entry.bytes >= 64 * 1024 * 1024 ? 'size' : 'unavailable';
+      await assertPagedViewerGeneration({ ...access, verifiedRefs: refs }, options);
     }
+    return { entry, sources, status: stored ? 'miss' : 'bypass', cacheReason: stored ? undefined : cacheReason };
+  };
+  const outcome = key ? await withCacheFlight({ ...storage, read, build }) : await build();
+  const { entry, status } = outcome;
+  const dependencyCounts = { classes: proof.dependencies?.classes?.length ?? 0, domains: proof.dependencies?.domains?.length ?? 0,
+    fields: proof.fieldCount ?? 0 };
+  return { ...outcome, ...entry, access: { ...access, verifiedRefs: entry.refs, expiresAt: entry.expiresAt }, keyParts, proof, dependencyCounts,
+    tableCache: status !== 'bypass' ? pagedTableCacheTiming(entry) : undefined };
+}
+
+function pageCacheMetadata(outcome) {
+  return outcome.keyParts ? { bytes: outcome.bytes, rows: outcome.rows, scope: outcome.keyParts.cacheScope,
+    dependencies: outcome.dependencyCounts, ...(outcome.sourceCreatedAt ? {
+      sourceCreatedAt: outcome.sourceCreatedAt, sourceExpiresAt: outcome.sourceExpiresAt
+    } : {}) } : {};
+}
+
+function pageCacheEvidence(outcome, viewer, sources) {
+  sources = outcome.sources || sources;
+  const metadata = pageCacheMetadata(outcome);
+  if (outcome.status === 'hit') return { ...metadata, status: 'hit', sourceStatus: 'not_read' };
+  const reason = outcome.cacheReason || (viewer.noCache || !viewer.cacheConfig.enabled ? 'disabled' : 'source_only');
+  const page = outcome.tableCache ? { status: 'built' } : { status: 'bypass', reason };
+  if (sources?.reads.size) {
+    page.sourceStatus = sources.reads.size > 1 ? 'mixed' : [...sources.reads][0];
+    if (Number.isFinite(sources.expiresAt)) page.sourceExpiresAt = new Date(sources.expiresAt).toISOString();
+    if (sources.unavailable) page.sourceReason = 'unavailable';
+    else if (sources.bypassReason) page.sourceReason = sources.bypassReason;
+  } else if (reason !== 'composed') {
+    page.sourceStatus = 'bypass';
+    page.sourceReason = reportClassAccessEnabled(viewer.cacheConfig) && !viewer.noCache ? 'result_only' :
+      reason === 'disabled' ? 'disabled' : 'no_source';
   }
-  const value = await execute(proof.executionSpec || scope, checkedOptions);
-  await recheck();
-  const createdAt = Date.now();
-  const expiresAt = createdAt + ttlMs;
-  let tableCache;
-  if (key && complete(value)) {
-    const entry = { value, createdAt, expiresAt };
-    if (Buffer.byteLength(JSON.stringify(entry)) <= REPORT_TABLE_VIEW_MAX_BYTES / 2) {
-      const stored = await storeRuntimeResultGeneration(indexId, fenceKey, generation, key, entry, ttlMs);
-      if (!stored) await assertPagedViewerGeneration(access, options);
-      else tableCache = pagedTableCacheTiming(entry);
-    }
-  }
-  return { value, access, expiresAt, proof, tableCache, status: viewer.noCache || viewer.bypassResult || tenantUnconfirmed ? 'bypass' : 'miss' };
+  return { ...metadata, ...page };
+}
+
+function verifiedRuntimeMetadata(outcome, viewer) {
+  const { keyParts, entry, status } = outcome;
+  const { status: resultStatus, ...evidence } = pageCacheEvidence(outcome, viewer);
+  if (!outcome.tableCache) return { enabled: viewer.cacheConfig.enabled, allowManualRefresh: viewer.cacheConfig.allowManualRefresh,
+    configuredScopeMode: viewer.cacheConfig.scopeMode, status, resultStatus, ...evidence };
+  const cooldown = normalizeRuntimeCacheConfig(viewer.runtimeConfig).refreshCooldownSec * 1000;
+  return runtimeCacheMeta({ ...entry, cacheScope: keyParts.cacheScope, scopeMode: keyParts.scopeMode, keyShort: keyParts.keyShort,
+    refreshAt: Number(/^(\d+):/.exec(outcome.access.generation)?.[1] || 0),
+    refreshCooldownMs: cooldown, allowManualRefresh: viewer.cacheConfig.allowManualRefresh }, status, Date.now(), {
+    backend: REDIS_ENABLED ? 'redis' : 'memory', resultScopeReason: 'verified_class_access', ...evidence, resultStatus
+  });
 }
 
 function pagedTableCacheTiming({ createdAt, expiresAt }) {
@@ -61260,6 +62097,7 @@ async function executeDynamicViewerShell(authToken, spec, plan, params, options,
       ...value, diagrams: value.diagrams.map(({ d2: _sourceOnly, ...diagram }) => diagram)
     } : value));
   if (outcome.status) options.viewerCache.status = outcome.status;
+  if (outcome.status) options.viewerCache.metadata = verifiedRuntimeMetadata(outcome, options.viewerCache);
   const notice = outcome.proof && reportClassAccessNotice(outcome.proof);
   const result = notice && Object.keys(notice).length ? { ...outcome.value, reportAccess: notice } : outcome.value;
   const renderedTables = new Map(result.tables.map((table) => [table.name, table]));
@@ -61282,6 +62120,10 @@ async function executeDynamicViewerShell(authToken, spec, plan, params, options,
       const { name, published, title, label } = block.item;
       rendered = { name, published, title: title || label || name, accessUnavailable: true,
         ...(block.kind === 'diagram' ? { nodes: [], edges: [] } : { columns: [], rows: [] }) };
+    }
+    if (rendered && block.kind === 'table' && !rendered.presentation &&
+        runtimeTablePresentation(resultPresentationFromSpec(spec), block.item).presentation.hideTitle === true) {
+      rendered = { ...rendered, title: '', presentation: { hideTitle: true } };
     }
     if (rendered && block.kind === 'diagram') rendered = { ...rendered, viewerDiagramIndex: block.index };
     if (!rendered || !block.selectors.length) return rendered;
@@ -61350,12 +62192,13 @@ function reportTableOwner(authToken, session, root, template, params) {
   return hashJson(parts);
 }
 
-function putReportTableView(owner, indexes, { key = '', expiresAt, sharedSourceRefs, classAccess, optionEvidence, templateEpoch, tableCache }) {
+function putReportTableView(owner, indexes, { key = '', expiresAt, sharedSourceRefs, classAccess, optionEvidence, templateEpoch, tableCache, pageEvidence }) {
   const id = crypto.randomUUID();
   const fence = ({ fenceKey, generation } = {}) => generation ? { fenceKey, generation } : undefined;
   const selectors = optionEvidence.map(({ owner, expiresAt, classAccess }) => ({ owner, expiresAt, fence: fence(classAccess) }));
-  storeReportTableView(id, { owner, indexes, key, sharedSourceRefs, templateEpoch, tableCache,
-    partial: classAccess?.partial === true, fence: fence(classAccess), selectors }, undefined, expiresAt);
+  const verifiedRefs = [...(classAccess?.verifiedRefs || []), ...optionEvidence.flatMap((entry) => entry.classAccess?.verifiedRefs || [])];
+  storeReportTableView(id, { owner, indexes, key, sharedSourceRefs, templateEpoch, tableCache, pageEvidence, verifiedRefs,
+    partial: classAccess?.partial === true, fence: fence(classAccess), selectors }, undefined, expiresAt, true);
   return id;
 }
 
@@ -61373,6 +62216,9 @@ async function assertReportTableEpoch(root, templateCode, epoch, deadlineAt, tim
 }
 
 async function assertPreparedTableViewCurrent(view, root, templateCode, deadlineAt, timeoutMs) {
+  if (view.verifiedRefs?.length && !await verifiedSourceRefsCurrent(view.verifiedRefs, deadlineAt)) {
+    throw snapshotStoreError('table_view_expired', 'The source changed. Run the report again.', 409);
+  }
   const fences = [view.fence, ...(view.selectors || []).map(({ fence }) => fence)].filter(Boolean);
   const unique = new Map(fences.map(({ fenceKey, generation }) => [fenceKey, generation]));
   if (fences.some(({ fenceKey, generation }) => unique.get(fenceKey) !== generation)) {
@@ -61401,18 +62247,22 @@ function reportTableOptionsViewId(owner, tableName, limits) {
   return 'options:' + hashJson([owner, tableName, limits]);
 }
 
-function storeReportTableView(id, view, remainingMs, sourceExpiresAt = Infinity) {
+function storeReportTableView(id, view, remainingMs, sourceExpiresAt = Infinity, dynamicIndex = false) {
   const bytes = Buffer.byteLength(JSON.stringify(view.indexes || view.available));
   if (remainingMs) assertSnapshotDeadline(remainingMs);
-  if (bytes > REPORT_TABLE_VIEW_MAX_BYTES / 2) {
+  if (bytes > (dynamicIndex ? REPORT_DYNAMIC_INDEX_MAX_BYTES : REPORT_TABLE_VIEW_MAX_BYTES / 2)) {
     throw snapshotStoreError('table_view_too_large', 'The prepared table exceeds the view storage budget.', 422);
   }
   const now = Date.now();
+  if (dynamicIndex && sourceExpiresAt <= now) {
+    throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
+  }
+  const budget = dynamicIndex ? REPORT_DYNAMIC_VIEWS_MAX_BYTES : REPORT_TABLE_VIEW_MAX_BYTES;
   for (const [entryId, view] of reportTableViews) if (view.expiresAt <= now) reportTableViews.delete(entryId);
   reportTableViews.delete(id);
   let totalBytes = [...reportTableViews.values()].reduce((total, view) => total + view.bytes, 0);
   for (const [entryId, view] of reportTableViews) {
-    if (totalBytes + bytes <= REPORT_TABLE_VIEW_MAX_BYTES && reportTableViews.size < 32) break;
+    if (totalBytes + bytes <= budget && reportTableViews.size < 32) break;
     reportTableViews.delete(entryId);
     totalBytes -= view.bytes;
   }
@@ -61666,6 +62516,7 @@ function safeReportDiagnosticLabel(value, authToken) {
 function reportLimitErrorDetails(error, denied, authToken) {
   if (denied) return {};
   const selector = error.selectorOwner ? { selectorOwner: error.selectorOwner } : {};
+  if (error.reportRefreshStorage?.phase) selector.runtimeStorage = error.reportRefreshStorage;
   if (error.reportCall) selector.reportCall = {
     ...error.reportCall,
     report: safeReportDiagnosticLabel(error.reportCall.report, authToken),
@@ -61733,13 +62584,15 @@ async function executeReportTableSource(authToken, spec, table, params, options,
     sourceLabel: options.sourceLabel, stepIndexes: options.stepIndexes, pagedLimit: options.maxPagedRows
   };
   let records = [];
+  const endSource = startTablePageMetric(options.pageMetrics, 'sourceExecutionMs');
   const result = await executeSnapshotReportPhase(authToken, reportTableSourceSpec(spec, table), params, {
       ...options, reportTableRestriction: restriction,
       reportTableRawProjection: { alias: table.name, fields: [...(table.columns || []),
         table.presentation?.largeTable?.selector?.matchField].filter(Boolean) },
       captureReportTableRows: (rows) => { records = rows; }
-  }, reportLimitContext);
+  }, reportLimitContext).finally(endSource);
   const rendered = result.tables[0];
+  if (options.pageMetrics) options.pageMetrics.sourceRows = records.length;
   reportLimitContext.sourceReads = result.trace.filter((stage) => stage.sourceRead)
     .slice(0, REPORT_LIMIT_DIAGNOSTICS_MAX).map(({ as, type, sourceRead, restCalls }) =>
       ({ ...sourceRead, stepAlias: safeReportDiagnosticLabel(as, authToken), stepType: type, restCalls }));
@@ -61832,7 +62685,7 @@ async function assertReportViewerOptionAccess(authToken, spec, evidence, options
     if (!selector) throw createSelectorKeyExpiredError(owner);
     const scoped = pagedViewerExecutionSpec(reportTableOptionsSpec(spec, selector), options);
     try {
-      await assertSameReportClassAccess(authToken, scoped, classAccess.params, options, classAccess);
+      if (!classAccess.unverified) await assertSameReportClassAccess(authToken, scoped, classAccess.params, options, classAccess);
       await assertPagedViewerGeneration(classAccess, options);
     } catch (error) {
       if (['report_class_access_changed', 'table_view_expired'].includes(error.reason)) throw createSelectorKeyExpiredError(owner);
@@ -61900,6 +62753,7 @@ async function buildReportTableIndex(authToken, spec, table, params, options, av
   try {
     const effectiveParams = applyTemplateParamDefaults(spec, scopedParams);
     const index = buildLargeTableIndex(rendered, available.rows, { matchValues, maxRows: options.maxPagedRows,
+      metrics: options.pageMetrics,
       resolveCellLinks: hasExplicitResultLinks(rendered)
         ? (row, index, columns) => runtimeJsonCellLinks(row, index, columns, rendered, effectiveParams, true)
         : undefined,
@@ -62016,6 +62870,30 @@ async function materializePublishedReport(authToken, spec, params, options, runt
   }
 }
 
+// Snapshot in-flight intervals too: a transport close can precede the end of a slow source read.
+function startTablePageMetric(metrics, key) {
+  if (!metrics) return undefined;
+  const started = performance.now();
+  const end = () => {
+    metrics.active.delete(end);
+    metrics.timings[key] = (metrics.timings[key] || 0) + performance.now() - started;
+  };
+  metrics.active.set(end, { key, started });
+  return end;
+}
+
+function tablePageExecutionEvidence(metrics) {
+  const timings = { ...metrics.timings };
+  for (const { key, started } of metrics.active.values()) {
+    timings[key] = (timings[key] || 0) + performance.now() - started;
+  }
+  return {
+    ...assistantTraceCounts(metrics, ['restCalls', 'sourceRows', 'groups', 'executionTimeoutMs']),
+    restCallsByOperation: { ...metrics.byOperation },
+    timings: Object.fromEntries(Object.entries(timings).map(([key, value]) => [key, Math.round(value)]))
+  };
+}
+
 async function handleReportTablePage(req, res, requestUrl, root, templateCode, authToken, publicRead = false) {
   if (!methodAllowed(req, res, 'GET')) return;
   const action = 'table-page';
@@ -62025,10 +62903,17 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
   let slot;
   try {
     validateCmdbuildIdentifier(templateCode, 'template code');
-    const params = reportParamsFromUrl(requestUrl);
+    let params = reportParamsFromUrl(requestUrl);
     const query = parseReportTableQuery(requestUrl);
+    const capture = res.cmdpReportRefresh;
+    const pageMetrics = capture?.pageMetrics;
+    if (capture) {
+      const pageSize = Math.min(query.limit || LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE);
+      capture.page = { pageSize, pageNumber: 1 + Math.floor((query.offset || 0) / pageSize) };
+    }
     if (publicRead) {
-      const { snapshot } = await readStaticSnapshot(root, templateCode, params, { paramsMode: 'ignore' });
+      const endRead = startTablePageMetric(pageMetrics, 'snapshotReadMs');
+      const { snapshot } = await readStaticSnapshot(root, templateCode, params, { paramsMode: 'ignore' }).finally(endRead);
       const [allowed] = publishedReportTables(snapshot?.result);
       if (allowed?.name !== query.table || !snapshot?.tableIndexes || !Object.hasOwn(snapshot.tableIndexes, query.table)) {
         throw snapshotStoreError('table_not_available', 'Published report table not found.', 404);
@@ -62036,7 +62921,8 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       if (query.snapshotRevision !== staticSnapshotViewRevision(snapshot)) {
         throw snapshotStoreError('table_snapshot_changed', 'The published report has changed. Reload it before paging.', 409);
       }
-      sendJson(res, 200, tablePageResult(snapshot.tableIndexes[query.table], query, snapshot.params || {}));
+      sendJson(res, 200, { ...tablePageResult(snapshot.tableIndexes[query.table], query, snapshot.params || {}),
+        pageCache: { status: 'snapshot', sourceStatus: 'not_read' } });
       return;
     }
     const session = await requireValidBackendSession(authToken, res, context);
@@ -62056,6 +62942,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       sendJson(res, 422, { success: false, message: conflicts[0].message, ...reportSelectorOwnerConflictDetails(conflicts), errors: conflicts });
       return;
     }
+    if (normalizePublishConfig(template.spec).mode !== 'staticSnapshot') params = normalizeDynamicInputs(template.spec, params);
     const baseOwner = reportTableOwner(authToken, session.data, root, template, params);
     const selections = parseViewerSelections(query.selections);
     const owner = selections.length ? hashJson([baseOwner, selections]) : baseOwner;
@@ -62064,12 +62951,16 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       const view = reportTableViews.get(query.viewId);
       if (!view?.indexes || view.expiresAt <= Date.now() || view.owner !== owner ||
         !Object.hasOwn(view.indexes, query.table) || view.key && view.key !== query.key) {
-        throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
+        throw Object.assign(snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409), {
+          recoverable: (!view || (view.expiresAt <= Date.now() && view.owner === owner)) &&
+            normalizePublishConfig(template.spec).mode !== 'staticSnapshot'
+        });
       }
       const timeoutMs = REPORT_EXECUTION_CAPS.executionTimeoutMs;
       deadlineAt = Date.now() + timeoutMs;
       await assertPreparedTableViewCurrent(view, root, templateCode, deadlineAt, timeoutMs);
       sendJson(res, 200, { ...tablePageResult(view.indexes[query.table], query), viewId: query.viewId,
+        pageCache: { ...view.pageEvidence, status: 'view', sourceStatus: 'not_read' },
         ...(view.tableCache ? { tableCache: view.tableCache } : {}),
         ...(view.partial ? { reportAccess: { partial: true } } : {}) });
       return;
@@ -62085,14 +62976,19 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       deadlineAt: configDeadline, deadlineTimeoutMs: REPORT_EXECUTION_CAPS.executionTimeoutMs
     }), configDeadline, REPORT_EXECUTION_CAPS.executionTimeoutMs);
     limits = normalizeExecutionLimitConfig(runtimeConfig);
+    if (pageMetrics) pageMetrics.executionTimeoutMs = limits.executionTimeoutMs;
     deadlineAt = startedAt + limits.executionTimeoutMs;
     const templateEpoch = await requireReportTableEpoch(root, templateCode, deadlineAt, limits.executionTimeoutMs);
     const noCache = requestUrl.searchParams.get('noCache') === '1';
     const cacheConfig = normalizeTemplateCacheConfig(template.spec, runtimeConfig);
-    const viewer = { root, template, session: session.data, cacheConfig, runtimeConfig, noCache, templateEpoch };
+    const viewer = { root, template, params, session: session.data, cacheConfig, runtimeConfig, noCache, templateEpoch };
     const reportSourceCache = !noCache && !reportClassAccessEnabled(cacheConfig)
       ? createReportSourceCache(authToken, root, template, session.data, cacheConfig, { deadlineAt, templateEpoch }) : null;
-    const options = { ...reportTableExecutionOptions(limits, deadlineAt, runtimeConfig?.executionLimits),
+    if (reportSourceCache) {
+      reportSourceCache.reads = new Set();
+      reportSourceCache.pageMetrics = pageMetrics;
+    }
+    const options = { ...reportTableExecutionOptions(limits, deadlineAt, runtimeConfig?.executionLimits), pageMetrics,
       ...(reportClassAccessEnabled(cacheConfig) ? { restBudget: { calls: 0 } } : {}),
       matchBudget: { checked: 0 }, isDisconnected: () => res.destroyed, reportSourceCache };
     const config = normalizeLargeTable(table.presentation.largeTable);
@@ -62114,6 +63010,8 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       const index = buildLargeTableIndex(emptyTable, available.rows, { maxRows: limits.maxPagedRows });
       assertExecutionDeadline(options.executionDeadlineAt, limits.executionTimeoutMs);
       const result = tablePageResult(index, query);
+      result.pageCache = pageCacheEvidence(prepared, viewer, reportSourceCache);
+      if (prepared.tableCache) result.tableCache = prepared.tableCache;
       if (config.mode === 'key') {
         const expiresAt = Math.min(reportSourceCache?.expiresAt ?? Infinity, prepared.expiresAt ?? Infinity);
         const sharedSourceRefs = [...(reportSourceCache?.shared?.refs || [])];
@@ -62138,7 +63036,8 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       includeReportOptionExpiry(optionEvidence, available, table.name, config.selector);
     }
     const scopedParams = resolveViewerSelections(template.spec, baseOwner, params, selections, limits, optionEvidence, templateEpoch);
-    viewer.bypassResult = optionEvidence.some(({ classAccess }) => !classAccess);
+    viewer.bypassResult = optionEvidence.some(({ classAccess }) => !classAccess || classAccess.unverified);
+    viewer.dependencyExpiry = Math.min(Infinity, ...optionEvidence.map((option) => option.classAccess?.expiresAt ?? Infinity));
     await assertReportViewerOptionAccess(authToken, template.spec, optionEvidence, options);
     await assertReportOptionFresh(optionEvidence, deadlineAt, limits.executionTimeoutMs);
     const optionRefs = optionEvidence.flatMap(({ refs }) => refs);
@@ -62165,10 +63064,12 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     if (expiresAt <= Date.now()) throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
     const viewId = putReportTableView(owner, { [table.name]: prepared.index }, {
       key: query.key, expiresAt, sharedSourceRefs, classAccess: outcome.access, optionEvidence, templateEpoch,
-      tableCache: outcome.tableCache
+      tableCache: outcome.tableCache,
+      pageEvidence: pageCacheMetadata(outcome)
     });
     const selection = config.mode === 'key' ? prepared.index.options.find(({ key }) => key === query.key) : null;
     sendJson(res, 200, { ...tablePageResult(prepared.index, query), viewId,
+      pageCache: pageCacheEvidence(outcome, viewer, reportSourceCache),
       ...(outcome.tableCache ? { tableCache: outcome.tableCache } : {}),
       ...(outcome.proof?.partial ? { reportAccess: { partial: true } } : {}),
       ...(selection ? { selectedOption: { key: selection.key, label: selection.label } } : {}) });
@@ -62185,6 +63086,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     logWarn('report.table_page_failed', { ...context, reason, status, ...details });
     if (!res.destroyed) sendJson(res, status, {
       success: false, reason, ...snapshotStorageErrorDetails(error),
+      ...(reason === 'table_view_expired' && error.recoverable === true ? { recoverable: true } : {}),
       ...(details.diagnostics || reason === 'report_source_filter_invalid' ? { code: reason, ...details } : {}), message: denied ? DEFAULT_PERMISSION_DENIED_TEXT
         : error.reason || queryInvalid ? error.message : 'Could not load the report table.'
     });
@@ -67772,11 +68674,56 @@ function recordIncompleteRelationRead(request, response, items, limit, requested
   return incomplete;
 }
 
-async function readExecutionRelations(request, className, id, readLimit) {
-  return request(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}/relations?limit=${readLimit}`);
+function verifiedRelationRows(rows, className, id, projection) {
+  const ids = new Set();
+  return rows.every((row) => {
+    const relationId = sourceFilterId(row?._id);
+    if (!relationId || ids.has(relationId) || row._can_read === false || row.permissions?._can_read === false) return false;
+    ids.add(relationId);
+    const domain = relationDomainName(row);
+    const source = relationSourceEndpoint(row);
+    const target = relationDestinationEndpoint(row);
+    return domain && source.className && target.className && sourceFilterId(source.id) && sourceFilterId(target.id) &&
+      (sameRelationEndpoint(source, className, id) || sameRelationEndpoint(target, className, id)) &&
+      (!projection || projection.accepts(domain, source, target));
+  });
 }
 
-async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id) {
+function projectExecutionRelation(row) {
+  const source = relationSourceEndpoint(row);
+  const target = relationDestinationEndpoint(row);
+  return {
+    _id: row._id, _domain: relationDomainName(row), _direction: relationDirection(row), _is_direct: row._is_direct,
+    _sourceType: source.className, _sourceId: source.id, _sourceCode: source.code, _sourceDescription: source.description,
+    _destinationType: target.className, _destinationId: target.id, _destinationCode: target.code, _destinationDescription: target.description
+  };
+}
+
+async function readExecutionRelations(request, className, id, readLimit, domainName, limit = request.maxRelationsPerCard) {
+  const path = `/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}/relations?limit=${readLimit}`;
+  const state = request.reportSourceCache;
+  if (!state?.verified) return request(path);
+  const domains = domainName ? [domainName] : request.sourceDomains?.();
+  const projection = relationSourceAccess(state.verified.access, className, domains);
+  const maximum = Math.min(limit ?? readLimit, readLimit, REPORT_SOURCE_CACHE_MAX_ROWS);
+  let direct;
+  const accepts = (entry) => Array.isArray(entry?.rows) && entry.rows.length <= maximum &&
+    verifiedRelationRows(entry.rows, className, id, projection);
+  const { value, cache } = await readVerifiedSource(request, state, ['relations', className, String(id)], projection,
+    async () => {
+      direct = await request(path, { bypassSourceMemo: true, verifiedSourceRead: true });
+      const page = selectionPageEvidence(direct, 0, readLimit, null);
+      const complete = !page.conflict && page.total === page.rows.length && page.total <= maximum &&
+        verifiedRelationRows(page.rows, className, id, projection);
+      return { value: { rows: complete ? page.rows.map(projectExecutionRelation) : null },
+        savedRestCalls: 1, reason: complete ? '' : 'incomplete_source' };
+    }, accepts);
+  request.recordSharedRelationEvidence?.(cache);
+  if (direct) return direct;
+  return { ok: true, statusCode: 200, json: { data: value.rows, meta: { total: value.rows.length } } };
+}
+
+async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id, domainName) {
   const key = `${className}:${id}`;
   if (pathCache.relations.has(key)) return pathCache.relations.get(key);
   const relationLimit = toPositiveInt(
@@ -67786,7 +68733,7 @@ async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, i
   );
   const relationLimitMax = pathCache.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard;
   const readLimit = Math.min(relationLimit + 1, relationLimitMax);
-  const response = await readExecutionRelations(cmdbuildExecRequest, className, id, readLimit);
+  const response = await readExecutionRelations(cmdbuildExecRequest, className, id, readLimit, domainName, relationLimit);
   const items = response.ok && Array.isArray(response.json && response.json.data) ? response.json.data : [];
   if (response.ok && recordIncompleteRelationRead(cmdbuildExecRequest, response, items, relationLimit, readLimit)) pathCache.relationLimitReached = true;
   const relations = items.slice(0, relationLimit);
@@ -67901,19 +68848,29 @@ async function cardMatchesSelectionFilter(cmdbuildExecRequest, pathCache, classN
   return negate ? !matched : matched;
 }
 
-async function cardPassesSelectionFilters(cmdbuildExecRequest, pathCache, className, card, filters, params, driverRow, filterJoin) {
+async function cardPassesSelectionFilters(cmdbuildExecRequest, pathCache, className, card, filters, params, driverRow, filterJoin, conditions) {
+  const test = (filter) => {
+    const result = cardMatchesSelectionFilter(cmdbuildExecRequest, pathCache, className, card, filter, params, driverRow);
+    const item = conditions?.get(filter);
+    if (!item) return result;
+    return result.then((match) => {
+      item.evaluated++;
+      if (match) item.matched++;
+      return match;
+    });
+  };
   const regularFilters = filters.filter((filter) => !filter.scope);
   const includeFilters = filters.filter((filter) => filter.scope === 'include');
   const excludeFilters = filters.filter((filter) => filter.scope === 'exclude');
 
   for (const filter of regularFilters) {
-    if (!await cardMatchesSelectionFilter(cmdbuildExecRequest, pathCache, className, card, filter, params, driverRow)) return false;
+    if (!await test(filter)) return false;
   }
 
   if (includeFilters.length) {
     let included = filterJoin === 'all';
     for (const filter of includeFilters) {
-      const matched = await cardMatchesSelectionFilter(cmdbuildExecRequest, pathCache, className, card, filter, params, driverRow);
+      const matched = await test(filter);
       if (filterJoin === 'all' && !matched) return false;
       if (filterJoin !== 'all' && matched) {
         included = true;
@@ -67924,7 +68881,7 @@ async function cardPassesSelectionFilters(cmdbuildExecRequest, pathCache, classN
   }
 
   for (const filter of excludeFilters) {
-    if (await cardMatchesSelectionFilter(cmdbuildExecRequest, pathCache, className, card, filter, params, driverRow)) return false;
+    if (await test(filter)) return false;
   }
 
   return true;
@@ -68048,7 +69005,8 @@ function selectionSourceAtomField(filter) {
   return field === '_id' ? 'Id' : field;
 }
 
-async function compileSelectionSourceFilter(filters, join, params, driverRow, getAttributes, directRestriction, selectorRestriction, originalFilters = filters) {
+async function compileSelectionSourceFilter(filters, join, params, driverRow, getAttributes, directRestriction, selectorRestriction, originalFilters = filters, traceConditions = false) {
+  const pushedRules = traceConditions ? new Set() : null;
   const rejected = new Map();
   const untypedText = new Set();
   const evidence = (filter, reason) => ({
@@ -68139,6 +69097,7 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
       }
       nodes.push(node);
       pushed++;
+      pushedRules?.add(rule);
       pushedPredicate ||= evidence(rule).predicate;
     }
   }
@@ -68152,6 +69111,7 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
     if (alternativeNodes.length === alternatives.length) {
       nodes.push(combineSourcePredicates('or', alternativeNodes));
       pushed += alternatives.length;
+      if (pushedRules) for (const rule of alternatives) pushedRules.add(rule);
       pushedPredicate ||= evidence(alternatives[0]).predicate;
     }
   }
@@ -68160,6 +69120,7 @@ async function compileSelectionSourceFilter(filters, join, params, driverRow, ge
     selectorRestriction ? evidence({ path: selectorRestriction.field, op: 'equals' }, 'unsupported_filter') : undefined);
   if (!nodes.length && untypedText.has(rejectedRule)) blocker.needsTextSchema = true;
   return { filter: nodes.length ? { attribute: combineSourcePredicates('and', nodes) } : undefined,
+    ...(pushedRules ? { pushedRules } : {}),
     upstreamPredicates: pushed + (directRestriction || selector ? 1 : 0), localPredicates: filters.length - pushed,
     blocker, pushedPredicate: nodes.length === 1 && nodes[0].simple
       ? (directRestriction ? reportSourcePredicate({ path: directRestriction.attribute.simple.attribute, op: 'equals' }) : pushedPredicate) : undefined,
@@ -68358,13 +69319,15 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
   };
   if (!sourceCache) return { cards: await fetchSource() };
   if (request.requireSourceRestriction && !filter) {
-    return { cards: await fetchSource(), cache: { status: 'bypass', reason: 'source_restriction_policy', savedRestCalls: 0 } };
+    const cache = sourceCache.verified ? verifiedSourceBypass(sourceCache, 'source_restriction_policy')
+      : { status: 'bypass', reason: 'source_restriction_policy', savedRestCalls: 0 };
+    return { cards: await fetchSource(), cache };
   }
-  const load = async () => {
+  const load = async (verify = true) => {
     const before = request.getRestCallBreakdown?.().lists || 0;
     const pages = [];
     const readFresh = Object.assign(async (path, options) => {
-      const response = await request(path, { ...options, bypassSourceMemo: true });
+      const response = await request(path, { ...options, bypassSourceMemo: true, verifiedSourceRead: Boolean(sourceCache.verified) });
       if (response.ok && response.json?.success !== false && Array.isArray(response.json?.data)) pages.push({ path, response });
       return response;
     }, request, { hasCachedSourceRead: () => false });
@@ -68378,12 +69341,31 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
       reason = 'incomplete_source';
     } else if (rows.length > REPORT_SOURCE_CACHE_MAX_ROWS) {
       reason = 'row_budget';
-    } else if (multiPage) {
+    } else if (multiPage && verify) {
       reason = await verifyReportSourcePages(request, pages, maxRestCalls);
       if (reason) sourceCache.skipResultCache = true;
     }
     return { cards, value: { rows }, savedRestCalls: restLists, reason };
   };
+  if (sourceCache.verified) {
+    const access = sourceCache.verified.access?.classes.get(className);
+    // The dependency map adds implicit Code/Description and derived aliases.
+    // Only the REST projection and pushed predicate must match direct attributes.
+    const requested = fields.map(directCardFieldFromPath).filter(Boolean);
+    const authorized = access && requested.every(access.readable) &&
+      (!filter || verifiedFilterReadable(filter.attribute, access)) ? access : null;
+    let direct;
+    const { value, cache } = await readVerifiedSource(request, sourceCache, ['cards', className, filter || null, fields], authorized,
+      async (verify) => {
+        direct = await load(verify);
+        if (authorized && !direct.reason) direct.value.rows = direct.value.rows.map(authorized.project);
+        return direct;
+      },
+      (entry) => Array.isArray(entry?.rows) && entry.rows.length <= Math.min(limit, REPORT_SOURCE_CACHE_MAX_ROWS) &&
+        entry.rows.every((row) => verifiedCardReadable(row, className, authorized)));
+    return { cards: cache.status === 'bypass' && direct ? direct.cards : { ok: true, statusCode: 200, json: { data: value.rows },
+      truncated: false, total: value.rows.length, sourceComplete: true }, cache };
+  }
   if (shareableClass) {
     const identity = hashJson(['cards', className, filter || null, fields]);
     // The scan keeps its working row shape; prove the actual report projection with the exact source filter.
@@ -68414,7 +69396,8 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
   if (!epoch) return { cards: await fetchSource(), cache: bypass('redis_unavailable') };
   const key = hashJson([REPORT_SOURCE_CACHE_PROOF, sourceCache.scope, epoch, className, filter || null, fields]);
   try {
-    const entry = await getReportSource(sourceCache.command, sourceCache.namespace, key);
+    const endRead = startTablePageMetric(sourceCache.pageMetrics, 'sourceCacheReadMs');
+    const entry = await getReportSource(sourceCache.command, sourceCache.namespace, key).finally(endRead);
     if (entry && Array.isArray(entry.rows) && entry.rows.length <= limit && entry.rows.length <= REPORT_SOURCE_CACHE_MAX_ROWS &&
       Number.isSafeInteger(entry.expiresAt) && entry.expiresAt > Date.now() && Number.isSafeInteger(entry.savedRestCalls) && entry.savedRestCalls > 0) {
       request.assertAccess?.();
@@ -68465,6 +69448,45 @@ function inferredAssistantSelectionFilterJoin(step) {
   return includeFilters.length > 1 && valueColumns.size === 1 && operators.size === 1 && paths.size > 1 ? 'any' : 'all';
 }
 
+// Only describe the caller's own scalar parameter. Never serialize a driver row,
+// a filter literal, a composed expression or a raw REST predicate into evidence.
+function extractionConditions(originalFilters, filters, params, diagnostics) {
+  const conditions = new Map();
+  const active = new Set(filters);
+  for (const filter of originalFilters.slice(0, diagnostics.remaining)) {
+    diagnostics.remaining--;
+    const item = { ...reportSourceCondition(originalFilters, filter),
+      negate: normalizeObjectGroupFilterNegate(filter), exclude: filter.scope === 'exclude',
+      caseSensitive: filter.caseSensitive === true, execution: active.has(filter) ? 'pending' : 'skipped',
+      evaluated: 0, matched: 0 };
+    conditions.set(filter, item);
+    const name = assistantTraceIdentifier(filter.valueExpression !== undefined
+      ? optionalSelectionParamName(filter.valueExpression)
+      : !selectionOperandUsesDriver(filter) && (filter.valueParam || filter.valuesParam));
+    if (!name) continue;
+    const value = ownSelectionOperand(params, name);
+    const submitted = Object.hasOwn(diagnostics.inputs, name) && diagnostics.inputs[name] === value;
+    item.parameterName = name;
+    item.origin = value == null || value === '' ? 'missing'
+      : !submitted ? 'default'
+        : diagnostics.overrides && !diagnostics.overrides.has(name) && String(diagnostics.defaults[name] ?? '') === String(value) ? 'default'
+          : diagnostics.overrides && !diagnostics.overrides.has(name) ? 'example' : 'input';
+    if (isAssistantCredentialKey(name) || isAssistantCredentialKey(item.field || '') ||
+        !['string', 'number', 'boolean'].includes(typeof value) || String(value).length > 256 ||
+        redactAssistantDiagnosticValue(String(value), { secretValues: diagnostics.secrets }).redacted) continue;
+    // The authenticated draft response already echoes params. Reference it instead
+    // of making another copy of the value in trace/logs.
+    item.showInput = submitted;
+    item.valueType = typeof value;
+    if (typeof value === 'string') {
+      item.length = value.length;
+      item.outerWhitespace = value.trim() !== value;
+      item.unusualWhitespace = /\s{2}|[^\S ]/u.test(value);
+    } else if (typeof value === 'boolean') item.booleanValue = value;
+  }
+  return conditions;
+}
+
 async function executeSelectCards(cmdbuildExecRequest, step, params, context, limits, dependencyMap, assistantSelectionAliases = new Set(), requireComplete = false,
   restriction = null, extraPaths = [], sourcePolicy = {}) {
   const driverRows = resolveSelectionDriverRows(step, context, limits);
@@ -68502,6 +69524,12 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   const seenCards = new Set();
   const cardsByClass = new Map();
   const sourceRead = { mode: 'filtered', upstreamCount: 0, localCount: 0, upstreamPredicates: 0, localPredicates: 0 };
+  const conditions = sourcePolicy.diagnostics && originalFilters.length
+    ? extractionConditions(originalFilters, filters, params, sourcePolicy.diagnostics) : null;
+  if (conditions) {
+    sourceRead.filters = [...conditions.values()];
+    sourceRead.omittedFilters = originalFilters.length - conditions.size;
+  }
   const selectedClasses = new Set();
   let scanTruncated = false;
   let scannedCards = 0;
@@ -68527,7 +69555,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
     }
   }
   const compileForDriver = (className, driverRow) => compileSelectionSourceFilter(filters, filterJoin, params, driverRow,
-    () => getPathClassAttributes(cmdbuildExecRequest, pathCache, className), directRestriction, restriction, originalFilters);
+    () => getPathClassAttributes(cmdbuildExecRequest, pathCache, className), directRestriction, restriction, originalFilters, Boolean(conditions?.size));
   const invalidIdAtStep = (error) => {
     if (error.code !== 'report_source_filter_invalid') return error;
     return sourceReadError(error.code, error.message, step, 'invalid_filter_value',
@@ -68663,7 +69691,10 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         }
         scannedCards += cards.json?.data?.length || 0;
         if (cachedSource?.status !== 'hit') upstreamCards += cards.json?.data?.length || 0;
-        if (cachedSource) sourceRead.cache = mergeSourceCacheEvidence(sourceRead.cache, cachedSource);
+        if (cachedSource) {
+          recordPageSourceRead(sourcePolicy.cache, cachedSource);
+          sourceRead.cache = mergeSourceCacheEvidence(sourceRead.cache, cachedSource);
+        }
         cardsByClass.set(classReadKey, {
           className,
           rows: Array.isArray(cards.json && cards.json.data) ? cards.json.data : [],
@@ -68674,10 +69705,16 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
       }
 
       const classCards = cardsByClass.get(classReadKey);
+      if (conditions) for (const [rule, item] of conditions) {
+        if (item.execution === 'skipped') continue;
+        const location = compiled.pushedRules.has(rule) ? 'upstream_and_local' : 'local';
+        if (item.execution === 'pending') item.execution = location;
+        else if (item.execution !== location) item.execution = 'mixed';
+      }
       scanTruncated = scanTruncated || Boolean(classCards && classCards.truncated);
       for (const card of classCards && classCards.rows || []) {
         try {
-          if (!await cardPassesSelectionFilters(cmdbuildExecRequest, pathCache, className, card, filters, params, driverRow, filterJoin)) continue;
+          if (!await cardPassesSelectionFilters(cmdbuildExecRequest, pathCache, className, card, filters, params, driverRow, filterJoin, conditions)) continue;
         } catch (error) {
           throw invalidIdAtStep(error);
         }
@@ -68892,7 +69929,25 @@ async function readRelatedCard(cmdbuildExecRequest, cache, className, id) {
   if (!className || !id) return { card: null, statusCode: 0 };
   const key = `${className}:${id}`;
   if (cache.has(key)) return cache.get(key);
-  const response = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}`);
+  const state = cmdbuildExecRequest.reportSourceCache;
+  const path = `/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}`;
+  if (state?.verified) {
+    const projection = state.verified.access?.classes.get(className);
+    const result = await readVerifiedSource(cmdbuildExecRequest, state, ['card', className, String(id)], projection,
+      async () => {
+        const response = await cmdbuildExecRequest(path, { bypassSourceMemo: true, verifiedSourceRead: true });
+        const data = response.json?.data;
+        const complete = response.ok && response.statusCode === 200 && response.json?.success !== false &&
+          data && typeof data === 'object' && !Array.isArray(data);
+        const card = complete ? (projection ? projection.project(data) : data) : null;
+        return { value: { card, statusCode: response.statusCode }, savedRestCalls: 1, reason: complete ? '' : 'incomplete_source' };
+      }, (entry) => entry?.statusCode === 200 && verifiedCardReadable(entry.card, className, projection) &&
+        String(entry.card._id) === String(id));
+    cmdbuildExecRequest.recordSharedRelationEvidence?.(result.cache);
+    cache.set(key, result.value);
+    return result.value;
+  }
+  const response = await cmdbuildExecRequest(path);
   const value = {
     card: response.ok && response.json && response.json.data && typeof response.json.data === 'object' ? response.json.data : null,
     statusCode: response.statusCode
@@ -69935,6 +70990,7 @@ function renderRuntimeParamTemplate(template, params, warnings, path) {
 }
 
 function runtimeTableTitle(table, namedPresentation, effectiveParams) {
+  if ((table.presentation?.hideTitle ?? namedPresentation.hideTitle) === true) return '';
   const titleTemplate = namedPresentation.title || table.title || table.label || '';
   const titleParam = table.titleParam && Object.hasOwn(effectiveParams, table.titleParam)
     ? displayCardValue(effectiveParams[table.titleParam]) : '';
@@ -70055,6 +71111,15 @@ function executionRestOperation(path) {
   return 'other';
 }
 
+function recordPageSourceRead(state, evidence) {
+  if (!state?.reads || !['hit', 'miss', 'bypass'].includes(evidence?.status)) return;
+  state.reads.add(evidence.status);
+  if (evidence.status === 'bypass') {
+    state.bypassReason = ['source_restriction_policy', 'row_budget', 'incomplete_source'].includes(evidence.reason)
+      ? evidence.reason : 'not_stored';
+  }
+}
+
 function createExecutionRequest(authToken, limits, options = {}) {
   const restBudget = options.restBudget || { calls: 0 };
   const breakdown = restBudget.byOperation ||= Object.create(null);
@@ -70065,16 +71130,21 @@ function createExecutionRequest(authToken, limits, options = {}) {
   let deadlineAt = Number(options.deadlineAt || 0);
   const deadlineTimeoutMs = Number(options.deadlineTimeoutMs || DRAFT_PREVIEW_TIMEOUT_MS);
   const memo = options.sourceReadMemo;
-  const request = async (path, { optionalMissing = false, catalogPage = false, bypassSourceMemo = false, sourceVerification = false, advisory = false } = {}) => {
+  const request = async (path, { optionalMissing = false, catalogPage = false, bypassSourceMemo = false,
+    sourceVerification = false, verifiedSourceRead = false, advisory = false } = {}) => {
     assertAccess();
     assertExecutionDeadline(deadlineAt, deadlineTimeoutMs);
     const operation = executionRestOperation(path);
+    if (options.reportSourceCache?.verified && !verifiedSourceRead && !sourceVerification && !advisory &&
+        ['lists', 'relations', 'cards'].includes(operation)) {
+      verifiedSourceBypass(options.reportSourceCache, 'unversioned_source');
+    }
     const reusable = !bypassSourceMemo && !sourceVerification && memo && (operation === 'lists' && /[?&]filter=/.test(path) ||
       operation === 'relations' || operation === 'cards');
     if (reusable && memo.responses.has(path)) return structuredClone(memo.responses.get(path));
     if (restBudget.calls >= limits.maxRestCalls) {
-      if (advisory) return { ok: false, statusCode: 0 };
-      const context = options.reportLimitContext || { table: '', phase: 'rows', limits: [], step: options.activeStep?.() };
+      if (advisory && !options.limitPhase) return { ok: false, statusCode: 0 };
+      const context = options.reportLimitContext || { table: '', phase: options.limitPhase || 'rows', limits: [], step: options.activeStep?.() };
       recordReportLimit(context, reportLimitEvidence('maxRestCalls', limits.maxRestCalls, restBudget.calls, 'calls', {
         source: 'runtime-settings', configKey: 'maxRestCallsDefault', restCallsByOperation: { ...breakdown }
       }), true);
@@ -70084,6 +71154,12 @@ function createExecutionRequest(authToken, limits, options = {}) {
     }
     restBudget.calls += 1;
     breakdown[operation] = (breakdown[operation] || 0) + 1;
+    const metrics = options.pageMetrics;
+    if (metrics) {
+      metrics.restCalls += 1;
+      metrics.byOperation[operation] = (metrics.byOperation[operation] || 0) + 1;
+    }
+    const endRest = startTablePageMetric(metrics, operation + 'Ms');
     try {
       const response = await cmdbuildRequest(path, authToken, { deadlineAt, deadlineTimeoutMs });
       if (advisory) return response;
@@ -70116,6 +71192,8 @@ function createExecutionRequest(authToken, limits, options = {}) {
       // allow such a partial result to replace an existing publication.
       if (options.strictDataReads && !sourceVerification && !advisory && !readError) readError = failure;
       throw failure;
+    } finally {
+      endRest?.();
     }
   };
   request.getRestCalls = () => restBudget.calls;
@@ -70124,9 +71202,12 @@ function createExecutionRequest(authToken, limits, options = {}) {
   request.getRestCallBreakdown = () => ({ ...breakdown });
   request.assertAccess = assertAccess;
   request.reportSourceCache = options.reportSourceCache;
+  request.maxRelationsPerCard = limits.maxRelationsPerCard;
+  request.sourceDomains = () => options.reportSourceCache?.verified?.stepDomains.get(options.activeStep?.()?.alias);
   request.requireSourceRestriction = options.requireSourceRestriction === true;
   let sharedRelationEvidence;
   request.recordSharedRelationEvidence = (evidence) => {
+    recordPageSourceRead(options.reportSourceCache, evidence);
     sharedRelationEvidence = mergeSourceCacheEvidence(sharedRelationEvidence, evidence);
   };
   request.takeSharedRelationEvidence = () => {
@@ -70529,43 +71610,58 @@ function reportExportAccessOptions(options, restBudget = { calls: 0 }) {
 async function reportFunctionCache(authToken, owner, output, params, options, proof) {
   if (!owner?.template || owner.noCache) return null;
   const { root, template, session } = owner;
-  const config = normalizeTemplateCacheConfig(template.spec);
-  if (!reportClassAccessEnabled(config) || !proof?.ok || !session) return null;
-  if (config.shareMode === 'endpoint' && !reportCacheTenantConfirmed(session)) return null;
-  const epoch = await readTemplateCacheEpoch(root, template.code);
+  const configured = normalizeTemplateCacheConfig(template.spec);
+  if (!configured.enabled || !proof?.ok || !proof.shapeHash || !session) return null;
+  const config = owner.privateUser ? { ...configured, scopeMode: 'privateUser', shareMode: 'user' } : configured;
+  if (!reportCacheTenantConfirmed(session)) return null;
+  if (config.shareMode === 'user') {
+    const user = runtimeUserCacheScope(session);
+    if (!user.userId && !user.username) return null;
+  }
+  const epoch = owner.templateEpoch === undefined ? await readTemplateCacheEpoch(root, template.code) : owner.templateEpoch;
   if (epoch === null) return null;
   const ttlMs = config.ttlSeconds * 1000;
   const index = runtimeTemplateIndexId(root, template.code);
   const key = runtimeCacheKeyParts(root, template, params, session, options, {}, config, null, { visibilityHash: proof.shapeHash }, {
-    reportFunction: 2, output: output.name, epoch, templateId: template.id, classAccess: reportClassAccessContext(session),
+    reportFunction: 3, output: output.name, epoch, templateId: template.id, templateSpecHash: template.specHash,
+    updatedAt: template.updatedAt, classAccess: reportClassAccessContext(session),
     ...(config.shareMode === 'user' ? { session: sha256Hex(authToken) } : {})
   }).key;
   const generation = await runtimeResultGeneration(index, key, Math.max(ttlMs, 300000), owner.refresh === true);
   if (!generation) return null;
   const storageKey = hashJson([key, generation]);
-  const verify = async () => {
+  const verify = async (entry, deadlineAt = options.executionDeadlineAt) => {
     const currentEpoch = await readTemplateCacheEpoch(root, template.code);
     if (currentEpoch === null) throw runtimeRelationCacheUnavailable();
     const currentGeneration = await runtimeResultGeneration(index, key, Math.max(ttlMs, 300000));
     if (currentGeneration === null) throw runtimeRelationCacheUnavailable();
-    if (epoch !== currentEpoch || generation !== currentGeneration) {
+    if (epoch !== currentEpoch || generation !== currentGeneration ||
+        (entry && (!await verifiedSourceRefsCurrent(entry.verifiedSourceRefs, deadlineAt) || entry.expiresAt <= Date.now()))) {
       throw snapshotStoreError('runtime_cache_generation_changed', 'The report cache changed during execution. Run the report again.', 409);
     }
   };
   return {
-    generation,
+    config, epoch, storageKey,
     verify,
     async get() {
       if (owner.refresh) return null;
       const { value } = await cacheGetJson('runtime', storageKey, runtimeResultCache);
-      if (!value?.data || !(value.expiresAt > Date.now())) return null;
+      if (!value?.data || !(value.expiresAt > Date.now()) ||
+          !await verifiedSourceRefsCurrent(value.verifiedSourceRefs, options.executionDeadlineAt)) return null;
       await verify();
       return value.expiresAt > Date.now() ? value : null;
     },
-    async put(data) {
-      if (Buffer.byteLength(JSON.stringify(data)) > REPORT_TABLE_VIEW_MAX_BYTES / 2) return;
+    async put(data, sourceCache = options.reportSourceCache) {
+      if (sourceCache?.skipResultCache) return;
+      const verifiedSourceRefs = [...(sourceCache?.refs || [])];
+      const expiresAt = Math.min(Date.now() + ttlMs, sourceCache?.expiresAt ?? Infinity);
+      const entry = { data, expiresAt, verifiedSourceRefs };
+      if (Buffer.byteLength(JSON.stringify(entry)) > REPORT_TABLE_VIEW_MAX_BYTES / 2) return;
+      await verify(entry);
+      const remaining = expiresAt - Date.now();
+      if (remaining <= 0) return;
+      if (await storeRuntimeResultGeneration(index, key, generation, storageKey, entry, remaining)) return entry;
       await verify();
-      if (!await storeRuntimeResultGeneration(index, key, generation, storageKey, { data, expiresAt: Date.now() + ttlMs }, ttlMs)) await verify();
     }
   };
 }
@@ -70577,6 +71673,43 @@ async function tryReportExportCache(operation) {
     if (error.reason !== 'runtime_cache_unavailable') throw error;
     logDiagnosticBasic('report.export_cache_skipped', { requestId: currentRequestId(), reason: error.reason });
     return null;
+  }
+}
+
+function reportBindingValue(spec, name, value) {
+  if (value == null || value === '') return value;
+  const convert = (item) => item == null ? item : reportTableParameterValue(spec, name, item);
+  return Array.isArray(value) ? value.map(convert) : convert(value);
+}
+
+function assertReportCallRevision(current, template, details) {
+  const revision = sanitizeTemplateCard(current.card);
+  if (!current.response.ok || current.card?._can_read === false || !revision?.active ||
+      String(revision.id) !== String(template.id) || revision.code !== template.code ||
+      revision.specHash !== template.specHash || revision.updatedAt !== template.updatedAt) {
+    throw reportFunctionError('report_call_changed', 'The called report changed during execution. Run the report again.', 409, details);
+  }
+}
+
+function projectReportCall(step, call, details, composedCache) {
+  const projected = reportFunctionRows(call.data, step.output);
+  if (!projected) throw reportFunctionError('report_call_contract_changed', 'The called report output no longer matches its binding.', 422, details);
+  if (call.version && composedCache) {
+    composedCache.versions.push(call.version);
+    composedCache.expiresAt = Math.min(composedCache.expiresAt, call.expiresAt);
+  }
+  return { columns: projected.columns, rows: projected.rows, truncated: projected.truncated,
+    ...(step.output.className ? { className: step.output.className } : {}), reportCall: details };
+}
+
+async function recheckReportCalls(calls) {
+  // Finish slow permission checks before sampling generations and the earliest TTL.
+  for (const call of calls.values()) await call.recheckAccess();
+  for (const call of calls.values()) await call.recheckVersion();
+  for (const call of calls.values()) {
+    if (call.expiresAt <= Date.now()) {
+      throw reportFunctionError('runtime_cache_generation_changed', 'The called export expired. Run the report again.', 409, call.details);
+    }
   }
 }
 
@@ -70595,6 +71728,13 @@ async function executeReportCall(authToken, step, parentParams, options) {
     throw reportFunctionError('report_call_access_denied', 'The called report is not readable.', 403, details);
   }
   if (!found.response.ok) throw reportFunctionError('report_call_unavailable', 'Could not read the called report.', 502, details);
+  // Different parameters or exports can still refer to the same template revision.
+  for (const call of options.reportCalls.values()) {
+    if (call.details.report === step.reportCode) {
+      assertReportCallRevision(found, call.template, details);
+      break;
+    }
+  }
   const template = sanitizeTemplateCard(found.card);
   if (!template?.active || !template.spec) throw reportFunctionError('report_call_unavailable', 'The called report is missing or inactive.', 422, details);
   if (hasReportCalls(template.spec)) throw reportFunctionError('report_call_nested', 'A called report cannot call another report.', 422, details);
@@ -70609,14 +71749,18 @@ async function executeReportCall(authToken, step, parentParams, options) {
     }
     const value = Object.hasOwn(binding, 'param') && Object.hasOwn(parentParams, binding.param) ? parentParams[binding.param] : binding.value;
     try {
-      values[name] = value == null || value === '' ? value : Array.isArray(value)
-        ? value.map((item) => item == null ? item : reportTableParameterValue(template.spec, name, item))
-        : reportTableParameterValue(template.spec, name, value);
+      values[name] = reportBindingValue(template.spec, name, value);
     } catch {
       throw reportFunctionError('report_call_contract_changed', 'Review the called report binding: an input parameter type is incompatible.', 422, details);
     }
   }
   const params = applyTemplateParamDefaults(template.spec, values);
+  const callKey = hashJson([step.reportCode, step.exportName, params]);
+  const previous = options.reportCalls.get(callKey);
+  if (previous) {
+    return projectReportCall(step, previous, { ...previous.details, stepAlias: step.as,
+      restCalls: 0, accessRestCalls: 0, cache: 'memo' }, options.composedD2Cache);
+  }
   const runtime = await getReportRuntimeConfig(authToken, root, { deadlineAt: options.executionDeadlineAt,
     deadlineTimeoutMs: options.executionDeadlineTimeoutMs });
   const limits = normalizeExecutionLimitConfig(runtime);
@@ -70628,10 +71772,11 @@ async function executeReportCall(authToken, step, parentParams, options) {
   const exportAccessOptions = { ...childOptions, requireReportExportAccess: options.requireReportExportAccess === true };
   const accessOptions = reportExportAccessOptions(exportAccessOptions);
   const accessRecheckOptions = reportExportAccessOptions(exportAccessOptions);
+  const finalAccessOptions = reportExportAccessOptions(exportAccessOptions);
   const reportLimitContext = { table: output.source, phase: 'rows', limits: [], settings: runtime.executionLimits };
   details.restLimit = childOptions.maxRestCalls;
-  details.accessRestLimit = accessOptions.maxRestCalls + accessRecheckOptions.maxRestCalls;
-  const accessCalls = () => accessOptions.restBudget.calls + accessRecheckOptions.restBudget.calls;
+  details.accessRestLimit = accessOptions.maxRestCalls + accessRecheckOptions.maxRestCalls + finalAccessOptions.maxRestCalls;
+  const accessCalls = () => accessOptions.restBudget.calls + accessRecheckOptions.restBudget.calls + finalAccessOptions.restBudget.calls;
   const scope = callableReportScope(template.spec, output);
   try {
     if (validateTemplateSpec(scope, template.spec).length ||
@@ -70640,18 +71785,23 @@ async function executeReportCall(authToken, step, parentParams, options) {
       throw reportFunctionError('report_call_contract_changed', 'Review the called report binding: its input or output contract is invalid.', 422, details);
     }
     const proof = await proveReportExportAccess(authToken, scope, params, accessOptions);
-    const noCache = parent?.noCache || request.reportDraft;
+    const parentCache = normalizeTemplateCacheConfig(parent?.template?.spec);
+    const noCache = parent?.noCache || request.reportDraft || !parentCache.enabled;
     const session = parent?.session || (proof && !noCache
       ? (await cmdbuildRequest('/cmdbuild/services/rest/v3/sessions/current', authToken,
         { deadlineAt: ownDeadline, deadlineTimeoutMs: limits.executionTimeoutMs })).json?.data : null);
     const cache = await tryReportExportCache(() => reportFunctionCache(authToken,
-      { root, template, session, noCache, refresh: parent?.refresh }, output, params, childOptions, proof));
+      { root, template, session, noCache, refresh: parent?.refresh, privateUser: parentCache.scopeMode === 'privateUser' },
+      output, params, childOptions, proof));
     const cached = await tryReportExportCache(() => cache?.get());
+    const sourceCache = cache && !cached ? createVerifiedSourceCache(authToken, root, template, session, cache.config, {
+      deadlineAt: ownDeadline, proof, refresh: parent?.refresh === true, templateEpoch: cache.epoch
+    }) : null;
     let data = cached?.data;
     details.cache = cached ? 'hit' : cache ? 'miss' : 'bypass';
     if (!data) {
       const execution = await executeSnapshotReportPhase(authToken, proof?.executionSpec || scope, params,
-        { ...childOptions, reportFunctionOutput: output }, reportLimitContext);
+        { ...childOptions, reportFunctionOutput: output, reportSourceCache: sourceCache }, reportLimitContext);
       data = execution.data;
       if (!data) {
         throw attachReportLimits(reportFunctionError('report_call_incomplete',
@@ -70663,24 +71813,46 @@ async function executeReportCall(authToken, step, parentParams, options) {
     details.accessRestCalls = accessCalls();
     const current = await findTemplateCard(authToken, root, step.reportCode, {
       deadlineAt: ownDeadline, deadlineTimeoutMs: limits.executionTimeoutMs });
-    if (!current.response.ok || !current.card || current.card._can_read === false ||
-        String(current.card._id) !== String(template.id) ||
-        sanitizeTemplateCard(current.card)?.specHash !== template.specHash || current.card.Active !== found.card.Active) {
-      throw reportFunctionError('report_call_changed', 'The called report changed during execution. Run the diagram again.', 409, details);
-    }
-    const projected = reportFunctionRows(data, step.output);
-    if (!projected) throw reportFunctionError('report_call_contract_changed', 'The called report output no longer matches its binding.', 422, details);
-    if (cached) {
-      await cache.verify();
-      if (cached.expiresAt <= Date.now()) {
-        throw snapshotStoreError('runtime_cache_generation_changed', 'The called report export expired during execution. Run the report again.', 409);
+    assertReportCallRevision(current, template, details);
+    if (cached) await cache.verify(cached);
+    const entry = cached || await tryReportExportCache(() => cache?.put(data, sourceCache));
+    const evidence = entry || (sourceCache?.refs.size
+      ? { verifiedSourceRefs: [...sourceCache.refs], expiresAt: sourceCache.expiresAt } : null);
+    details.revision = template.specHash;
+    // Pause this child's clock during other steps and rendering, not its export's TTL.
+    let remaining;
+    const call = {
+      data, template, details, expiresAt: evidence?.expiresAt ?? Infinity,
+      version: entry && hashJson([cache.storageKey, entry.verifiedSourceRefs]),
+      async recheckAccess() {
+        if (!proof) return;
+        const deadlineAt = Date.now() + remaining;
+        try {
+          await assertSameReportClassAccess(authToken, scope, params, { ...finalAccessOptions, executionDeadlineAt: deadlineAt }, proof);
+        } catch (error) {
+          throw Object.assign(error, { reportCall: details });
+        } finally {
+          remaining = deadlineAt - Date.now();
+          details.accessRestCalls = accessCalls();
+        }
+      },
+      async recheckVersion() {
+        const deadlineAt = Date.now() + remaining;
+        assertExecutionDeadline(deadlineAt, limits.executionTimeoutMs);
+        const latest = await findTemplateCard(authToken, root, step.reportCode, { deadlineAt, deadlineTimeoutMs: limits.executionTimeoutMs });
+        assertReportCallRevision(latest, template, details);
+        if (entry) await cache.verify(entry, deadlineAt);
+        else if (evidence && !await verifiedSourceRefsCurrent(evidence.verifiedSourceRefs, deadlineAt)) {
+          throw reportFunctionError('runtime_cache_generation_changed', 'The called report sources changed. Run the report again.', 409, details);
+        }
+        assertExecutionDeadline(deadlineAt, limits.executionTimeoutMs);
       }
-    }
-    else await tryReportExportCache(() => cache?.put(data));
+    };
+    const result = projectReportCall(step, call, details, options.composedD2Cache);
     assertExecutionDeadline(ownDeadline, limits.executionTimeoutMs);
-    return { columns: projected.columns, rows: projected.rows, truncated: projected.truncated,
-      ...(step.output.className ? { className: step.output.className } : {}),
-      reportCall: { ...details, revision: template.specHash } };
+    remaining = ownDeadline - Date.now();
+    options.reportCalls.set(callKey, call);
+    return result;
   } catch (cause) {
     details.restCalls = childOptions.restBudget.calls;
     details.accessRestCalls = accessCalls();
@@ -70722,6 +71894,11 @@ function assertReportSourceParameters(spec, steps, params) {
 
 async function executeTemplateSpec(authToken, spec, params, options = {}) {
   const effectiveParams = applyTemplateParamDefaults(spec, params);
+  const filterDiagnostics = options.extractionSource ? {
+    inputs: params || {}, defaults: resolveTemplateParameters(spec).values, remaining: 64,
+    overrides: options.parameterOverrides ? new Set(options.parameterOverrides) : null,
+    secrets: [authToken, LITELLM_API_KEY].filter(Boolean)
+  } : null;
   const selectionPlan = options.selectionPlan || planSelectionFilters(effectiveParams, spec.params);
   let executionDeadlineAt = Number(options.executionDeadlineAt || 0);
   const executionDeadlineTimeoutMs = Number(options.executionDeadlineTimeoutMs || DRAFT_PREVIEW_TIMEOUT_MS);
@@ -70772,6 +71949,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     deadlineTimeoutMs: executionDeadlineTimeoutMs,
     relationSensitive: dependencyMap.relationSensitive,
     restBudget: options.restBudget,
+    pageMetrics: options.pageMetrics,
     sourceReadMemo: options.sourceReadMemo || { responses: new Map(), bytes: 0 },
     reportSourceCache: options.reportSourceCache,
     requireSourceRestriction: spec.execution?.requireSourceRestriction === true,
@@ -70817,6 +71995,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     return error;
   };
 
+  const reportCalls = options.reportCalls || new Map();
   for (const { index, step } of executableSteps) {
     const reportStepIndex = options.reportLimitContext?.stepIndexes?.get(step.as) ?? index;
     activeStep = { index: reportStepIndex, alias: step.as || '', type: step.type };
@@ -70838,7 +72017,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     try {
       if (step.type === 'callReport') {
         context[step.as] = await executeReportCall(authToken, step, effectiveParams, {
-          ...options, executionDeadlineAt, executionDeadlineTimeoutMs
+          ...options, reportCalls, executionDeadlineAt, executionDeadlineTimeoutMs
         });
         logReportCall(authToken, context[step.as].reportCall, 'ok');
         if (executionDeadlineAt) {
@@ -70856,7 +72035,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         context[step.as] = await executeSelectCards(cmdbuildExecRequest, step, effectiveParams, context, limits, dependencyMap, assistantSelectionAliases,
           options.strictDataReads === true, tableRestriction, extraPaths, {
             strict: spec.execution?.requireSourceRestriction === true, explicitSelector: options.explicitSelectorSource === true,
-            cache: options.reportSourceCache, filterPlan: selectionPlan(step)
+            cache: options.reportSourceCache, filterPlan: selectionPlan(step), diagnostics: filterDiagnostics
           });
       } else if (step.type === 'listDomains') {
         context[step.as] = await executeListDomains(cmdbuildExecRequest, stageLimits);
@@ -71114,17 +72293,14 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     ? buildResultDiagrams(spec, context, effectiveParams, limits, { allowPartialAggregation: partialDiagramPreview })
     : [];
   if (includeDiagrams && !options.skipD2Render && diagrams.length) {
-    const owner = options.reportFunctions || requestContext.getStore()?.reportFunctions;
-    const calls = trace.flatMap(({ reportCall }) => reportCall ? [[reportCall.report, reportCall.exportName, reportCall.revision]] : []);
-    const cache = calls.length && owner?.template && !owner.noCache && !trace.some(({ truncated }) => truncated)
-      ? normalizeTemplateCacheConfig(owner.template.spec) : null;
-    await renderD2ArtifactsForDiagrams(diagrams, executionDeadlineAt, executionDeadlineTimeoutMs, cache?.enabled ? {
-      scope: hashJson([owner.root, owner.template.id, owner.template.specHash, sha256Hex(authToken), calls]),
-      ttlMs: cache.ttlSeconds * 1000, refresh: owner.refresh
-    } : undefined);
+    const cache = options.composedD2Cache;
+    const reusable = cache?.versions.length && cache.versions.length === trace.filter(({ reportCall }) => reportCall).length &&
+      !trace.some(({ truncated }) => truncated);
+    await renderD2ArtifactsForDiagrams(diagrams, executionDeadlineAt, executionDeadlineTimeoutMs, reusable ? cache : undefined);
   }
   try {
     assertExecutionDeadline(executionDeadlineAt, executionDeadlineTimeoutMs);
+    if (!options.reportCalls && reportCalls.size) await recheckReportCalls(reportCalls);
   } catch (error) {
     throw attachExecutionSnapshot(error);
   }
@@ -71303,6 +72479,31 @@ const ASSISTANT_EXTRACTION_LIMIT_KEYS = [
   'maxClasses', 'maxClassesMax', 'maxDomains', 'maxDomainsMax', 'restCalls', 'requestTimeoutMs'
 ];
 
+function assistantExtractionFilterSummary(stage, verbose) {
+  const read = stage.sourceRead;
+  if (stage.type !== 'selectCards' || !Array.isArray(read?.filters)) return undefined;
+  return {
+    ...assistantTraceCounts(read, ['upstreamCount', 'localCount', 'omittedFilters']),
+    filters: read.filters.map((item) => ({
+      ...assistantTraceCounts(item, ['conditionIndex', 'evaluated', 'matched']),
+      field: item.field, operator: item.operator, parameterName: item.parameterName,
+      execution: item.execution, origin: item.origin, caseSensitive: item.caseSensitive,
+      negate: item.negate, exclude: item.exclude,
+      ...(verbose ? { valueType: item.valueType, length: item.length, booleanValue: item.booleanValue,
+        outerWhitespace: item.outerWhitespace, unusualWhitespace: item.unusualWhitespace } : {})
+    }))
+  };
+}
+
+function assistantExtractionMetadata(payload) {
+  const trace = payload.result?.trace;
+  if (!Array.isArray(trace)) return;
+  const selections = trace.filter((stage) => stage.sourceRead?.filters?.length).map((stage) => ({
+    index: stage.index, ...assistantExtractionFilterSummary(stage, false)
+  }));
+  return selections.length ? { selections } : undefined;
+}
+
 function assistantExtractionTraceResponse(capture, payload) {
   // Never send the preview payload (including failed stage messages) through generic body redaction.
   const result = payload.result;
@@ -71318,6 +72519,7 @@ function assistantExtractionTraceResponse(capture, payload) {
         ...assistantTraceCounts(stage, ['index', 'rows', 'columns', 'scannedCards', 'elapsedMs', 'restCalls']),
         type: assistantTraceIdentifier(stage.type),
         as: assistantTraceIdentifier(stage.as),
+        sourceRead: assistantExtractionFilterSummary(stage, true),
         status: stage.status === 'error' ? 'error' : 'ok',
         truncated: stage.truncated === true,
         rowLimitReached: stage.rowLimitReached === true,
@@ -71492,17 +72694,19 @@ const REPORT_REFRESH_BROWSER_OUTCOMES = new Set([
   'display_replaced', 'display_preserved', 'display_cleared', 'display_unconfirmed', 'access_denied', 'cancelled', 'refresh_wait'
 ]);
 const REPORT_REFRESH_BROWSER_PHASES = new Set(['run', 'options', 'dependents', 'rows', 'snapshot', 'render']);
-const REPORT_REFRESH_BROWSER_REASONS = new Set(['http_error', 'network_error', 'unexpected_response', 'none']);
+const REPORT_REFRESH_BROWSER_REASONS = new Set(['http_error', 'network_error', 'request_timeout', 'unexpected_response', 'none']);
+const MAX_BROWSER_TIMING_MS = 2_147_483_647;
 const REPORT_REFRESH_REASON_CODES = new Set([
   'cmdbuild_session_invalid', 'technical_schema_access_denied', 'data_access_denied', 'runtime_cache_unavailable',
   'report_runtime_config_unavailable', 'report_source_restriction_required', 'report_source_filter_invalid',
-  'draft_preview_timeout', 'execution_busy', 'table_page_invalid', 'table_key_unavailable', 'table_scope_invalid',
+  'draft_preview_timeout', 'execution_busy', 'table_page_invalid', 'table_page_failed', 'table_key_unavailable', 'table_scope_invalid',
   'table_not_available', 'table_snapshot_changed', 'table_template_unavailable', 'table_result_incomplete',
   'snapshot_refresh_conflict', 'snapshot_refresh_unavailable', 'snapshot_refresh_incomplete', 'snapshot_refresh_timeout',
   'snapshot_report_call_unsupported',
   'snapshot_refresh_template_unavailable', 'snapshot_refresh_data_unavailable', 'snapshot_storage_unavailable',
   'snapshot_commit_outcome_unknown', 'template_update_forbidden', 'template_permission_check_failed',
-  'report_class_access_changed', 'report_class_access_unconfirmed', 'runtime_cache_generation_changed', 'table_view_expired'
+  'report_class_access_changed', 'report_class_access_unconfirmed', 'runtime_cache_generation_changed', 'table_view_expired',
+  'report_execution_limit', 'draft_preview_timeout'
 ]);
 const REPORT_REFRESH_LIMITS = new Set([
   'maxRows', 'maxRestCalls', 'maxSelectionScanRows', 'maxRelationsPerCard', 'maxClasses', 'maxDomains',
@@ -71524,7 +72728,8 @@ function bindReportRefreshCapture(req, res, url) {
   const [, collection, templateCode, route] = match;
   const receipt = collection === 'templates' && route === 'refresh-diagnostics';
   const refreshId = String(req.headers['x-cmdp-refresh-id'] || '').toLowerCase();
-  if (!receipt && (!REDIS_ENABLED || !REPORT_REFRESH_UUID.test(refreshId))) return null;
+  const standalone = !refreshId && route === 'table-page' && req.method === 'GET';
+  if (!receipt && (!REDIS_ENABLED || !standalone && !REPORT_REFRESH_UUID.test(refreshId))) return null;
   const authToken = backendAuthFromRequest(req, url).token;
   if (!receipt && !authToken) return null;
   const roots = url.searchParams.getAll('root');
@@ -71538,6 +72743,7 @@ function bindReportRefreshCapture(req, res, url) {
   if (!status || !['Basic', 'Verbose'].includes(status.mode)) return null;
   const supplied = String(req.cmdpRequestId || '').toLowerCase();
   const httpRequestId = REPORT_REFRESH_UUID.test(supplied) || /^[a-f0-9]{16,64}$/.test(supplied) ? supplied : undefined;
+  if (standalone && !httpRequestId) return null;
   const primary = collection === 'templates' &&
     (req.method === 'POST' && route === 'refresh-snapshot' ||
       req.method === 'GET' && route === 'run' && url.searchParams.get('refresh') === '1');
@@ -71545,15 +72751,23 @@ function bindReportRefreshCapture(req, res, url) {
   const rawTable = url.searchParams.get('cmdpTable');
   if (!phase && req.method === 'GET' && rawTable?.length <= 16384) {
     const op = safeJsonValue(rawTable, null)?.op;
-    if (route === 'table-page' && ['options', 'rows'].includes(op)) phase = op;
+    if (route === 'table-page' && ['options', 'rows', 'details'].includes(op)) phase = op;
     if (collection === 'templates' && route === 'run' && op === 'dependents') phase = op;
   }
   if (!phase) return null;
   const capture = res.cmdpReportRefresh = {
-    root, templateCode, refreshId, parentId, httpRequestId, primary, phase,
+    root, templateCode, refreshId: standalone ? httpRequestId : refreshId, parentId, httpRequestId, primary, phase, standalone,
     method: req.method, status, started: Date.now(), serverPhase: phase === 'snapshot' ? 'precondition' : undefined,
     admitted: collection === 'public-snapshots', queue: Promise.resolve(), bytes: 0
   };
+  const context = requestContext.getStore();
+  if (context) context.cacheDecisions = capture.cacheDecisions = {};
+  if (route === 'table-page') {
+    const timeout = Number(req.headers['x-cmdp-page-timeout-ms']);
+    if (Number.isSafeInteger(timeout) && timeout > 0 && timeout <= MAX_BROWSER_TIMING_MS) capture.clientTimeoutMs = timeout;
+    if (status.mode === 'Verbose') capture.pageMetrics = { restCalls: 0, byOperation: {}, timings: {}, active: new Map() };
+    if (standalone && collection === 'public-snapshots') capture.verifySession = () => getSessionData(authToken);
+  }
   res.once('close', () => {
     if (!res.writableFinished) finishReportRefreshCapture(res, null, null);
   });
@@ -71575,13 +72789,13 @@ function admitReportRefreshCapture(res) {
   }
 }
 
-function reportRefreshServerEvidence(capture, statusCode, payload) {
+export function reportRefreshServerEvidence(capture, statusCode, payload) {
   const code = REPORT_REFRESH_REASON_CODES.has(payload?.code) ? payload.code
     : REPORT_REFRESH_REASON_CODES.has(payload?.reason) ? payload.reason : undefined;
   const cacheStatus = ['refresh', 'refresh-wait', 'ready', 'read', 'bypass', 'miss', 'hit', 'snapshot-published'].includes(payload?.cache?.status)
     ? payload.cache.status : undefined;
   const responseShapeOk = capture.phase === 'options' ? Array.isArray(payload?.items)
-    : capture.phase === 'rows' ? Array.isArray(payload?.table?.rows) : payload?.success === true;
+    : ['rows', 'details'].includes(capture.phase) ? Array.isArray(payload?.table?.rows) : payload?.success === true;
   const success = Number.isInteger(statusCode) && statusCode >= 200 && statusCode < 300 && responseShapeOk;
   let outcome = statusCode === null ? 'response_not_sent' : !success ? 'rejected'
     : cacheStatus === 'refresh-wait' ? 'refresh_wait'
@@ -71594,6 +72808,34 @@ function reportRefreshServerEvidence(capture, statusCode, payload) {
         : outcome === 'commit_unknown' || statusCode === null && capture.serverPhase === 'commit' ? 'unknown' : 'not_replaced';
   const metadata = { phase: capture.phase, serverPhase: capture.serverPhase, method: capture.method, httpRequestId: capture.httpRequestId,
     statusCode, outcome, code, cacheStatus, snapshotMode: capture.snapshotMode, snapshotOutcome };
+  if (capture.cacheDecisions && Object.keys(capture.cacheDecisions).length) {
+    metadata.cacheDecisions = assistantTraceCounts(capture.cacheDecisions,
+      ['accessConfirmed', 'accessDenied', 'accessUnconfirmed', 'generationsRotated', 'sourcesRetired']);
+  }
+  if (payload?.cache?.resultStatus) {
+    const { resultStatus, sourceStatus, scope, dependencies } = payload.cache;
+    metadata.resultCache = {
+      ...(['access', 'unsupported_plan', 'metadata_permission_unconfirmed', 'metadata_unconfirmed', 'disabled', 'incomplete',
+        'unavailable', 'size', 'composed', 'source_only', 'active_tenant_unconfirmed'].includes(payload.cache.reason)
+        ? { reason: payload.cache.reason } : {}),
+      ...assistantTraceCounts(payload.cache, ['bytes', 'rows', 'ageSec', 'ttlSec']),
+      dependencies: assistantTraceCounts(dependencies, ['classes', 'domains', 'fields']),
+      status: ['built', 'hit', 'bypass'].includes(resultStatus) ? resultStatus : undefined,
+      sourceStatus: ['hit', 'miss', 'bypass', 'mixed', 'not_read'].includes(sourceStatus) ? sourceStatus : undefined,
+      scope: ['endpoint', 'per-user'].includes(scope) ? scope : undefined
+    };
+  }
+  if (capture.page) {
+    Object.assign(metadata, capture.page, assistantTraceCounts(capture, ['clientTimeoutMs']));
+    if (capture.pageMetrics) {
+      metadata.execution = tablePageExecutionEvidence(capture.pageMetrics);
+      if (success) {
+        metadata.execution.totalRows = payload.total;
+        metadata.execution.returnedRows = (payload.items || payload.table.rows).length;
+      }
+    }
+    if (payload?.pageCache) metadata.pageCache = payload.pageCache;
+  }
   if (capture.status.mode === 'Verbose') {
     metadata.limits = (Array.isArray(payload?.diagnostics?.limits) ? payload.diagnostics.limits : [])
       .filter((item) => REPORT_REFRESH_LIMITS.has(item?.limitName)).slice(0, 12).map((item) => ({
@@ -71602,9 +72844,9 @@ function reportRefreshServerEvidence(capture, statusCode, payload) {
       }));
     if (typeof payload?.cache?.allowManualRefresh === 'boolean') metadata.allowManualRefresh = payload.cache.allowManualRefresh;
     if (typeof payload?.cache?.enabled === 'boolean') metadata.cacheEnabled = payload.cache.enabled;
-    const storage = payload?.diagnostics?.snapshotStorage || capture.storageFailure;
+    const storage = payload?.diagnostics?.snapshotStorage || payload?.diagnostics?.runtimeStorage || capture.storageFailure;
     if (storage && typeof storage === 'object') metadata.storage = {
-      phase: ['publication_baseline', 'snapshot_read', 'snapshot_commit', 'snapshot_source_check'].includes(storage.phase) ? storage.phase : undefined,
+      phase: ['publication_baseline', 'snapshot_read', 'snapshot_commit', 'snapshot_source_check', 'source_cache', 'result_cache'].includes(storage.phase) ? storage.phase : undefined,
       cause: ['timeout', 'backoff', 'connection', 'protocol', 'other', 'disabled', 'access_denied', 'unavailable', 'invalid_snapshot'].includes(storage.cause) ? storage.cause : undefined,
       incidentId: REPORT_REFRESH_UUID.test(storage.incidentId || '') ? storage.incidentId : undefined,
       ...assistantTraceCounts(storage, ['timeoutMs', 'retryAfterMs'])
@@ -71615,7 +72857,7 @@ function reportRefreshServerEvidence(capture, statusCode, payload) {
 
 function queueReportRefreshRecord(capture, metadata, id, started = capture.started, inProgress = false) {
   const policy = normalizeAssistantDiagnosticsPolicy(capture.status.policy, ASSISTANT_DIAGNOSTICS_CAPS);
-  const action = 'report-refresh.' + metadata.phase;
+  const action = (capture.standalone ? 'report-page.' : 'report-refresh.') + metadata.phase;
   const statusCode = metadata.statusCode;
   const terminalStatus = statusCode === null || statusCode >= 400 ||
     ['display_preserved', 'display_cleared', 'display_unconfirmed', 'access_denied'].includes(metadata.outcome) ? 'error' : 'completed';
@@ -71675,7 +72917,15 @@ function finishReportRefreshCapture(res, statusCode, payload) {
   // Capture is best effort, with no Redis I/O on the report response path.
   try {
     const evidence = reportRefreshServerEvidence(capture, statusCode, payload);
-    if (capture.primary) {
+    if (capture.standalone) {
+      if (evidence.outcome === 'completed') return;
+      const save = () => queueReportRefreshRecord(capture, evidence, crypto.randomUUID());
+      if (capture.verifySession) {
+        void capture.verifySession().then((session) => {
+          if (session.response.ok && session.data) return save();
+        }).catch(() => logWarn('report.refresh_capture_unavailable', { requestId: capture.refreshId }));
+      } else void save();
+    } else if (capture.primary) {
       void queueReportRefreshRecord(capture, evidence, capture.parentId);
     } else {
       void findReportRefreshParent(capture).then((found) => {
@@ -71696,7 +72946,10 @@ async function handleReportRefreshReceipt(req, res, capture) {
   if (!status || !['Basic', 'Verbose'].includes(status.mode)) return sendJson(res, 202, { success: true, accepted: false });
   const body = await readJsonObjectBody(req, res, 1024);
   if (!body) return;
-  if (Object.keys(body).some((key) => !['outcome', 'phase', 'reason', 'httpRequestId'].includes(key)) ||
+  const timingFields = ['clientTimeoutMs', 'clientDurationMs'];
+  if (Object.keys(body).some((key) => !['outcome', 'phase', 'reason', 'httpRequestId', ...timingFields].includes(key)) ||
+    timingFields.some((key) => body[key] !== undefined &&
+      (!Number.isSafeInteger(body[key]) || body[key] < 0 || body[key] > MAX_BROWSER_TIMING_MS)) ||
     !REPORT_REFRESH_BROWSER_OUTCOMES.has(body.outcome) || !REPORT_REFRESH_BROWSER_PHASES.has(body.phase) ||
     !REPORT_REFRESH_BROWSER_REASONS.has(body.reason) ||
     body.httpRequestId !== undefined && (typeof body.httpRequestId !== 'string' || !REPORT_REFRESH_UUID.test(body.httpRequestId))) {
@@ -71708,7 +72961,8 @@ async function handleReportRefreshReceipt(req, res, capture) {
     if (!await requireValidBackendSession(capture.authToken, res)) return;
     const id = reportRefreshDiagnosticId(capture.root, capture.templateCode, capture.authToken, capture.refreshId, 'browser');
     void queueReportRefreshRecord(capture, { phase: 'browser', failedPhase: body.phase, outcome: body.outcome,
-      reason: body.reason, httpRequestId: body.httpRequestId }, id, Date.now());
+      reason: body.reason, ...(body.reason === 'request_timeout' ? { code: body.reason } : {}),
+      ...assistantTraceCounts(body, timingFields), httpRequestId: body.httpRequestId }, id, Date.now());
   }
   return sendJson(res, 202, { success: true, accepted: found });
 }
@@ -71777,6 +73031,13 @@ function templateTransferComparesReferenceIds(operator) {
   return ['equals', 'notEquals', 'in'].includes(operator);
 }
 
+// A binding must be safe for the full declared domain, not only its current default.
+function compatibleReportParameterType(source, target) {
+  if (target === 'integer' || target === 'boolean') return source === target;
+  if (target === 'number') return source === 'integer' || source === 'number';
+  return true; // String accepts every scalar; other types pass through unchanged.
+}
+
 // Resolve row provenance using metadata only. No selection or relation rows are fetched.
 async function validateTemplateTransferReportCall(spec, step, path, { readReport, templateCode, issues }) {
   const issue = (suffix, code, message) => issues.push(templateTransferIssue(`${path}.${suffix}`, `template_transfer_report_${code}`, message));
@@ -71807,17 +73068,26 @@ async function validateTemplateTransferReportCall(spec, step, path, { readReport
     invalid.add(name);
     issue(`bindings.${name}`, 'binding_invalid', message);
   };
-  const convert = (name, value) => value == null || value === '' ? value : reportTableParameterValue(child.spec, name, value);
+  const parentDefaults = applyTemplateParamDefaults(spec, {});
   for (const [name, binding] of Object.entries(step.bindings || {})) {
     if (!Object.hasOwn(childParams, name)) {
       invalidBinding(name, 'The called report does not declare this parameter.');
     } else if (binding && Object.hasOwn(binding, 'param')) {
-      if (Object.hasOwn(spec.params || {}, binding.param)) bound.add(name);
-      else invalidBinding(name, 'The calling template does not declare the bound parameter.');
+      if (!Object.hasOwn(spec.params || {}, binding.param)) {
+        invalidBinding(name, 'The calling template does not declare the bound parameter.');
+      } else if (!compatibleReportParameterType(spec.params[binding.param]?.type, childParams[name]?.type)) {
+        invalidBinding(name, 'The bound parameter type is incompatible with the called report parameter.');
+      } else {
+        try {
+          reportBindingValue(child.spec, name, parentDefaults[binding.param]);
+          bound.add(name);
+        } catch {
+          invalidBinding(name, 'The bound default does not match the called report parameter type.');
+        }
+      }
     } else if (binding && Object.hasOwn(binding, 'value')) {
       try {
-        supplied[name] = Array.isArray(binding.value)
-          ? binding.value.map((value) => convert(name, value)) : convert(name, binding.value);
+        supplied[name] = reportBindingValue(child.spec, name, binding.value);
       } catch {
         invalidBinding(name, 'The literal does not match the called report parameter type.');
       }
@@ -75058,6 +76328,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       includeDiagrams: includeDraftDiagrams,
       executionScope: draftExecutionScope,
       extractionSource: draftExtractionSource(requestUrl),
+      parameterOverrides: draft.parameterOverrides,
       allowPartialDiagramPreview: Boolean(partialDiagramPlan),
       partialDiagramOmissions: partialDiagramPlan ? partialDiagramPlan.omissions : [],
       partialDiagramRepairs: partialDiagramPlan ? partialDiagramPlan.repairs : [],
@@ -75596,6 +76867,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         sendJson(res, 400, { success: false, reason: error.reason, message: error.message });
         return;
       }
+      if (runtimeAction && publishConfig.mode !== 'staticSnapshot') params = normalizeDynamicInputs(template.spec, params);
       const jsonOutput = templateAction === 'run' && runtimeJsonOutputRequested(requestUrl);
       const session = runSession || await getSessionData(authToken);
       const username = session.data && session.data.username ? session.data.username : '';
@@ -75851,7 +77123,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           const cacheConfig = normalizeTemplateCacheConfig(template.spec, strictConfig);
           const refreshSource = (!cacheDisabled || hasReportCalls(template.spec)) &&
             (forceRefreshRequested || refreshRequested && cacheConfig.allowManualRefresh);
-          const viewerCache = { root, template, session: session.data, cacheConfig, runtimeConfig: strictConfig, noCache: cacheDisabled, templateEpoch };
+          const viewerCache = { root, template, params, session: session.data, cacheConfig, runtimeConfig: strictConfig, noCache: cacheDisabled, templateEpoch };
           const classAccessEnabled = reportClassAccessEnabled(cacheConfig);
           if (classAccessEnabled) executionOptions.restBudget = { calls: 0 };
           const reportSourceCache = !cacheDisabled && !classAccessEnabled ? createReportSourceCache(authToken, root, template, session.data, cacheConfig, {
@@ -75867,7 +77139,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           const optionEvidence = [];
           const scopedParams = update ? resolveViewerSelections(template.spec,
             reportTableOwner(authToken, session.data, root, template, params), params, update.selections, executionLimits, optionEvidence, templateEpoch) : params;
-          viewerCache.bypassResult = optionEvidence.some(({ classAccess }) => !classAccess);
+          viewerCache.bypassResult = optionEvidence.some(({ classAccess }) => !classAccess || classAccess.unverified);
+          viewerCache.dependencyExpiry = Math.min(Infinity, ...optionEvidence.map((option) => option.classAccess?.expiresAt ?? Infinity));
           if (!update) {
             const ack = !cacheDisabled && classAccessEnabled && refreshSource
               ? await acknowledgePagedViewerRefresh(viewerCache, executionOptions, forceRefreshRequested,
@@ -75903,7 +77176,9 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           await assertReportTableEpoch(root, template.code, templateEpoch, parentDeadlineAt, executionOptions.executionDeadlineTimeoutMs);
           if (viewerCache.status) {
             cache ||= { enabled: true, allowManualRefresh: cacheConfig.allowManualRefresh, configuredScopeMode: cacheConfig.scopeMode };
-            cache.resultScopeReason = 'verified_class_access';
+            const previousStatus = cache.status;
+            if (viewerCache.metadata) Object.assign(cache, viewerCache.metadata);
+            if (refreshSource) cache.status = previousStatus;
             if (!refreshSource) cache.status = viewerCache.status;
           }
         } else if (scopedD2) {
@@ -75911,18 +77186,21 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             reportFunctions: { root, template, session: session.data, noCache: cacheDisabled,
               refresh: forceRefreshRequested || refreshRequested && normalizeTemplateCacheConfig(template.spec, runtimeConfig).allowManualRefresh },
             restBudget: executionOptions.restBudget || { calls: 0 } };
-          if (hasReportCalls(scopedD2.spec)) {
-            const outcome = await executeCheckedComposedReport(authToken, scopedD2.spec, params, options,
-              (spec, checkedOptions) => executeTemplateSpec(authToken, spec, params, checkedOptions));
-            result = outcome.value;
-          } else {
-            const proof = await getReportClassAccess(authToken, scopedD2.spec, params, options);
-            if (proof && !proof.ok) {
-              throw snapshotStoreError('report_class_access_unconfirmed', 'The selected diagram dependencies could not be verified.', 422);
+          const cacheConfig = normalizeTemplateCacheConfig(template.spec, runtimeConfig);
+          const viewer = { root, template, params, session: session.data, cacheConfig, runtimeConfig, noCache: cacheDisabled,
+            refresh: options.reportFunctions.refresh, templateEpoch: await readTemplateCacheEpoch(root, template.code) };
+          if (viewer.refresh && !cacheDisabled && reportClassAccessEnabled(cacheConfig)) {
+            const ack = await acknowledgePagedViewerRefresh(viewer, options, forceRefreshRequested, runtimeCacheConfig.refreshCooldownSec * 1000);
+            if (ack.status === 'refresh-wait') {
+              sendJson(res, 200, { success: true, action: templateAction, cache: ack });
+              return;
             }
-            result = await executeTemplateSpec(authToken, proof?.executionSpec || scopedD2.spec, params, options);
-            if (proof) await assertSameReportClassAccess(authToken, scopedD2.spec, params, options, proof);
           }
+          const diagram = await executePagedViewerPart(authToken, scopedD2.spec, params, options, viewer,
+            ['diagram', scopedD2.index, 'source'], (spec, checked) => executeTemplateSpec(authToken, spec, params, checked),
+            (value) => !snapshotExecutionIncomplete({ ...value, diagrams: value.diagrams.map(({ d2, ...other }) => other) }));
+          result = diagram.value;
+          if (diagram.status) cache = verifiedRuntimeMetadata(diagram, viewer);
         } else if (templateAction === 'run' && (!cacheDisabled || hasReportCalls(template.spec) ||
             reportClassAccessEnabled(normalizeTemplateCacheConfig(template.spec)))) {
           const cached = await executeTemplateRunWithCache(authToken, root, template, params, session.data, {
@@ -76051,7 +77329,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         return;
       }
       sendJson(res, 200, jsonOutput ? runtimeJsonResponsePayload(payload) :
-        runtimeDisplayResponsePayload(pagedShell ? reportTableShell(payload, { kind: 'dynamic', pageSize: executionLimits.reportPageSize }) : payload));
+        runtimeDisplayResponsePayload(pagedShell ? reportTableShell(payload, { kind: 'dynamic', pageSize: executionLimits.reportPageSize,
+          executionTimeoutMs: executionLimits.executionTimeoutMs }) : payload));
       return;
     }
 

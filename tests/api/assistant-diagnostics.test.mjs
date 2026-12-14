@@ -170,7 +170,10 @@ async function fixture(t, options = {}) {
     else if (path.endsWith('/classes')) data = [{ name: 'Asset', description: 'Asset', _can_read: true, active: true }];
     else if (path.endsWith('/classes/Asset')) data = { name: 'Asset', description: 'Asset', _can_read: true, active: true };
     else if (path.endsWith('/classes/Asset/attributes') && options.assetAttributes) data = options.assetAttributes;
-    else if (path.endsWith('/classes/Asset/cards')) data = options.assetCards || [];
+    else if (path.endsWith('/classes/Asset/cards')) {
+      await options.assetReadWait?.();
+      data = options.assetCards || [];
+    }
     else if (path.includes('/classes/Asset/cards/')) data = options.assetCards?.find((card) => path.endsWith(`/cards/${card._id}`));
     else if (options.failingClass && path.endsWith(`/classes/${options.failingClass}/cards`)) { status = 400; data = { detail: options.upstreamFailure }; }
     else data = [];
@@ -188,6 +191,7 @@ async function fixture(t, options = {}) {
   const child = spawn(process.execPath, ['scripts/dev-proxy-server.mjs'], { env: {
     ...process.env, NODE_ENV: 'test', PROXY_HOST: '127.0.0.1', PROXY_PORT: String(port),
     CMDBUILD_ORIGIN: `http://127.0.0.1:${upstreamPort}`, CMDBDYNAMIC_REDIS_ENABLED: 'true',
+    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0', // Per-card fixture without class metadata.
     CMDBDYNAMIC_REDIS_URL: `redis://127.0.0.1:${redisPort}`, CMDBDYNAMIC_REDIS_KEY_PREFIX: `diag-test-${port}`,
     CMDP_INPUT_MAX_COLLECTION_ITEMS: '5000', CMDP_INPUT_MAX_TOTAL_ITEMS: '50000',
     CMDBDYNAMICPAGES_CSRF_SECRET: 'diagnostic-test-csrf-secret', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'warn',
@@ -204,7 +208,7 @@ async function fixture(t, options = {}) {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
   async function request(path, { method = 'GET', body, rawBody, session = 'admin-test-session', csrf = true, requestOrigin = origin,
-    headers: extraHeaders = {} } = {}) {
+    headers: extraHeaders = {}, signal = AbortSignal.timeout(10000) } = {}) {
     const headers = { cookie: `CMDBuild-Authorization=${session}`, origin: requestOrigin, 'content-type': 'application/json' };
     if (typeof csrf === 'string') {
       headers['x-cmdbdynamicpages-csrf'] = csrf;
@@ -213,7 +217,7 @@ async function fixture(t, options = {}) {
       headers['x-cmdbdynamicpages-csrf'] = (await response.json()).token;
     }
     const response = await fetch(origin + '/cmdbuild/custom-api' + path, { method, headers: { ...headers, ...extraHeaders },
-      ...(rawBody !== undefined ? { body: rawBody } : body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(10000) });
+      ...(rawBody !== undefined ? { body: rawBody } : body === undefined ? {} : { body: JSON.stringify(body) }), signal });
     return { status: response.status, headers: response.headers, json: await response.json() };
   }
   return { request, outgoing, writes, runtime, configCards, configWrites, logs: () => logs, unavailable: () => { unavailable = true; },
@@ -444,7 +448,7 @@ test('report refresh capture groups only admitted server requests and the browse
     steps: [{ type: 'selectCards', className: 'Asset', as: 'assets',
       filters: [{ path: 'Code', op: 'equals', valueParam: 'chosen' }] }],
     result: { tables: [{ name: 'assets', columns: ['Code'], presentation: { largeTable: {
-      mode: 'key', selector: { kind: 'class', source: 'Asset', idField: 'Code', labelField: 'Description', matchField: 'Code', parameter: 'chosen' }
+      mode: 'key', groupKeys: ['Code'], selector: { kind: 'class', source: 'Asset', idField: 'Code', labelField: 'Description', matchField: 'Code', parameter: 'chosen' }
     } } }] }
   };
   const f = await fixture(t, {
@@ -528,13 +532,15 @@ test('report refresh capture groups only admitted server requests and the browse
     const wrongId = await receipt('not-uuid');
     assert.equal(wrongId.status, 400);
     assert.equal(wrongId.json.code, 'refresh_diagnostic_invalid_id');
-    for (const invalidBody of [{ ...body, detail: forbidden }, { ...body, httpRequestId: forbidden }]) {
+    for (const invalidBody of [{ ...body, detail: forbidden }, { ...body, httpRequestId: forbidden },
+      { ...body, clientTimeoutMs: forbidden }, { ...body, clientDurationMs: -1 }]) {
       const invalid = await receipt(id, { body: invalidBody });
       assert.equal(invalid.status, 400);
       assert.equal(invalid.json.code, 'refresh_diagnostic_invalid_receipt');
     }
     const browser = mode === 'Basic' ? { ...body, httpRequestId: id }
-      : { outcome: 'display_preserved', phase: 'rows', reason: 'http_error', httpRequestId: childIds.rejectedRows };
+      : { outcome: 'display_preserved', phase: 'rows', reason: 'request_timeout', httpRequestId: childIds.rejectedRows,
+        clientTimeoutMs: 65000, clientDurationMs: 65001 };
     const accepted = await receipt(id, { body: browser });
     assert.equal(accepted.status, 202);
     assert.equal(accepted.json.accepted, true);
@@ -576,8 +582,37 @@ test('report refresh capture groups only admitted server requests and the browse
     assert.equal(traces.get(primaryHttpId).metadata.cacheStatus, 'refresh');
     assert.equal(traces.get('browser').kind, 'browser');
     assert.deepEqual(traces.get('browser').metadata, {
-      phase: 'browser', failedPhase: browser.phase, outcome: browser.outcome, reason: browser.reason, httpRequestId: browser.httpRequestId
+      phase: 'browser', failedPhase: browser.phase, outcome: browser.outcome, reason: browser.reason, httpRequestId: browser.httpRequestId,
+      ...(mode === 'Verbose' ? { code: 'request_timeout', clientTimeoutMs: 65000, clientDurationMs: 65001 } : {})
     });
+    const pageMetadata = traces.get(childIds.rows).metadata;
+    assert.equal(pageMetadata.pageNumber, 1);
+    if (mode === 'Verbose') {
+      assert.ok(pageMetadata.execution.restCalls > 0);
+      assert.ok(pageMetadata.execution.timings.sourceExecutionMs >= 0);
+      assert.ok(pageMetadata.execution.timings.aggregationMs >= 0);
+      assert.equal(pageMetadata.execution.groups, 1);
+      assert.equal(pageMetadata.execution.totalRows, 1);
+      assert.equal(pageMetadata.execution.returnedRows, 1);
+    } else assert.equal(pageMetadata.execution, undefined);
+    const standalone = async (requestId, table) => f.request(base + '/table-page?' + new URLSearchParams({
+      root, note: parameter, cmdpTable: JSON.stringify({ op: 'options', table, offset: 30, limit: 10, search: forbidden })
+    }), { session: browserSession, headers: { 'X-Request-ID': requestId, 'X-CMDP-Page-Timeout-Ms': '65000' } });
+    const successId = randomUUID(), errorId = randomUUID();
+    assert.equal((await standalone(successId, 'assets')).status, 200);
+    assert.equal((await standalone(errorId, missingTable)).status, 404);
+    let failure;
+    await waitUntil(async () => ([failure] = await list(errorId)).length, 'Missing standalone page error');
+    assert.equal(failure.action, 'report-page.options');
+    assert.deepEqual(await list(successId), []);
+    assert.deepEqual(await list(errorId, otherRoot), []);
+    const detail = await f.request('/assistant/diagnostics/traces/' + failure.id + '/export?root=' + root);
+    const meta = detail.json.trace.spans[0].metadata;
+    assert.equal(meta.httpRequestId, errorId);
+    assert.equal(meta.clientTimeoutMs, 65000);
+    assert.equal(meta.pageNumber, 4);
+    assert.equal(meta.pageSize, 10);
+    assert.equal(meta.code, 'table_not_available');
     for (const marker of [cardCode, cardDescription, '91825641', parameter, forbidden, browserSession, missingTable]) {
       assert.ok(!JSON.stringify([...traces.values()]).includes(marker), marker);
       assert.ok(!JSON.stringify(f.writes).includes(marker), marker);
@@ -614,6 +649,47 @@ test('report refresh capture groups only admitted server requests and the browse
   assert.equal(stopped.status, 202);
   assert.equal(stopped.json.accepted, false);
   assert.deepEqual(await list(lastId), before);
+});
+
+test('standalone page disconnect records in-flight source timing without assuming a client timeout', async (t) => {
+  let release, reading = false;
+  const paused = new Promise((resolve) => { release = resolve; });
+  const spec = { version: 1, cache: { enabled: false },
+    steps: [{ type: 'selectCards', className: 'Asset', as: 'assets', limit: 2 }],
+    result: { tables: [{ name: 'assets', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } }] } };
+  const f = await fixture(t, {
+    templates: [{ _id: 1, Code: 'SlowTable', Active: true, SpecJson: JSON.stringify(spec) }],
+    assetCards: [{ _id: 7, Code: 'not-for-diagnostics' }],
+    assetAttributes: [{ name: 'Code', type: 'string', active: true, _can_read: true }],
+    assetReadWait: () => { reading = true; return paused; }
+  });
+  assert.equal((await f.request('/assistant/diagnostics/capture', {
+    method: 'POST', body: { mode: 'Verbose', confirmed: true, durationSec: 60 }
+  })).status, 200);
+  const id = randomUUID();
+  const client = new AbortController();
+  const pending = f.request('/templates/SlowTable/table-page?' + new URLSearchParams({
+    cmdpTable: JSON.stringify({ op: 'rows', table: 'assets', limit: 50 })
+  }), { headers: { 'X-Request-ID': id, 'X-CMDP-Page-Timeout-Ms': '65000' }, signal: client.signal });
+  try {
+    await waitUntil(() => reading, 'Source read not started');
+    client.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    let summary;
+    await waitUntil(async () => {
+      [summary] = (await f.request('/assistant/diagnostics/traces?requestId=' + id)).json.traces;
+      return Boolean(summary);
+    }, 'Missing interrupted request');
+    const detail = await f.request('/assistant/diagnostics/traces/' + summary.id + '/export');
+    const metadata = detail.json.trace.spans[0].metadata;
+    assert.equal(metadata.outcome, 'response_not_sent');
+    assert.equal(metadata.statusCode, null);
+    assert.equal(metadata.clientTimeoutMs, 65000);
+    assert.ok(metadata.execution.restCallsByOperation.lists > 0);
+    assert.ok(metadata.execution.timings.listsMs >= 0);
+    assert.ok(metadata.execution.timings.sourceExecutionMs >= metadata.execution.timings.listsMs);
+    assert.doesNotMatch(JSON.stringify(detail.json), /not-for-diagnostics/);
+  } finally { release(); }
 });
 
 test('report refresh capture is nonblocking and never admits a new request after expiry', async (t) => {
@@ -756,6 +832,11 @@ test('only Extraction preview is traced, with structural evidence and no card, p
   assert.equal((await post(capture, { mode: 'Basic', confirmed: true })).status, 200);
   const basic = await exportFinishedTrace(f, await post(extraction, body), 'Basic');
   assert.ok(basic.spans.every((span) => !span.request && !span.response));
+  const condition = basic.spans[0].metadata.selections[0].filters[0];
+  assert.deepEqual([condition.parameterName, condition.field, condition.execution, condition.evaluated, condition.matched],
+    ['criterion', 'Code', 'local', 1, 0]);
+  assert.equal(condition.length, undefined);
+  assert.equal(JSON.stringify(basic).includes(unmatched), false);
   assert.equal((await post(capture, { mode: 'Verbose', confirmed: true })).status, 200);
 
   for (const query of ['', '&includeDiagrams=false', '&includeDiagrams=false&extractionSource=%20', '&extractionSource=assets',
@@ -783,6 +864,10 @@ test('only Extraction preview is traced, with structural evidence and no card, p
     const result = span.response.value.result;
     assert.deepEqual(result.selectedTable, { name: 'assets', rows: rowCount });
     assert.equal(result.trace[0].rows, rowCount);
+    const evidence = result.trace[0].sourceRead.filters[0];
+    assert.equal(evidence.length, criterion.length);
+    assert.equal(evidence.matched, rowCount);
+    assert.equal(evidence.origin, 'input');
     assert.equal(result.trace[0].status, 'ok');
     assert.equal(result.limits.maxRows, 1);
     if (rowCount) assert.deepEqual(result.trace[0].limitDiagnostics, [{ limitName: 'maxRows', configuredLimit: 1, returned: 1 }]);
