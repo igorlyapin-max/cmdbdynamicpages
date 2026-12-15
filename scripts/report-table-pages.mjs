@@ -249,7 +249,7 @@ function contractError(code, message, indexBudget) {
 
 // matchValues and groupValues are private, row-aligned values from before projection.
 export function buildLargeTableIndex(table, optionRows = [], {
-  matchValues, groupValues, resolveCellLinks, maxRows = LARGE_TABLE_ROW_BUDGET, metrics, incompleteLimits
+  matchValues, groupValues, optionLabels, resolveCellLinks, maxRows = LARGE_TABLE_ROW_BUDGET, metrics, incompleteLimits
 } = {}) {
   const rawConfig = table?.presentation?.largeTable;
   if (rawConfig == null) return null;
@@ -273,7 +273,8 @@ export function buildLargeTableIndex(table, optionRows = [], {
   if (groupValues && Array.from(groupValues).some((values) => !Array.isArray(values) || values.length !== config.groupKeys.length)) {
     throw contractError('invalid_large_table_rows', 'Private group values must match the configured group keys.');
   }
-  if (config.selector && !Array.isArray(optionRows)) {
+  if (config.selector && (!Array.isArray(optionRows) || optionLabels !== undefined &&
+      (!Array.isArray(optionLabels) || optionLabels.length !== optionRows.length))) {
     throw contractError('invalid_large_table_options', 'Large table options must be an array.');
   }
 
@@ -281,11 +282,11 @@ export function buildLargeTableIndex(table, optionRows = [], {
   const byKey = {};
   const selector = config.selector;
   if (selector) {
-    for (const row of optionRows) {
+    for (const [index, row] of optionRows.entries()) {
       const value = keyValue(own(row, selector.idField));
       if (value === null) continue;
       const key = encodeLargeTableKey(value);
-      const label = cellText(projectCell(own(row, selector.labelField)));
+      const label = cellText(projectCell(optionLabels ? optionLabels[index] : own(row, selector.labelField)));
       if (!options.has(key) || (!options.get(key).label && label)) options.set(key, { key, label, value });
       byKey[key] ??= [];
     }

@@ -109,6 +109,59 @@ test('required domain failures block fresh and checkpoint context, optional fail
   }
 });
 
+test('domain mentions cannot take a name from another intent field or block', async () => {
+  const settings = config();
+  settings.mcp.allowedTools.push('cmdbuild_relation_hints');
+  const { globals: h, calls } = harness([{ name: 'Asset' }]);
+  for (const input of [
+    { ...body('ignored'), assistantContextIntent: { blocks: [{ description: 'Показать домен', entities: 'Asset' }] } },
+    { ...body('ignored'), assistantContextIntent: { context: 'Domain:', blocks: [
+      { description: 'LocatedAt', expectedResult: 'домен' }, { description: 'OwnedBy' }
+    ] } },
+    { mcpContextScope: 'objectFlow', prompt: 'Show the domain', query: 'LocatedAt' }
+  ]) {
+    const result = await h.buildAssistantMcpContext('s', input, settings);
+    assert.deepEqual(plain(result.diagnostics.requestedContextDomainNames), []);
+  }
+  assert.deepEqual(fieldClasses(calls), ['Asset']);
+  assert.ok(!calls.some(({ tool }) => tool === 'cmdbuild_relation_hints'));
+});
+
+test('ordinary prose after domain does not require relation metadata', async () => {
+  const settings = config();
+  settings.mcp.allowedTools.push('cmdbuild_relation_hints');
+  const { globals: h, calls } = harness();
+  for (const text of ['Show the Domain field', 'Filter by domain name', 'Group by domain and owner', 'Domain Name']) {
+    const result = await h.buildAssistantMcpContext('s', body(text), settings);
+    assert.deepEqual(plain(result.diagnostics.requestedContextDomainNames), []);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('explicit domain lists and case-insensitive catalog matches stay required together', async () => {
+  const settings = config();
+  settings.mcp.allowedTools.push('cmdbuild_relation_hints');
+  const { globals: h, calls } = harness([], {}, {
+    mcpReadModelSummary: async () => ({ classes: [], domains: [{ name: 'LocatedAt' }], classCatalog: { complete: true } })
+  });
+  const input = {
+    ...body('ignored'),
+    assistantContextIntent: { blocks: [{
+      description: 'Show the Domain field', entities: 'domain locatedat; домен locatedat',
+      algorithm: 'домен=manager', expectedResult: 'domain "network"'
+    }] },
+    assistantContextDomainNames: ['owner', 'site']
+  };
+  const expected = ['owner', 'site', 'LocatedAt', 'manager', 'network'];
+  await assert.rejects(h.buildAssistantMcpContext('s', input, settings), (error) => {
+    assert.equal(error.statusCode, 422);
+    assert.equal(error.details[0].reason, 'missingDomain');
+    assert.deepEqual(plain(error.details[0].domainNames), expected);
+    return true;
+  });
+  assert.deepEqual(plain(calls[0].args.domainNames), expected);
+});
+
 test('an explicit domain absent from the readable catalog remains required without widening the lookup', async () => {
   const classes = [{ name: 'Asset' }, { name: 'Site' }];
   const reads = [];

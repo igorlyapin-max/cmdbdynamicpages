@@ -190,7 +190,8 @@ async function redisFixture(t) {
   const events = [];
   const snapshotRevocations = [];
   const faults = { runtimeRead: false, snapshotRead: '', timeReplyDelay: 0, beforeCommit: null, commitAck: 'normal',
-    sourceUnavailable: false, sourceCommitFailure: 0, sourceTimeOffset: 0, onSourceMetadata: null, onSourceCheck: null, missPinnedSource: false };
+    sourceUnavailable: false, sourceCommitFailure: 0, sourceTimeOffset: 0, onSourceMetadata: null, onSourceCheck: null,
+    onSourceHit: null, missPinnedSource: false };
   let snapshotReads = 0;
   const sets = new Map();
   const sourceEntries = new Map();
@@ -287,6 +288,7 @@ async function redisFixture(t) {
               (argv[3] === undefined || cached.version && cached.startedAt >= Number(argv[3]));
             sourceEvents.push(fresh ? 'hit' : 'miss');
             if (!fresh) return null;
+            faults.onSourceHit?.(cached);
             if (!cached.version) return JSON.stringify(cached);
             if (argv[1]) {
               cached.retainUntil = Math.max(cached.retainUntil, Math.min(cached.retentionCap, now + Number(argv[1])));
@@ -1630,6 +1632,78 @@ test('paged all-mode links stay row-aligned in public snapshots and dynamic view
   });
 });
 
+test('viewComposer selects the canonical table for preview, Viewer, CSV and snapshot without rewriting the spec', async (t) => {
+  const redis = await redisFixture(t);
+  const output = { name: 'otherView', columns: ['Code'] };
+  const other = { name: 'other', columns: ['Code', 'Description'] };
+  const view = { type: 'enrichRows', purpose: 'viewComposer', from: 'other', as: output.name,
+    columns: [{ path: 'Code', as: 'Code' }] };
+  const visual = { version: 1, mode: 'viewComposer', source: { alias: 'other' },
+    output: { alias: output.name, showOnly: false, columns: [{ field: 'Code' }] } };
+  const spec = { version: 1, steps: [SELECT, { ...SELECT, as: 'other', className: 'Target' }, view],
+    visualModels: [visual], result: { tables: [output, TABLE, other], presentation: { csvExport: true } } };
+  const snapshot = { ...spec, publish: STATIC };
+  const templates = {
+    Projected: spec, Frozen: snapshot,
+    Explicit: { ...spec, result: { tables: [output, { ...TABLE, published: true }, other] } },
+    Mixed: { ...spec, result: { ...spec.result, tables: [{ ...output, presentation: PAGED.presentation }, TABLE, other] } },
+    StepOnly: { ...spec, visualModels: [] },
+    AliasOnly: { ...spec, visualModels: [], visualModel: visual, steps: [SELECT, spec.steps[1], { ...view, purpose: 'derived' }] },
+    Stale: { ...spec, visualModels: [{ ...visual, output: { alias: other.name } }] },
+    Unrelated: { ...spec, result: { tables: [TABLE, other] } }
+  };
+  const mock = await upstream(t, templates, ({ pathname }) => {
+    if (pathname.endsWith('/Asset/cards')) return { data: rows('assets') };
+    if (pathname.endsWith('/Target/cards')) return { data: rows('one', 'two', 'three').map((item) => ({ ...item, Description: 'raw-only' })) };
+  });
+  const request = await backend(t, mock, redis.origin, { CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '2' });
+  const auth = { token: 'editor' };
+  for (const [path, body] of [['/draft/preview', { template: { code: 'Projected', spec } }],
+    ['/templates/Projected/preview', {}], ['/templates/Mixed/run?cmdpTableShell=1', null]]) {
+    const response = await request(path, body ? { ...auth, method: 'POST', body } : auth);
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    const tables = response.json.result.tables;
+    assert.deepEqual(tables.map(({ name }) => name), [output.name, TABLE.name, other.name], path);
+    assert.deepEqual(tables.filter((item) => item.published).map(({ name }) => name), [output.name], path);
+    assert.equal(tables[2].rows[0].Description, 'raw-only');
+    if (path.includes('cmdpTableShell')) {
+      assert.equal(response.json.tableView.kind, 'dynamic');
+      assert.deepEqual(tables[0].rows, []);
+      const page = await togglePage(request, 'templates', 'Mixed', { table: output.name }, auth);
+      assert.equal(page.status, 200, JSON.stringify(page.json));
+      assert.deepEqual(page.json.table.columns, ['Code']);
+      assert.deepEqual(page.json.table.rows[0], { Code: 'one' });
+    } else assert.deepEqual(tables[0].rows[0], { Code: 'one' });
+  }
+  for (const [code, expected] of Object.entries({ Projected: output, Explicit: TABLE, StepOnly: output, AliasOnly: output,
+    Stale: output, Unrelated: other })) {
+    const run = await request('/templates/' + code + '/run?json=true', auth);
+    assert.equal(run.status, 200, JSON.stringify(run.json));
+    assert.deepEqual(run.json.tables.map(({ name }) => name), [expected.name], code);
+    assert.deepEqual(run.json.tables[0].columns.map(({ key }) => key), expected.columns, code);
+  }
+  for (const [collection, code, options] of [['templates', 'Projected', auth], ['public-snapshots', 'Frozen', {}]]) {
+    if (code === 'Frozen') {
+      const published = await publish(request, code, snapshot);
+      assert.equal(published.status, 200, JSON.stringify(published.json));
+      const [key] = [...redis.values.keys()].filter((item) => item.includes(':snapshot:'));
+      const stored = JSON.parse(redis.values.get(key));
+      assert.deepEqual(Object.keys(stored.tableIndexes), [output.name]);
+      assert.deepEqual(stored.result.tables.map((item) => item.columns), [['Code']]);
+    }
+    const shell = await request('/' + collection + '/' + code + '/run?cmdpTableShell=1', options);
+    assert.equal(shell.status, 200, JSON.stringify(shell.json));
+    assert.deepEqual(shell.json.result.tables.map(({ name }) => name), [output.name]);
+    const { viewId, snapshotRevision } = shell.json.tableView;
+    const csv = (table) => togglePage(request, collection, code, { op: 'exportCsv', table, viewId, snapshotRevision }, options);
+    assertCsv(await csv(output.name), ['"Code"', '"one"', '"two"', '"three"']);
+    assert.equal((await csv(other.name)).status, code === 'Frozen' ? 404 : 403);
+  }
+  const saved = await request('/templates/Frozen', auth);
+  assert.equal(saved.json.template.specHash, specHash(snapshot));
+  assert.deepEqual(saved.json.template.spec, snapshot);
+});
+
 test('anonymous run, viewer shell and public paging expose only the canonical table, even with an old index', async (t) => {
   const redis = await redisFixture(t);
   const hidden = { name: 'hidden', columns: ['Code'], presentation: { largeTable: { mode: 'key',
@@ -2805,6 +2879,422 @@ function assertCsv(response, lines) {
   assert.equal(response.csv, '\uFEFF' + lines.join('\r\n') + '\r\n');
 }
 
+async function lookupDisplayFixture(t, baseTable, { published = false, autoPage = false, multiple = false, previousType = 'Models' } = {}) {
+  const redis = await redisFixture(t);
+  const table = { ...baseTable, columns: ['Status', 'PreviousStatus'] };
+  const spec = { version: 1, steps: [SELECT], ...(published ? { publish: STATIC } : {}),
+    result: { tables: [table], presentation: { csvExport: true,
+      tables: [{ name: table.name, lookupDisplay: { Status: 'fullPath' } }] } } };
+  const cards = [
+    { _id: 1, Class: 'Asset', Code: 'A', Status: 17, _Status_description: 'Alpha', PreviousStatus: 18, _PreviousStatus_description: 'Beta' },
+    { _id: 2, Class: 'Asset', Code: 'B', Status: 18, _Status_description: 'Beta', PreviousStatus: 17, _PreviousStatus_description: 'Alpha' }
+  ];
+  const parent = { _id: 11, _type: 'Types', description: 'Laptop' };
+  const catalogs = {
+    Models: [
+      { _id: 17, _type: 'Models', description: 'Alpha', parent_id: 11, parent_type: 'Types' },
+      { _id: 18, _type: 'Models', description: 'Beta', parent_id: 11, parent_type: 'Types' }
+    ],
+    Types: [parent]
+  };
+  const reads = [];
+  const catalogReads = [];
+  const code = { name: 'Code', type: 'string', active: true, _can_read: true };
+  const origin = await upstream(t, { LookupPath: spec }, ({ pathname, searchParams }, token, req) => {
+    reads.push(pathname);
+    if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (pathname.endsWith('/Asset/attributes')) return { data: [code, ...table.columns.map((name) =>
+      ({ name, type: multiple && name === 'Status' ? 'lookupArray' : 'lookup',
+        lookupType: name === 'PreviousStatus' ? previousType : 'Models', active: true, _can_read: true }))] };
+    if (pathname.endsWith('/Asset/cards')) return { data: cards };
+    if (pathname.endsWith('/classes/Target')) return { data: { name: 'Target', active: true, _can_read: true } };
+    if (pathname.endsWith('/Target/attributes')) return { data: [code] };
+    if (pathname.endsWith('/Target/cards')) return { data: rows('B', 'unmatched', 'A') };
+    const type = /\/lookup_types\/(Models|Types|Older)\/values$/.exec(pathname)?.[1];
+    if (!type) return;
+    catalogReads.push(type);
+    const start = Number(searchParams.get('start'));
+    const limit = Number(searchParams.get('limit'));
+    if (req.method !== 'GET' || !searchParams.has('start') || !Number.isInteger(start) || start < 0 ||
+        !Number.isInteger(limit) || limit < 1) return { status: 400 };
+    if (type === 'Types' && token === 'reader') return { status: 403 };
+    return { data: catalogs[type].slice(start, start + limit), total: catalogs[type].length };
+  });
+  t.after(() => assert.deepEqual(reads.filter((path) => /\/(?:values|cards)\/\d+/.test(path)), [],
+    'lookup paths must not trigger individual lookup or card reads'));
+  const startBackend = () => backend(t, origin, redis.origin, {
+    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1', ...(autoPage ? { CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '1' } : {})
+  });
+  return { request: await startBackend(), startBackend, spec, parent, reads, catalogReads, redis, catalogs, cards };
+}
+
+const lookupDisplayRows = (parent) => [
+  { Status: parent + ' \\ Alpha', PreviousStatus: 'Beta' },
+  { Status: parent + ' \\ Beta', PreviousStatus: 'Alpha' }
+];
+
+test('lookupDisplay leaves existing reports on leaf labels without loading dictionaries', async (t) => {
+  const { request, spec, catalogReads } = await lookupDisplayFixture(t, TABLE);
+  delete spec.result.presentation.tables[0].lookupDisplay;
+  const result = await request('/templates/LookupPath/run?json=1', { token: 'editor' });
+  assert.equal(result.status, 200, JSON.stringify(result.json));
+  assert.deepEqual(result.json.tables[0].rows.map((row) => row.Status), ['Alpha', 'Beta']);
+  assert.deepEqual(catalogReads, []);
+});
+
+test('lookupDisplay uses each union branch dictionary even with the same class and overlapping IDs', async (t) => {
+  const { request, spec, catalogs, catalogReads } = await lookupDisplayFixture(t, TABLE, { previousType: 'Older' });
+  catalogs.Older = catalogs.Models.map((item) => ({ ...item, _type: 'Older', parent_id: 12 }));
+  catalogs.Types.push({ _id: 12, _type: 'Types', description: 'Printer' });
+  spec.steps = [{ ...SELECT, as: 'current' }, { ...SELECT, as: 'old' },
+    { type: 'unionRows', from: 'current', with: 'old', as: 'combined', distinct: false,
+      on: [{ left: 'Status', right: 'PreviousStatus', output: 'CommonModel' }] },
+    { type: 'enrichRows', from: 'combined', as: TABLE.name, columns: [{ path: 'CommonModel', as: 'Model' }] }];
+  spec.result.tables = [{ ...TABLE, columns: ['Model'] }];
+  spec.result.presentation.tables = [{ name: TABLE.name, lookupDisplay: { Model: 'fullPath' } }];
+  const result = await request('/templates/LookupPath/run?json=1', { token: 'editor' });
+  assert.equal(result.status, 200, JSON.stringify(result.json));
+  assert.deepEqual(result.json.tables[0].rows.map((row) => row.Model),
+    ['Laptop \\ Alpha', 'Laptop \\ Beta', 'Printer \\ Beta', 'Printer \\ Alpha']);
+  assert.deepEqual(catalogReads, ['Models', 'Types', 'Older']);
+});
+
+test('lookupDisplay preserves translated leaves and other paths in a partially available lookupArray', async (t) => {
+  const { request, cards } = await lookupDisplayFixture(t, TABLE, { multiple: true });
+  Object.assign(cards[0], { Status: [17, 19], _Status_description: ['Alpha', 'Missing'],
+    _Status_description_translation: ['Альфа', ''] });
+  Object.assign(cards[1], { Status: [17], _Status_description: ['Alpha'] });
+  const result = await request('/templates/LookupPath/run?json=1', { token: 'editor' });
+  assert.equal(result.status, 200, JSON.stringify(result.json));
+  assert.deepEqual(result.json.tables[0].rows.map((row) => row.Status), ['Laptop \\ Альфа, Missing', 'Laptop \\ Alpha']);
+});
+
+test('lookupDisplay preserves lookupArray order, column separator and empty values in a final projection', async (t) => {
+  const { request, spec, cards, catalogReads } = await lookupDisplayFixture(t, TABLE, { multiple: true });
+  Object.assign(cards[0], { Status: [18, 17], _Status_description: ['Beta', 'Alpha'] });
+  Object.assign(cards[1], { Status: [], _Status_description: [] });
+  spec.steps = [{ ...SELECT, as: 'assets' }, {
+    type: 'enrichRows', purpose: 'viewComposer', from: 'assets', as: TABLE.name,
+    columns: [{ path: 'Status', as: 'Status', separator: ' / ' }]
+  }];
+  spec.result.tables[0] = { ...TABLE, columns: ['Status'], presentation: { lookupDisplay: { Status: 'fullPath' } } };
+  delete spec.result.presentation.tables;
+  const result = await request('/templates/LookupPath/run?json=1', { token: 'editor' });
+  assert.equal(result.status, 200, JSON.stringify(result.json));
+  assert.deepEqual(result.json.tables[0].rows, [{ Status: 'Laptop \\ Beta / Laptop \\ Alpha' }, { Status: '' }]);
+  assert.deepEqual(catalogReads, ['Models', 'Types']);
+});
+
+for (const source of [TABLE.name, 'assets']) {
+  test('lookupDisplay uses paths as labels but raw ids for selection and grouping from ' + source, async (t) => {
+    const largeTable = { mode: 'key', groupKeys: ['Status'],
+      selector: { kind: 'result', source, idField: 'Status', labelField: 'Status', matchField: 'Status' } };
+    const { request, spec, catalogs, cards } = await lookupDisplayFixture(t, { ...TABLE, presentation: { largeTable } });
+    if (source !== TABLE.name) {
+      spec.steps = [{ ...SELECT, as: source }, {
+        type: 'enrichRows', purpose: 'viewComposer', from: source, as: TABLE.name,
+        columns: spec.result.tables[0].columns.map((path) => ({ path, as: path }))
+      }];
+    }
+    catalogs.Types.push({ _id: 12, _type: 'Types', description: 'Printer' });
+    Object.assign(catalogs.Models[1], { parent_id: 12, description: 'Alpha' });
+    cards[1]._Status_description = 'Alpha';
+    const page = (query) => togglePage(request, 'templates', 'LookupPath', query, { token: 'editor' });
+    const options = await page({ op: 'options' });
+    assert.equal(options.status, 200, JSON.stringify(options.json));
+    assert.deepEqual(options.json.items.map(({ label }) => label).sort(), ['Laptop \\ Alpha', 'Printer \\ Alpha']);
+    for (const { key, label } of options.json.items) {
+      const result = await page({ key, view: 'summary' });
+      assert.equal(result.status, 200, JSON.stringify(result.json));
+      assert.equal(result.json.total, 1);
+      assert.equal(result.json.table.rows[0].Status, label);
+      const details = await page({ key, viewId: result.json.viewId, view: 'rows', search: label.split(' ')[0] });
+      assert.equal(details.status, 200, JSON.stringify(details.json));
+      assert.equal(details.json.total, 1);
+      assert.equal(details.json.table.rows[0].Status, label);
+    }
+  });
+}
+
+test('lookupDisplay follows the right lookup through matchRows and an enrichRows alias', async (t) => {
+  const { request, spec, catalogReads } = await lookupDisplayFixture(t, TABLE);
+  spec.steps = [
+    { ...SELECT, as: 'left', className: 'Target' },
+    { ...SELECT, as: 'right', columns: ['Code', 'Status'] },
+    { type: 'matchRows', from: 'left', with: 'right', as: 'matched', rightPrefix: 'right_',
+      rules: [{ leftColumn: 'Code', operator: 'equals', rightColumn: 'Code' }] },
+    { type: 'enrichRows', from: 'matched', as: 'items', columns: [{ path: 'right_Status', as: 'Model' }] }
+  ];
+  spec.result = { tables: [{ ...TABLE, columns: ['Code', 'Model'] }],
+    presentation: { tables: [{ name: TABLE.name, lookupDisplay: { Model: 'fullPath' } }] } };
+  const response = await request('/templates/LookupPath/run?json=1', { token: 'editor' });
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  assert.deepEqual(response.json.tables[0].rows, [
+    { Code: 'B', Model: 'Laptop \\ Beta' }, { Code: 'A', Model: 'Laptop \\ Alpha' }
+  ]);
+  assert.deepEqual(catalogReads, ['Models', 'Types']);
+});
+
+test('lookupDisplay hits both Redis catalog sources across result keys and reloads them on forceRefresh', async (t) => {
+  const { request, startBackend, spec, redis, catalogReads, parent } = await lookupDisplayFixture(t, TABLE);
+  spec.params = { asset: { type: 'string', required: true } };
+  spec.steps = [{ ...SELECT, as: 'assets' }, { type: 'filterRows', from: 'assets', as: 'items',
+    filters: [{ field: 'Code', op: 'equals', valueParam: 'asset' }] }];
+  const otherBackend = await startBackend();
+  const run = async (client, asset, forceRefresh = false) => {
+    const response = await client('/templates/LookupPath/run?json=1', {
+      token: 'editor', method: 'POST', body: { params: { asset }, forceRefresh }
+    });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    const { cache } = response.json;
+    assert.equal(cache.backend, 'redis');
+    assert.equal(cache.status, forceRefresh ? 'force-refresh' : 'miss', JSON.stringify(cache));
+    assert.ok(cache.key);
+    return response.json;
+  };
+  const first = await run(request, 'A');
+  assert.equal(first.cache.sourceStatus, 'miss');
+  assert.deepEqual(first.tables[0].rows, [lookupDisplayRows('Laptop')[0]]);
+  assert.deepEqual(catalogReads, ['Models', 'Types']);
+
+  // A card-list hit alone is not evidence that either lookup catalog came from Redis.
+  const hits = [];
+  redis.faults.onSourceHit = ({ value }) => {
+    if (Array.isArray(value) && value[0]?.label) hits.push(value.map((entry) => entry.label));
+  };
+  parent.description = 'Notebook';
+  const second = await run(otherBackend, 'B');
+  assert.notEqual(second.cache.key, first.cache.key);
+  assert.equal(second.cache.sourceStatus, 'hit');
+  assert.deepEqual(hits, [['Alpha', 'Beta'], ['Laptop']]);
+  assert.deepEqual(second.tables[0].rows, [lookupDisplayRows('Laptop')[1]]);
+  assert.deepEqual(catalogReads, ['Models', 'Types']);
+
+  const refreshed = await run(otherBackend, 'B', true);
+  assert.equal(refreshed.cache.sourceStatus, 'miss');
+  assert.deepEqual(refreshed.tables[0].rows, [lookupDisplayRows('Notebook')[1]]);
+  assert.deepEqual(catalogReads, ['Models', 'Types', 'Models', 'Types']);
+});
+
+async function lookupAccessFixture(t, redis) {
+  const session = { username: 'editor', role: 'Reader', tenant: 'main', language: 'en', locale: 'en-US',
+    multigroup: false, rolePrivileges: { readTypes: true } };
+  const access = { types: true };
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' }, steps: [SELECT], result: {
+    tables: [{ name: 'items', columns: ['Status'] }],
+    presentation: { tables: [{ name: 'items', lookupDisplay: { Status: 'fullPath' } }] }
+  } };
+  const catalogReads = [];
+  const origin = await upstream(t, { LookupAccess: spec }, ({ pathname }) => {
+    if (pathname.endsWith('/sessions/current')) return { data: session };
+    if (pathname.endsWith('/classes/Hidden')) return { status: 403 };
+    if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (pathname.endsWith('/Asset/attributes')) return { data: ['Status', 'Restricted'].map((name) => ({
+      name, type: 'lookup', lookupType: 'Models', active: true, _can_read: name === 'Status'
+    })) };
+    if (pathname.endsWith('/Asset/cards')) return { data: [
+      { _id: 1, Class: 'Asset', Status: 17, _Status_description: 'Alpha', Restricted: 16, _Restricted_description: 'Private' }
+    ] };
+    if (pathname.endsWith('/lookup_types/Models/values')) {
+      catalogReads.push('Models');
+      return { data: [
+        { _id: 17, description: 'Alpha', parent_id: 16, parent_type: 'Models' },
+        { _id: 16, description: 'Series', parent_id: 11, parent_type: 'Types' }
+      ] };
+    }
+    if (pathname.endsWith('/lookup_types/Types/values')) {
+      catalogReads.push('Types');
+      return access.types ? { data: [{ _id: 11, description: 'Laptop' }] } : { status: 403 };
+    }
+  });
+  const request = await backend(t, origin, redis?.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = async () => {
+    const response = await request('/templates/LookupAccess/run', { token: 'editor' });
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    return response.json;
+  };
+  return { session, access, spec, catalogReads, run, request };
+}
+
+test('lookupDisplay scopes permissionOnly results, generations and catalogs to current privileges', async (t) => {
+  const redis = await redisFixture(t);
+  const { session, access, catalogReads, run } = await lookupAccessFixture(t, redis);
+  const original = { ...session };
+  const generations = () => [...redis.values.keys()].filter((key) => key.includes(':runtime-result-generation:'));
+  const allowed = await run();
+  assert.deepEqual(allowed.result.tables[0].rows, [{ Status: 'Laptop \\ Series \\ Alpha' }]);
+  assert.equal((await run()).cache.status, 'hit');
+  assert.equal(generations().length, 1);
+  assert.deepEqual(catalogReads, ['Models', 'Types']);
+  access.types = false;
+  for (const change of [{ multigroup: true }, { rolePrivileges: { readTypes: false } }, { language: 'ru' },
+    { locale: 'en-GB' }, { role: 'Viewer' }, { tenant: 'other' }, { username: 'reader' }]) {
+    Object.assign(session, original, change);
+    const count = generations().length;
+    catalogReads.length = 0;
+    const restricted = await run();
+    assert.deepEqual(restricted.result.tables[0].rows, [{ Status: 'Series \\ Alpha' }]);
+    assert.doesNotMatch(JSON.stringify(restricted), /Laptop/);
+    assert.equal(restricted.cache.status, 'bypass');
+    assert.equal(generations().length, count + 1);
+    assert.deepEqual(catalogReads, ['Models', 'Types']);
+  }
+});
+
+test('lookupDisplay leaf preserves the existing per-user result scope', async (t) => {
+  const { session, spec, catalogReads, run } = await lookupAccessFixture(t);
+  spec.cache.shareMode = 'user';
+  spec.result.presentation.tables[0].lookupDisplay.Status = 'leaf';
+  const first = await run();
+  assert.equal(first.cache.status, 'miss');
+  session.rolePrivileges = { readTypes: false };
+  session.multigroup = true;
+  const second = await run();
+  assert.equal(second.cache.status, 'hit');
+  assert.equal(second.cache.key, first.cache.key);
+  assert.deepEqual(catalogReads, []);
+});
+
+test('lookupDisplay expires the same user page owner when the permission scope changes', async (t) => {
+  const { request, spec, session } = await lookupAccessFixture(t);
+  spec.result.tables[0].presentation = PAGED.presentation;
+  const page = (viewId) => togglePage(request, 'templates', 'LookupAccess', { viewId }, { token: 'editor' });
+  const first = await page();
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  const { viewId } = first.json;
+  assert.ok(viewId);
+  assert.equal((await page(viewId)).status, 200);
+  session.rolePrivileges = { readTypes: false };
+  assert.equal((await page(viewId)).status, 409);
+  session.rolePrivileges = { readTypes: true };
+  session.multigroup = true;
+  assert.equal((await page(viewId)).status, 409);
+});
+
+test('lookupDisplay keeps only proven named metadata in a partial visibilityHash report', async (t) => {
+  const { spec, run } = await lookupAccessFixture(t);
+  spec.cache.scopeMode = 'visibilityHash';
+  spec.steps.push({ ...SELECT, className: 'Hidden', as: 'denied' });
+  spec.result.tables[0].columns.push('Restricted');
+  spec.result.tables[0].columnLabels = { Status: 'Model', Restricted: 'Private' };
+  spec.result.tables.push({ ...TABLE, name: 'denied' });
+  spec.result.presentation.tables[0].lookupDisplay.Restricted = 'fullPath';
+  spec.result.presentation.tables.push({ name: 'denied', title: 'Private' });
+  for (const status of ['miss', 'hit']) {
+    const { result, cache } = await run();
+    assert.equal(cache.status, status);
+    assert.deepEqual(result.reportAccess, { partial: true, unavailableBlocks: 1 });
+    assert.deepEqual(result.presentation.tables, [{ name: 'items', lookupDisplay: { Status: 'fullPath' } }]);
+    assert.deepEqual(result.tables.map(({ columns, columnLabels, rows }) => ({ columns, columnLabels, rows })), [
+      { columns: ['Status'], columnLabels: { Status: 'Model' }, rows: [{ Status: 'Laptop \\ Series \\ Alpha' }] }
+    ]);
+    assert.doesNotMatch(JSON.stringify(result), /Restricted|Private/);
+  }
+});
+
+test('lookupDisplay retries an incomplete hierarchy without Redis before caching the complete path', async (t) => {
+  const { access, catalogReads, run } = await lookupAccessFixture(t);
+  access.types = false;
+  const partial = await run();
+  assert.deepEqual(partial.result.tables[0].rows, [{ Status: 'Series \\ Alpha' }]);
+  assert.equal(partial.cache.status, 'bypass');
+  access.types = true;
+  const complete = await run();
+  assert.equal(complete.cache.backend, 'memory');
+  assert.equal(complete.cache.status, 'miss');
+  assert.deepEqual(complete.result.tables[0].rows, [{ Status: 'Laptop \\ Series \\ Alpha' }]);
+  assert.equal((await run()).cache.status, 'hit');
+  assert.deepEqual(catalogReads, ['Models', 'Types', 'Models', 'Types']);
+});
+
+test('lookupDisplay isolates cached parent labels across users on a Types 403', async (t) => {
+  const { request, catalogReads } = await lookupDisplayFixture(t, TABLE);
+  const run = (token) => request('/templates/LookupPath/run?json=1', { token });
+  const allowed = await run('editor');
+  assert.equal(allowed.status, 200, JSON.stringify(allowed.json));
+  assert.deepEqual(allowed.json.tables[0].rows, lookupDisplayRows('Laptop'));
+  assert.equal((await run('editor')).json.cache.status, 'hit');
+  assert.deepEqual(catalogReads, ['Models', 'Types']);
+  const restricted = await run('reader');
+  assert.equal(restricted.status, 200, JSON.stringify(restricted.json));
+  assert.deepEqual(catalogReads, ['Models', 'Types', 'Models', 'Types']);
+  assert.doesNotMatch(JSON.stringify(restricted.json), /Laptop/);
+  assert.deepEqual(restricted.json.tables[0].rows, [
+    { Status: 'Alpha', PreviousStatus: 'Beta' }, { Status: 'Beta', PreviousStatus: 'Alpha' }
+  ]);
+});
+
+async function assertLookupDisplayPage(page, parent) {
+  const second = await page({ offset: 1, limit: 1 });
+  assert.equal(second.status, 200, JSON.stringify(second.json));
+  assert.equal(second.json.total, 2);
+  const expected = lookupDisplayRows(parent);
+  assert.deepEqual(second.json.table.rows, expected.slice(1));
+  assertCsv(await page({ op: 'exportCsv' }), ['"Status";"PreviousStatus"',
+    ...expected.map(({ Status, PreviousStatus }) => '"' + Status + '";"' + PreviousStatus + '"')]);
+}
+
+for (const autoPage of [false, true]) {
+  test('lookupDisplay keeps per-column paths through Redis hits and forceRefresh: ' +
+    (autoPage ? 'automatic pages and CSV' : 'ordinary JSON'), async (t) => {
+    const { request, parent } = await lookupDisplayFixture(t, TABLE, { autoPage });
+    const path = '/templates/LookupPath/run?' + (autoPage ? 'cmdpTableShell=1' : 'json=1');
+    const run = async (status, label) => {
+      const response = await request(path, { token: 'editor',
+        ...(status === 'force-refresh' ? { method: 'POST', body: { forceRefresh: true } } : {}) });
+      assert.equal(response.status, 200, JSON.stringify(response.json));
+      const { cache, tables, tableView } = response.json;
+      assert.equal(cache.status, status, JSON.stringify(cache));
+      assert.equal(cache.backend, 'redis');
+      if (!autoPage) return assert.deepEqual(tables[0].rows, lookupDisplayRows(label));
+      assert.ok(tableView?.viewId);
+      await assertLookupDisplayPage((query) => togglePage(request, 'templates', 'LookupPath',
+        { viewId: tableView.viewId, ...query }, { token: 'editor' }), label);
+    };
+    await run('miss', 'Laptop');
+    parent.description = 'Notebook';
+    await run('hit', 'Laptop');
+    await run('force-refresh', 'Notebook');
+    await run('hit', 'Notebook');
+  });
+}
+
+test('lookupDisplay resolves explicit largeTable rows and CSV again after forceRefresh', async (t) => {
+  const { request, parent } = await lookupDisplayFixture(t, PAGED);
+  const page = (query) => togglePage(request, 'templates', 'LookupPath', query, { token: 'editor' });
+  const checkView = async (label) => {
+    const first = await page({ limit: 1 });
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    assert.deepEqual(first.json.table.rows, lookupDisplayRows(label).slice(0, 1));
+    const { viewId } = first.json;
+    assert.ok(viewId);
+    await assertLookupDisplayPage((query) => page({ viewId, ...query }), label);
+    return viewId;
+  };
+  const viewId = await checkView('Laptop');
+  parent.description = 'Notebook';
+  const fresh = await request('/templates/LookupPath/run?cmdpTableShell=1',
+    { token: 'editor', method: 'POST', body: { forceRefresh: true } });
+  assert.equal(fresh.status, 200, JSON.stringify(fresh.json));
+  assert.equal((await page({ viewId })).status, 409);
+  await checkView('Notebook');
+});
+
+test('lookupDisplay publishes resolved largeTable rows and CSV without live lookup reads', async (t) => {
+  const { request, spec, parent, reads } = await lookupDisplayFixture(t, PAGED, { published: true });
+  const published = await publish(request, 'LookupPath', spec);
+  assert.equal(published.status, 200, JSON.stringify(published.json));
+  const before = reads.length;
+  parent.description = 'Notebook';
+  const shell = await request('/public-snapshots/LookupPath/run?cmdpTableShell=1');
+  assert.equal(shell.status, 200, JSON.stringify(shell.json));
+  const { snapshotRevision } = shell.json.tableView;
+  assert.ok(snapshotRevision);
+  await assertLookupDisplayPage((query) => togglePage(request, 'public-snapshots', 'LookupPath',
+    { snapshotRevision, ...query }), 'Laptop');
+  assert.equal(reads.length, before, 'anonymous pages and CSV must use only the published snapshot');
+});
+
 test('exportCsv reads every sorted row for one public snapshot key without applying search', async (t) => {
   const redis = await redisFixture(t);
   const spec = toggleSpec('key');
@@ -2853,6 +3343,91 @@ test('exportCsv reads every sorted row for one public snapshot key without apply
   assert.equal(stale.status, 409);
   assert.equal(stale.json.reason, 'table_snapshot_changed');
   assert.equal(calls.length, after, 'stale CSV must not contact CMDBuild');
+});
+
+test('exportCsv retains selector diagnostics and labels when only the dynamic key list was truncated', async (t) => {
+  const spec = { version: 1, steps: [
+    { ...SELECT, as: 'choices', title: 'Available assets', className: 'Target', limit: 2 },
+    { ...SELECT, title: 'Asset details' }
+  ], result: { presentation: { csvExport: true }, tables: [{ ...TABLE, presentation: { largeTable: {
+    mode: 'key', selector: { kind: 'result', source: 'choices', idField: 'Code', labelField: 'Description', matchField: 'Code' }
+  } } }] } };
+  const origin = await upstream(t, { CsvSelector: spec }, ({ pathname }) => {
+    if (pathname.endsWith('/Target/cards')) return { data: [
+      { _id: 1, Code: 'A', Description: 'First' }, { _id: 2, Code: 'B', Description: 'Second' }
+    ], total: 3 };
+    if (pathname.endsWith('/Asset/cards')) return { data: rows('B') };
+  });
+  const request = await backend(t, origin);
+  const page = (query) => togglePage(request, 'templates', 'CsvSelector', query, { token: 'editor' });
+  const options = await page({ op: 'options' });
+  assert.equal(options.status, 200, JSON.stringify(options.json));
+  const { key } = options.json.items.find(({ label }) => label === 'Second');
+  const selected = await page({ key });
+  assert.equal(selected.status, 200, JSON.stringify(selected.json));
+  assert.deepEqual(selected.json.selectedOption, { key, label: 'Second' });
+  assert.deepEqual(selected.json.table.rows, [{ Code: 'B' }]);
+  assert.equal(selected.json.incomplete, true);
+  const download = await page({ key, viewId: selected.json.viewId, op: 'exportCsv' });
+  assert.equal(download.status, 422);
+  assert.equal(download.json.reason, 'table_result_incomplete');
+  assert.deepEqual(download.json.diagnostics?.limits.map((item) => [
+    item.phase, item.table, item.stepAlias, item.stepLabel, item.sourceLabel, item.limitName, item.observed, item.total, item.effectiveLimit
+  ]), [['selector', 'items', 'choices', 'Available assets', 'Asset details', 'maxSelectionScanRows', 2, 3, 2]]);
+});
+
+test('exportCsv preserves the selected lookup path for a non-first dynamic key', async (t) => {
+  const largeTable = { mode: 'key', selector: {
+    kind: 'result', source: 'items', idField: 'Status', labelField: 'Status', matchField: 'Status'
+  } };
+  const { request } = await lookupDisplayFixture(t, { ...TABLE, presentation: { largeTable } });
+  const page = (query) => togglePage(request, 'templates', 'LookupPath', query, { token: 'editor' });
+  const options = await page({ op: 'options' });
+  assert.equal(options.status, 200, JSON.stringify(options.json));
+  const second = lookupDisplayRows('Laptop')[1];
+  const { key } = options.json.items.find(({ label }) => label === second.Status);
+  const selected = await page({ key });
+  assert.equal(selected.status, 200, JSON.stringify(selected.json));
+  assert.deepEqual(selected.json.selectedOption, { key, label: second.Status });
+  assert.deepEqual(selected.json.table.rows, [second]);
+  assertCsv(await page({ key, viewId: selected.json.viewId, op: 'exportCsv' }),
+    ['"Status";"PreviousStatus"', '"' + second.Status + '";"Alpha"']);
+});
+
+test('exportCsv and snapshot publication report the combined subclass scan budget and keep the old revision', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = { version: 1, steps: [{ ...SELECT, scanLimit: 5 }],
+    result: { presentation: { csvExport: true }, tables: [TABLE] } };
+  const published = { ...spec, publish: STATIC };
+  const classes = [{ name: 'Asset', active: true, prototype: true },
+    ...['First', 'Second'].map((name) => ({ name, parent: 'Asset', active: true }))];
+  let second = rows('D');
+  const origin = await upstream(t, { CsvSubclasses: spec, PublishedSubclasses: published }, ({ pathname, searchParams }) => {
+    if (pathname.endsWith('/classes')) return { data: classes };
+    if (pathname.endsWith('/First/cards')) return { data: rows('A', 'B', 'C') };
+    if (pathname.endsWith('/Second/cards')) return { data: second.slice(0, Number(searchParams.get('limit'))), total: second.length };
+  });
+  const request = await backend(t, origin, redis.origin, { CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '2' });
+  const initial = await publish(request, 'PublishedSubclasses', published);
+  assert.equal(initial.status, 200, JSON.stringify(initial.json));
+  const before = await request('/public-snapshots/PublishedSubclasses/run?cmdpTableShell=1');
+  assert.equal(before.status, 200, JSON.stringify(before.json));
+  second = rows('D', 'E', 'F', 'G');
+  const run = await request('/templates/CsvSubclasses/run?cmdpTableShell=1', { token: 'editor' });
+  assert.equal(run.status, 200, JSON.stringify(run.json));
+  const { result, tableView } = run.json;
+  const [scan] = result.limitDiagnostics;
+  assert.deepEqual([scan.limitName, scan.returned, scan.total, scan.configuredLimit], ['maxSelectionScanRows', 5, 7, 5]);
+  const download = await togglePage(request, 'templates', 'CsvSubclasses',
+    { op: 'exportCsv', viewId: tableView.viewId }, { token: 'editor' });
+  const replacement = await publish(request, 'PublishedSubclasses', published);
+  for (const response of [download, replacement]) {
+    assert.equal(response.status, 422, JSON.stringify(response.json));
+    assert.equal(response.json.reason, 'table_result_incomplete');
+    const [limit] = response.json.diagnostics.limits;
+    assert.deepEqual([limit.limitName, limit.observed, limit.total, limit.effectiveLimit], ['maxSelectionScanRows', 5, 7, 5]);
+  }
+  assert.deepEqual(await request('/public-snapshots/PublishedSubclasses/run?cmdpTableShell=1'), before);
 });
 
 test('exportCsv reuses only the current session view for dynamic summaries and rows', async (t) => {

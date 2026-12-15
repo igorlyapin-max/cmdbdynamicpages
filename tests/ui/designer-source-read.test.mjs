@@ -653,6 +653,303 @@ test('Designer keeps an empty table title and a hidden subtable key across secti
   ] } });
 });
 
+async function saveLookupTemplate(page) {
+  const [saved] = await Promise.all([
+    page.waitForResponse((response) => response.request().method() === 'PUT'),
+    action(page, 'save-template').click()
+  ]);
+  return (await saved.json()).template;
+}
+
+function assertLookupDisplay(spec, expected) {
+  const [table] = spec.result.tables;
+  const named = spec.result.presentation.tables.find((item) => item.name === table.name);
+  assert.deepEqual(named?.lookupDisplay, expected);
+  assert.deepEqual(table.presentation?.lookupDisplay, expected);
+  return named;
+}
+
+test('Designer lookup display offers a union output only when both inputs are lookups', async () => {
+  const source = template({ id: 1, parameterized: false });
+  const catalog = { limits: { includeAttributes: true }, classes: [{ name: 'Asset', attributes: [
+    { name: 'Status', type: 'lookup', lookupType: 'Models' },
+    { name: 'PreviousStatus', type: 'lookup', lookupType: 'Older' }, { name: 'Code', type: 'string' }
+  ] }] };
+  source.spec.steps = [{ type: 'selectCards', as: 'current', className: 'Asset' },
+    { type: 'selectCards', as: 'old', className: 'Asset' },
+    { type: 'unionRows', from: 'current', with: 'old', as: 'items', on: [
+      { left: 'Status', right: 'PreviousStatus', output: 'CommonModel' },
+      { left: 'PreviousStatus', right: 'Code', output: 'Mixed' }
+    ] }];
+  source.spec.result.tables = [{ name: 'items', columns: ['CommonModel', 'Mixed'] }];
+  await withDesigner({ width: 1280, height: 900 }, 'ru', async ({ page, seed }) => {
+    await seed(source, 'visualization');
+    const display = page.locator('[data-visualization-field="lookupDisplay"]');
+    assert.equal(await display.count(), 1);
+    await display.selectOption('fullPath');
+    assertLookupDisplay((await saveLookupTemplate(page)).spec, { CommonModel: 'fullPath' });
+  }, { catalog });
+});
+
+test('Designer lookup display is independent of links for direct, Source_, reference and aliased columns in RU and EN', async () => {
+  const source = template({ id: 1, parameterized: false });
+  const columns = ['Code', 'State', 'Tags', 'Source_Region', 'Owner', 'Owner.Kind', 'OwnerScopes', 'Owner.Name', 'Hidden', 'Unknown'];
+  const catalog = { limits: { includeAttributes: true }, classes: [
+    { name: 'Asset', attributes: [{ name: 'Region', type: 'lookup', lookupType: 'Regions' }] },
+    { name: 'Room', attributes: [
+      { name: 'State', type: 'lookup', lookupType: 'States' }, { name: 'Tags', type: 'lookupArray', lookupType: 'Tags' },
+      { name: 'Owner', type: 'reference', targetClass: 'Person' }, { name: 'Hidden', type: 'lookup', _can_read: false }
+    ] },
+    { name: 'Person', attributes: [
+      { name: 'Kind', type: 'lookup', lookupType: 'Kinds' }, { name: 'Scopes', type: 'lookupArray', lookupType: 'Scopes' },
+      { name: 'Name', type: 'string' }
+    ] }
+  ] };
+  source.spec.steps.push({ type: 'expandRelations', from: alias, as: 'rooms', targetClass: 'Room' },
+    { type: 'enrichRows', purpose: 'viewComposer', from: 'rooms', as: 'roomsView',
+      columns: columns.map((as) => ({ path: as === 'OwnerScopes' ? 'Owner.Scopes' : as, as })) });
+  source.spec.result.tables = [{ name: 'roomsView', columns }];
+  source.spec.result.presentation = { tables: [{ name: 'roomsView', lookupDisplay: { State: 'leaf', Source_Region: 'fullPath' } }] };
+  await withDesigner({ width: 1280, height: 900 }, 'ru', async ({ page, seed, calls }) => {
+    const panel = page.locator('[data-visualization-lookups]');
+    const controls = panel.getByRole('combobox');
+    const field = (column) => panel.locator('select[data-column="' + column + '"]');
+    const mode = page.locator('[data-visualization-link-row][data-column="State"] [data-visualization-link-field="mode"]');
+    const eligible = ['State', 'Tags', 'Source_Region', 'Owner.Kind', 'OwnerScopes'];
+    const checkPanel = async (ru) => {
+      const width = page.viewportSize().width;
+      const title = ru ? 'Отображение справочника' : 'Lookup display';
+      await assertVisible(panel.getByRole('heading', { name: title }), width);
+      assert.deepEqual(await controls.evaluateAll((items) => items.map((item) => item.dataset.column)), eligible);
+      for (const column of eligible) await assertVisible(field(column), width);
+      assert.deepEqual(await field('Tags').locator('option').allTextContents(),
+        ru ? ['Только значение', 'Полная иерархия'] : ['Value only', 'Full hierarchy']);
+      const help = panel.getByRole('button', { name: new RegExp(title) });
+      await help.click();
+      const tooltip = panel.getByRole('tooltip');
+      await assertVisible(tooltip, width);
+      const box = await tooltip.boundingBox();
+      assert.ok(box.y >= 0 && box.y + box.height <= page.viewportSize().height);
+      assert.match(await tooltip.innerText(), ru
+        ? /родительские.*не влияет на фильтры и сопоставление.*Одноуровневые.*без изменений/
+        : /parents.*does not affect filters or matching.*Single-level lookups stay unchanged/);
+      await help.press('Escape');
+      await tooltip.waitFor({ state: 'hidden' });
+      assert.ok(await help.evaluate((button) => button === document.activeElement));
+    };
+    await seed(source, 'visualization');
+    await checkPanel(true);
+    assert.equal(await field('State').inputValue(), 'leaf');
+    assert.equal(await field('Tags').inputValue(), 'leaf');
+    assert.equal(await field('Source_Region').inputValue(), 'fullPath');
+    for (const column of eligible) await field(column).selectOption('fullPath');
+    await mode.selectOption('text');
+    await section(page, 'template').click();
+    await section(page, 'visualization').click();
+    assert.equal(await field('State').inputValue(), 'fullPath');
+    assert.equal(calls.length, 0);
+    const saved = await saveLookupTemplate(page);
+    const full = Object.fromEntries(eligible.map((column) => [column, 'fullPath']));
+    const named = assertLookupDisplay(saved.spec, full);
+    assert.deepEqual(Object.keys(named.columnLinks), ['State']);
+    assert.equal(named.columnLinks.State.mode, 'text');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await seed(saved, 'visualization', false, 'en');
+    await checkPanel(false);
+    for (const column of eligible) assert.equal(await field(column).inputValue(), 'fullPath');
+    for (const column of eligible) await field(column).selectOption('leaf');
+    const cleared = await saveLookupTemplate(page);
+    assert.deepEqual(assertLookupDisplay(cleared.spec, undefined).columnLinks, named.columnLinks);
+  }, { catalog });
+});
+
+test('Designer lookup display follows Final data and prunes removed columns on both presentation levels', async () => {
+  const source = template({ id: 1, parameterized: false });
+  source.spec.result.tables[0].columns = ['Code', 'State', 'Tags'];
+  const catalog = { limits: { includeAttributes: true }, classes: [{ name: 'Asset', attributes: [
+    { name: 'State', type: 'lookup', lookupType: 'States' }, { name: 'Tags', type: 'lookupArray', lookupType: 'Tags' }
+  ] }] };
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    await seed(source, 'visualization');
+    const display = page.locator('[data-visualization-field="lookupDisplay"]');
+    for (const field of await display.all()) await field.selectOption('fullPath');
+    const original = await saveLookupTemplate(page);
+    const named = assertLookupDisplay(original.spec, { State: 'fullPath', Tags: 'fullPath' });
+    assert.equal(named.columnLinks, undefined);
+    const remove = async (template, field) => {
+      await seed(template, 'final-view');
+      const row = page.locator('[data-view-column-row]').filter({ has: page.locator('[data-view-column-field="field"][value="' + field + '"]') });
+      await action(row, 'clear-view-column-row').click();
+      return saveLookupTemplate(page);
+    };
+    const first = await remove(original, 'Tags');
+    assert.equal(first.spec.result.tables[0].name, 'assetsView');
+    assert.deepEqual(first.spec.result.tables[0].columns, ['Code', 'State']);
+    assertLookupDisplay(first.spec, { State: 'fullPath' });
+    assert.deepEqual(first.spec.result.presentation.tables.map((item) => item.name), ['assetsView']);
+    await seed(first, 'visualization');
+    assert.equal(await display.inputValue(), 'fullPath');
+    const last = await remove(first, 'State');
+    assertLookupDisplay(last.spec, undefined);
+    for (const model of [last.spec.visualModel, ...last.spec.visualModels]) {
+      if (model?.mode === 'presentation') assert.ok(model.presentation.tables.every((item) => !item.lookupDisplay));
+    }
+    await seed(last, 'visualization');
+    assert.equal(await display.count(), 0);
+    assert.equal(await page.locator('[data-visualization-lookups]').isVisible(), false);
+  }, { catalog });
+});
+
+test('Designer lookup display keeps sibling settings when Final data showOnly is false', async () => {
+  const source = template({ id: 1, parameterized: false });
+  const columns = ['Code', 'State'];
+  const otherTable = { name: 'other', columns: ['Tags'], presentation: { lookupDisplay: { Tags: 'fullPath' } } };
+  const otherNamed = { name: 'other', title: 'Other table', lookupDisplay: { Tags: 'fullPath' } };
+  source.spec.steps.push({ type: 'selectCards', className: 'Asset', as: 'other' },
+    { type: 'enrichRows', purpose: 'viewComposer', from: alias, as: 'assetsView', columns });
+  source.spec.visualModels = [{ version: 1, mode: 'viewComposer', source: { alias },
+    output: { alias: 'assetsView', showOnly: false, columns: columns.map((field) => ({ field })) } }];
+  source.spec.result.tables = [{ name: 'assetsView', title: 'Assets', columns, presentation: { lookupDisplay: { State: 'fullPath' } } }, otherTable];
+  source.spec.result.presentation = { tables: [{ name: 'assetsView', lookupDisplay: { State: 'fullPath' } }, otherNamed] };
+  const catalog = { limits: { includeAttributes: true }, classes: [{ name: 'Asset', attributes: [
+    { name: 'State', type: 'lookup', lookupType: 'States' }, { name: 'Tags', type: 'lookupArray', lookupType: 'Tags' }
+  ] }] };
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    function assertSibling(spec) {
+      assert.equal(spec.visualModels.find((item) => item.mode === 'viewComposer').output.showOnly, false);
+      assert.deepEqual(spec.result.tables.find((item) => item.name === 'other'), otherTable);
+      assert.deepEqual(spec.result.presentation.tables.find((item) => item.name === 'other'), otherNamed);
+    }
+    await seed(source, 'final-view');
+    const stateRow = page.locator('[data-view-column-row]').filter({ has: page.locator('[data-view-column-field="field"][value="State"]') });
+    await action(stateRow, 'clear-view-column-row').click();
+    const applied = await saveLookupTemplate(page);
+    assertSibling(applied.spec);
+    assertLookupDisplay(applied.spec, undefined);
+    await seed(applied, 'visualization');
+    const title = page.locator('[data-visualization-field="title"]');
+    await title.fill('Current assets');
+    await title.blur();
+    const saved = await saveLookupTemplate(page);
+    assert.equal(saved.spec.result.tables[0].title, 'Current assets');
+    assertSibling(saved.spec);
+  }, { catalog });
+});
+
+test('Designer keeps the Final data projection after switching source with showOnly false', async () => {
+  const viewport = { width: 1280, height: 900 };
+  const source = template({ id: 1, parameterized: false });
+  const columns = ['Code', 'Description'];
+  const other = { name: 'other', title: 'Raw records', columns };
+  source.spec.steps.push({ type: 'selectCards', as: 'other', className: 'Asset' },
+    { type: 'enrichRows', purpose: 'viewComposer', from: alias, as: 'assetsView', columns });
+  source.spec.visualModels = [{ mode: 'viewComposer', source: { alias },
+    output: { alias: 'assetsView', showOnly: false, columns: columns.map((field) => ({ field })) } }];
+  source.spec.result.tables = [{ name: 'assetsView', title: 'Final records', columns }, table, other];
+  const catalog = { limits: { includeAttributes: true }, classes: [
+    { name: 'Asset', attributes: columns.map((name) => ({ name, type: 'string' })) }
+  ] };
+  await withDesigner(viewport, 'en', async ({ page, seed, reply }) => {
+    await seed(source, 'final-view');
+    await page.locator('#cmdp-view-source').selectOption('other');
+    const description = page.locator('[data-view-column-row]').filter({
+      has: page.locator('[data-view-column-field="field"][value="Description"]')
+    });
+    await action(description, 'clear-view-column-row').click();
+    const saved = await saveLookupTemplate(page);
+    const { spec } = saved;
+    const view = spec.result.tables.find(({ name }) => name === 'otherView');
+    assert.deepEqual(view.columns, ['Code']);
+    assert.deepEqual(spec.result.tables.filter((item) => item !== view), [table, other]);
+    assert.deepEqual(spec.steps.filter(({ purpose }) => purpose === 'viewComposer').map(({ from, as }) => [from, as]),
+      [['other', 'otherView']]);
+    await seed(saved, 'visualization');
+    const name = page.locator('[data-visualization-field="name"]');
+    assert.equal(await name.inputValue(), 'otherView');
+    reply({ success: true, result: { tables: spec.result.tables.map((item) => ({
+      ...item, rows: [{ Code: item === view ? 'projected' : 'raw', Description: 'extra column' }]
+    })) } });
+    await section(page, 'run').click();
+    await action(page, 'visualize-editor').click();
+    const result = page.locator('[data-result-table]');
+    await assertVisible(result, viewport.width);
+    assert.deepEqual(await result.locator('tbody td').allTextContents(), ['projected']);
+    await seed({ ...saved, spec: { ...spec, result: { ...spec.result,
+      tables: [view, { ...table, published: true }, other] } } }, 'visualization');
+    assert.equal(await name.inputValue(), alias);
+  }, { catalog });
+});
+
+test('Designer synchronizes Final data and Visualization modes in both directions with showOnly false', async () => {
+  const source = template({ id: 1, parameterized: false });
+  const name = 'assetsView';
+  const sibling = { ...table, mode: 'compact' };
+  source.spec.steps.push({ type: 'enrichRows', purpose: 'viewComposer', from: alias, as: name, columns: ['Code'] });
+  source.spec.result.tables = [{ name, mode: 'keyValue', columns: ['Code'] }, sibling];
+  source.spec.result.presentation = { tables: [{ name, mode: 'keyValue' }, { name: alias, mode: 'compact' }] };
+  source.spec.visualModels = [
+    { mode: 'viewComposer', source: { alias }, output: { alias: name, mode: 'keyValue', showOnly: false, columns: [{ field: 'Code' }] } },
+    { mode: 'presentation', presentation: structuredClone(source.spec.result.presentation) }
+  ];
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    const finalMode = page.locator('#cmdp-view-mode');
+    const visualMode = page.locator('[data-visualization-field="mode"]');
+    await seed(source, 'final-view');
+    await finalMode.selectOption('table');
+    const saved = await saveLookupTemplate(page);
+    const { spec } = saved;
+    assert.equal(spec.result.tables[0].mode || 'table', 'table');
+    assert.deepEqual(spec.result.tables[1], sibling);
+    for (const settings of [spec.result.presentation, spec.visualModels.find((item) => item.mode === 'presentation').presentation]) {
+      assert.equal(settings.tables.find((item) => item.name === name).mode, 'table');
+      assert.equal(settings.tables.find((item) => item.name === alias).mode, 'compact');
+    }
+    await seed(saved, 'visualization');
+    assert.equal(await visualMode.inputValue(), 'table');
+    await visualMode.selectOption('keyValue');
+    const changed = await saveLookupTemplate(page);
+    assert.equal(changed.spec.visualModels.find((item) => item.mode === 'viewComposer').output.mode, 'keyValue');
+    await seed(changed, 'final-view');
+    assert.equal(await finalMode.inputValue(), 'keyValue');
+  }, { catalog: { limits: { includeAttributes: true }, classes: [
+    { name: 'Asset', attributes: [{ name: 'Code', type: 'string' }] }
+  ] } });
+});
+
+test('Designer lookup display survives saving during lazy attribute loading and restores on reopen', async () => {
+  const source = template({ id: 1, parameterized: false });
+  source.spec.result.tables[0].columns = ['Owner.Kind'];
+  source.spec.result.tables[0].presentation = { lookupDisplay: { 'Owner.Kind': 'fullPath' } };
+  const catalog = { classes: [{ name: 'Asset' }, { name: 'Person' }] };
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const attributes = {
+    Asset: [{ name: 'Owner', type: 'reference', targetClass: 'Person' }],
+    Person: async () => { await pending; return [{ name: 'Kind', type: 'lookup', lookupType: 'Kinds' }]; }
+  };
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    let saved;
+    try {
+      const request = page.waitForRequest((req) => req.url().endsWith('/model/classes/Person/attributes'));
+      await seed(source, 'visualization');
+      await request;
+      await page.locator('[data-visualization-lookups]').getByText('Loading fields...').waitFor();
+      const title = page.locator('[data-visualization-field="title"]');
+      await title.fill('People');
+      await title.blur();
+      saved = await saveLookupTemplate(page);
+    } finally {
+      release();
+    }
+    assert.equal(saved.spec.result.tables[0].title, 'People');
+    assertLookupDisplay(saved.spec, { 'Owner.Kind': 'fullPath' });
+    await seed(saved, 'visualization');
+    const display = page.locator('[data-visualization-field="lookupDisplay"]');
+    await assertVisible(display, page.viewportSize().width);
+    assert.equal(await display.inputValue(), 'fullPath');
+  }, { catalog, attributes });
+});
+
 test('Designer saved visualization passes the runtime cache proof for ordinary and paged tables', async () => {
   const metadata = (name) => ({ name, active: true, _can_read: true });
   const attributes = ['Code', 'Description'].map((name) => ({ ...metadata(name), type: 'string' }));

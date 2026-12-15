@@ -106,6 +106,37 @@ test('strict selection uses exactly one lookahead with the same filter, even on 
   }
 });
 
+test('selection follows the server page cap and advances by the cards received, even without a total', async () => {
+  for (const strict of [true, false]) for (const [count, total] of [[3, undefined], [4, undefined], [5, 5], [6, undefined]]) {
+    const f = fixture((path, start, limit) => {
+      if (path === classesPath) return page([classItem('Asset')], { total: 1 });
+      const cap = Math.min(2, limit);
+      const data = cards(count).slice(start, start + cap);
+      return page(data, { start: String(start), limit: String(cap), count: data.length, total });
+    }, { maxRows: 5 });
+    const result = await f.run({}, {}, strict);
+    assert.deepEqual(result.rows.map(({ _id }) => _id), cards(Math.min(5, count)).map(({ _id }) => _id));
+    assert.equal(result.truncated, count > 5);
+    assert.deepEqual(f.requests.slice(1).map(({ start }) => start),
+      count === 3 ? [0, 2] : count === 6 ? [0, 2, 4, 5] : [0, 2, 4]);
+    assert.deepEqual(f.evidence.map(({ reason }) => reason), count > 5 ? ['limit_exceeded'] : []);
+  }
+});
+
+test('selection rejects inconsistent page metadata, including an empty lookahead at the wrong offset', async () => {
+  for (const [offset, meta] of [
+    [2, { start: 3 }], [2, { start: 1, total: 2 }], [2, { start: 'invalid' }], [2, { limit: 0 }],
+    [0, { start: 1, total: 2 }], [0, { limit: 1 }], [0, { limit: 'invalid' }], [0, { total: 2, totalCount: 3 }]
+  ]) {
+    const f = fixture((path, start) => path === classesPath ? page([classItem('Asset')], { total: 1 })
+      : page(start ? [] : cards(2), start === offset ? meta : { count: 2 }));
+    const result = await f.run();
+    assert.equal(result.truncated, true, JSON.stringify(meta));
+    assert.deepEqual(f.requests.slice(1).map(({ start }) => start), offset ? [0, 2] : [0]);
+    assert.deepEqual(f.evidence.map(({ reason, limitHit }) => [reason, limitHit]), [['completeness_unconfirmed', false]]);
+  }
+});
+
 test('strict selection rejects a short count conflict and prioritizes a consistent total above the scan cap', async () => {
   for (const [meta, reason, total] of [
     [{ count: 2 }, 'completeness_unconfirmed', undefined],
@@ -176,6 +207,48 @@ function pagedCatalog(items, detail, { repeat = false, denyCards = false } = {})
     return denyCards ? { ok: false, statusCode: 403 } : page([], { total: 0 });
   };
 }
+
+test('selection reports the shared scan budget and totals across subclasses, not the final allowance', async () => {
+  const classes = [classItem('Asset', { prototype: true }), ...['First', 'Second'].map((name) => classItem(name, { parent: 'Asset' }))];
+  for (const [step, limits, configKey, requested] of [
+    [{ scanLimit: 5 }, { maxRows: 10 }, 'scanLimit', 5],
+    [{ scanLimit: 9 }, { maxRows: 10, maxSelectionScanRowsMax: 5 }, 'maxSelectionScanRowsMax', 9],
+    [{ filters: [{ path: 'Code', op: 'matches', regex: '^absent' }] }, { maxRows: 2, maxSelectionScanRows: 5 }, 'maxSelectionScanRowsDefault', undefined],
+    [{}, { maxRows: 4, maxSelectionScanRowsMax: 5 }, 'maxSelectionScanRowsMax', 7]
+  ]) {
+    const f = fixture((path, start, limit) => {
+      if (path === classesPath) return page(classes, { total: classes.length });
+      const total = path.endsWith('/First/cards') ? 3 : 4;
+      return page(cards(total).slice(start, start + limit), { total });
+    }, limits);
+    const result = await f.run(step);
+    assert.equal(result.truncated, true);
+    assert.equal(result.scannedCards, 5);
+    assert.equal(result.selectionScan.scanLimit, 5);
+    assert.equal(result.selectionScan.availableTotal, 7);
+    const scan = f.evidence.filter(({ limitName }) => limitName === 'maxSelectionScanRows');
+    assert.deepEqual(scan, [result.selectionScan.evidence]);
+    assert.deepEqual(scan.map((item) => [item.observed, item.total, item.effectiveLimit, item.configKey, item.requested]),
+      [[5, 7, 5, configKey, requested]]);
+  }
+});
+
+test('selection does not invent aggregate totals for missing metadata or reinterpret calls as cards', async () => {
+  const classes = [classItem('Asset', { prototype: true }), ...['First', 'Second'].map((name) => classItem(name, { parent: 'Asset' }))];
+  for (const maxRestCalls of [3, 4]) {
+    const f = fixture((path, start) => {
+      if (path === classesPath) return page(classes, { total: classes.length });
+      if (path.endsWith('/First/cards')) return page(cards(3));
+      return page(cards(2), maxRestCalls === 3 ? {} : { total: 4 });
+    }, { maxRows: 10, maxRestCalls });
+    const { selectionScan } = await f.run({ scanLimit: 5 });
+    assert.equal(selectionScan.availableTotal, null);
+    assert.deepEqual(f.evidence, [selectionScan.evidence]);
+    const { unit, observed, effectiveLimit, total } = selectionScan.evidence;
+    assert.deepEqual([unit, observed, effectiveLimit, total],
+      maxRestCalls === 3 ? ['calls', 3, 3, undefined] : ['cards', 5, 5, undefined]);
+  }
+});
 
 test('strict class selection is independent of global catalog size at 500 and 501', async () => {
   const leaf = classItem('Asset', { prototype: false, _can_read: true });

@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { executionPageCount, responseTotalCount, selectionPageEvidence } from '../../scripts/cmdbuild-pagination.mjs';
 
 const source = readFileSync(new URL('../../scripts/dev-proxy-server.mjs', import.meta.url), 'utf8');
 const functionNames = [
-  'responseDataArray', 'responseTotalCount', 'assistantLimitDiagnostic', 'mcpReadModelSummary',
-  'executionPageCount', 'executionPageTotal', 'selectionPageEvidence', 'readExecutionCatalog',
+  'responseDataArray', 'assistantLimitDiagnostic', 'mcpReadModelSummary',
+  'executionPageTotal', 'readExecutionCatalog',
   'mcpReadRelationHints', 'mapLimit',
   'readableCatalogMetadata', 'assistantClassMetadataReadable', 'assistantClassMetadataSummary', 'assistantClassExactScore',
   'assistantExactClassMatches', 'assistantClassTextScore', 'assistantCandidateClassesFromSummary',
@@ -26,7 +27,7 @@ const functionNames = [
 // Test private functions without adding runtime exports to the shared server.
 function harness(overrides = {}) {
   const globals = {
-    Buffer, Date, Set, Map,
+    Buffer, Date, Set, Map, executionPageCount, responseTotalCount, selectionPageEvidence,
     ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE: 120000, DEFAULT_ASSISTANT_MCP_TIMEOUT_MS: 10000,
     REPORT_EXECUTION_CAPS: { maxClassesMax: 50000, maxDomainsMax: 50000 },
     failExecutionCatalog: () => { throw new Error('incomplete'); },

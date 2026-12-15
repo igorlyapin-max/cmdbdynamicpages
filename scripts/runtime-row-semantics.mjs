@@ -37,11 +37,23 @@ export function runtimeRowValue(row, field, read = (value, key) => value && valu
   return fields?.has(field) ? fields.get(field) : read(row, field);
 }
 
-export function setRuntimeRowValue(row, field, value) {
+// Presentation provenance is private to this execution, not part of the row or its identity.
+export function runtimeFieldDisplay(row, field) {
+  return rows.get(row)?.display?.get(field);
+}
+
+export function setRuntimeFieldDisplay(row, field, display) {
+  const state = rows.get(row);
+  if (display) (state.display ??= new Map()).set(field, display);
+  else state?.display?.delete(field);
+  return row;
+}
+
+export function setRuntimeRowValue(row, field, value, display) {
   if (!record(row)) return row;
   if (!rows.has(row)) rows.set(row, { identity: runtimeRowIdentity(row), fields: new Map() });
   rows.get(row).fields.set(field, value);
-  return row;
+  return setRuntimeFieldDisplay(row, field, display);
 }
 
 export function inheritRuntimeRowSemantics(target, source, additions = {}) {
@@ -52,7 +64,11 @@ export function inheritRuntimeRowSemantics(target, source, additions = {}) {
     else fields.set(field, target[field]);
   }
   for (const [field, value] of Object.entries(additions)) fields.set(field, value);
+  const display = rows.get(source)?.display;
   rows.set(target, { identity: runtimeRowIdentity(source), fields });
+  if (display) for (const [field, info] of display) {
+    if (fields.has(field) && !Object.hasOwn(additions, field)) setRuntimeFieldDisplay(target, field, info);
+  }
   return target;
 }
 
@@ -64,6 +80,12 @@ export function mergeRuntimeRowSemantics(target, left, right, leftColumns, right
     identity: identityKey(['pair', left ? runtimeRowIdentity(left) : null, right ? runtimeRowIdentity(right) : null]),
     fields
   });
+  if (rows.get(left)?.display) for (const field of leftColumns) {
+    setRuntimeFieldDisplay(target, field, runtimeFieldDisplay(left, field));
+  }
+  if (rows.get(right)?.display) for (const { source, target: field } of rightMapping) {
+    setRuntimeFieldDisplay(target, field, runtimeFieldDisplay(right, source));
+  }
   return target;
 }
 

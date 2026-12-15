@@ -32,7 +32,7 @@ const LOOKS = ['title', 'titleAlign', 'density', 'fontSize', 'zebra', 'sortable'
 const TABLE = [...LOOKS, 'name', 'columns', 'columnLabels', 'published', 'label', 'emptyText', 'titleParam', 'mode', 'view', 'presentation',
   'sortColumn', 'groupBy', 'rowGroups'];
 const TABLE_PRESENTATION = [...LOOKS, 'mode', 'hideTitle', 'hideGroupColumn', 'sortColumn', 'groupBy', 'rowGroups',
-  'splitSubtables', 'groupTitleColumnLabel', 'groupTitleTemplate', 'rowGroupBy', 'columnLinks'];
+  'splitSubtables', 'groupTitleColumnLabel', 'groupTitleTemplate', 'rowGroupBy', 'columnLinks', 'lookupDisplay'];
 const DIAGRAM_FIELDS = {
   nodeMappings: ['id', 'label', 'code', 'group', 'parent', 'href'],
   groupMappings: ['id', 'label', 'code', 'parent'],
@@ -60,9 +60,30 @@ function only(value, keys, reason) {
   if (!record(value) || Object.keys(value).some((key) => !keys.includes(key))) fail(reason);
 }
 
+function safeColumnPart(value) {
+  return !value.startsWith('__') && !Object.hasOwn(Object.prototype, value) && value !== 'prototype';
+}
+
 function fieldName(value) {
-  return typeof value === 'string' && FIELD.test(value) && !value.startsWith('__') &&
-    !Object.hasOwn(Object.prototype, value) && value !== 'prototype';
+  return typeof value === 'string' && FIELD.test(value) && safeColumnPart(value);
+}
+
+export function validLookupDisplay(value) {
+  // Output keys can include reference paths and user-defined match prefixes.
+  return record(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value)) &&
+    Object.entries(value).every(([key, mode]) => (mode === 'fullPath' || mode === 'leaf') &&
+      !/\p{Cc}/u.test(key) && key.split('.').every((part) => part && part.trim() === part && safeColumnPart(part)));
+}
+
+function projectColumnMap(mapping, columns) {
+  return Object.fromEntries(columns.filter((key) => Object.hasOwn(mapping, key)).map((key) => [key, mapping[key]]));
+}
+
+function projectLookupDisplay(settings, projected, columns) {
+  const display = settings?.lookupDisplay;
+  if (display === undefined) return;
+  if (!validLookupDisplay(display)) fail('display_fields_unconfirmed');
+  projected.lookupDisplay = projectColumnMap(display, columns);
 }
 
 function technicalName(value) {
@@ -702,12 +723,11 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       source.projections?.has(field) || source.reportFields?.has(field);
     const presentationTables = spec.result.presentation?.tables ?? [];
     if (!Array.isArray(presentationTables)) fail();
-    const tables = new Set();
+    const visibleColumns = new Map();
     for (const [index, table] of tableSpecs.entries()) {
       only(table, TABLE);
       const source = aliases.get(table.name);
-      if (!source || tables.has(table.name)) fail();
-      tables.add(table.name);
+      if (!source || visibleColumns.has(table.name)) fail();
       if (!Array.isArray(table.columns)) fail();
       await provePresentation(table, source);
       if (table.presentation) {
@@ -752,18 +772,20 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       }
       const projected = executionSpec.result.tables[index];
       projected.columns = kept;
+      visibleColumns.set(table.name, kept);
+      projectLookupDisplay(table.presentation, projected.presentation, kept);
       if (table.columnLabels !== undefined) {
         if (!record(table.columnLabels)) fail();
-        projected.columnLabels = Object.fromEntries(kept.filter((key) => Object.hasOwn(table.columnLabels, key))
-          .map((key) => [key, table.columnLabels[key]]));
+        projected.columnLabels = projectColumnMap(table.columnLabels, kept);
       }
     }
     const presented = new Set();
-    for (const settings of presentationTables) {
+    for (const [index, settings] of presentationTables.entries()) {
       only(settings, ['name', ...TABLE_PRESENTATION]);
-      if (!tables.has(settings.name) || presented.has(settings.name)) fail();
+      if (!visibleColumns.has(settings.name) || presented.has(settings.name)) fail();
       presented.add(settings.name);
       await provePresentation(settings, aliases.get(settings.name));
+      projectLookupDisplay(settings, executionSpec.result.presentation.tables[index], visibleColumns.get(settings.name));
     }
     const diagramField = async (source, field) => {
       if (source.reportFields) {

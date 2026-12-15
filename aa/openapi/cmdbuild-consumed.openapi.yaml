@@ -486,14 +486,17 @@ paths:
     get:
       x-flow-id: OAPI122
       tags: [model]
-      summary: Прочитать значения используемого lookup для cmdb-build-view
-      description: scope=service, limit=1000; неуспех записывается в valuesError
+      summary: Прочитать значения lookup для cmdb-build-view или иерархии колонки отчёта
+      description: cmdb-build-view запрашивает scope=service; итоговые таблицы читают значения постранично в контексте пользователя.
       parameters:
         - name: lookupName
           in: path
           required: true
           schema: { type: string }
-        - $ref: "#/components/parameters/ServiceScope"
+        - name: scope
+          in: query
+          schema: { type: string, enum: [service] }
+        - $ref: "#/components/parameters/Start"
         - $ref: "#/components/parameters/Limit"
       responses:
         "2XX":
@@ -517,7 +520,11 @@ paths:
                         parent:
                           description: Идентификатор либо объект с _id/id, используемый lookupParentId
                         parent_id:
-                          description: Альтернативный идентификатор родителя, читаемый lookupParentId
+                          description: Идентификатор родительского значения
+                        parent_type:
+                          description: Имя типа справочника родительского значения
+                          type: string
+                          nullable: true
         default:
           $ref: "#/components/responses/UpstreamFailure"
 components:

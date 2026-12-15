@@ -95,6 +95,60 @@ test('CSV download is a global presentation setting, not an access or column ove
   }
 });
 
+test('lookup display follows the visible projection by table name without making fields structural', async () => {
+  const lookup = { type: 'lookup', lookupType: 'Status' };
+  const { run } = fixture({ attrs: { Asset: [field('Status', lookup), field('Secret', { ...lookup, ...denied })] } });
+  const template = spec([{ ...select, columns: ['Status', { path: 'Secret', as: 'PrivateAlias' }] }],
+    { ...table, columns: ['Status', 'PrivateAlias'] });
+  template.steps.push({ ...select, as: 'other', className: 'Contact' });
+  template.result.tables.push({ name: 'other', columns: ['Code'] });
+  const baseline = await run(template, {}, 'visibilityHash');
+  template.result.tables[0].presentation = { lookupDisplay: { Status: 'leaf', PrivateAlias: 'fullPath', Unselected: 'leaf' } };
+  template.result.presentation = { tables: [
+    { name: 'other', lookupDisplay: {} },
+    { name: 'items', lookupDisplay: { Status: 'fullPath', PrivateAlias: 'leaf' } }
+  ] };
+  const snapshot = structuredClone(template);
+  const proof = await run(template, {}, 'visibilityHash');
+  assert.equal(proof.ok, true, JSON.stringify(proof));
+  assert.deepEqual(proof.fields, baseline.fields);
+  assert.deepEqual(proof.dependencies, baseline.dependencies);
+  assert.equal(proof.shapeHash, baseline.shapeHash);
+  assert.deepEqual(proof.hiddenColumnsByTable, { items: ['PrivateAlias'] });
+  assert.deepEqual(proof.executionSpec.result.tables[0].columns, ['Status']);
+  assert.deepEqual(proof.executionSpec.result.tables[0].presentation, { lookupDisplay: { Status: 'leaf' } });
+  assert.deepEqual(proof.executionSpec.result.presentation.tables, [
+    { name: 'other', lookupDisplay: {} }, { name: 'items', lookupDisplay: { Status: 'fullPath' } }
+  ]);
+  assert.deepEqual(template, snapshot);
+  assert.deepEqual(await run(template), { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+  template.result.presentation.tables[1].columnLinks = { PrivateAlias: { mode: 'auto' } };
+  assert.deepEqual(await run(template, {}, 'visibilityHash'), { ok: false, reason: 'structural_field_unconfirmed', denied: true });
+});
+
+test('local and named lookup display validate safe keys and exact modes independently of cell links', async () => {
+  const { run } = fixture({ attrs: { Asset: [field('Owner', { type: 'reference', targetClass: 'Contact' })],
+    Contact: [field('Status', { type: 'lookup', lookupType: 'Status' })] } });
+  for (const named of [false, true]) {
+    const template = spec([select], { ...table, columns: ['Owner.Status'] });
+    const settings = named ? { name: 'items' } : {};
+    settings.lookupDisplay = { 'Owner.Status': 'leaf' };
+    if (named) template.result.presentation = { tables: [settings] };
+    else template.result.tables[0].presentation = settings;
+    const proof = await run(template);
+    assert.deepEqual(proof.executionSpec, template);
+    assert.deepEqual(proof.dependencies.classes, ['Asset', 'Contact']);
+    settings.columnLinks = { 'Owner.Status': { mode: 'text' } };
+    assert.deepEqual((await run(template)).executionSpec, template);
+    for (const invalid of [null, [], 'leaf', { 'Owner.Status': 'fullpath' }, { 'Owner.Status': true },
+      { 'Owner.Status': { mode: 'leaf' } }, ...['', ' ', ' Status', '__proto__', '__raw', 'constructor', 'prototype',
+        'toString', 'Owner.constructor', 'Owner..Status'].map((name) => ({ [name]: 'leaf' }))]) {
+      settings.lookupDisplay = invalid;
+      assert.equal((await run(template, {}, 'visibilityHash')).reason, 'display_fields_unconfirmed', JSON.stringify(invalid));
+    }
+  }
+});
+
 test('a selection anchored on earlier rows requires both the driving and target fields', async () => {
   const step = { ...select, className: 'Contact', as: 'linked', from: 'items',
     filters: [{ path: 'Code', op: 'equals', valueExpression: '${previous.Code}' }] };

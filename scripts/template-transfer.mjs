@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { validLookupDisplay } from './report-class-access.mjs';
 import { normalizeLargeTablePresentation } from './report-table-pages.mjs';
 import { validateReportFunctions } from './report-functions.mjs';
 
@@ -106,6 +107,20 @@ export function isTemplateTransferReferenceId(value) {
     || (typeof value === 'string' && /^[1-9][0-9]*$/.test(value));
 }
 
+function lookupDisplayMaps(spec) {
+  const maps = new Set();
+  const collect = (display) => {
+    if (display === undefined) return;
+    if (!validLookupDisplay(display)) fail('Invalid table lookupDisplay.');
+    maps.add(display);
+  };
+  const tables = spec.result?.tables;
+  const named = spec.result?.presentation?.tables;
+  if (Array.isArray(tables)) for (const table of tables) collect(table?.presentation?.lookupDisplay);
+  if (Array.isArray(named)) for (const settings of named) collect(settings?.lookupDisplay);
+  return maps;
+}
+
 function portableSpec(spec) {
   keys(spec, SPEC_KEYS, '$.template.spec', ['version']);
   if (spec.version !== 1) fail('Unsupported template DSL version.');
@@ -113,6 +128,7 @@ function portableSpec(spec) {
   if (spec.protected === true) fail('Protected templates are not portable.');
   const csvExport = spec.result?.presentation?.csvExport;
   if (csvExport !== undefined && typeof csvExport !== 'boolean') fail('Invalid CSV export flag.');
+  lookupDisplayMaps(spec);
   const reportIssue = validateReportFunctions(spec)[0];
   if (reportIssue) fail(`${reportIssue.path}: ${reportIssue.message}`);
   if (spec.execution !== undefined) {
@@ -218,6 +234,8 @@ function selectorFieldOrigin(steps, alias, field) {
 function manifest(input) {
   const spec = cloneJson(input);
   object(spec, '$.spec');
+  // Display keys are column names, even if named "className", "field" or "domain".
+  const displays = lookupDisplayMaps(spec);
   const result = { classes: [], directFields: [], domains: [], environmentReferences: [], inspection: [] };
   const namePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
   const aliases = new Map();
@@ -249,7 +267,7 @@ function manifest(input) {
   const directField = (name) => namePattern.test(name) && !/^_|^(Source|Related)(Id|Class|Description|Code)$|^Class$/.test(name);
   while (stack.length) {
     const { value, path, context } = stack.pop();
-    if (!value || typeof value !== 'object') continue;
+    if (!value || typeof value !== 'object' || displays.has(value)) continue;
     if (Array.isArray(value)) {
       value.forEach((item, index) => stack.push({ value: item, path: `${path}[${index}]`, context }));
       continue;

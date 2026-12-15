@@ -11,7 +11,7 @@ function functionSource(source, name) {
 
 export function bindViewLargeExecutionHelpers(proxySource) {
   const helpers = [
-    'readStepOrParam', 'normalizeStringList', 'normalizePathColumnSpecs', 'normalizeComposeColumns', 'composeRightAlias',
+    'readStepOrParam', 'normalizeStringList', 'normalizePathColumnSpecs', 'normalizeComposeColumns', 'composeRightAlias', 'reportLookupOrigins',
     'buildMatchRowsColumnMapping', 'buildRightColumnMapping', 'normalizeRowOperationKeys', 'reportClosedOutputFields',
     'operationInputAliases', 'executionScopeFromAliases', 'isRawObjectGroupTableNameServer', 'visibleRuntimeResultTables',
     'normalizeRuntimeOutputMode', 'runtimeResultOutputMode', 'publishedReportTables',

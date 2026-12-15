@@ -317,6 +317,16 @@ In Result Data, use Automatic, Always paginate, or By selected object. **By sele
 
 In a published snapshot, opening the filter shows its first 10 choices without typing. Search covers the whole snapshot index, returns choices 10 at a time, and does not query CMDBuild. Report rows are loaded after a choice is made.
 
+**Lookup display.** In **Visualization**, open the final table and choose **Value only** (default, e.g. `HP 4000`) or **Full hierarchy** (e.g. `Equipment \ Printer \ HP 4000`) for each lookup column under **Lookup display**. Save the template and republish static snapshots.
+
+This is independent of link formatting. Preview, published tables, row search, sorting and CSV use the selected label. Selection filters, matching, grouping keys, object selection and D2 diagrams are unchanged. Flat lookups show just the value.
+
+A common Union output offers this setting when both inputs are lookups. Each row uses its own branch's dictionary. If the dictionary lacks a translated leaf, the card translation is used. In a list, one missing value does not hide the other paths.
+
+Parent dictionaries are read under the executing user's permissions. If a parent is unavailable or a cycle is found, the accessible part of the path is shown. The backend logs `report.lookup_path_incomplete` and does not cache the incomplete dynamic result. Full hierarchy caches are scoped by user, permissions, tenant and language. Refresh the report to reread dictionary changes before cache expiry.
+
+**After upgrading.** No Redis flush is needed: result and dictionary keys are versioned. Existing static snapshots are not rewritten. For multi-table templates with `showOnly: false`, check the published table: an explicit publication marker takes priority, otherwise the Result Data projection is used. If an older snapshot includes unintended data, unpublish that snapshot, check the preview columns and republish.
+
 **CSV download.** In Designer, enable **Visualization → Runtime behavior → Allow CSV download** and save the template. Republish static snapshots. This option is off by default. All readers of an enabled report, including public snapshot readers, see **Download CSV** next to refresh. Diagram-only reports have no download button for CSV.
 
 The file includes the final table's visible columns and headers across all pages. Input parameters, sort order and **Summary / Rows** are preserved; row search is ignored. In **By selected object** mode, select an object first. Only that object's rows are exported. For example, searching 327 rows down to three matches still exports 327 data rows.
@@ -324,6 +334,8 @@ The file includes the final table's visible columns and headers across all pages
 Downloading does not rerun the report. Reopen expired views or reload changed snapshots. Incomplete results cannot be downloaded. CSV uses UTF-8 with BOM, semicolon delimiters and double-quoted fields. An apostrophe prefixes formula-like text.
 
 Exports use the last successfully displayed sort order. Typing in the row search does not interrupt a download. If downloads are disabled while the report is open, `403 csv_export_disabled` applies only to the download. For `422 table_result_incomplete`, inspect the step and limit in `diagnostics.limits`: the check covers all dependencies of the output table, including selections before matching.
+
+If CMDBuild returns an unexpected page offset or contradictory counts, export and publication stop. Check `start`, `limit` and totals in the CMDBuild responses. Raising a selection limit does not correct inconsistent responses.
 
 Use **Summary / Rows** on a grouped large table to see group totals or the original visible rows of the same result. Switching keeps the object, search, sort and page size and opens the first page. It uses the existing index and does not recalculate the report, change the snapshot or expose hidden columns. In a dynamic report the switch is available after the selected table has loaded. If the view expires, reopen the table explicitly.
 

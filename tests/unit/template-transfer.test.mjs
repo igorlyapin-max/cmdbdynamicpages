@@ -45,6 +45,37 @@ test('transfer preserves the optional report CSV flag and rejects non-booleans i
   }
 });
 
+test('lookup display round-trips as presentation data, not as links or dependency declarations', () => {
+  const input = fixture();
+  const result = input.spec.result;
+  result.tables = [{ name: 'assets', columns: ['Status', 'className', 'domain', 'field'] }];
+  const dependencies = templateTransferDependencies(input.spec);
+  result.tables[0].presentation = { lookupDisplay: { Status: 'leaf', className: 'fullPath' } };
+  result.presentation = { tables: [{ name: 'assets', lookupDisplay: { domain: 'leaf', field: 'fullPath' },
+    columnLinks: { Status: { mode: 'text' } } }] };
+  const pkg = createTemplateTransferPackage(input, options);
+  assert.deepEqual(pkg.dependencies, dependencies);
+  assert.deepEqual(readTemplateTransferPackage(JSON.stringify(pkg)).spec.result, result);
+});
+
+test('transfer rejects invalid lookup display on export and import at both table scopes', () => {
+  for (const named of [false, true]) {
+    const input = fixture();
+    input.spec.result = { tables: [{ name: 'assets', columns: ['Status'], presentation: {} }],
+      presentation: { tables: [{ name: 'assets' }] } };
+    const settings = ({ spec: { result } }) => named ? result.presentation.tables[0] : result.tables[0].presentation;
+    const pkg = createTemplateTransferPackage(input, options);
+    for (const value of [null, [], 'leaf', { Status: 'auto' }, { Status: { mode: 'leaf' } },
+      { '': 'leaf' }, { ' Status': 'leaf' }, { __raw: 'fullPath' }, { toString: 'leaf' }, { 'Owner.prototype': 'leaf' }]) {
+      settings(input).lookupDisplay = value;
+      assert.throws(() => createTemplateTransferPackage(input, options), invalid);
+      const changed = structuredClone(pkg);
+      settings(changed.template).lookupDisplay = value;
+      assert.throws(() => readTemplateTransferPackage(resign(changed)), invalid);
+    }
+  }
+});
+
 test('portable dependencies include selector classes and resolve projected selector fields', () => {
   const input = fixture();
   const table = (name, selector) => ({ name, presentation: { largeTable: { mode: 'key', selector } } });

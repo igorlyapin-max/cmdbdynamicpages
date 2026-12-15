@@ -45,6 +45,8 @@ import { createAssistantBindingHandles } from './assistant-binding-handles.mjs';
 import { assertInputCollections, normalizeInputCollectionLimits } from './input-collection-limits.mjs';
 import { aggregateDiagramEdges, normalizeEdgeAggregation, validateEdgeAggregation } from './diagram-edge-aggregation.mjs';
 import { reportCsvChunks, reportCsvFilename } from './report-csv.mjs';
+import { createLookupDisplay, readLookupValues } from './report-lookup-display.mjs';
+import { executionPageCount, responseTotalCount, selectionPageEvidence } from './cmdbuild-pagination.mjs';
 import { buildLargeTableIndex, createReportCellComparator, encodeLargeTableKey, queryLargeTableExport, LARGE_TABLE_ROW_BUDGET as REPORT_TABLE_ROW_BUDGET,
   LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE,
   normalizeLargeTablePresentation as normalizeLargeTable, queryLargeTablePage as readLargeTablePage,
@@ -57,9 +59,10 @@ import { createTemplateTransferPackage, readTemplateTransferPackage, templateTra
   isTemplateTransferReferenceId, templateTransferReferenceEntries, templateTransferTargetRevision,
   templateTransferTableSelectorBindings } from './template-transfer.mjs';
 import { coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs } from './template-parameters.mjs';
-import { prepareReportClassAccess } from './report-class-access.mjs';
+import { prepareReportClassAccess, validLookupDisplay } from './report-class-access.mjs';
 import { storePageEntry, loadPageEntry, withCacheFlight } from './report-page-storage.mjs';
 import { runtimeRowIdentity, runtimeRowValue, runtimeSemanticKey, setRuntimeRowSemantics, setRuntimeRowValue,
+  runtimeFieldDisplay, setRuntimeFieldDisplay,
   inheritRuntimeRowSemantics, mergeRuntimeRowSemantics, deriveRuntimeRowSemantics } from './runtime-row-semantics.mjs';
 import { areReportSourceVersionsCurrent, getReportSource, getReportSourceVersion, putReportSource, releaseReportSourceLease,
   reportSnapshotCommitScript, reportSourceVersionCheckArgs, takeReportSourceLease } from './report-source-redis.mjs';
@@ -10068,7 +10071,7 @@ function extractDesignerSection(pathname, requestUrl) {
 function renderViewLargeExecutionHelpers() {
   return [
     createReportCellComparator, reportCsvChunks, reportCsvFilename,
-    readStepOrParam, normalizeStringList, normalizePathColumnSpecs, normalizeComposeColumns, composeRightAlias,
+    readStepOrParam, normalizeStringList, normalizePathColumnSpecs, normalizeComposeColumns, composeRightAlias, reportLookupOrigins,
     buildMatchRowsColumnMapping, buildRightColumnMapping, normalizeRowOperationKeys, reportClosedOutputFields,
     operationInputAliases, executionScopeFromAliases, isRawObjectGroupTableNameServer, visibleRuntimeResultTables,
     normalizeRuntimeOutputMode, runtimeResultOutputMode, publishedReportTables,
@@ -11485,6 +11488,11 @@ function dynamicPagesClientScript() {
       visualizationRowGroupNextBy: 'Then by',
       visualizationAddRowGroup: '+',
       visualizationRowGroupHelp: 'Repeated adjacent values in selected columns are rendered as one merged cell.',
+      visualizationLookupDisplay: 'Lookup display',
+      visualizationLookupDisplayHelp: 'Full hierarchy adds the parents of each selected value, starting at the root. This does not affect filters or matching. Single-level lookups stay unchanged.',
+      visualizationLookupLeaf: 'Value only',
+      visualizationLookupFullPath: 'Full hierarchy',
+      visualizationLookupUnavailable: 'Some column types could not be loaded. Saved display settings are preserved.',
       visualizationLinkColumns: 'Column links',
       visualizationLinkColumnsHelp: 'Turn a final data cell into a safe runtime link. URL and text templates can use current cell, row, and input parameter tokens.',
       visualizationLinkModeAuto: 'Automatically',
@@ -13341,6 +13349,11 @@ function dynamicPagesClientScript() {
       visualizationRowGroupNextBy: 'Далее по',
       visualizationAddRowGroup: '+',
       visualizationRowGroupHelp: 'Повторяющиеся соседние значения в выбранных колонках выводятся одной объединенной ячейкой.',
+      visualizationLookupDisplay: 'Отображение справочника',
+      visualizationLookupDisplayHelp: '«Полная иерархия» добавляет родительские значения от корня до каждого выбранного значения. Настройка не влияет на фильтры и сопоставление. Одноуровневые справочники отображаются без изменений.',
+      visualizationLookupLeaf: 'Только значение',
+      visualizationLookupFullPath: 'Полная иерархия',
+      visualizationLookupUnavailable: 'Не удалось загрузить типы некоторых колонок. Сохранённые настройки отображения не изменены.',
       visualizationLinkColumns: 'Ссылки из колонок',
       visualizationLinkColumnsHelp: 'Превращает ячейку итоговых данных в безопасную ссылку результата. В шаблонах URL и текста можно использовать текущую ячейку, строку и входные параметры.',
       visualizationLinkModeAuto: 'Автоматически',
@@ -20811,7 +20824,10 @@ function dynamicPagesClientScript() {
     }
     var item = matchingDirectField(owner, terminal);
     if (!item) return '';
-    if (details) details.classLabel = owner.description || owner.name;
+    if (details) {
+      details.classLabel = owner.description || owner.name;
+      details.type = item.type;
+    }
     parts.push(item.description || item.name);
     return parts.join(' -> ');
   }
@@ -23472,6 +23488,7 @@ function dynamicPagesClientScript() {
       renderDesignerSection(selected, config, state.designerSection === 'templates' ? renderTemplateRows() : ''),
       '</div>'
     ].join('');
+    hydrateVisualizationLookupDisplay(selected.spec);
     restoreManualDraftFields();
     app.querySelectorAll('[data-visualization-row-detail]').forEach(syncSubtableColumnControl);
     updateManualDraftStatus();
@@ -23792,14 +23809,7 @@ function dynamicPagesClientScript() {
   }
 
   function getViewComposerOutputAlias(spec) {
-    var visual = getStoredVisualModel(spec || {}, 'viewComposer');
-    var alias = visual && visual.output && visual.output.alias;
-    if (alias) return alias;
-    var step = (Array.isArray(spec && spec.steps) ? spec.steps : []).find(function (candidate) {
-      return candidate && candidate.type === 'enrichRows' && candidate.purpose === 'viewComposer' &&
-        findResultTableByName(spec, candidate.as);
-    });
-    return step && step.as || '';
+    return visibleRuntimeResultTables(resultTablesForSpec(spec), spec, { composerOnly: true })[0]?.name || '';
   }
 
   function getObjectMatchingOutputAlias(spec) {
@@ -23973,14 +23983,7 @@ function dynamicPagesClientScript() {
   }
 
   function visibleResultTables(tables) {
-    var source = Array.isArray(tables) ? tables : [];
-    var published = source.filter(function (table) { return table && table.name && table.published === true; });
-    if (published.length) return [published[0]];
-    var prepared = source.filter(function (table) {
-      return table && table.name && !isRawObjectGroupTableName(table.name);
-    });
-    if (prepared.length) return [prepared[prepared.length - 1]];
-    return source.length ? [source[source.length - 1]] : [];
+    return visibleRuntimeResultTables(tables, boot.mode === 'designer' ? state.selectedTemplate?.spec : null);
   }
 
   function visibleResultDiagrams(diagrams) {
@@ -23997,7 +24000,8 @@ function dynamicPagesClientScript() {
   }
 
   function visualizationTablesForSpec(spec) {
-    var table = finalResultTableForSpec(spec || defaultSpec(), true);
+    var table = resultTablesForSpec(spec).find(function (item) { return item?.name && item.published === true; })
+      || finalResultTableForSpec(spec || defaultSpec(), true);
     return table ? [table] : [];
   }
 
@@ -24655,6 +24659,65 @@ function dynamicPagesClientScript() {
     return rowGroups.map(function (column, index) {
       return renderVisualizationRowGroupRow(columns, column, index, tableName);
     }).join('');
+  }
+
+  function visualizationLookupColumns(spec, tableName, columns, missing) {
+    var origins = reportLookupOrigins(spec);
+    var root = (spec.steps || []).some(function (step) { return step?.as === tableName; })
+      ? tableName : viewComposerSourceAliasForTable(spec, tableName);
+    return columns.filter(function (column) {
+      var paths = origins(root, column.value);
+      return paths.length && paths.every(function (origin) {
+        var classes = viewLargeSelectionClassNames(spec, origin.step);
+        return classes.length > 0 && classes.every(function (name) {
+          var owner = catalogClassByName(name);
+          if (!owner) missing.add(name);
+          var details = {};
+          matchingExactCatalogField(owner, origin.path, [], { missing: missing }, details);
+          return /^lookup(array)?$/i.test(details.type);
+        });
+      });
+    });
+  }
+
+  function hydrateVisualizationLookupDisplay(spec) {
+    var hosts = document.querySelectorAll('[data-visualization-lookups]');
+    if (!hosts.length || !spec) return;
+    var session = state.sessionInstance;
+    var settings = getPresentationModel(spec).tableSettings;
+    hosts.forEach(function (host) {
+      var name = host.dataset.visualizationLookups;
+      var table = findResultTableByName(spec, name);
+      if (!table) return;
+      var visible = new Set(table.columns || []);
+      var columns = visualizationColumnOptions(table, spec).filter(function (column) {
+        return !visible.size || visible.has(column.value);
+      });
+      var display = settings[name]?.lookupDisplay || {};
+      var attempts = new Set();
+      var status = host.querySelector('[role="status"]');
+      function hydrate() {
+        if (!host.isConnected || session !== state.sessionInstance) return;
+        var missing = new Set();
+        var eligible = visualizationLookupColumns(spec, name, columns, missing);
+        var pending = loadMatchingPickerFields(missing, attempts);
+        host.hidden = !eligible.length && !missing.size;
+        status.textContent = pending ? t('fieldPickerLoading') : missing.size ? t('visualizationLookupUnavailable') : '';
+        if (pending) {
+          pending.then(hydrate);
+          return;
+        }
+        host.querySelector('.settings-grid').innerHTML = eligible.map(function (column) {
+          var full = display[column.value] === 'fullPath';
+          return '<label>' + escapeHtml(column.label) +
+            '<select data-visualization-field="lookupDisplay" data-column="' + escapeHtml(column.value) +
+            '" aria-describedby="cmdp-visual-lookup-' + escapeHtml(name) + '-help">' +
+            '<option value="leaf"' + (full ? '' : ' selected') + '>' + t('visualizationLookupLeaf') + '</option>' +
+            '<option value="fullPath"' + (full ? ' selected' : '') + '>' + t('visualizationLookupFullPath') + '</option></select></label>';
+        }).join('');
+      }
+      hydrate();
+    });
   }
 
   function normalizeColumnLinks(value) {
@@ -29163,8 +29226,8 @@ function dynamicPagesClientScript() {
       return {
         sourceAlias: visual.source && visual.source.alias || finalSourceAlias || '',
         title: title,
-        mode: visual.output && visual.output.mode || 'table',
-        showOnly: true,
+        mode: named?.mode || table.mode || table.view || visual.output?.mode || 'table',
+        showOnly: visual.output?.showOnly !== false,
         largeTable: largeTable,
         columns: visual.output && Array.isArray(visual.output.columns) ? visual.output.columns : []
       };
@@ -29177,7 +29240,7 @@ function dynamicPagesClientScript() {
     return {
       sourceAlias: finalSourceAlias || table.name || '',
       title: title,
-      mode: table.mode || table.view || 'table',
+      mode: named?.mode || table.mode || table.view || 'table',
       showOnly: true,
       largeTable: largeTable,
       columns: columns
@@ -29898,6 +29961,10 @@ function dynamicPagesClientScript() {
       '<label>' + t('visualizationSortColumn') + renderVisualizationColumnPicker('data-visualization-field="sortColumn"', settings.sortColumn || '', name, columnOptions) + '</label>',
       '<label>' + t('visualizationSortDirection') + '<select data-visualization-field="sortDirection"><option value="asc"' + (sortDirection === 'asc' ? ' selected' : '') + '>' + t('visualizationSortAsc') + '</option><option value="desc"' + (sortDirection === 'desc' ? ' selected' : '') + '>' + t('visualizationSortDesc') + '</option></select></label>',
       '</div></div>',
+      '<div class="visual-table-subblock" data-visualization-lookups="' + escapeHtml(name) + '" hidden>',
+      '<div class="field-label-row"><h4>' + t('visualizationLookupDisplay') + '</h4>' +
+        renderFieldHelp('cmdp-visual-lookup-' + name, t('visualizationLookupDisplay'), t('visualizationLookupDisplayHelp'), true) + '</div>',
+      '<div class="muted" role="status"></div><div class="settings-grid"></div></div>',
       '<div class="visual-table-subblock">',
       '<h4>' + t('visualizationLinkColumns') + '</h4>',
       '<div class="muted">' + escapeHtml(t('visualizationLinkColumnsHelp')) + '</div>',
@@ -31682,11 +31749,12 @@ function dynamicPagesClientScript() {
     spec.steps = Array.isArray(spec.steps) ? spec.steps.slice() : [];
     spec.result = spec.result && typeof spec.result === 'object' && !Array.isArray(spec.result) ? spec.result : {};
     spec.result.tables = Array.isArray(spec.result.tables) ? spec.result.tables.slice() : [];
-    model.sourceAlias = model.sourceAlias || finalBaseResultAlias(spec);
-    model.showOnly = true;
+    model = { ...model, sourceAlias: model.sourceAlias || finalBaseResultAlias(spec),
+      showOnly: model.showOnly !== false, mode: model.mode || 'table' };
 
     var previousVisual = getStoredVisualModel(spec, 'viewComposer');
-    var previousOutputAlias = previousVisual && previousVisual.output && previousVisual.output.alias;
+    var previousOutputAlias = visibleRuntimeResultTables(spec.result.tables, spec, { composerOnly: true })[0]?.name
+      || previousVisual?.output?.alias;
     var declaredSources = new Map();
     if (Array.isArray(previousVisual?.sources)) previousVisual.sources.forEach(function (item) {
       if (item?.alias) declaredSources.set(item.alias, item);
@@ -31742,7 +31810,7 @@ function dynamicPagesClientScript() {
       columns: fields,
       columnLabels: labels
     };
-    if (model.mode && model.mode !== 'table') table.mode = model.mode;
+    if (model.mode !== 'table') table.mode = model.mode;
     var existingOutputTable = spec.result.tables.find(function (candidate) {
       return candidate && candidate.name === outputAlias;
     });
@@ -31752,12 +31820,40 @@ function dynamicPagesClientScript() {
     delete tablePresentation.title;
     if (model.title) delete tablePresentation.hideTitle;
     else tablePresentation.hideTitle = true;
-    // Named presentation settings take precedence over the result title at runtime.
     var storedPresentation = getStoredVisualModel(spec, 'presentation');
-    [spec.result.presentation, storedPresentation?.presentation || storedPresentation].forEach(function (settings) {
+    var storedSettings = storedPresentation?.presentation || storedPresentation;
+    // On the first Final data edit the source table becomes a view. Keep only
+    // visible columns, never an extra technical projection used for filtering.
+    function lookupFor(alias) {
+      var local = spec.result.tables.find(function (item) { return item?.name === alias; });
+      var named = (spec.result.presentation || storedSettings)?.tables?.find?.(function (item) { return item?.name === alias; });
+      return local?.presentation?.lookupDisplay ?? named?.lookupDisplay;
+    }
+    var previousLookup = lookupFor(outputAlias);
+    if (!previousLookup && !previousOutputAlias) previousLookup = lookupFor(model.sourceAlias);
+    var lookupColumns = fields.filter(function (field) { return previousLookup?.[field] === 'fullPath'; });
+    delete tablePresentation.lookupDisplay;
+    if (lookupColumns.length) {
+      tablePresentation.lookupDisplay = Object.fromEntries(lookupColumns.map(function (field) { return [field, 'fullPath']; }));
+      spec.result.presentation ||= {};
+      spec.result.presentation.tables ||= [];
+    }
+    [spec.result.presentation, storedSettings].forEach(function (settings) {
       if (!Array.isArray(settings?.tables)) return;
+      // Named entries must refer to retained result tables, even when their last lookup is removed.
+      settings.tables = settings.tables.filter(function (item) {
+        return item?.name === outputAlias || (!model.showOnly && item?.name !== previousOutputAlias);
+      });
       var named = settings.tables.find(function (item) { return item?.name === outputAlias; });
+      if (!named && tablePresentation.lookupDisplay) {
+        named = { name: outputAlias };
+        settings.tables.push(named);
+      }
       if (!named) return;
+      if (tablePresentation.lookupDisplay) named.lookupDisplay = tablePresentation.lookupDisplay;
+      else delete named.lookupDisplay;
+      // Named presentation settings take precedence over the result title and mode at runtime.
+      named.mode = model.mode;
       delete named.titleParam;
       if (model.title) {
         named.title = model.title;
@@ -31767,6 +31863,7 @@ function dynamicPagesClientScript() {
         named.hideTitle = true;
       }
     });
+    if (spec.visualModel?.mode === 'presentation') spec.visualModel = storedPresentation;
     if (model.largeTable) tablePresentation.largeTable = cloneJsonValue(model.largeTable, null);
     else if (model.largeTable === null) delete tablePresentation.largeTable;
     if (Object.keys(tablePresentation).length) table.presentation = tablePresentation;
@@ -31778,7 +31875,12 @@ function dynamicPagesClientScript() {
         return candidate && candidate.name === outputAlias;
       });
       if (tableIndex === -1) spec.result.tables.unshift(table);
-      else spec.result.tables[tableIndex] = Object.assign({}, spec.result.tables[tableIndex], table);
+      else {
+        spec.result.tables[tableIndex] = Object.assign({}, spec.result.tables[tableIndex], table);
+        if (!table.mode) delete spec.result.tables[tableIndex].mode;
+        delete spec.result.tables[tableIndex].view;
+        if (!table.presentation) delete spec.result.tables[tableIndex].presentation;
+      }
     }
 
     var visualSource = { alias: model.sourceAlias };
@@ -31827,7 +31929,7 @@ function dynamicPagesClientScript() {
       sourceAlias: String(readValue('cmdp-view-source') || '').trim() || finalBaseResultAlias(readCurrentSpec()),
       title: String(readValue('cmdp-view-title') || '').trim(),
       mode: String(readValue('cmdp-view-mode') || 'table').trim() || 'table',
-      showOnly: true,
+      showOnly: getStoredVisualModel(readCurrentSpec(), 'viewComposer')?.output?.showOnly !== false,
       largeTable: readViewLargeTableDraft(),
       largeTableSelectorMode: readValue('cmdp-view-large-selector-mode'),
       largeTableSelectorDrafts: captureViewLargeSelectorDrafts(document.getElementById('cmdp-view-large-table')),
@@ -32045,6 +32147,17 @@ function dynamicPagesClientScript() {
         var value = String(field.value || '').trim();
         if (value && rowGroupBy.indexOf(value) === -1) rowGroupBy.push(value);
       });
+      // Preserve saved choices when attribute metadata is still loading or unavailable.
+      var savedLookupDisplay = currentPresentation.tableSettings[name]?.lookupDisplay || {};
+      var visibleColumns = new Set(findResultTableByName(currentSpec, name)?.columns || []);
+      var lookupDisplay = new Map(Object.entries(savedLookupDisplay).filter(function (entry) {
+        return entry[1] === 'fullPath' && (!visibleColumns.size || visibleColumns.has(entry[0]));
+      }));
+      detailRow.querySelectorAll('[data-visualization-field="lookupDisplay"]').forEach(function (field) {
+        if (visibleColumns.size && !visibleColumns.has(field.dataset.column)) return;
+        if (field.value === 'fullPath') lookupDisplay.set(field.dataset.column, 'fullPath');
+        else lookupDisplay.delete(field.dataset.column);
+      });
       var columnLinks = {};
       Array.prototype.slice.call(detailRow.querySelectorAll('[data-visualization-link-row]')).forEach(function (linkRow) {
         function linkField(field) {
@@ -32080,6 +32193,7 @@ function dynamicPagesClientScript() {
       if (rowGroupBy.length) table.rowGroupBy = rowGroupBy;
       if (sortColumn) table.sortColumn = sortColumn;
       if (sortColumn) table.sortDirection = sortDirection;
+      if (lookupDisplay.size) table.lookupDisplay = Object.fromEntries(lookupDisplay);
       if (Object.keys(columnLinks).length) table.columnLinks = columnLinks;
       settings.tables.push(table);
     });
@@ -32100,6 +32214,10 @@ function dynamicPagesClientScript() {
     if (!document.getElementById('cmdp-visualization-editor')) return spec;
     spec.result.emptyText = settings.emptyText || DEFAULT_EMPTY_RESULT_TEXT;
     spec.result.permissionDeniedText = settings.permissionDeniedText || DEFAULT_PERMISSION_DENIED_TEXT;
+    var namedTables = spec.result.presentation?.tables;
+    var uneditedTables = (Array.isArray(namedTables) ? namedTables : []).filter(function (item) {
+      return item?.name && findResultTableByName(spec, item.name) && !settings.tables.some(function (table) { return table.name === item.name; });
+    });
     spec.result.presentation = {
       emptyText: settings.emptyText || DEFAULT_EMPTY_RESULT_TEXT,
       permissionDeniedText: settings.permissionDeniedText || DEFAULT_PERMISSION_DENIED_TEXT,
@@ -32115,7 +32233,7 @@ function dynamicPagesClientScript() {
         var namedPresentation = Object.assign({}, table);
         delete namedPresentation.largeTable;
         return namedPresentation;
-      })
+      }).concat(uneditedTables)
     };
     var byName = {};
     settings.tables.forEach(function (item) { byName[item.name] = item; });
@@ -32128,10 +32246,10 @@ function dynamicPagesClientScript() {
       delete next.titleParam;
       var composer = getStoredVisualModel(spec, 'viewComposer');
       if (composer?.output?.alias === table.name) {
-        upsertStoredVisualModel(spec, { ...composer, output: { ...composer.output, title: next.title } });
+        upsertStoredVisualModel(spec, { ...composer, output: { ...composer.output, title: next.title, mode: next.mode } });
       }
       if (state.viewComposerDraft && viewComposerOutputAliasFromModel(state.viewComposerDraft) === table.name) {
-        state.viewComposerDraft.title = next.title;
+        state.viewComposerDraft = { ...state.viewComposerDraft, title: next.title, mode: next.mode };
       }
       next.emptyText = settings.emptyText || DEFAULT_EMPTY_RESULT_TEXT;
       next.presentation = {
@@ -32145,6 +32263,7 @@ function dynamicPagesClientScript() {
         rowGroupBy: normalizeVisualizationRowGroupBy(settingsTable.rowGroupBy),
         sortColumn: settingsTable.sortColumn || '',
         sortDirection: settingsTable.sortDirection || 'asc',
+        ...(settingsTable.lookupDisplay ? { lookupDisplay: settingsTable.lookupDisplay } : {}),
         columnLinks: normalizeColumnLinks(settingsTable.columnLinks)
       };
       if (table.presentation && table.presentation.largeTable) next.presentation.largeTable = table.presentation.largeTable;
@@ -45197,7 +45316,11 @@ function normalizeTemplateCacheConfig(spec, runtimeCacheConfig) {
   if (!scopeMode) scopeMode = source.enabled === false ? 'disabled' : 'permissionOnly';
   if (!['permissionOnly', 'visibilityHash', 'privateUser', 'disabled'].includes(scopeMode)) scopeMode = 'permissionOnly';
   const enabled = source.enabled !== false && scopeMode !== 'disabled';
-  const shareMode = scopeMode === 'privateUser'
+  // Class grants do not attest to the visibility of a lookup's parent labels.
+  const hasLookupPaths = Array.isArray(spec?.result?.tables) && spec.result.tables.some((table) =>
+    table && Object.values(runtimeTablePresentation(resultPresentationFromSpec(spec), table).presentation.lookupDisplay || {})
+      .includes('fullPath'));
+  const shareMode = scopeMode === 'privateUser' || hasLookupPaths
     ? 'user'
     : String(source.shareMode || 'endpoint').trim() === 'user'
       ? 'user'
@@ -45207,6 +45330,7 @@ function normalizeTemplateCacheConfig(spec, runtimeCacheConfig) {
     scopeMode: enabled ? scopeMode : 'disabled',
     probeMode: 'usedFieldsOnly',
     shareMode,
+    ...(hasLookupPaths ? { hasLookupPaths } : {}),
     ttlSeconds: toPositiveInt(source.ttlSeconds, DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_SEC),
     allowManualRefresh: source.allowManualRefresh !== false
   };
@@ -45469,7 +45593,7 @@ function countResultRows(result) {
   return tables.reduce((count, table) => count + (Array.isArray(table.rows) ? table.rows.length : 0), 0);
 }
 
-function runtimeUserCacheScope(sessionData) {
+function runtimeUserCacheScope(sessionData, permissionSensitive = false) {
   const session = sanitizeSession(sessionData) || {};
   return {
     scope: 'per-user',
@@ -45479,7 +45603,13 @@ function runtimeUserCacheScope(sessionData) {
     tenant: session.tenant || '',
     availableTenants: session.availableTenants || [],
     sessionType: session.sessionType || '',
-    availableRoles: session.availableRoles || []
+    availableRoles: session.availableRoles || [],
+    ...(permissionSensitive ? {
+      multigroup: Boolean(session.multigroup),
+      language: session.language || '',
+      locale: session.locale || '',
+      rolePrivilegesHash: hashJson(sessionData?.rolePrivileges || {})
+    } : {})
   };
 }
 
@@ -45487,7 +45617,7 @@ const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 2;
 const REPORT_CLASS_ACCESS_CACHE = (process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE ?? '1') === '1';
 const REPORT_CLASS_ACCESS_POLICY = 5;
-const REPORT_RUNTIME_RESULT_VERSION = 7;
+const REPORT_RUNTIME_RESULT_VERSION = 8;
 
 function reportCacheTenantConfirmed(sessionData) {
   const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
@@ -45609,6 +45739,7 @@ export function createVerifiedSourceCache(authToken, root, template, sessionData
     verified: {
       scope, refs, deadlineAt, refresh, refreshOrder,
       access, privateUser, perUser, confirmed: Boolean(confirmed),
+      lookupScope: hashJson(runtimeUserCacheScope(sessionData, true)),
       stepDomains: new Map((proof?.executionSpec?.steps || []).filter((step) => step.type === 'expandRelations' && step.domain)
         .map((step) => [step.as, normalizeStringList(step.domain)]))
     }
@@ -46234,15 +46365,9 @@ function dependencyMapWithHash(spec, selectionPlan) {
 }
 
 function runtimeCacheKeyParts(root, template, params, sessionData, executionOptions, runtimeCacheConfig, templateCacheConfig, dependencyMap, accessProbe, cacheContext = {}) {
-  const userScope = runtimeUserCacheScope(sessionData);
   const visibilityFallback = accessProbe?.reason === 'visibility_unconfirmed';
-  if (dependencyMap?.relationSensitive || visibilityFallback) {
-    const session = sanitizeSession(sessionData);
-    userScope.multigroup = Boolean(session?.multigroup);
-    userScope.language = session?.language || '';
-    userScope.locale = session?.locale || '';
-    userScope.rolePrivilegesHash = hashJson(sessionData?.rolePrivileges || {});
-  }
+  const userScope = runtimeUserCacheScope(sessionData,
+    templateCacheConfig?.hasLookupPaths || dependencyMap?.relationSensitive || visibilityFallback);
   // Authoring state (Assistant prompts, D2 source, checkpoints) cannot alter
   // deterministic execution and must therefore not fragment runtime cache.
   const specHash = executionSpecHash(template.spec || {});
@@ -46778,7 +46903,8 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
       'unsupported_plan', 'structural_field_unconfirmed', 'display_fields_unconfirmed', 'diagram_access_unconfirmed'
     ].includes(candidate.reason);
     if (canOmit(proof)) {
-      const result = { ...spec.result, tables: [], diagrams: [] };
+      let result;
+      const namedPresentations = new Map();
       const steps = new Map();
       const allowedDiagrams = [];
       const hashes = [];
@@ -46804,7 +46930,10 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
             if (!canOmit(candidate)) compatible = false;
             continue;
           }
-          result[kind].push(candidate.executionSpec.result[kind][0]);
+          const projected = candidate.executionSpec.result;
+          result ??= { ...projected, tables: [], diagrams: [] };
+          result[kind].push(projected[kind][0]);
+          for (const entry of projected.presentation?.tables || []) namedPresentations.set(entry.name, entry);
           partial ||= candidate.partial;
           hashes.push([kind, index, candidate.shapeHash]);
           for (const [name, ...shape] of candidate.sourceAccess.classShape) dependencies.classes.set(name, [name, ...shape]);
@@ -46822,8 +46951,9 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
       }
       if (compatible && hashes.length && hashes.length < tables.length + diagrams.length) {
         if (Array.isArray(result.presentation?.tables)) {
-          const names = new Set(result.tables.map(({ name }) => name));
-          result.presentation = { ...result.presentation, tables: result.presentation.tables.filter(({ name }) => names.has(name)) };
+          // Preserve the configured order, but never restore fields removed by the block proof.
+          result.presentation = { ...result.presentation, tables: spec.result.presentation.tables
+            .map(({ name }) => namedPresentations.get(name)).filter(Boolean) };
         }
         proof = { ok: true, shapeHash: hashJson(hashes), partial,
           sourceAccess: { classShape: [...dependencies.classes.values()], domainShape: [...dependencies.domains.values()] },
@@ -47069,7 +47199,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     let resultFence;
     if (configuredCache.enabled) {
       const fenceKey = pagedViewerFenceKey({ root, template, params, session: sessionData,
-        cacheConfig: relationSensitive ? { shareMode: 'user' } : configuredCache });
+        cacheConfig: relationSensitive ? { ...configuredCache, shareMode: 'user' } : configuredCache });
       const generation = await runtimeResultGeneration(runtimeTemplateIndexId(root, template.code), fenceKey,
         Math.max(configuredCache.ttlSeconds * 1000, 5 * 60_000), refresh);
       resultFence = { fenceKey, generation };
@@ -47267,10 +47397,11 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const generation = relationSensitive
       ? await beginRuntimeRelationCacheBuild(keyParts.key, generationTtlMs, refresh) : null;
     const buildStartedAt = Date.now();
+    const reportResultState = reportSourceCache || {};
     let result;
     try {
       result = await executeTemplateSpec(authToken, template.spec, params, {
-        ...executionOptions, dependencyMap, reportSourceCache, selectionPlan
+        ...executionOptions, dependencyMap, reportSourceCache, reportResultState, selectionPlan
       });
       await assertCurrentEpoch();
     } catch (error) {
@@ -47316,7 +47447,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     };
     const storageTtlMs = expiresAt - Date.now();
     if (snapshotExecutionIncomplete(result)) newEntry.incomplete = true;
-    if (newEntry.incomplete || storageTtlMs <= 0 || reportSourceCache?.skipResultCache === true) {
+    if (newEntry.incomplete || storageTtlMs <= 0 || reportResultState.skipResultCache === true) {
       newEntry.cacheBackend = cached.backend;
       if (relationSensitive) {
         const current = REDIS_ENABLED ? await runtimeRelationCacheCommand('read', "return redis.call('GET', KEYS[1])",
@@ -48066,13 +48197,39 @@ function isRawObjectGroupTableNameServer(name) {
   return /^objects(\d+)?$/.test(String(name || ''));
 }
 
-function visibleRuntimeResultTables(tables) {
+function visibleRuntimeResultTables(tables, spec, { composerOnly = false } = {}) {
   const source = Array.isArray(tables) ? tables : [];
-  const published = source.filter((table) => table && table.name && table.published === true);
-  if (published.length) return [published[0]];
+  if (!composerOnly) {
+    const published = source.find((table) => table?.name && table.published === true);
+    if (published) return [published];
+  }
+  if (spec) {
+    const models = Array.isArray(spec.visualModels) ? spec.visualModels : [];
+    const model = models.find((item) => item?.mode === 'viewComposer') ||
+      (spec.visualModel?.mode === 'viewComposer' ? spec.visualModel : null);
+    const alias = model?.output?.alias;
+    const outputs = (Array.isArray(spec.steps) ? spec.steps : []).filter((step) =>
+      step?.type === 'enrichRows' && step.purpose === 'viewComposer' && step.as);
+    // Prefer a materialized composer step over a stale visual alias. Never infer it from table order or suffix.
+    const named = alias && source.find((table) => table?.name === alias);
+    if (named && (!outputs.length || outputs.some((step) => step.as === alias))) return [named];
+    for (const step of outputs) {
+      const table = source.find((item) => item?.name === step.as);
+      if (table) return [table];
+    }
+  }
+  if (composerOnly) return [];
   const prepared = source.filter((table) => table && table.name && !isRawObjectGroupTableNameServer(table.name));
   if (prepared.length) return [prepared[prepared.length - 1]];
   return source.length ? [source[source.length - 1]] : [];
+}
+
+// Carry the implicit choice across the result-only boundary without editing the saved spec or cached tables.
+function withReportPublication(spec, result = spec.result) {
+  if (!Array.isArray(result?.tables) || result.tables.some((table) => table?.published === true)) return result;
+  const [view] = visibleRuntimeResultTables(spec.result?.tables, spec, { composerOnly: true });
+  if (!view || spec.result.tables.some((table) => table?.published === true)) return result;
+  return { ...result, tables: result.tables.map((table) => table?.name === view.name ? { ...table, published: true } : table) };
 }
 
 function publishedReportTables(result) {
@@ -48696,25 +48853,6 @@ function mcpJsonRpcError(id, code, message, data) {
 
 function responseDataArray(response) {
   return Array.isArray(response && response.json && response.json.data) ? response.json.data : [];
-}
-
-function responseTotalCount(response, onConflict) {
-  const json = response && response.json && typeof response.json === 'object' && !Array.isArray(response.json) ? response.json : {};
-  const meta = json.meta && typeof json.meta === 'object' && !Array.isArray(json.meta) ? json.meta : {};
-  const values = [
-    json.total,
-    json.totalCount,
-    json.total_count,
-    meta.total,
-    meta.totalCount,
-    meta.total_count
-  ];
-  const totals = new Set(values.filter((value) => value != null).map(executionPageCount));
-  if (totals.has(null) || totals.size > 1) {
-    onConflict?.();
-    return null;
-  }
-  return totals.values().next().value ?? null;
 }
 
 function assistantLimitDiagnostic(input = {}) {
@@ -49505,11 +49643,12 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig, root) {
   const toolSet = new Set(toolNames);
   const handledTools = new Set();
   const contextIntent = body && body.assistantContextIntent;
-  const intentText = contextIntent && typeof contextIntent === 'object' && !Array.isArray(contextIntent)
+  const intentFields = contextIntent && typeof contextIntent === 'object' && !Array.isArray(contextIntent)
     ? [contextIntent.context, ...(Array.isArray(contextIntent.blocks) ? contextIntent.blocks : []).flatMap((block) => [
       block && block.description, block && block.entities, block && block.algorithm, block && block.expectedResult
-    ])].filter((value) => typeof value === 'string' && value).join('\n')
-    : assistantIntentText(body || {});
+    ])].filter((value) => typeof value === 'string' && value)
+    : [assistantIntentText(body || {})];
+  const intentText = intentFields.join('\n');
   const intentTerms = assistantSearchTermsFromText(intentText);
   const classMentions = assistantClassMentionsFromText(intentText);
   const exactDescriptionFilters = assistantExactDescriptionFiltersFromText(intentText);
@@ -49746,9 +49885,15 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig, root) {
   diagnostics.contextClassNames = classNames.slice();
   if (objectFlowScope) {
     const byName = new Map((modelSummary?.domains || []).map(({ name }) => [name.toLowerCase(), name]));
-    for (const match of intentText.matchAll(/(?:^|[\s(])(?:домен(?:а|у|ом|е)?|domain)(?:\s*[:=]\s*|\s+)["'«`]?([a-z_][a-z0-9_]*)/giu)) {
-      const name = byName.get(match[1].toLowerCase()) || match[1];
-      if (!requestedContextDomainNames.includes(name)) requestedContextDomainNames.push(name);
+    const domainMention = /(?:^|[\s(])(?:домен(?:а|у|ом|е)?|domain)(?:[ \t]*([:=])[ \t]*|[ \t]+)(["'«`]?)([a-z_][a-z0-9_]*)/giu;
+    for (const field of intentFields) {
+      for (const [, assignment, quote, candidate] of field.matchAll(domainMention)) {
+        const known = byName.get(candidate.toLowerCase());
+        // Outside the catalog, bare words need a technical spelling such as LocatedAt.
+        if (!known && !assignment && !quote && !/[0-9_]|[a-z][A-Z]|^[A-Z]{2}/.test(candidate)) continue;
+        const name = known || candidate;
+        if (!requestedContextDomainNames.includes(name)) requestedContextDomainNames.push(name);
+      }
     }
   }
   if (!contextDeadlineReached && toolSet.has('cmdbuild_relation_hints')) {
@@ -62554,7 +62699,20 @@ function validateReportTables(spec, { checkReportProjection = true } = {}) {
   }
   const tables = Array.isArray(spec?.result?.tables) ? spec.result.tables : [];
   const steps = Array.isArray(spec?.steps) ? spec.steps : [];
+  const validateLookupDisplay = (display, path, table) => {
+    if (display === undefined) return;
+    if (!table || !validLookupDisplay(display) || Array.isArray(table.columns) && table.columns.length &&
+        Object.keys(display).some((column) => !table.columns.includes(column))) {
+      errors.push({ path, message: 'Lookup display must map visible columns to leaf or fullPath.' });
+    }
+  };
+  const namedTables = spec?.result?.presentation?.tables;
+  if (Array.isArray(namedTables)) namedTables.forEach((entry, index) => {
+    validateLookupDisplay(entry?.lookupDisplay, `$.result.presentation.tables[${index}].lookupDisplay`,
+      tables.find((table) => table?.name === entry?.name));
+  });
   tables.forEach((table, index) => {
+    validateLookupDisplay(table?.presentation?.lookupDisplay, `$.result.tables[${index}].presentation.lookupDisplay`, table);
     const raw = table?.presentation?.largeTable;
     if (raw == null) return;
     const path = `$.result.tables[${index}].presentation.largeTable`;
@@ -62746,7 +62904,8 @@ function reportClassAccessEnabled(cacheConfig) {
 function pagedViewerFenceKey({ root, template, cacheConfig, session, params }) {
   return hashJson(['paged-viewer-generation', REPORT_RUNTIME_RESULT_VERSION, root, template.id, template.code, template.specHash,
     applyTemplateParamDefaults(template.spec, params || {}),
-    reportClassAccessContext(session), cacheConfig.shareMode === 'endpoint' && reportCacheTenantConfirmed(session) ? null : runtimeUserCacheScope(session)]);
+    reportClassAccessContext(session), cacheConfig.shareMode === 'endpoint' && reportCacheTenantConfirmed(session)
+      ? null : runtimeUserCacheScope(session, cacheConfig.hasLookupPaths)]);
 }
 
 async function acknowledgePagedViewerRefresh(viewer, options, force, cooldownMs) {
@@ -62905,7 +63064,11 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
       refreshOrder: Number(generation.split(':')[2] || 0)
     });
     if (sources) sources.pageMetrics = options.pageMetrics;
-    const prepared = await execute(proof.executionSpec || scope, { ...options, strictDataReads: true, reportSourceCache: sources || null });
+    // A memory-only result still needs to veto storage when lookup paths are incomplete.
+    const reportResultState = sources || {};
+    const prepared = await execute(proof.executionSpec || scope, {
+      ...options, strictDataReads: true, reportSourceCache: sources || null, reportResultState
+    });
     // The page index already holds every visible row and its link/group metadata.
     const value = part[0] === 'rows'
       ? { index: prepared.index, rendered: { truncated: Boolean(prepared.rendered.truncated) }, evidence: prepared.evidence }
@@ -62923,7 +63086,7 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
     let cacheReason = viewer.noCache ? 'disabled' : viewer.bypassResult || unconfirmed ? 'access' :
       !key || sources?.skipResultCache ? 'unavailable' : 'incomplete';
     let stored = false;
-    if (key && !sources?.skipResultCache && complete(value) && expiresAt > Date.now()) {
+    if (key && !reportResultState.skipResultCache && complete(value) && expiresAt > Date.now()) {
       stored = await wait(storePageEntry({ ...storage, entry, ttlMs: expiresAt - Date.now(),
         publish: (payload, remaining) => storeRuntimeResultGeneration(indexId, fenceKey, generation, key, payload, remaining, false, lease) }));
       cacheReason = entry.bytes >= 64 * 1024 * 1024 ? 'size' : 'unavailable';
@@ -63093,10 +63256,12 @@ function attachPagedTableResults(spec, result, effectiveParams, materialized = n
 }
 
 function reportTableOwner(authToken, session, root, template, params) {
-  const parts = [sha256Hex(authToken), runtimeUserCacheScope(session), root, template.id, template.code, template.specHash, params];
+  const config = normalizeTemplateCacheConfig(template.spec);
+  const parts = [sha256Hex(authToken), runtimeUserCacheScope(session, config.hasLookupPaths),
+    root, template.id, template.code, template.specHash, params];
   if (normalizePublishConfig(template.spec).mode !== 'staticSnapshot') {
     parts.push(REPORT_RUNTIME_RESULT_VERSION);
-    if (reportClassAccessEnabled(normalizeTemplateCacheConfig(template.spec))) parts.push(reportClassAccessContext(session));
+    if (reportClassAccessEnabled(config)) parts.push(reportClassAccessContext(session));
   }
   return hashJson(parts);
 }
@@ -63525,24 +63690,35 @@ async function executeReportTableSource(authToken, spec, table, params, options,
   return { rendered, records, evidence: reportLimitContext };
 }
 
-function reportTableOptionsSpec(spec, selector) {
+function reportTableOptionsSpec(spec, selector, tableName) {
   const fields = [selector.idField, selector.labelField];
   const alias = selector.kind === 'result' ? selector.source : 'ReportTableOptions';
   const optionSpec = selector.kind === 'result' ? spec : {
     ...spec, steps: [{ type: 'selectCards', as: alias, className: selector.source, columns: fields }],
     result: {}
   };
-  return reportTableSourceSpec(optionSpec, { name: alias, columns: fields });
+  // Designer's simple selector reads the input of the final view, before its presentation is applied.
+  const useView = selector.kind === 'result' && selector.labelField === selector.matchField &&
+    reportDataSourceAlias(spec, tableName) === alias;
+  const table = optionSpec.result?.tables?.find((item) => item.name === (useView ? tableName : alias));
+  const display = table && runtimeTablePresentation(resultPresentationFromSpec(optionSpec), table).presentation.lookupDisplay;
+  const presentation = display?.[selector.labelField] === 'fullPath'
+    ? { lookupDisplay: { [selector.labelField]: 'fullPath' } } : {};
+  return reportTableSourceSpec(optionSpec, { name: alias, columns: fields, presentation });
 }
 
 async function reportTableOptions(authToken, spec, settings, params, options, tableName, checkedSpec) {
   if (settings.mode !== 'key') return { rows: [], incomplete: false };
   const selector = settings.selector;
-  const optionSpec = checkedSpec || reportTableOptionsSpec(spec, selector);
+  const optionSpec = checkedSpec || reportTableOptionsSpec(spec, selector, tableName);
   const { rendered, records, evidence } = await executeReportTableSource(authToken, optionSpec, optionSpec.result.tables[0],
     params, { ...options, explicitSelectorSource: selector.kind === 'class' }, { phase: 'selector', publishedTable: tableName });
   if (options.requireCompleteReport && rendered.truncated) throw incompleteReportTable(evidence);
+  // A simple selector uses one column for both the raw comparison key and its visible label.
+  const separateLabels = selector.idField === selector.labelField &&
+    optionSpec.result.tables[0].presentation?.lookupDisplay?.[selector.labelField] === 'fullPath';
   return {
+    ...(separateLabels ? { optionLabels: rendered.rows.map((row) => row[selector.labelField]) } : {}),
     rows: rendered.rows.map((row, index) => ({
       ...row, [selector.idField]: reportTableKeyValue(runtimeRowValue(records[index], selector.idField), selector.idField)
     })),
@@ -63564,13 +63740,30 @@ function createSelectorKeyExpiredError({ table, parameter }) {
   });
 }
 
-function lookupReportTableOption(owner, table, selector, key, limits, templateEpoch) {
+function lookupReportTableOption(owner, table, selector, key, limits, templateEpoch, spec) {
   const view = reportTableViews.get(reportTableOptionsViewId(owner, table, limits));
-  const items = view?.expiresAt > Date.now() && view.templateEpoch === templateEpoch
-    ? view.available.rows.filter((row) => encodeLargeTableKey(row[selector.idField]) === key) : [];
-  if (!items.length) throw createSelectorKeyExpiredError({ table, parameter: selector.parameter });
-  return { rows: items, incomplete: view.available.incomplete, expiresAt: view.expiresAt, sharedSourceRefs: view.sharedSourceRefs,
-    classAccess: view.classAccess };
+  if (!(view?.expiresAt > Date.now()) || view.templateEpoch !== templateEpoch) {
+    throw createSelectorKeyExpiredError({ table, parameter: selector.parameter });
+  }
+  const { available, expiresAt, sharedSourceRefs, classAccess } = view;
+  const rows = [];
+  const optionLabels = available.optionLabels ? [] : undefined;
+  for (const [index, row] of available.rows.entries()) {
+    if (encodeLargeTableKey(row[selector.idField]) !== key) continue;
+    rows.push(row);
+    optionLabels?.push(available.optionLabels[index]);
+  }
+  if (!rows.length) throw createSelectorKeyExpiredError({ table, parameter: selector.parameter });
+  let evidence = available.evidence;
+  if (spec && evidence?.limits?.length) {
+    // Dynamic options execute in a narrower scope than the table that owns the CSV.
+    const labels = reportSavedResultLabels(spec);
+    const sourceAlias = reportDataSourceAlias(spec, table);
+    evidence = { ...evidence, limits: evidence.limits.map((item) => ({
+      sourceAlias, sourceLabel: labels.get(sourceAlias), stepLabel: labels.get(item.stepAlias), ...item
+    })) };
+  }
+  return { rows, optionLabels, incomplete: available.incomplete, evidence, expiresAt, sharedSourceRefs, classAccess };
 }
 
 function reportTableParameterValue(spec, parameter, value) {
@@ -63605,7 +63798,7 @@ async function assertReportViewerOptionAccess(authToken, spec, evidence, options
     const table = reportPagedTables(spec).find(({ name }) => name === owner.table);
     const selector = table && normalizeLargeTable(table.presentation.largeTable).selector;
     if (!selector) throw createSelectorKeyExpiredError(owner);
-    const scoped = pagedViewerExecutionSpec(reportTableOptionsSpec(spec, selector), options);
+    const scoped = pagedViewerExecutionSpec(reportTableOptionsSpec(spec, selector, table.name), options);
     try {
       if (!classAccess.unverified) await assertSameReportClassAccess(authToken, scoped, classAccess.params, options, classAccess);
       await assertPagedViewerGeneration(classAccess, options);
@@ -63674,7 +63867,7 @@ async function buildReportTableIndex(authToken, spec, table, params, options, av
   if (options.requireCompleteReport && rendered.truncated) throw incompleteReportTable(available.evidence, evidence);
   try {
     const effectiveParams = applyTemplateParamDefaults(spec, scopedParams);
-    const index = buildLargeTableIndex(rendered, available.rows, { matchValues, maxRows: options.maxPagedRows,
+    const index = buildLargeTableIndex(rendered, available.rows, { matchValues, optionLabels: available.optionLabels, maxRows: options.maxPagedRows,
       incompleteLimits: rendered.truncated ? [...(available.evidence?.limits || []), ...evidence.limits]
         .slice(0, REPORT_LIMIT_DIAGNOSTICS_MAX) : undefined,
       metrics: options.pageMetrics,
@@ -63712,8 +63905,9 @@ async function assertPinnedReportSources(refs, deadlineAt, timeoutMs, expiresAt 
 }
 
 async function materializePublishedReport(authToken, spec, params, options, runtimeConfig, executionLimits, publicOutput = true) {
-  if (publicOutput && Array.isArray(spec.result?.tables)) {
-    spec = { ...spec, result: { ...spec.result, tables: publishedReportTables(spec.result) } };
+  if (Array.isArray(spec.result?.tables)) {
+    const publication = withReportPublication(spec);
+    spec = { ...spec, result: publicOutput ? publishedReportResult(publication) : publication };
   }
   const paged = reportPagedTables(spec);
   const timeoutMs = executionLimits.executionTimeoutMs;
@@ -63883,7 +64077,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     }
     const template = sanitizeTemplateCard(found.card);
     if (query.op === 'exportCsv' && template?.active) {
-      assertCsvExportAllowed(template.spec.result, query.table);
+      assertCsvExportAllowed(withReportPublication(template.spec), query.table);
       if (!query.viewId) throw snapshotStoreError('table_view_expired', 'A current table view is required.', 409);
     }
     // Automatic pagination leaves no largeTable marker in the authored spec.
@@ -63954,7 +64148,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     const scoped = pagedViewerExecutionSpec(reportTableSourceSpec(template.spec, table), options, { includeSelectors: true });
     if (query.op === 'options' || config.mode === 'key' && !query.key) {
       const prepared = config.mode === 'key' ? await executePagedViewerPart(authToken,
-        pagedViewerExecutionSpec(reportTableOptionsSpec(template.spec, config.selector), options), params, options, viewer,
+        pagedViewerExecutionSpec(reportTableOptionsSpec(template.spec, config.selector, table.name), options), params, options, viewer,
         ['options', table.name], (checkedSpec, checkedOptions) => {
           const columns = checkedSpec.result.tables[0]?.columns || [];
           if (![config.selector.idField, config.selector.labelField].every((field) => columns.includes(field))) {
@@ -63965,7 +64159,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
         (value) => !value.incomplete) : { value: await reportTableOptions(authToken, template.spec, config, params, options, table.name) };
       const available = prepared.value;
       const emptyTable = { ...table, rows: [], truncated: available.incomplete };
-      const index = buildLargeTableIndex(emptyTable, available.rows, { maxRows: limits.maxPagedRows });
+      const index = buildLargeTableIndex(emptyTable, available.rows, { optionLabels: available.optionLabels, maxRows: limits.maxPagedRows });
       assertExecutionDeadline(options.executionDeadlineAt, limits.executionTimeoutMs);
       const result = tablePageResult(index, query);
       result.pageCache = pageCacheEvidence(prepared, viewer, reportSourceCache);
@@ -63989,7 +64183,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     let selectedValue;
     const optionEvidence = [];
     if (config.mode === 'key') {
-      available = lookupReportTableOption(baseOwner, table.name, config.selector, query.key, limits, templateEpoch);
+      available = lookupReportTableOption(baseOwner, table.name, config.selector, query.key, limits, templateEpoch, template.spec);
       selectedValue = available.rows[0][config.selector.idField];
       includeReportOptionExpiry(optionEvidence, available, table.name, config.selector);
     }
@@ -68595,12 +68789,109 @@ function resultTableSourceStep(spec, tableName) {
   return null;
 }
 
-function resultTableColumnPaths(spec, tableName, columns) {
-  const paths = new Map((Array.isArray(columns) ? columns : []).map((column) => [String(column), String(column)]));
+// Shared by Designer and execution: follow aliases back to the actual card
+// field. In a match the right-hand lookup is not an attribute of the left card.
+function reportLookupOrigins(spec) {
+  const steps = new Map((spec.steps || []).filter(Boolean).map((step) => [step.as, step]));
+  const projections = new Map();
+  const resolved = new Map();
+  const visiting = new Set();
+  function trace(alias, field, classColumn = 'Class') {
+    const step = steps.get(alias);
+    if (!step || !field || visiting.has(alias)) return [];
+    const key = JSON.stringify([alias, field, classColumn]);
+    if (resolved.has(key)) return resolved.get(key);
+    visiting.add(alias);
+    const origins = resolve(step, field, classColumn);
+    visiting.delete(alias);
+    resolved.set(key, origins);
+    return origins;
+  }
+  function resolve(step, field, classColumn) {
+    const alias = step.as;
+    if (step.type === 'composeRows' || step.type === 'compose') {
+      const item = normalizeComposeColumns(step).find((column) => column.name === field);
+      if (!item || item.hasValue || item.valueParam || item.template) return [];
+      return trace(item.source === 'right' ? composeRightAlias(step) : step.from, item.column, '');
+    }
+    if (step.type === 'matchRows' || step.type === 'joinRows') {
+      const prefix = step.rightPrefix || (step.type === 'matchRows' ? step.with + '_' : 'Right_');
+      if (field.startsWith(prefix)) return trace(step.with, field.slice(prefix.length), classColumn && prefix + classColumn);
+    }
+    if (step.type === 'unionRows') {
+      if (!projections.has(alias)) {
+        let keys;
+        try { keys = normalizeRowOperationKeys(step); } catch { return []; }
+        projections.set(alias, new Map(keys.filter((pair) => pair.output).map((pair) => [pair.output, pair])));
+      }
+      const pair = projections.get(alias).get(field);
+      const left = trace(step.from, pair?.left || field, classColumn);
+      const right = trace(step.with, pair?.right || field, classColumn);
+      return left.length && right.length ? [...new Set([...left, ...right])] : [];
+    }
+    if (!['selectCards', 'expandRelations', 'enrichRows'].includes(step.type)) {
+      return trace(step.from, field, classColumn);
+    }
+    if (!projections.has(alias)) {
+      const configured = normalizePathColumnSpecs(step.columns || step.fields || step.cardColumns || step.outputColumns || step.relatedColumns);
+      projections.set(alias, new Map(configured.map((item) => [item.as, item.path])));
+    }
+    const path = projections.get(alias).get(field) || field;
+    if (step.type === 'enrichRows') return trace(step.from, path, classColumn);
+    const prefix = step.sourcePrefix ?? 'Source_';
+    if (step.from && step.includeSource !== false && prefix && path.startsWith(prefix)) {
+      const source = step.type === 'expandRelations' ? 'SourceClass' : prefix + 'Class';
+      return trace(step.from, path.slice(prefix.length), classColumn && classColumn.replace(/Class$/, source));
+    }
+    if (step.type === 'expandRelations' && step.fetchRelated === false ||
+        ['Class', '_id', 'Code', 'Description'].includes(path)) return [];
+    return [{ step, path, classColumn }];
+  }
+  return trace;
+}
+
+function reportLookupFields(spec) {
+  const fields = new Set();
+  const global = resultPresentationFromSpec(spec);
+  let trace;
+  for (const table of Array.isArray(spec.result?.tables) ? spec.result.tables : []) {
+    if (!table) continue;
+    const { presentation } = runtimeTablePresentation(global, table);
+    for (const [column, display] of Object.entries(presentation.lookupDisplay || {})) {
+      if (display !== 'fullPath') continue;
+      trace ??= reportLookupOrigins(spec);
+      for (const { path } of trace(table.name, column)) fields.add(path.split('.').at(-1));
+    }
+  }
+  return fields;
+}
+
+function cardLookupDisplay(request, card, className, field) {
+  if (!request.lookupFields?.has(field) || !card || !Object.hasOwn(card, field)) return;
+  return { className, path: field, translations: card['_' + field + '_description_translation'],
+    descriptions: card['_' + field + '_description'] };
+}
+
+function attachCardLookupDisplay(request, row, card, className, driverRow, step) {
+  if (!request.lookupFields?.size) return;
+  for (const field of request.lookupFields) {
+    const info = cardLookupDisplay(request, card, className, field);
+    if (info) setRuntimeFieldDisplay(row, field, info);
+  }
+  if (step.includeSource === false || !driverRow?.__source) return;
+  const prefix = step.sourcePrefix ?? 'Source_';
+  for (const field of Object.keys(driverRow)) {
+    const info = runtimeFieldDisplay(driverRow, field);
+    if (info && Object.hasOwn(row, prefix + field)) setRuntimeFieldDisplay(row, prefix + field, info);
+  }
+}
+
+function resultTableColumnPaths(spec, tableName) {
+  const paths = new Map();
   const step = resultTableSourceStep(spec, tableName);
   if (!step) return paths;
   const configured = normalizePathColumnSpecs(step.columns || step.fields || step.cardColumns || step.outputColumns || []);
-  configured.forEach((column) => paths.set(column.as, column.path));
+  configured.forEach((column) => paths.set(column.as, column));
   return paths;
 }
 
@@ -68630,13 +68921,18 @@ function attributeByName(attributes, name) {
   return (Array.isArray(attributes) ? attributes : []).find((attribute) => String(attribute && attribute.name || '').toLowerCase() === target) || null;
 }
 
-async function resolveResultColumnAttribute(cmdbuildExecRequest, pathCache, sourceClass, path) {
+async function resolveResultColumnAttribute(cmdbuildExecRequest, pathCache, sourceClass, path, includeDomains = false) {
   const text = String(path || '').trim();
-  if (!sourceClass || !text || text.startsWith('{') || text.startsWith('_')) return null;
+  if (!sourceClass || !text || (!includeDomains && text.startsWith('{')) || text.startsWith('_')) return null;
   const segments = text.split('.').map((segment) => segment.trim()).filter(Boolean);
   if (!segments.length) return null;
   let className = sourceClass;
   for (let index = 0; index < segments.length; index += 1) {
+    const domain = includeDomains && /^\{[^{}:]+:([A-Za-z][A-Za-z0-9_]*)\}$/.exec(segments[index]);
+    if (domain) {
+      className = domain[1];
+      continue;
+    }
     const attribute = attributeByName(await getPathClassAttributes(cmdbuildExecRequest, pathCache, className), segments[index]);
     if (!attribute) return null;
     if (index === segments.length - 1) return { attribute, className, path: text };
@@ -68667,16 +68963,51 @@ function normalizedLookupResultValue(row, column, attributeName) {
   return displayCardValue(row && row[column]);
 }
 
-async function normalizeFinalTableRows(cmdbuildExecRequest, spec, table, rows, columns, pathCache = { attributes: new Map() }) {
-  const columnPaths = resultTableColumnPaths(spec, table && table.name, columns);
+function reportLookupDisplay(request) {
+  const state = request.reportSourceCache;
+  return createLookupDisplay(async (type) => {
+    const load = () => readLookupValues(request, type);
+    if (!state?.verified?.perUser) return load();
+    const projection = { shape: state.verified.lookupScope };
+    const { value, cache } = await readVerifiedSource(request, state, ['lookup-values-v2', type], projection, load,
+      (items) => Array.isArray(items) && items.length <= REPORT_SOURCE_CACHE_MAX_ROWS);
+    return { value, reason: cache.reason?.startsWith('lookup_') ? cache.reason : undefined };
+  }, (reason) => {
+    if (request.reportResultState) request.reportResultState.skipResultCache = true;
+    logWarn('report.lookup_path_incomplete', { reason });
+  });
+}
+
+async function normalizeFinalTableRows(cmdbuildExecRequest, spec, table, rows, columns, pathCache, lookupDisplay) {
+  const columnPaths = resultTableColumnPaths(spec, table.name);
+  const fullPaths = new Map();
+  for (const column of columns) {
+    if (lookupDisplay?.[column] !== 'fullPath') continue;
+    const origins = pathCache.origins ||= reportLookupOrigins(spec);
+    fullPaths.set(column, origins(table.name, column).map(({ step, path, classColumn }) => ({
+      path, classColumn,
+      classNames: step.type === 'expandRelations'
+        ? normalizeStringList(readStepOrParam(step, pathCache.params, 'targetClass', 'targetClassParam'))
+        : [resolveSelectionClassName(step, pathCache.params, {})].filter(isCmdbuildIdentifierText)
+    })));
+  }
   const normalizedRows = [];
   const cellMeta = {};
   for (const [rowIndex, sourceRow] of (Array.isArray(rows) ? rows : []).entries()) {
     const row = { ...(sourceRow && typeof sourceRow === 'object' ? sourceRow : {}) };
     const rowMeta = {};
     for (const column of Array.isArray(columns) ? columns : []) {
-      const columnContext = resultRowColumnContext(row, column, columnPaths.get(String(column)) || column);
-      const resolved = await resolveResultColumnAttribute(cmdbuildExecRequest, pathCache, columnContext.className, columnContext.path);
+      const configured = columnPaths.get(String(column));
+      const paths = fullPaths.get(column);
+      const origin = paths?.length === 1 ? paths[0] :
+        paths?.find((candidate) => candidate.classNames.includes(sourceRow[candidate.classColumn]));
+      const displayInfo = paths?.length ? runtimeFieldDisplay(sourceRow, column) : undefined;
+      const columnContext = (paths?.length > 1 && displayInfo) || (origin ? {
+        className: (origin.classColumn && sourceRow[origin.classColumn]) ||
+          (origin.classNames.length === 1 ? origin.classNames[0] : ''),
+        path: origin.path
+      } : resultRowColumnContext(row, column, configured?.path || column));
+      const resolved = await resolveResultColumnAttribute(cmdbuildExecRequest, pathCache, columnContext.className, columnContext.path, Boolean(origin));
       if (!resolved) continue;
       const type = String(resolved.attribute.type || '').toLowerCase();
       rowMeta[column] = {
@@ -68684,8 +69015,13 @@ async function normalizeFinalTableRows(cmdbuildExecRequest, spec, table, rows, c
         attributePath: resolved.path,
         attributeType: type
       };
-      if (type === 'lookup') {
-        row[column] = normalizedLookupResultValue(row, column, resolved.attribute.name || column);
+      if (type === 'lookup' || type === 'lookuparray' && paths) {
+        const leaf = normalizedLookupResultValue(row, column, resolved.attribute.name || column);
+        row[column] = leaf;
+        if (paths && resolved.attribute.lookupType) {
+          const display = pathCache.lookupDisplay ||= reportLookupDisplay(cmdbuildExecRequest);
+          row[column] = await display(resolved.attribute.lookupType, runtimeRowValue(sourceRow, column), leaf, configured?.separator, displayInfo);
+        }
       } else if (type === 'url') {
         const url = normalizeUrlResultValue(row[column]);
         row[column] = url.value;
@@ -69351,8 +69687,9 @@ async function resolveCardPathValueEntries(cmdbuildExecRequest, pathCache, class
   if (text === 'Class') return pathValueEntries([className], lineage);
   if (card && Object.prototype.hasOwnProperty.call(card, text)) {
     const values = cardAttributeDisplayValues(card, text);
-    return values.length ? pathValueEntries(values, lineage).map((entry) => ({ ...entry, rawValue: card[text] }))
-      : [{ value: '', rawValue: card[text], lineage }];
+    const display = cardLookupDisplay(cmdbuildExecRequest, card, className, text);
+    return values.length ? pathValueEntries(values, lineage).map((entry) => ({ ...entry, rawValue: card[text], display }))
+      : [{ value: '', rawValue: card[text], lineage, display }];
   }
   return [];
 }
@@ -69373,11 +69710,11 @@ async function resolveRowPathColumnValues(cmdbuildExecRequest, pathCache, row, c
 async function resolveRowPathColumnValueEntries(cmdbuildExecRequest, pathCache, row, className, card, column) {
   if (Object.prototype.hasOwnProperty.call(row, column.path)) {
     return pathValueEntries(Array.isArray(row[column.path]) ? row[column.path] : [row[column.path]])
-      .map((entry) => ({ ...entry, rawValue: runtimeRowValue(row, column.path) }));
+      .map((entry) => ({ ...entry, rawValue: runtimeRowValue(row, column.path), display: runtimeFieldDisplay(row, column.path) }));
   }
   if (Object.prototype.hasOwnProperty.call(row, column.as) && row[column.as] !== undefined && row[column.as] !== null && row[column.as] !== '') {
     return pathValueEntries(Array.isArray(row[column.as]) ? row[column.as] : [row[column.as]])
-      .map((entry) => ({ ...entry, rawValue: runtimeRowValue(row, column.as) }));
+      .map((entry) => ({ ...entry, rawValue: runtimeRowValue(row, column.as), display: runtimeFieldDisplay(row, column.as) }));
   }
   if (column.path === 'Class') return pathValueEntries([className || row.Class || '']);
   if (column.path === '_id') return pathValueEntries([(card && card._id !== undefined ? card._id : row._id) || '']);
@@ -69449,10 +69786,19 @@ async function materializeRowPathColumns(cmdbuildExecRequest, pathCache, row, cl
     const entries = await resolveRowPathColumnValueEntries(cmdbuildExecRequest, pathCache, row, className, fullCard, column);
     const values = uniqueDisplayValues(entries.map((entry) => entry.value));
     row[column.as] = values.length ? values.join(column.separator) : '';
-    setRuntimeRowValue(row, column.as, runtimePathEntriesValue(entries));
+    setRuntimeRowValue(row, column.as, runtimePathEntriesValue(entries), runtimePathDisplay(entries));
     addColumnOnce(outputColumns, column.as);
   }
   return row;
+}
+
+function runtimePathDisplay(entries) {
+  const info = entries[0]?.display;
+  if (!info || entries.length < 2) return info;
+  const unique = new Map(entries.map((entry) => [runtimeSemanticKey(entry.rawValue), entry.display]));
+  if (unique.size === 1) return info;
+  return { ...info, descriptions: Array.from(unique.values(), (item) => item?.descriptions),
+    translations: Array.from(unique.values(), (item) => item?.translations) };
 }
 
 function runtimePathEntriesValue(entries) {
@@ -69538,30 +69884,8 @@ function referenceValueId(value) {
   return String(value).trim();
 }
 
-function executionPageCount(value) {
-  const count = typeof value === 'number' || typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : null;
-  return Number.isSafeInteger(count) && count >= 0 ? count : null;
-}
-
 function executionPageTotal(response) {
   return executionPageCount(response.json?.meta?.total);
-}
-
-function selectionPageEvidence(response, start, limit, knownTotal) {
-  const data = response.json?.data;
-  const rows = Array.isArray(data) ? data : [];
-  const meta = response.json?.meta;
-  const reportedTotal = executionPageTotal(response);
-  const nextTotal = reportedTotal ?? knownTotal;
-  const totalConflict = nextTotal !== null && nextTotal < start + rows.length ||
-    reportedTotal !== null && knownTotal !== null && reportedTotal !== knownTotal ||
-    meta?.total != null && reportedTotal === null;
-  const invalid = !response.ok || response.json?.success === false || !Array.isArray(data);
-  const short = rows.length < limit;
-  return {
-    rows, short, total: invalid || totalConflict ? null : nextTotal,
-    conflict: invalid || totalConflict || short && nextTotal === null && executionPageCount(meta?.count) > rows.length
-  };
 }
 
 function failExecutionCatalog(request, kind, observed, total, reason = 'completeness_unconfirmed') {
@@ -70157,22 +70481,21 @@ function selectionScanPolicy(step, filters, limits, resultLimit) {
 async function requestCardsForSelectionScan(request, className, limit, fields, filter, budget, maxRestCalls, canProbe) {
   const rows = [];
   const ids = new Set();
+  let pageSize = 1000;
   let total = null;
   let confirmedPages = true;
   const finish = (reason, evidence) => {
-    if (reason) {
-      evidence ||= reportLimitEvidence('maxSelectionScanRows', limit, rows.length, 'cards', { ...budget, total, reason });
-      request.recordReportLimit?.(evidence);
-    }
+    if (reason) evidence ||= reportLimitEvidence('maxSelectionScanRows', limit, rows.length, 'cards', { ...budget, total, reason });
     return { ok: true, statusCode: 200, json: { data: rows.slice(0, limit) }, truncated: Boolean(reason), total,
       ...(evidence ? { evidence } : {}),
       sourceComplete: !reason && confirmedPages && total === rows.length && ids.size === rows.length };
   };
   while (rows.length < limit) {
-    const pageLimit = Math.min(1000, limit - rows.length);
+    const pageLimit = Math.min(pageSize, limit - rows.length);
     const response = await requestCardsForSelection(request, className, pageLimit, fields, rows.length, filter);
     if (!response.ok) return response;
     const page = selectionPageEvidence(response, rows.length, pageLimit, total);
+    pageSize = page.pageLimit;
     confirmedPages &&= !page.conflict && executionPageTotal(response) !== null && page.rows.length <= pageLimit;
     total = page.total;
     let repeats = false;
@@ -70184,12 +70507,12 @@ async function requestCardsForSelectionScan(request, className, limit, fields, f
       ids.add(id);
     }
     rows.push(...page.rows);
-    if (repeats) {
+    if (page.conflict || repeats) {
       total = null;
       return finish('completeness_unconfirmed');
     }
-    if (rows.length > limit || total > limit && (page.short || rows.length >= limit)) return finish('limit_exceeded');
-    if (page.conflict || page.short && total > rows.length) return finish('completeness_unconfirmed');
+    if (total > limit && (page.short || rows.length >= limit)) return finish('limit_exceeded');
+    if (page.short && total > rows.length) return finish('completeness_unconfirmed');
     if (page.short || total === rows.length) return finish();
   }
 
@@ -70458,6 +70781,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   let scanTruncated = false;
   let scanEvidence;
   let scannedCards = 0;
+  let availableTotal = 0;
   let upstreamCards = 0;
   let classScopeTruncated = false;
   const classesCache = { loaded: false, classes: [], ok: false };
@@ -70508,14 +70832,19 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
     return plan;
   };
 
-  const selectionScan = () => scanTruncated ? {
-    scanLimit,
-    evidence: scanEvidence,
-    scannedRows: Array.from(cardsByClass.values()).reduce((total, item) => total + (item.rows || []).length, 0),
-    availableTotal: Array.from(cardsByClass.values()).every((item) => item.availableTotal !== null)
-      ? Array.from(cardsByClass.values()).reduce((total, item) => total + item.availableTotal, 0) : null,
-    classes: uniqueStrings(Array.from(cardsByClass.values()).filter((item) => item.truncated).map((item) => item.className))
-  } : null;
+  const selectionScan = () => {
+    if (!scanTruncated) return null;
+    // Only the shared card budget spans reads. REST calls and per-read result limits keep their own units and bounds.
+    const shared = scanEvidence?.limitName === 'maxSelectionScanRows' &&
+      (!usesResultLimit || scanEvidence.configKey === 'maxSelectionScanRowsMax');
+    const evidence = shared ? reportLimitEvidence('maxSelectionScanRows', aggregateScanLimit, scannedCards, 'cards',
+      { ...scanEvidence, total: availableTotal }) : scanEvidence;
+    if (evidence) cmdbuildExecRequest.recordReportLimit?.(evidence);
+    return {
+      scanLimit: shared ? aggregateScanLimit : scanLimit, evidence, scannedRows: scannedCards, availableTotal,
+      classes: uniqueStrings(Array.from(cardsByClass.values()).filter((item) => item.truncated).map((item) => item.className))
+    };
+  };
   const cappedResult = (rowLimitReached = true) => ({
     columns,
     rows,
@@ -70587,11 +70916,11 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         const remainingScan = Math.min(scanLimit, aggregateScanLimit - scannedCards);
         if (remainingScan <= 0) {
           scanTruncated = true;
+          availableTotal = null;
           scanEvidence ||= reportLimitEvidence('maxSelectionScanRows', aggregateScanLimit, scannedCards, 'cards', {
             ...(usesResultLimit ? { source: 'runtime-settings', configKey: 'maxSelectionScanRowsMax' } : selectionBudget),
             reason: 'completeness_unconfirmed'
           });
-          cmdbuildExecRequest.recordReportLimit?.(scanEvidence);
           continue;
         }
         const atScanMaximum = scannedCards + remainingScan >= scanMaximum;
@@ -70616,8 +70945,9 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
           }
           throw new Error(`CMDBuild cards request for ${className} failed with status ${cards.statusCode}.`);
         }
-        scanEvidence ||= cards.evidence;
+        if (!scanEvidence || cards.evidence?.limitHit && !scanEvidence.limitHit) scanEvidence = cards.evidence;
         scannedCards += cards.json?.data?.length || 0;
+        availableTotal = availableTotal !== null && Number.isSafeInteger(cards.total) ? availableTotal + cards.total : null;
         if (cachedSource?.status !== 'hit') upstreamCards += cards.json?.data?.length || 0;
         if (cachedSource) {
           recordPageSourceRead(sourcePolicy.cache, cachedSource);
@@ -70626,9 +70956,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         cardsByClass.set(classReadKey, {
           className,
           rows: Array.isArray(cards.json && cards.json.data) ? cards.json.data : [],
-          truncated: Boolean(cards.truncated),
-          availableTotal: cards.total,
-          scanLimit
+          truncated: Boolean(cards.truncated)
         });
       }
 
@@ -70660,6 +70988,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
           return cappedResult();
         }
         const resultRow = outputRow || buildSelectionResultRow(className, card, driverRow, columns, step);
+        attachCardLookupDisplay(cmdbuildExecRequest, resultRow, card, className, driverRow, step);
         if (outputRow) Object.keys(outputRow).forEach((field) => addColumnOnce(columns, field));
         await materializeRowPathColumns(cmdbuildExecRequest, pathCache, resultRow, className, card, requestedColumns, columns);
         if (cmdbuildExecRequest.extractionCards && card._id != null) {
@@ -71083,6 +71412,7 @@ async function buildRelationResultRow(cmdbuildExecRequest, pathCache, driverRow,
     if (!field.startsWith('__') && !['Class', '_id', 'Code', 'Description'].includes(field)) rawFields.set(`${sourcePrefix}${field}`, runtimeRowValue(driverRow, field));
   }
   setRuntimeRowSemantics(row, ['relation', runtimeRowIdentity(driverRow), ['card', relatedClass, relatedId], domain, relation._id ?? null], rawFields);
+  attachCardLookupDisplay(cmdbuildExecRequest, row, relatedCard, relatedClass, driverRow, step);
   const requestedPaths = requestedColumns.filter((column) => String(column || '').includes('.') || String(column || '').includes('{'));
   if (requestedPaths.length) await materializeRowPathColumns(cmdbuildExecRequest, pathCache, row, relatedClass, relatedCard, requestedPaths, columns);
 
@@ -71251,7 +71581,8 @@ async function executeEnrichRows(cmdbuildExecRequest, step, params, context, lim
           for (const entry of entries) {
             const lineage = String(entry && entry.lineage || '');
             if (!lineage) continue;
-            const current = entriesByLineage.get(lineage) || { values: {}, raw: {} };
+            const current = entriesByLineage.get(lineage) || { values: {}, raw: {}, display: new Map() };
+            if (entry.display) current.display.set(candidate.as, entry.display);
             current.values[candidate.as] = entry.value;
             current.raw[candidate.as] = Object.hasOwn(entry, 'rawValue') ? entry.rawValue : entry.value;
             entriesByLineage.set(lineage, current);
@@ -71262,15 +71593,21 @@ async function executeEnrichRows(cmdbuildExecRequest, step, params, context, lim
           correlatedColumns.forEach((candidate) => {
             next[candidate.as] = entry.values[candidate.as] === undefined ? '' : entry.values[candidate.as];
           });
-          return setRuntimeRowSemantics(next, ['correlation', column.correlationKey, lineage], entry.raw);
+          setRuntimeRowSemantics(next, ['correlation', column.correlationKey, lineage], entry.raw);
+          for (const [field, info] of entry.display) setRuntimeFieldDisplay(next, field, info);
+          return next;
         });
         const effectiveRows = correlatedRows.length
           ? correlatedRows
           : [Object.fromEntries(correlatedColumns.map((candidate) => [candidate.as, '']))];
-        variants = variants.flatMap((variant) => effectiveRows.map((values) => deriveRuntimeRowSemantics(
-          { ...variant, ...values }, variant, ['correlation', column.correlationKey, runtimeRowIdentity(values)],
-          Object.fromEntries(Object.keys(values).map((field) => [field, runtimeRowValue(values, field)]))
-        )));
+        variants = variants.flatMap((variant) => effectiveRows.map((values) => {
+          const next = deriveRuntimeRowSemantics(
+            { ...variant, ...values }, variant, ['correlation', column.correlationKey, runtimeRowIdentity(values)],
+            Object.fromEntries(Object.keys(values).map((field) => [field, runtimeRowValue(values, field)]))
+          );
+          for (const field of Object.keys(values)) setRuntimeFieldDisplay(next, field, runtimeFieldDisplay(values, field));
+          return next;
+        }));
         continue;
       }
       addColumnOnce(columns, column.as);
@@ -71286,20 +71623,23 @@ async function executeEnrichRows(cmdbuildExecRequest, step, params, context, lim
         for (const variant of variants) {
           for (const value of effectiveValues) {
             const matchingEntries = entries.filter((entry) => displayCardValue(entry.value) === value);
-            expanded.push(deriveRuntimeRowSemantics({
+            const next = deriveRuntimeRowSemantics({
               ...variant,
               [column.as]: value
             }, variant, ['enrich', column.path, matchingEntries.map((entry) => entry.lineage).sort(), value],
-            { [column.as]: runtimePathEntriesValue(matchingEntries) }));
+            { [column.as]: runtimePathEntriesValue(matchingEntries) });
+            expanded.push(setRuntimeFieldDisplay(next, column.as, runtimePathDisplay(matchingEntries)));
           }
         }
         variants = expanded;
       } else {
         const joined = effectiveValues.join(column.separator);
-        variants = variants.map((variant) => inheritRuntimeRowSemantics({
-          ...variant,
-          [column.as]: joined
-        }, variant, { [column.as]: runtimePathEntriesValue(entries) }));
+        const raw = runtimePathEntriesValue(entries);
+        const display = runtimePathDisplay(entries);
+        variants = variants.map((variant) => {
+          const next = inheritRuntimeRowSemantics({ ...variant, [column.as]: joined }, variant, { [column.as]: raw });
+          return setRuntimeFieldDisplay(next, column.as, display);
+        });
       }
     }
     for (const variant of variants) {
@@ -71591,7 +71931,7 @@ function executeUnionRows(step, context, limits) {
       const output = projectSetOperationRow(row, columns);
       for (const pair of commonKeys) {
         output[pair.output] = row[pair[side]] ?? null;
-        setRuntimeRowValue(output, pair.output, runtimeRowValue(row, pair[side]) ?? null);
+        setRuntimeRowValue(output, pair.output, runtimeRowValue(row, pair[side]) ?? null, runtimeFieldDisplay(row, pair[side]));
       }
       rows.push(output);
       if (rows.length >= limits.maxRows) return true;
@@ -72063,7 +72403,8 @@ function buildComposeRow(columns, leftRow, rightRow, params) {
   else inheritRuntimeRowSemantics(row, leftRow);
   for (const column of columns) {
     if (!column.valueParam && !column.hasValue && !column.template) {
-      setRuntimeRowValue(row, column.name, runtimeRowValue(column.source === 'right' ? rightRow : leftRow, column.column));
+      const source = column.source === 'right' ? rightRow : leftRow;
+      setRuntimeRowValue(row, column.name, runtimeRowValue(source, column.column), runtimeFieldDisplay(source, column.column));
     }
   }
   return row;
@@ -72184,7 +72525,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
   let deadlineAt = Number(options.deadlineAt || 0);
   const deadlineTimeoutMs = Number(options.deadlineTimeoutMs || DRAFT_PREVIEW_TIMEOUT_MS);
   const memo = options.sourceReadMemo;
-  const request = async (path, { optionalMissing = false, catalogPage = false, bypassSourceMemo = false,
+  const request = async (path, { optionalMissing = false, optionalLookup = false, catalogPage = false, bypassSourceMemo = false,
     sourceVerification = false, verifiedSourceRead = false, advisory = false } = {}) => {
     assertAccess();
     assertExecutionDeadline(deadlineAt, deadlineTimeoutMs);
@@ -72194,7 +72535,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
       verifiedSourceBypass(options.reportSourceCache, 'unversioned_source');
     }
     const reusable = !bypassSourceMemo && !sourceVerification && memo && (operation === 'lists' && /[?&]filter=/.test(path) ||
-      operation === 'relations' || operation === 'cards');
+      operation === 'relations' || operation === 'cards' || optionalLookup);
     if (reusable && memo.responses.has(path)) return structuredClone(memo.responses.get(path));
     if (restBudget.calls >= limits.maxRestCalls) {
       if (advisory && !options.limitPhase) return { ok: false, statusCode: 0 };
@@ -72217,6 +72558,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
     try {
       const response = await cmdbuildRequest(path, authToken, { deadlineAt, deadlineTimeoutMs });
       if (advisory) return response;
+      if (optionalLookup && [403, 404].includes(response.statusCode)) return response;
       if (!sourceVerification && path === CMDB_BUILD_VIEW_TRANSLATIONS_PATH && response.statusCode === 403) return response;
       if ((sourceVerification || options.relationSensitive || options.strictDataReads) && isPermissionDeniedStatus(response.statusCode)) {
         readError = Object.assign(new Error(`CMDBuild data request failed with status ${response.statusCode}.`), {
@@ -72257,6 +72599,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
   request.getRestCallBreakdown = () => ({ ...breakdown });
   request.assertAccess = assertAccess;
   request.reportSourceCache = options.reportSourceCache;
+  request.reportResultState = options.reportResultState || options.reportSourceCache;
   request.maxRelationsPerCard = limits.maxRelationsPerCard;
   request.sourceDomains = () => options.reportSourceCache?.verified?.stepDomains.get(options.activeStep?.()?.alias);
   request.requireSourceRestriction = options.requireSourceRestriction === true;
@@ -72988,11 +73331,13 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     pageMetrics: options.pageMetrics,
     sourceReadMemo: options.sourceReadMemo || { responses: new Map(), bytes: 0 },
     reportSourceCache: options.reportSourceCache,
+    reportResultState: options.reportResultState,
     requireSourceRestriction: spec.execution?.requireSourceRestriction === true,
     strictDataReads: options.strictDataReads === true || hasReportCalls(spec),
     reportLimitContext: readLimits,
     activeStep: () => activeStep
   });
+  cmdbuildExecRequest.lookupFields = reportLookupFields(spec);
   if (isCmdbBuildViewSpec(spec)) {
     const result = await executeCmdbBuildViewSpec(cmdbuildExecRequest, spec, effectiveParams, { limits });
     cmdbuildExecRequest.assertAccess();
@@ -73283,7 +73628,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
   const defaultEmptyText = emptyResultTextFromSpec(spec);
   const defaultPermissionDeniedText = permissionDeniedTextFromSpec(spec);
   const resultTables = Array.isArray(spec.result && spec.result.tables) ? spec.result.tables : [];
-  const finalTableNormalizationCache = { attributes: new Map() };
+  const finalTableNormalizationCache = { attributes: new Map(), params: effectiveParams };
   const tables = [];
   for (const table of resultTables) {
     const source = context[table.name] || { columns: [], rows: [], truncated: false };
@@ -73300,9 +73645,10 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     }
     // Final tables are presentation boundaries. Keep execution rows intact, but
     // normalize typed CMDBuild values before preview, publication and JSON output.
-    const normalized = await normalizeFinalTableRows(cmdbuildExecRequest, spec, table, rows, columns, finalTableNormalizationCache);
-    rows = normalized.rows;
     const { named: namedPresentation, presentation, mode } = runtimeTablePresentation(globalPresentation, table);
+    const normalized = await normalizeFinalTableRows(cmdbuildExecRequest, spec, table, rows, columns,
+      finalTableNormalizationCache, presentation.lookupDisplay);
+    rows = normalized.rows;
     tables.push({
       name: table.name,
       published: table.published === true,
@@ -74682,7 +75028,7 @@ async function templateActivationSourceIssues(spec, catalog) {
   if (spec.execution?.requireSourceRestriction !== true) return [];
   const originalSteps = spec.steps || [];
   const isStatic = normalizePublishConfig(spec).mode === 'staticSnapshot';
-  if (isStatic) spec = { ...spec, result: { ...spec.result, tables: publishedReportTables(spec.result || {}) } };
+  if (isStatic) spec = { ...spec, result: publishedReportResult(withReportPublication(spec)) };
   const includeDiagrams = templateOutputIncludesDiagrams(spec);
   const scopes = [{ steps: tableShellSpec(spec, includeDiagrams).steps }];
   for (const table of reportPagedTables(spec)) {
@@ -77388,8 +77734,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
     });
     if (!executionSlot) return;
     try {
-      const result = prepareReportDisplay(await executeTemplateSpec(authToken, executionSpec, draft.params, previewExecutionOptions),
-        executionSpec, executionLimits, draft.params);
+      const preview = await executeTemplateSpec(authToken, executionSpec, draft.params, previewExecutionOptions);
+      const result = prepareReportDisplay(withReportPublication(executionSpec, preview), executionSpec, executionLimits, draft.params);
       const partialPreviewHasMaterializedData = Array.isArray(result.diagrams) && result.diagrams.some((diagram) =>
         (Array.isArray(diagram && diagram.nodes) && diagram.nodes.length) ||
         (Array.isArray(diagram && diagram.edges) && diagram.edges.length));
@@ -78271,6 +78617,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             skipD2Render: Boolean(d2Output)
           });
         }
+        if (templateAction !== 'publish' && result) result = withReportPublication(template.spec, result);
         if (templateAction !== 'publish' && !jsonOutput && !d2Output && result) {
           const indexes = !dynamicShell && templateAction === 'run' && browserTableShellRequested(requestUrl)
             ? Object.create(null) : null;
