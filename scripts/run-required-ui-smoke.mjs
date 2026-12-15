@@ -145,7 +145,9 @@ function createMockCmdbuild() {
       return;
     }
     if (url.pathname === '/cmdbuild/services/rest/v3/classes') {
-      sendJson(response, 200, { data: classes });
+      const start = Number(url.searchParams.get('start') || 0);
+      const limit = Number(url.searchParams.get('limit') || classes.length);
+      sendJson(response, 200, { data: classes.slice(start, start + limit), meta: { start, total: classes.length } });
       return;
     }
     const classMatch = url.pathname.match(/^\/cmdbuild\/services\/rest\/v3\/classes\/([^/]+)$/);
@@ -158,11 +160,13 @@ function createMockCmdbuild() {
       return;
     }
     if (/^\/cmdbuild\/services\/rest\/v3\/classes\/[^/]+\/attributes$/.test(url.pathname)) {
-      sendJson(response, 200, { data: [] });
+      const data = url.pathname.endsWith('/Cst_QueryTemplate/attributes')
+        ? visibleColumns.map((name) => ({ name, type: 'string', active: true, _can_read: true })) : [];
+      sendJson(response, 200, { data, meta: { start: 0, total: data.length } });
       return;
     }
     if (url.pathname === '/cmdbuild/services/rest/v3/domains' || url.pathname === '/cmdbuild/services/rest/v3/lookup_types') {
-      sendJson(response, 200, { data: [] });
+      sendJson(response, 200, { data: [], meta: { start: 0, total: 0 } });
       return;
     }
     if (url.pathname === '/cmdbuild/services/rest/v3/classes/Cst_QueryTemplate/cards' && request.method === 'GET') {

@@ -289,23 +289,17 @@ Current `RuntimeConfigJson` shape:
     }
   },
   "executionLimits": {
-    "maxRowsDefault": 300,
-    "maxRowsPreviewDefault": 20,
-    "maxRowsMax": 1200,
-    "maxClassesDefault": 60,
-    "maxClassesMax": 120,
-    "maxDomainsDefault": 70,
-    "maxDomainsMax": 140,
-    "maxRestCallsDefault": 180,
-    "maxRestCallsMax": 220,
-    "maxTraversalDepthDefault": 1,
-    "maxTraversalDepthMax": 2
+    "maxRowsMax": 2000,
+    "maxSelectionScanRowsDefault": 10000,
+    "executionTimeoutMs": 60000
   }
 }
 ```
 
 `POST /cmdbuild/custom-api/mcp` is an authoring-only read-only MCP JSON-RPC adapter for the Assistant. It runs under the current CMDBuild session, exposes only the configured tool allowlist, and returns bounded tool output. Runtime `GET run`, cached results, and static snapshots execute saved `SpecJson` without LLM/MCP calls.
 If `assistant.mcp.allowedTools` is missing or empty, the backend uses all tools declared in `MCP_TOOL_DEFINITIONS`.
+
+Catalog reads use the same `CMDP_REPORT_CATALOG_CAP` as reports. Redis can reuse complete catalog metadata between Designer and Assistant for the same root and CMDBuild session only (`CMDP_CATALOG_CACHE_TTL_SEC=900`, `0` disables caching). External JSON-RPC arguments `maxClasses` and `maxDomains` limit tool output, not reads or cached metadata. See [model catalog settings](deployment-guide.md#model-catalog).
 
 ## Special CMDBuild Model View Template
 
@@ -549,8 +543,7 @@ Implemented foundation routes:
 Executor limits:
 
 - `maxRows`: defaults to `500` for run and `25` for preview;
-- `maxClasses`: defaults to `100`, capped at `500`;
-- `maxDomains`: defaults to `100`, capped at `500`;
+- `maxClasses` and `maxDomains`: derived from `CMDP_REPORT_CATALOG_CAP` (default and maximum `50000` each);
 - `maxRestCalls`: defaults to `250`, capped at `1000`;
 - `maxTraversalDepth`: defaults to `1`, capped at `5`;
 - `CMDBUILD_REQUEST_TIMEOUT_MS`: defaults to `10000` ms for each CMDBuild REST call.

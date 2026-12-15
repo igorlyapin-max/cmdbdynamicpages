@@ -295,7 +295,7 @@ PUT /cmdbuild/custom-api/templates/<targetCode>?root=<targetRoot>
 
 При Prepare замены обязательны существующий `targetCode` и актуальный `baseSpecHash`. Возвращённая ревизия учитывает root, ID и код назначения, Spec, схемы, описание, активность, владельца и время обновления. Backend повторно проверяет ревизию перед частичным PUT в CMDBuild, который передаёт только описание, определение, схемы и `UpdatedAt`. Это оптимистическая проверка, а не атомарный compare-and-swap в CMDBuild. Скачанный пакет не редактируйте: передавайте изменения отдельно через `overrides` по возвращённым путям от `$.spec`. Wire-контракт: [OpenAPI](aa/openapi.yaml).
 
-Перенос использует общий с Save лимит тела (`CMDP_TEMPLATE_REQUEST_MAX_BYTES`) и структурные лимиты HTTP. Target checks берут `executionLimits` назначения (по умолчанию `maxClassesDefault=100`, `maxDomainsDefault=100`, `maxRestCallsDefault=250`, `maxTraversalDepthMax=5`); фактические значения находятся в `checks.summary.limits`. Это бюджеты запросов/проверок backend, не глобальные ограничения pure package module.
+Перенос использует общий с Save лимит тела (`CMDP_TEMPLATE_REQUEST_MAX_BYTES`) и структурные лимиты HTTP. Проверки назначения используют `executionLimits` целевого контура, включая общий предел каталога. Фактические значения находятся в `checks.summary.limits`. Это бюджеты запросов/проверок backend, не глобальные ограничения pure package module.
 
 Основные поля:
 
@@ -368,6 +368,8 @@ Runtime может возвращать не только таблицы, но �
 В Designer раздел `Visualization` имеет переключатель вывода: `Tables`, `Diagrams` или `Both`. Блок таблиц остается прежним для table-only шаблонов; редактор диаграмм появляется только для diagram-capable вывода и сохраняет настройки в `result.diagrams[]`.
 
 В первом меню Designer есть раздел `Assistant`. Он обращается к LiteLLM-compatible `/v1/chat/completions` и просит модель подготовить deterministic template draft; backend валидирует возвращенный DSL перед применением в редакторе. Assistant может добавить bounded read-only контекст модели CMDBuild через tools `POST /cmdbuild/custom-api/mcp`, управляемые настройками `Cst_QueryToolConfig.RuntimeConfigJson.assistant.mcp`. Authoring-only настройка `Cst_QueryToolConfig.RuntimeConfigJson.assistant.prompt.system` добавляется к backend system prompt для локальных правил именования CMDBuild и семантики связей. Runtime rendering, runtime cache и static snapshot serving не вызывают LLM или MCP. Assistant выключен по умолчанию и включается настройкой Designer runtime `Cst_QueryToolConfig.RuntimeConfigJson.assistant.llm.enabled`; LiteLLM API key подается только через env или secret file. `CMDP_ASSISTANT_ENABLED` сохранен как deprecated no-op для старых deployment templates.
+
+Для отчётов, Designer и Assistant действует общий предел каталога `CMDP_REPORT_CATALOG_CAP` (50 000 классов или доменов). Designer и Assistant кэшируют метаданные в Redis отдельно для каждого корня и сессии CMDBuild (`CMDP_CATALOG_CACHE_TTL_SEC=900`; `0` отключает этот кэш). Аргументы внешнего MCP `maxClasses` и `maxDomains` ограничивают только выдачу. См. [настройки каталога](docs/deployment-guide.ru.md#каталог-модели).
 
 ## Кэширование
 

@@ -359,7 +359,7 @@ function assertWidgetExtractionRequest(call, compiledSpec) {
   assert.equal(call.root, widgetRoot);
   assert.equal(call.query.get('includeDiagrams'), 'false');
   assert.equal(call.query.get('extractionSource'), 'widgets');
-  assert.equal(call.query.get('maxRows'), '100');
+  assert.equal(call.query.has('maxRows'), false, 'the server determines the extraction budget');
   assert.equal(call.body.template.code, widgetTemplate.code);
   assert.equal(call.body.template.expectedSpecHash, widgetTemplate.specHash);
   assert.deepEqual(call.body.template.spec.steps, compiledSpec.steps, 'extraction uses the applied local spec, not the saved spec');

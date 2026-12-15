@@ -267,6 +267,12 @@ test('D2 runtime preview revisions include the full request and execute the late
   assert.ok(snapshotStart >= 0 && snapshotEnd > snapshotStart, 'D2 preview snapshot helpers are missing.');
   assert.ok(previewStart >= 0 && previewEnd > previewStart, 'D2 preview runtime helper is missing.');
 
+  const pathStart = clientScript.indexOf('function authoringPreviewPath(options)');
+  const pathEnd = clientScript.indexOf('function normalizeOutputMode(', pathStart);
+  assert.ok(pathStart >= 0 && pathEnd > pathStart);
+  const authoringPreviewPath = new Function('apiPrefix', 'runtimeQuery',
+    clientScript.slice(pathStart, pathEnd) + '\nreturn authoringPreviewPath;'
+  )('/cmdbuild/custom-api', () => new URLSearchParams({ root: 'Root_A' }));
   const snapshotState = {
     selectedTemplate: { specHash: 'saved-v1' }
   };
@@ -276,7 +282,7 @@ test('D2 runtime preview revisions include the full request and execute the late
     'readRunParams',
     'stableClientJsonStringify',
     'currentDiagramImportPreviewTemplate',
-    'authoringPreviewMaxRows',
+    'authoringPreviewPath',
     `${clientScript.slice(snapshotStart, snapshotEnd)}\nreturn { diagramImportRuntimePreviewRequestSnapshot, currentDiagramImportRuntimePreviewRevision, queueDiagramImportRuntimePreview };`
   )(
     snapshotState,
@@ -284,9 +290,11 @@ test('D2 runtime preview revisions include the full request and execute the late
     () => ({ isName: 'first' }),
     (value) => JSON.stringify(value),
     () => ({ code: 'testtemplate', spec: { authoring: { d2: { source: 'source-a' } } } }),
-    () => 100
+    authoringPreviewPath
   );
   const firstSnapshot = snapshotHelpers.diagramImportRuntimePreviewRequestSnapshot({ mode: 'intermediate' });
+  const previewPath = JSON.parse(firstSnapshot.revision).path;
+  assert.equal(previewPath, '/cmdbuild/custom-api/draft/preview?root=Root_A&executionScope=diagrams');
   const secondSnapshot = snapshotHelpers.diagramImportRuntimePreviewRequestSnapshot({
     mode: 'intermediate',
     params: { isName: 'second' }
@@ -350,7 +358,8 @@ test('D2 runtime preview revisions include the full request and execute the late
     },
     () => `request-${++nextRequestId}`,
     () => {},
-    (_path, template) => {
+    (path, template) => {
+      assert.equal(path, previewPath);
       requestedSources.push(template.spec.authoring.d2.source);
       return requestedSources.length === 1 ? firstRequest : Promise.resolve({ ok: true, marker: 'latest' });
     },
@@ -360,7 +369,7 @@ test('D2 runtime preview revisions include the full request and execute the late
     () => 'preview failed',
     () => {},
     '/cmdbuild/custom-api',
-    () => '/cmdbuild/custom-api/draft/preview?maxRows=100&executionScope=diagrams'
+    authoringPreviewPath
   );
   const first = {
     mode: 'applied',
@@ -1790,7 +1799,7 @@ test('Assistant owns D2 analysis while Diagram saves its current structure and d
   assert.match(runtimePreviewSource, /queueDiagramImportRuntimePreview\(snapshot, owner\)/);
   assert.match(runtimePreviewSource, /runDiagramImportRuntimePreview\(\{ requestSnapshot: queued, owner: queued.owner \}\)/);
   assert.match(proxySource, /diagramImportRuntimePreviewQueued: null/);
-  assert.match(proxySource, /path: 'draft\/preview\?maxRows=' \+ authoringPreviewMaxRows\(\) \+ '&executionScope=diagrams'/);
+  assert.match(proxySource, /path: authoringPreviewPath\(\{ executionScope: 'diagrams' \}\)/);
   assert.match(proxySource, /params: params/);
   assert.match(runtimePreviewSource, /diagramImportPreviewSuperseded/);
   assert.match(runtimePreviewSource, /state\.diagramImportRuntimePreviewRequestId !== requestId/);
@@ -1820,7 +1829,7 @@ test('Assistant owns D2 analysis while Diagram saves its current structure and d
   const visualizeStart = proxySource.indexOf('function visualizeInEditor()');
   const visualizeEnd = proxySource.indexOf('function visualizeExternal()', visualizeStart);
   const visualizeSource = proxySource.slice(visualizeStart, visualizeEnd);
-  assert.match(visualizeSource, /authoringPreviewPath\(diagramOnlyPreview \? \{ executionScope: 'diagrams' \} : \{ rowLimitKey: 'maxRowsPreviewDefault' \}\)/);
+  assert.match(visualizeSource, /authoringPreviewPath\(diagramOnlyPreview \? \{ executionScope: 'diagrams' \} : \{\}\)/);
   assert.match(visualizeSource, /diagramImportRuntimePreviewMappingPartial/);
   const runtimeResultStart = proxySource.indexOf('function renderRuntimeResult(');
   const runtimeResultEnd = proxySource.indexOf('function renderExecutionTrace', runtimeResultStart);
@@ -2644,8 +2653,7 @@ test('shared relation limit controls explicit and deep relation reads', () => {
   const runtimeSource = proxySource.slice(runtimeStart, runtimeEnd);
   const relationSource = proxySource.slice(relationStart, relationEnd);
   const pathSource = proxySource.slice(pathStart, pathEnd);
-  assert.match(editorLimitsSource, /\['maxRelationsPerCardDefault', 'maxRelationsPerCardMax', 'relations'\]/);
-  assert.match(editorLimitsSource, /\['maxRelationsPerCardMax', null, 'relations'\]/);
+  assert.match(editorLimitsSource, /runtimeLimitsBudgets: \['maxRestCallsDefault', 'maxRelationsPerCardDefault'\]/);
   assert.match(runtimeSource, /maxRelationsPerCardDefault/);
   assert.match(runtimeSource, /maxRelationsPerCardMax/);
   assert.match(relationSource, /limits\.maxRelationsPerCard/);

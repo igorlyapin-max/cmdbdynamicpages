@@ -54,6 +54,11 @@ async function fixture(t, options = {}) {
         const read = (key) => { const entry = strings.get(key); return entry && entry.until > Date.now() ? entry.value : null; };
         if (op === 'PING') result = 'PONG';
         else if (op === 'GET') result = read(args[0]);
+        else if (op === 'MGET' && args.every((key) => key.includes(':model-catalog:v2:'))) result = args.map(read);
+        else if (op === 'INCR' && args[0].includes(':model-catalog:v2:')) {
+          result = Number(read(args[0]) || 0) + 1;
+          strings.set(args[0], { value: String(result), until: Infinity });
+        }
         else if (op === 'SET') { writes.push(parts); strings.set(args[0], { value: args[1], until: Date.now() + Number(args[3]) * 1000 }); result = 'OK'; }
         else if (op === 'DEL') result = Number(strings.delete(args[0]));
         else if (op === 'ZRANGE') result = [...(sorted.get(args[0]) || new Map()).keys()];
@@ -65,6 +70,17 @@ async function fixture(t, options = {}) {
           const n = Number(args[1]);
           const keys = args.slice(2, 2 + n);
           const argv = args.slice(2 + n);
+          if (keys[0].includes(':model-catalog:v2:')) {
+            const [mode, generation, value, ttl, fenceTtl] = argv;
+            const published = read(keys[1]) || '0';
+            const commit = mode === 'refresh' ? Number(generation) > Number(published) : generation === published && !read(keys[0]);
+            if (commit) {
+              strings.set(keys[0], { value, until: Date.now() + Number(ttl) * 1000 });
+              if (mode === 'refresh') strings.set(keys[1], { value: generation, until: Date.now() + Number(fenceTtl) * 1000 });
+            }
+            socket.write(resp(commit ? 'OK' : 0));
+            continue;
+          }
           if (keys[0].includes(':report-source-epoch:')) {
             const [action, cooldown, nonce] = argv;
             const refresh = action !== '0';
@@ -804,7 +820,7 @@ test('draft Apply uses root and template scope and stores only allowlisted metad
   assert.equal(f.outgoing.length, 0);
 });
 
-test('only Extraction preview is traced, with structural evidence and no card, parameter or error values', async (t) => {
+test('draft and extraction previews capture structural evidence without card, parameter or error values', async (t) => {
   const cardCode = 'PrivateReturnedCardCode';
   const cardDescription = 'PrivateReturnedCardDescription';
   const unmatched = 'PrivateUnmatchedFilterValue';
@@ -841,7 +857,11 @@ test('only Extraction preview is traced, with structural evidence and no card, p
 
   for (const query of ['', '&includeDiagrams=false', '&includeDiagrams=false&extractionSource=%20', '&extractionSource=assets',
     '&executionScope=diagrams&includeDiagrams=false&extractionSource=assets']) {
-    assert.equal((await post(preview + query, body)).json.diagnostics?.assistantTrace, undefined, query);
+    const trace = await exportFinishedTrace(f, await post(preview + query, body), 'Verbose');
+    assert.equal(trace.spans[0].metadata.stage, 'preview', query);
+    for (const secret of [unmatched, filterLiteral, cardDescription, templateDescription]) {
+      assert.equal(JSON.stringify(trace).includes(secret), false);
+    }
   }
   const denied = await post(extraction, body, { csrf: false });
   assert.equal(denied.status, 403);
@@ -870,7 +890,7 @@ test('only Extraction preview is traced, with structural evidence and no card, p
     assert.equal(evidence.origin, 'input');
     assert.equal(result.trace[0].status, 'ok');
     assert.equal(result.limits.maxRows, 1);
-    if (rowCount) assert.deepEqual(result.trace[0].limitDiagnostics, [{ limitName: 'maxRows', configuredLimit: 1, returned: 1 }]);
+    assert.deepEqual(result.trace[0].limitDiagnostics, [], 'a confirmed exact match is not an overflow');
   }
 
   const failedBody = structuredClone(body);
@@ -908,7 +928,7 @@ test('only Extraction preview is traced, with structural evidence and no card, p
   exported.push(rejectedTrace);
 
   const listed = await f.request('/assistant/diagnostics/traces?root=Trace_QueryTool&templateCode=TraceExtraction');
-  assert.equal(listed.json.traces.length, 6);
+  assert.equal(listed.json.traces.length, 11);
   assert.equal((await f.request('/assistant/diagnostics/traces')).json.traces.length, 0);
   for (const marker of [cardCode, cardDescription, '73603562', unmatched, filterLiteral, templateDescription, failingClass, upstreamFailure]) {
     assert.equal(JSON.stringify(exported).includes(marker), false, marker);
@@ -965,7 +985,7 @@ test('scoped Assistant settings patch preserves other settings, diagnostics and 
   const otherRoot = structuredClone(f.configCards.get('Cst_QueryTool'));
   const assistant = {
     llm: { model: 'scoped-report-model', maxTokens: 7654, responseFormat: 'prompt', allowedBaseUrls: ['ignored'] },
-    mcp: { maxClasses: 123 },
+    mcp: { maxClasses: 123, maxContextBytes: 24000 },
     semanticPlan: { checkpointTtlSec: 600 },
     prompt: { system: 'Scoped system prompt' },
     diagnostics: { captureDurationSec: 0 }, extension: 'ignored'
@@ -976,7 +996,7 @@ test('scoped Assistant settings patch preserves other settings, diagnostics and 
   assert.equal(updated.json.config.description, 'Settings for ' + root);
   assert.deepEqual(JSON.parse(card.RuntimeConfigJson), { ...stored, assistant: {
     ...stored.assistant, llm: { ...stored.assistant.llm, model: assistant.llm.model, maxTokens: 7654, responseFormat: 'prompt' },
-    mcp: { ...stored.assistant.mcp, maxClasses: 123 }, semanticPlan: assistant.semanticPlan,
+    mcp: { ...stored.assistant.mcp, maxContextBytes: 24000 }, semanticPlan: assistant.semanticPlan,
     prompt: { ...stored.assistant.prompt, system: assistant.prompt.system }
   } });
   assert.deepEqual(f.configCards.get('Cst_QueryTool'), otherRoot);

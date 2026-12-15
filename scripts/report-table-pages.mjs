@@ -360,21 +360,37 @@ export function resolveLargeTableKey(index, key) {
   return entry ? (record(entry.value) ? { ...entry.value } : entry.value) : null;
 }
 
-function compare(left, right) {
-  if (left === right) return 0;
-  const rank = (value) => value === null ? 4 : Array.isArray(value) ? 3
-    : typeof value === 'boolean' ? 0 : typeof value === 'number' ? 1 : 2;
-  const typeOrder = rank(left) - rank(right);
-  if (typeOrder) return typeOrder;
-  if (Array.isArray(left)) {
-    for (let i = 0; i < Math.min(left.length, right.length); i += 1) {
-      const difference = compare(left[i], right[i]);
-      if (difference) return difference;
-    }
-    return left.length - right.length;
+// Embedded in the client as well. Keep the locale independent of the host and browser.
+export function createReportCellComparator() {
+  const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+  function rank(value) {
+    if (typeof value === 'boolean') return 0;
+    if (typeof value === 'number') return 1;
+    if (value === '') return 2;
+    // Keep signed and decimal strings numeric without mixing them with actual numbers.
+    if (typeof value === 'string' && value.trim() && Number.isFinite(Number(value))) return 3;
+    if (Array.isArray(value)) return 5;
+    return value == null ? 6 : 4;
   }
-  return left < right ? -1 : 1;
+  return function compare(left, right) {
+    if (left === right) return 0;
+    const type = rank(left);
+    const typeOrder = type - rank(right);
+    if (typeOrder) return typeOrder;
+    if (left == null) return 0;
+    if (Array.isArray(left)) {
+      for (let i = 0; i < Math.min(left.length, right.length); i += 1) {
+        const difference = compare(left[i], right[i]);
+        if (difference) return difference;
+      }
+      return left.length - right.length;
+    }
+    if (type === 4) return collator.compare(left, right);
+    return Number(left) - Number(right);
+  };
 }
+
+const compare = createReportCellComparator();
 
 function distinctSorted(values) {
   return [...new Map(values.map((value) => [JSON.stringify(value), value])).values()].sort(compare);
@@ -522,7 +538,9 @@ export function queryLargeTablePage(index, query = {}) {
   const order = sort || presentation.sortColumn;
   if (order) {
     const sign = (direction || presentation.sortDirection) === 'desc' ? -1 : 1;
-    rows = rows.slice().sort((a, b) => sign * compare(a.visible[order], b.visible[order]));
+    const useLabel = sort && presentation.columnLinks?.[order]?.textTemplate;
+    const value = (row) => useLabel ? row.links?.[order]?.text ?? String(row.visible[order] ?? '') : row.visible[order];
+    rows = rows.slice().sort((a, b) => sign * compare(value(a), value(b)));
   }
   const selected = rows.slice(offset, offset + limit);
   // Metadata indexes are relative to the returned page, never to the source rows.

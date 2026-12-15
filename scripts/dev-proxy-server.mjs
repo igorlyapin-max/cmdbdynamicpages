@@ -43,7 +43,7 @@ import { compileAssistantPlacementIntent, assistantPlacementHasStageAncestor } f
 import { createAssistantBindingHandles } from './assistant-binding-handles.mjs';
 import { assertInputCollections, normalizeInputCollectionLimits } from './input-collection-limits.mjs';
 import { aggregateDiagramEdges, normalizeEdgeAggregation, validateEdgeAggregation } from './diagram-edge-aggregation.mjs';
-import { buildLargeTableIndex, encodeLargeTableKey, LARGE_TABLE_ROW_BUDGET as REPORT_TABLE_ROW_BUDGET,
+import { buildLargeTableIndex, createReportCellComparator, encodeLargeTableKey, LARGE_TABLE_ROW_BUDGET as REPORT_TABLE_ROW_BUDGET,
   LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE,
   normalizeLargeTablePresentation as normalizeLargeTable, queryLargeTablePage as readLargeTablePage,
   validateLargeTablePresentation as validateLargeTable } from './report-table-pages.mjs';
@@ -347,15 +347,15 @@ const ABSOLUTE_EXECUTION_LIMITS = Object.freeze({
   maxPagedRows: 50000,
   maxRelationsPerCard: 50000,
   maxSelectionScanRows: 100000,
-  maxClasses: 500,
-  maxDomains: 500,
+  maxClasses: 50000,
+  maxDomains: 50000,
   maxRestCalls: 10000,
   maxTraversalDepth: 5
 });
 const REPORT_EXECUTION_DEFAULT_MAX_KEYS = Object.freeze({
-  maxRowsDefault: 'maxRowsMax',
-  maxRowsPreviewDefault: 'maxRowsMax',
-  maxRowsDataPreviewDefault: 'maxRowsMax',
+  maxRowsDefault: 'maxPagedRows',
+  maxRowsPreviewDefault: 'maxPagedRows',
+  maxRowsDataPreviewDefault: 'maxPagedRows',
   maxRelationsPerCardDefault: 'maxRelationsPerCardMax',
   maxSelectionScanRowsDefault: 'maxSelectionScanRowsMax',
   maxClassesDefault: 'maxClassesMax',
@@ -363,16 +363,20 @@ const REPORT_EXECUTION_DEFAULT_MAX_KEYS = Object.freeze({
   maxRestCallsDefault: 'maxRestCallsMax',
   maxTraversalDepthDefault: 'maxTraversalDepthMax'
 });
+const REPORT_ROW_LIMIT_CONFIG_ERRORS = [];
+const reportCatalogCap = deploymentReportRowLimit('CMDP_REPORT_CATALOG_CAP', 50000, ABSOLUTE_EXECUTION_LIMITS.maxClasses);
+const reportScanCapKey = process.env.CMDP_REPORT_SCAN_CAP === undefined && process.env.CMDP_EXECUTION_MAX_SELECTION_SCAN_ROWS_ABSOLUTE !== undefined
+  ? 'CMDP_EXECUTION_MAX_SELECTION_SCAN_ROWS_ABSOLUTE' : 'CMDP_REPORT_SCAN_CAP';
 const REPORT_EXECUTION_MAX_KEYS = {
   maxRowsMax: ABSOLUTE_EXECUTION_LIMITS.maxRows,
-  maxPagedRows: ABSOLUTE_EXECUTION_LIMITS.maxPagedRows,
+  maxPagedRows: deploymentReportRowLimit('CMDP_REPORT_RESULT_CAP', 50000, ABSOLUTE_EXECUTION_LIMITS.maxPagedRows),
   reportPageSize: LARGE_TABLE_MAX_PAGE_SIZE,
-  maxRelationsPerCardMax: ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard,
-  maxSelectionScanRowsMax: ABSOLUTE_EXECUTION_LIMITS.maxSelectionScanRows,
-  maxClassesMax: ABSOLUTE_EXECUTION_LIMITS.maxClasses,
-  maxDomainsMax: ABSOLUTE_EXECUTION_LIMITS.maxDomains,
-  maxRestCallsMax: ABSOLUTE_EXECUTION_LIMITS.maxRestCalls,
-  maxTraversalDepthMax: ABSOLUTE_EXECUTION_LIMITS.maxTraversalDepth,
+  maxRelationsPerCardMax: deploymentReportRowLimit('CMDP_REPORT_RELATIONS_CAP', 50000, ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard),
+  maxSelectionScanRowsMax: deploymentReportRowLimit(reportScanCapKey, 100000, ABSOLUTE_EXECUTION_LIMITS.maxSelectionScanRows),
+  maxClassesMax: reportCatalogCap,
+  maxDomainsMax: reportCatalogCap,
+  maxRestCallsMax: deploymentReportRowLimit('CMDP_REPORT_REST_CAP', 10000, ABSOLUTE_EXECUTION_LIMITS.maxRestCalls),
+  maxTraversalDepthMax: deploymentReportRowLimit('CMDP_REPORT_TRAVERSAL_CAP', 5, ABSOLUTE_EXECUTION_LIMITS.maxTraversalDepth),
   executionTimeoutMs: REPORT_EXECUTION_MAX_TIMEOUT_MS
 };
 const REPORT_EXECUTION_CAPS = Object.freeze({
@@ -380,7 +384,6 @@ const REPORT_EXECUTION_CAPS = Object.freeze({
   ...Object.fromEntries(Object.entries(REPORT_EXECUTION_DEFAULT_MAX_KEYS)
     .map(([key, maxKey]) => [key, REPORT_EXECUTION_MAX_KEYS[maxKey]]))
 });
-const REPORT_ROW_LIMIT_CONFIG_ERRORS = [];
 function deploymentReportRowLimit(key, fallback, cap) {
   const raw = process.env[key];
   if (raw === undefined) return fallback;
@@ -394,21 +397,16 @@ function deploymentReportRowLimit(key, fallback, cap) {
 }
 const REPORT_ROW_LIMITS = Object.freeze({
   ordinary: deploymentReportRowLimit('CMDP_EXECUTION_MAX_ROWS_ABSOLUTE', REPORT_ROW_LIMIT_RECOMMENDATIONS.ordinary, REPORT_EXECUTION_CAPS.maxRowsMax),
-  paged: deploymentReportRowLimit('CMDP_LARGE_TABLE_MAX_ROWS', REPORT_ROW_LIMIT_RECOMMENDATIONS.paged, REPORT_EXECUTION_CAPS.maxPagedRows),
+  // This legacy default seeds the scan budget, not the result ceiling.
+  paged: deploymentReportRowLimit('CMDP_LARGE_TABLE_MAX_ROWS', REPORT_ROW_LIMIT_RECOMMENDATIONS.paged, REPORT_EXECUTION_CAPS.maxSelectionScanRowsMax),
   recommendedOrdinary: REPORT_ROW_LIMIT_RECOMMENDATIONS.ordinary,
   recommendedPaged: REPORT_ROW_LIMIT_RECOMMENDATIONS.paged
 });
-if (REPORT_ROW_LIMITS.paged <= REPORT_ROW_LIMITS.ordinary) {
-  REPORT_ROW_LIMIT_CONFIG_ERRORS.push({ code: 'report_row_limit_order_invalid', env: 'CMDP_LARGE_TABLE_MAX_ROWS',
-    message: 'CMDP_LARGE_TABLE_MAX_ROWS must exceed CMDP_EXECUTION_MAX_ROWS_ABSOLUTE.' });
-}
-const DEFAULT_REPORT_RELATIONS_PER_CARD_MAX = toPositiveInt(process.env.CMDP_EXECUTION_MAX_RELATIONS_PER_CARD_ABSOLUTE, 5000, REPORT_EXECUTION_CAPS.maxRelationsPerCardMax);
-const DEFAULT_REPORT_SELECTION_SCAN_ROWS_MAX = toPositiveInt(process.env.CMDP_EXECUTION_MAX_SELECTION_SCAN_ROWS_ABSOLUTE, 50000, REPORT_EXECUTION_CAPS.maxSelectionScanRowsMax);
 const DEFAULT_ASSISTANT_MCP_MAX_CONTEXT_BYTES = 12000;
 const DEFAULT_ASSISTANT_MCP_TIMEOUT_MS = 10000;
 const DEFAULT_ASSISTANT_MCP_MAX_CANDIDATE_CLASSES = 8;
 const DEFAULT_ASSISTANT_SEMANTIC_PLAN_CHECKPOINT_TTL_SEC = 15 * 60;
-const ASSISTANT_SEMANTIC_PLAN_CHECKPOINT_VERSION = 1;
+const ASSISTANT_SEMANTIC_PLAN_CHECKPOINT_VERSION = 2;
 const DEFAULT_ASSISTANT_REFERENCE_PATH_MAX_DEPTH = 5;
 const ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE = Math.max(1, Number(process.env.CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE || 5000) || 5000);
 const ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE = Math.max(1, Number(process.env.CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE || 5000) || 5000);
@@ -9957,14 +9955,23 @@ function sendJson(res, statusCode, payload, extraHeaders = {}) {
     if (capture.captureEarlyResponse) initializeAssistantTrace(capture, undefined, false);
     if (capture.trace) {
       const response = capture.trace.mode !== 'Verbose' ? undefined
-        : capture.extractionSource ? assistantExtractionTraceResponse(capture, payload)
+        : capture.preview ? assistantExtractionTraceResponse(capture, payload)
           : capture.draft ? undefined : payload;
-      const metadata = capture.draft && !capture.extractionSource ? {
+      const metadata = capture.draft && !capture.preview ? {
         stage: 'apply',
         code: assistantApplyTraceCode(statusCode, payload),
         ...(capture.trace.mode === 'Verbose' ? capture.applyCounts : {})
-      } : capture.extractionSource && capture.trace.mode === 'Basic'
-        ? assistantExtractionMetadata(payload) : undefined;
+      } : capture.preview ? {
+        stage: capture.extractionSource ? 'extraction' : 'preview',
+        ...(capture.trace.mode === 'Basic' ? assistantExtractionMetadata(payload) : {}),
+        ...(capture.previewBudget || {}),
+        ...assistantTraceCounts(payload.result?.limits, ['restCalls']),
+        ...(Array.isArray(payload.result?.tables) ? { tables: payload.result.tables.slice(0, 32).map((table) => ({
+          rows: table.rows?.length || 0, truncated: Boolean(table.truncated),
+          paging: table.autoPageThreshold ? 'threshold' : table.presentation?.largeTable?.mode === 'key'
+            ? 'selector' : table.presentation?.largeTable ? 'all' : 'none'
+        })) } : {})
+      } : undefined;
       finishAssistantSpan(capture.bffSpan, { response, statusCode, metadata }, capture);
       capture.trace.statusCode = statusCode;
       capture.trace.status = statusCode >= 400 ? 'error' : 'completed';
@@ -10058,6 +10065,7 @@ function extractDesignerSection(pathname, requestUrl) {
 
 function renderViewLargeExecutionHelpers() {
   return [
+    createReportCellComparator,
     readStepOrParam, normalizeStringList, normalizePathColumnSpecs, normalizeComposeColumns, composeRightAlias,
     buildMatchRowsColumnMapping, buildRightColumnMapping, normalizeRowOperationKeys, reportClosedOutputFields,
     operationInputAliases, executionScopeFromAliases, isRawObjectGroupTableNameServer, visibleRuntimeResultTables,
@@ -10085,9 +10093,6 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     apiPrefix: BACKEND_PREFIX,
     assistant: assistantStatus(),
     assistantMcpCaps: {
-      maxClasses: ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE,
-      maxDomains: ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE,
-      maxRelationDomains: ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE,
       maxContextBytes: ASSISTANT_MCP_MAX_CONTEXT_BYTES_ABSOLUTE,
       timeoutMs: ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE
     },
@@ -10423,64 +10428,57 @@ function dynamicPagesClientScript() {
       runtimeLimitsRows: 'Report rows and paging',
       runtimeLimitsBudgets: 'Execution budgets',
       runtimeLimitsModel: 'Model and relations',
+      runtimeLimitsDiagnostics: 'Diagnostics: calculated safety limits',
       runtimeExecutionLimitCurrent: 'Current: {value} {unit} · Ceiling: {cap}',
+      runtimeExecutionCountCurrent: 'Current ({unit}): {value} · Ceiling: {cap}',
       runtimeExecutionLimitUnknownCap: 'Unavailable',
       runtimeExecutionCapsUnavailable: 'The server did not provide the execution ceilings. Reload settings before saving.',
       runtimeExecutionSettingsUnavailable: 'Execution settings for this root could not be loaded.',
       runtimeExecutionLimitsForbidden: 'You need permission to modify CMDBuild classes to save execution limits.',
       runtimeExecutionLimitOrder: '{field} must not exceed {maxField} ({max}).',
-      runtimeExecutionLimitStrictOrder: '{field} must be lower than {maxField} ({max}).',
       runtimeExecutionLimitServerRange: '{field}: the server accepts values from {min} to {max}.',
       runtimeExecutionTimeRange: '{field}: enter {min} to {max} seconds, with at most three decimal places.',
-      runtimeMaxPagedRows: 'Rows in a paged report',
-      runtimeMaxPagedRowsHelp: 'Maximum total rows prepared for a large table. The page size does not change this limit.',
+      runtimeMaxPagedRows: 'Maximum result rows',
+      runtimeMaxPagedRowsHelp: 'Run, Extraction, publication and diagram inputs share this limit: the lower of the selection limit and the server ceiling. Paging changes only how rows are displayed.',
       runtimeMaxRowsDefault: 'Default runtime rows',
       runtimeMaxRowsDefaultHelp: 'Default row limit for normal template runs.',
       runtimeMaxRowsPreviewDefault: 'Default preview rows',
       runtimeMaxRowsPreviewDefaultHelp: 'Default row limit for draft preview and test runs.',
       runtimeMaxRowsDataPreviewDefault: 'Extraction and diagram preview rows',
       runtimeMaxRowsDataPreviewDefaultHelp: 'Shared row limit for Extraction and diagram preview. Diagram maxNodes and maxEdges remain separate visual limits.',
-      runtimeMaxRowsMax: 'Rows in an ordinary report',
-      runtimeMaxRowsMaxHelp: 'Publication threshold for ordinary reports and the upper bound for ordinary runs.',
-      reportOrdinaryPublicationThreshold: 'Ordinary publication threshold: {limit} rows.',
-      reportDynamicRunDefault: 'Dynamic run without an explicit limit: {limit} rows.',
+      runtimeMaxRowsMax: 'Switch to pagination',
+      runtimeMaxRowsMaxHelp: 'In automatic mode, a threshold of 2000 shows 1500 rows together and splits 3000 rows into pages. It does not limit the selection.',
       runtimeExecutionLimitRange: '{field}: enter a whole number from 1 to {max}.',
       runtimeReportPageSize: 'Rows per page',
-      runtimeReportPageSizeHelp: 'Applies to large-table rows and group details, not the published volume or filter suggestions. A published report picks up changes at publication or shared refresh.',
+      runtimeDefaultReportPageSize: 'Default rows per page',
+      runtimeDefaultReportPageSizeHelp: 'Applies when a template has no page size set in Visualization.',
+      runtimeReportPageSizeHelp: 'For example, 120 rows at 50 per page take three pages. This template setting changes neither the paging threshold nor the selection. Clear it to use the global default.',
       runtimeReportTimeout: 'Execution time',
-      runtimeReportTimeoutHelp: 'Deadline for reading and preparing report data. If it expires, narrow the selection or split the report.',
-      ordinaryRowCeiling: 'Ordinary report maximum',
-      pagedRowCeiling: 'Paged report maximum',
-      reportRowRecommendations: 'Do not exceed {ordinary} rows for ordinary reports or {paged} for large tables. Higher budgets increase publication time and load on CMDBuild and the server.',
-      reportRowDeploymentHelp: 'Set at deployment. Restart the service after changing it.',
-      objectSelectionLimitHelp: 'Optional. Leave blank to use the limit for the current report mode. See the run trace for requests and cards read by this selection.',
-      reportRowModeCap: 'Limit for this mode: {limit} rows.',
-      reportRowConfigConflict: 'You entered {requested} rows, but this mode allows {limit}.',
-      reportRowSavedAboveCeiling: 'Saved maximum: {saved} rows. Effective maximum: {limit} rows. To update the saved value, go to {path}.',
-      reportRowUseLarge: 'For more rows, go to {path}.',
+      runtimeReportTimeoutHelp: 'Time in seconds to read and prepare data. For example, 60 allows one minute for the entire run. If time runs out, narrow the selection or split the report.',
+      objectSelectionLimitHelp: 'Optional. Leave blank for up to {limit} cards. For example, enter 100 to return at most 100 matching cards. The paging threshold does not limit this step.',
+      reportRowModeCap: 'Result limit: {limit} rows.',
+      reportRowConfigConflict: 'Requested {requested} cards, but the result limit is {limit}.',
+      reportRowSavedAboveCeiling: 'Saved paging threshold: {saved} rows. Effective threshold: {limit} rows. To change it, go to {path}.',
       reportRowReduce: 'Reduce the number of rows with a filter or split the report.',
-      reportRowLimitUnset: 'Inherit from report mode',
+      reportRowLimitUnset: 'Up to {limit} cards',
       reportRowSource: 'Final data → Data source: {name}.',
       reportRowStep: 'Step: {name}.',
-      reportRowStepSetting: 'Object group → {name} → Limit',
+      reportRowStepSetting: 'Object group → {name} → Limit number of cards',
       reportRowUnnamedStep: 'Selection {number}',
-      reportRowRuntimeSetting: 'Runtime settings → Execution limits → Rows in an ordinary report',
-      reportRowPagedSetting: 'Runtime settings → Execution limits → Rows in a paged report',
+      reportRowThresholdSetting: 'Runtime settings → Execution limits → Switch to pagination',
+      reportRowRuntimeSetting: 'Runtime settings → Execution limits → Maximum cards per selection',
       reportRowAdjust: 'Review: {fields}.',
-      reportRowClearStepLimit: 'Lower the value or clear it to inherit the limit for this mode.',
-      reportRowRaiseStepLimit: 'Raise this selection limit within the mode threshold, or clear it to inherit that threshold.',
-      reportRowInheritedStepLimit: 'Clear the selection limit to use the threshold for the chosen mode.',
-      reportRowRaiseMaximum: 'Increase Rows in an ordinary report within the deployment ceiling.',
-      reportRowUsedByDiagram: 'This step also feeds a diagram, which still uses the ordinary threshold.',
-      reportRowPagedBudget: 'Large table is already enabled. Changing the page size does not increase the preparation budget.',
+      reportRowClearStepLimit: 'Lower the value or clear the field to use the result limit.',
+      reportRowRaiseStepLimit: 'Raise the limit for this step or clear it to use the result limit.',
+      reportRowPagedBudget: 'Changing the page size or paging threshold does not increase the result limit.',
       reportRowAtLeast: 'Found at least {count} rows.',
       reportRowFixedCap: 'This ceiling cannot be raised in the editor.',
       runtimeMaxRelationsPerCardDefault: 'Relations per source card',
-      runtimeMaxRelationsPerCardDefaultHelp: 'Shared limit for relations read from one CMDBuild card. It applies to every relation operation.',
+      runtimeMaxRelationsPerCardDefaultHelp: 'All relation operations use the cards per selection budget, capped by the server per source card.',
       runtimeMaxRelationsPerCardMax: 'Maximum relations per source card',
       runtimeMaxRelationsPerCardMaxHelp: 'Upper cap for the shared relation limit.',
-      runtimeMaxSelectionScanRowsDefault: 'Cards to inspect',
-      runtimeMaxSelectionScanRowsDefaultHelp: 'Reading budget for a filtered selection. It may be increased to the row threshold but cannot exceed the technical card scan maximum.',
+      runtimeMaxSelectionScanRowsDefault: 'Maximum cards per selection',
+      runtimeMaxSelectionScanRowsDefaultHelp: 'Maximum number of cards one selection can inspect. For example, a selection can inspect 10000 cards even if only 300 match. The result is also subject to the server ceiling.',
       runtimeMaxSelectionScanRowsMax: 'Maximum selection scan rows',
       runtimeMaxSelectionScanRowsMaxHelp: 'Upper cap for cards inspected by one filtered selection.',
       selectionScanLimitReached: 'Selection {alias} inspected {scannedRows} of {availableTotal} {className} cards (scan limit {scanLimit}). Results may be incomplete.',
@@ -10493,7 +10491,7 @@ function dynamicPagesClientScript() {
       runtimeMaxDomainsMax: 'Maximum domains',
       runtimeMaxDomainsMaxHelp: 'Upper cap for domains read by one execution.',
       runtimeMaxRestCallsDefault: 'Requests to CMDBuild',
-      runtimeMaxRestCallsDefaultHelp: 'Default shared REST budget for the execution. In the trace, each Object group selection shows its own share.',
+      runtimeMaxRestCallsDefaultHelp: 'Calculated from cards per selection, with a minimum of 1000 calls unless capped lower by the server. The trace shows each selection’s share.',
       runtimeMaxRestCallsMax: 'Maximum REST calls',
       runtimeMaxRestCallsMaxHelp: 'Upper cap for CMDBuild REST calls during one template execution.',
       runtimeMaxTraversalDepthDefault: 'Default traversal depth',
@@ -10712,9 +10710,9 @@ function dynamicPagesClientScript() {
       assistantSemanticPlanResponseFormatAction: 'Change the response format in Runtime settings (assistant.llm.responseFormat) or configure provider support, then start a new semantic plan request.',
       assistantSemanticPlanTruncatedAction: 'Review the generation budget (assistant.llm.maxTokens) and provider context limits before starting a new request. Limits are not increased automatically.',
       assistantSemanticPlanRetryUnavailable: 'Retry is unavailable. Start a new semantic plan request.',
-      assistantFeedbackTimeoutSummary: 'Waiting for LiteLLM stopped at the local limit of {effectiveLimit} ms.',
+      assistantFeedbackTimeoutSummary: 'Waiting for LiteLLM stopped at the local limit of {seconds} s.',
       assistantFeedbackTimeoutCause: '{settingPath} = {effectiveLimit} ms at stage {stage}. This is a local waiting limit, not a confirmed LiteLLM failure.',
-      assistantFeedbackTimeoutAction: 'Change MCP timeout in Runtime settings ({settingPath}) and retry.',
+      assistantFeedbackTimeoutAction: 'Adjust “{field}” in Assistant settings ({settingPath}) and retry.',
       assistantFeedbackCheckpoint: 'MCP context was saved; retry will reuse it.',
       assistantFeedbackClassSummary: 'Semantic plan is not ready: class “{className}” in “{blockName}” could not be verified.',
       assistantFeedbackClassCause: 'Class verification: {reasonText}. Classes read: {fetched}; visible: {visible}. This does not confirm that the class is absent.',
@@ -10729,13 +10727,17 @@ function dynamicPagesClientScript() {
       assistantFeedbackClassMismatch: 'Block “{blockName}” must use class “{expectedClassName}”, but Assistant returned “{actualClassName}”.',
       assistantFeedbackClassMismatchAction: 'Prepare the plan again. The confirmed class binding is required; the draft is unchanged.',
       assistantFeedbackContextSummary: 'Semantic plan is not ready: metadata for “{blockName}” is incomplete.',
-      assistantFeedbackContextCause: '{reasonText}. Classes: {classNames}. Required classes: {requiredCount}; effective setting value: {effectiveLimit}. Setting: {settingPath}.',
-      assistantFeedbackLimitAction: 'Check Runtime setting {settingPath}, adjust the reached limit and retry.',
+      assistantFeedbackDomainSummary: 'Semantic plan is not ready: required relation metadata is incomplete.',
+      assistantFeedbackDomainCause: '{reasonText}. Domains: {domainNames}.',
+      assistantFeedbackReason_missingDomain: 'the domain details are unavailable in CMDBuild',
+      assistantFeedbackContextCause: '{reasonText}. Classes: {classNames}. Required classes: {requiredCount}.',
+      assistantFeedbackContextBytes: 'Classes: {classNames}. Required: {requiredKb} KB ({requiredBytes} bytes). Limit: {effectiveKb} KB ({effectiveLimit} bytes).',
+      assistantFeedbackContextAction: 'Increase “{field}” in Assistant settings ({settingPath}) or shorten the request.',
+      assistantFeedbackLimitAction: 'Check {settingPath} in Assistant settings, adjust the limit and retry.',
       assistantFeedbackMetadataAction: 'Check CMDBuild metadata access and allowed MCP tools, then retry. Do not change the block description before verification completes.',
       assistantFeedbackPermissionAction: 'Check access to the class and its attributes for the current CMDBuild user and role.',
       assistantFeedbackReason_permission: 'CMDBuild denied metadata access',
       assistantFeedbackReason_timeout: 'metadata verification exceeded the time budget',
-      assistantFeedbackReason_maxClasses: 'the class count limit was reached',
       assistantFeedbackReason_maxContextBytes: 'the context size limit was reached',
       assistantFeedbackReason_maxReferencePathDepth: 'the reference path depth limit was reached',
       assistantFeedbackReason_missingFields: 'required class fields are missing',
@@ -10909,18 +10911,15 @@ function dynamicPagesClientScript() {
       assistantMcpEnabled: 'Use MCP context',
       assistantMcpAllowedTools: 'Allowed tools',
       assistantMcpAllowedToolsHelp: 'Empty value means all supported MCP tools.',
-      assistantMcpMaxContextBytes: 'MCP context limit, bytes',
-      assistantMcpMaxContextBytesHelp: 'Maximum CMDBuild model context passed to Assistant.',
-      assistantMcpTimeoutMs: 'MCP timeout, ms',
-      assistantMcpTimeoutMsHelp: 'Time budget for MCP context collection and maximum wait for each LiteLLM request, including its response body.',
-      assistantMcpMaxClasses: 'MCP class limit',
-      assistantMcpMaxClassesHelp: 'Maximum visible CMDBuild classes read for assistant context.',
-      assistantMcpMaxDomains: 'MCP domain limit',
-      assistantMcpMaxDomainsHelp: 'Maximum visible CMDBuild domains read for assistant model summary.',
-      assistantMcpMaxRelationDomains: 'Relation domain limit',
-      assistantMcpMaxRelationDomainsHelp: 'Maximum domains read by relation hints.',
-      assistantMcpMaxCandidateClasses: 'Candidate class limit',
-      assistantMcpMaxCandidateClassesHelp: 'Maximum candidate classes passed from model summary to the assistant.',
+      assistantMcpMaxContextKb: 'Maximum context size, KB',
+      assistantMcpMaxContextKbHelp: 'Maximum size of the CMDBuild context sent to Assistant. 1 KB = 1000 bytes. The limit applies to size, not the number of classes or domains.',
+      assistantMcpTimeoutSec: 'MCP and LLM timeout, s',
+      assistantMcpTimeoutSecHelp: 'Time for context collection and the maximum wait for each LiteLLM response, including its body. 1 s = 1000 ms.',
+      assistantMcpRange: '{field}: enter a value from {min} to {max} with at most three decimal places.',
+      assistantMcpCatalog: 'MCP catalog',
+      assistantMcpCatalogCounts: 'Classes: {classes}. Domains: {domains}. Matching classes: {matchedClasses}. Selected classes: {selectedClasses}. Selected domains: {selectedDomains}.',
+      assistantMcpCatalogUsage: 'Source: {source}. Elapsed: {elapsedMs} ms. Context: {contextKb} of {maxContextKb} KB.',
+      assistantMcpCatalogUnused: 'not used',
       assistantSemanticPlanCheckpointTtlSec: 'Semantic-plan retry retention, sec',
       assistantSemanticPlanCheckpointTtlSecHelp: 'How long a permission-bound MCP context is retained for retrying the LLM stage after a timeout.',
       assistantSemanticPlanMaxReferencePathDepth: 'Reference path depth',
@@ -11084,7 +11083,7 @@ function dynamicPagesClientScript() {
       dataSelectionClassName: 'Fixed class',
       dataSelectionClassParam: 'Class parameter',
       dataSelectionClassColumn: 'Class column',
-      dataSelectionLimit: 'Limit',
+      dataSelectionLimit: 'Limit number of cards',
       dataSelectionFilters: 'Filters',
       filterAttribute: 'Attribute',
       filterOperator: 'Operator',
@@ -11106,7 +11105,7 @@ function dynamicPagesClientScript() {
       selectionApplied: 'Data selection step applied to Spec JSON.',
       selectionNeedsClass: 'Data selection requires fixed class, class parameter, or class column.',
       selectionNeedsAlias: 'Data selection result alias is required.',
-      selectionInvalidLimit: 'Data selection limit must be a positive integer.',
+      selectionInvalidLimit: 'The number of cards must be a positive integer. Leave the field blank to use the result limit.',
       visualizationEditor: 'Visualization',
       visualizationEditorHelp: 'Configure visual presentation for the data tables prepared in Final data and optional deterministic topology diagrams.',
       diagramEditorHelp: 'Configure deterministic graph mappings over existing DSL aliases. Runtime executes the saved spec only; LLM/MCP is authoring-only.',
@@ -11534,10 +11533,10 @@ function dynamicPagesClientScript() {
       viewComposerNeedsColumn: 'Final data requires at least one visible column.',
       viewLargeTable: 'Large table',
       viewLargeMode: 'Row browsing',
-      viewLargeNormal: 'Regular table',
-      viewLargeAll: 'All rows, paginated',
+      viewLargeNormal: 'Automatic',
+      viewLargeAll: 'Always paginate',
       viewLargeKey: 'By selected object',
-      viewLargeModeHelp: 'All rows, paginated shows the result in pages. By selected object shows rows matching a chosen value. The limit for preparing data is not the page size.',
+      viewLargeModeHelp: 'Automatic switches to pages above {threshold} rows. Always paginate uses pages even for small results. By selected object shows only matching rows. All modes prepare up to {limit} rows. Set the page size in Visualization.',
       viewLargeSelectorMode: 'Filter setup',
       viewLargeSimple: 'From a column',
       viewLargeAdvanced: 'Advanced settings',
@@ -11718,7 +11717,7 @@ function dynamicPagesClientScript() {
       objectGroupSourceCardDomain: 'These classes are connected by a domain. Use Relationship matching.',
       objectGroupDirectAttributes: 'Starting class attributes',
       objectGroupRelatedFields: 'Related card fields',
-      objectSelectionLimit: 'Limit',
+      objectSelectionLimit: 'Limit number of cards',
       objectSelectionColumns: 'Result fields',
       removeObjectSelection: 'Remove selection',
       objectSelectionDeleteDependencies: 'Used by: {items}',
@@ -11985,10 +11984,11 @@ function dynamicPagesClientScript() {
       reportLimitUnit_checks: 'checks',
       reportLimitMatchAction: 'Narrow both input selections before matching.',
       reportLimitScanAction: 'Narrow the selection or review Runtime settings → Execution limits → {field}.',
-      reportLimitScanTechnicalAction: 'Narrow the selection or ask an administrator to review the technical card scan maximum.',
-      reportLimitRestAction: 'Reduce the number of selections or review Runtime settings → Execution limits → Requests to CMDBuild.',
+      reportLimitScanTechnicalAction: 'Narrow the selection or check the calculated safety limits in Runtime settings.',
+      reportLimitRestAction: 'Reduce the number of selections or split the report. The request limit is calculated automatically.',
       reportLimitTimeAction: 'Narrow the selection or split the report to finish within the execution time.',
       reportLimitSetting: 'Setting: {field}',
+      reportLimitCalculated: 'Calculated limit: {field}',
       reportLimitRestBreakdown: 'REST requests by operation: {counts}',
       reportLimitRestOperation_lists: 'lists',
       reportLimitRestOperation_cards: 'cards',
@@ -12036,6 +12036,7 @@ function dynamicPagesClientScript() {
       largeTablePrevious: 'Previous page',
       largeTableNext: 'Next page',
       largeTableRange: '{first}–{last} of {total}',
+      autoPageNotice: 'Found {total} rows. Pagination is enabled because the row count exceeds {threshold}.',
       largeTableGroupRange: 'Groups: {first}–{last} of {total}',
       largeTableRowRange: 'Rows: {first}–{last} of {total}',
       largeTableView: 'Table view',
@@ -12275,64 +12276,57 @@ function dynamicPagesClientScript() {
       runtimeLimitsRows: 'Строки и постраничный вывод',
       runtimeLimitsBudgets: 'Бюджеты выполнения',
       runtimeLimitsModel: 'Модель и связи',
+      runtimeLimitsDiagnostics: 'Диагностика: расчётные защитные лимиты',
       runtimeExecutionLimitCurrent: 'Текущее: {value} {unit} · Потолок: {cap}',
+      runtimeExecutionCountCurrent: 'Текущее значение ({unit}): {value} · Потолок: {cap}',
       runtimeExecutionLimitUnknownCap: 'нет данных',
       runtimeExecutionCapsUnavailable: 'Сервер не передал потолки выполнения. Перезагрузите настройки перед сохранением.',
       runtimeExecutionSettingsUnavailable: 'Не удалось загрузить лимиты выполнения для этого корня.',
       runtimeExecutionLimitsForbidden: 'Для сохранения лимитов выполнения нужно право изменять классы CMDBuild.',
       runtimeExecutionLimitOrder: '«{field}» не может превышать «{maxField}» ({max}).',
-      runtimeExecutionLimitStrictOrder: '«{field}» должно быть меньше «{maxField}» ({max}).',
       runtimeExecutionLimitServerRange: '«{field}»: сервер принимает значения от {min} до {max}.',
       runtimeExecutionTimeRange: '«{field}»: укажите от {min} до {max} с, не более трёх знаков после запятой.',
-      runtimeMaxPagedRows: 'Строк в постраничном отчёте',
-      runtimeMaxPagedRowsHelp: 'Максимум строк, подготавливаемых для большой таблицы. Размер страницы не меняет этот лимит.',
+      runtimeMaxPagedRows: 'Максимум строк результата',
+      runtimeMaxPagedRowsHelp: 'Единый предел для прогона, извлечения, публикации и данных диаграммы. Берётся меньшее из двух значений: лимит выборки и ограничение сервера. Страницы меняют только отображение.',
       runtimeMaxRowsDefault: 'Строк по умолчанию',
-      runtimeMaxRowsDefaultHelp: 'Лимит строк для обычного запуска шаблона, если URL не передал maxRows.',
+      runtimeMaxRowsDefaultHelp: 'Лимит строк при запуске шаблона без явного ограничения.',
       runtimeMaxRowsPreviewDefault: 'Строк предпросмотра',
       runtimeMaxRowsPreviewDefaultHelp: 'Лимит строк для предпросмотра черновика и тестового прогона.',
       runtimeMaxRowsDataPreviewDefault: 'Строк для извлечения и предпросмотра диаграмм',
       runtimeMaxRowsDataPreviewDefaultHelp: 'Единый лимит строк для «Извлечения» и предпросмотра диаграмм. Визуальные maxNodes и maxEdges задаются отдельно в самой диаграмме.',
-      runtimeMaxRowsMax: 'Строк в обычном отчёте',
-      runtimeMaxRowsMaxHelp: 'Порог публикации в обычном режиме и верхняя граница для лимитов обычного запуска.',
-      reportOrdinaryPublicationThreshold: 'Порог обычной публикации: {limit} строк.',
-      reportDynamicRunDefault: 'Динамический запуск без явного лимита: {limit} строк.',
+      runtimeMaxRowsMax: 'Переход на постраничный вывод',
+      runtimeMaxRowsMaxHelp: 'В автоматическом режиме при пороге 2000 таблица из 1500 строк видна целиком, а 3000 строк разбиваются на страницы. Порог не ограничивает выборку.',
       runtimeExecutionLimitRange: '{field}: укажите целое число от 1 до {max}.',
       runtimeReportPageSize: 'Строк на странице',
-      runtimeReportPageSizeHelp: 'Размер страницы большой таблицы и её детализации. Не меняет объём публикации или число подсказок фильтра. Опубликованный отчёт получит новое значение при публикации или общем пересчёте.',
+      runtimeDefaultReportPageSize: 'Строк на странице по умолчанию',
+      runtimeDefaultReportPageSizeHelp: 'Применяется, если в «Визуализации» шаблона не указан размер страницы.',
+      runtimeReportPageSizeHelp: 'Например, 120 строк при размере страницы 50 займут три страницы. Эта настройка шаблона не меняет порог постраничного вывода и выборку. Очистите поле, чтобы использовать общее значение.',
       runtimeReportTimeout: 'Время выполнения',
-      runtimeReportTimeoutHelp: 'Срок чтения и подготовки данных отчёта. Если времени не хватает, сузьте выборку или разделите отчёт.',
-      ordinaryRowCeiling: 'Максимум строк обычного отчёта',
-      pagedRowCeiling: 'Максимум строк постраничного отчёта',
-      reportRowRecommendations: 'Не рекомендуется превышать {ordinary} строк в обычном режиме и {paged} в режиме большой таблицы. Повышение увеличивает время публикации и нагрузку на CMDBuild и сервер.',
-      reportRowDeploymentHelp: 'Задаётся при развёртывании. После изменения требуется перезапуск сервиса.',
-      objectSelectionLimitHelp: 'Необязательный лимит выборки. Оставьте поле пустым, чтобы использовать лимит текущего режима отчёта. В трассировке прогона видно, сколько запросов и карточек потребовалось выборке.',
-      reportRowModeCap: 'Лимит для этого режима: {limit} строк.',
-      reportRowConfigConflict: 'Указано {requested} строк, но режим допускает {limit}.',
-      reportRowSavedAboveCeiling: 'Сохранённый максимум: {saved} строк. Действующий максимум: {limit} строк. Чтобы изменить сохранённое значение, откройте «{path}».',
-      reportRowUseLarge: 'Для большего объёма выберите «{path}».',
+      runtimeReportTimeoutHelp: 'Время на чтение и подготовку данных в секундах. Например, 60 даёт одну минуту на весь запуск. Если времени не хватает, сузьте выборку или разделите отчёт.',
+      objectSelectionLimitHelp: 'Необязательно. Пустое поле допускает до {limit} карточек. Например, укажите 100, чтобы вернуть не более 100 подходящих карточек. Порог постраничного вывода не ограничивает шаг.',
+      reportRowModeCap: 'Лимит строк результата: {limit}.',
+      reportRowConfigConflict: 'Запрошено карточек: {requested}. Лимит результата: {limit}.',
+      reportRowSavedAboveCeiling: 'Сохранённый порог постраничного вывода: {saved} строк. Действующий порог: {limit} строк. Чтобы изменить его, откройте «{path}».',
       reportRowReduce: 'Сузьте выборку фильтром или разделите отчёт.',
-      reportRowLimitUnset: 'Лимит режима отчёта',
+      reportRowLimitUnset: 'До {limit} карточек',
       reportRowSource: 'Итоговые данные → Источник данных: {name}.',
       reportRowStep: 'Шаг: {name}.',
-      reportRowStepSetting: 'Группа объектов → {name} → Лимит',
+      reportRowStepSetting: 'Группа объектов → {name} → Ограничить количество карточек',
       reportRowUnnamedStep: 'Выборка {number}',
-      reportRowRuntimeSetting: 'Настройки выполнения → Лимиты выполнения → Строк в обычном отчёте',
-      reportRowPagedSetting: 'Настройки выполнения → Лимиты выполнения → Строк в постраничном отчёте',
+      reportRowThresholdSetting: 'Настройки выполнения → Лимиты выполнения → Переход на постраничный вывод',
+      reportRowRuntimeSetting: 'Настройки выполнения → Лимиты выполнения → Максимум карточек на выборку',
       reportRowAdjust: 'Проверьте: {fields}.',
-      reportRowClearStepLimit: 'Уменьшите значение или очистите поле, чтобы использовать лимит режима.',
-      reportRowRaiseStepLimit: 'Увеличьте лимит выборки в пределах порога режима или очистите поле, чтобы использовать этот порог.',
-      reportRowInheritedStepLimit: 'Очистите лимит выборки, чтобы использовать порог выбранного режима.',
-      reportRowRaiseMaximum: 'Увеличьте «Строк в обычном отчёте» в пределах потолка развёртывания.',
-      reportRowUsedByDiagram: 'Этот шаг также используется в диаграмме, для которой сохраняется обычный порог.',
-      reportRowPagedBudget: 'Режим «Большая таблица» уже включён. Изменение размера страницы не повышает лимит подготовки данных.',
-      reportRowAtLeast: 'Найдено не менее {count} строк.',
+      reportRowClearStepLimit: 'Уменьшите значение или очистите поле, чтобы использовать лимит результата.',
+      reportRowRaiseStepLimit: 'Увеличьте лимит шага или очистите поле, чтобы использовать лимит результата.',
+      reportRowPagedBudget: 'Размер страницы и порог постраничного вывода не увеличивают лимит результата.',
+      reportRowAtLeast: 'Найдено строк: не менее {count}.',
       reportRowFixedCap: 'Этот потолок нельзя повысить в редакторе.',
       runtimeMaxRelationsPerCardDefault: 'Связей на одну карточку',
-      runtimeMaxRelationsPerCardDefaultHelp: 'Общий лимит связей, читаемых для одной карточки CMDBuild. Применяется ко всем операциям связей.',
+      runtimeMaxRelationsPerCardDefaultHelp: 'Равен максимуму карточек на выборку, но не выше ограничения сервера. Применяется ко всем операциям чтения связей одной карточки.',
       runtimeMaxRelationsPerCardMax: 'Максимум связей на одну карточку',
       runtimeMaxRelationsPerCardMaxHelp: 'Верхний предел общего лимита связей.',
-      runtimeMaxSelectionScanRowsDefault: 'Карточек для проверки',
-      runtimeMaxSelectionScanRowsDefaultHelp: 'Бюджет чтения для выборки с фильтрами. Может увеличиваться до порога строк, но не превышает технический максимум сканирования.',
+      runtimeMaxSelectionScanRowsDefault: 'Максимум карточек на выборку',
+      runtimeMaxSelectionScanRowsDefaultHelp: 'Сколько карточек можно проверить за одну выборку. Например, из 10000 проверенных карточек фильтру могут соответствовать только 300. Для результата также действует ограничение сервера.',
       runtimeMaxSelectionScanRowsMax: 'Максимум сканирования выборки',
       runtimeMaxSelectionScanRowsMaxHelp: 'Верхний предел карточек, которые одна выборка с фильтрами может проверить.',
       selectionScanLimitReached: 'Выборка {alias} проверила {scannedRows} из {availableTotal} карточек класса {className} (лимит сканирования {scanLimit}). Результат может быть неполным.',
@@ -12345,7 +12339,7 @@ function dynamicPagesClientScript() {
       runtimeMaxDomainsMax: 'Максимум доменов',
       runtimeMaxDomainsMaxHelp: 'Верхний предел доменов, читаемых за одно выполнение.',
       runtimeMaxRestCallsDefault: 'Запросов к CMDBuild',
-      runtimeMaxRestCallsDefaultHelp: 'Общий бюджет REST-запросов на выполнение. В трассировке видно, сколько запросов использовала каждая выборка «Группы объектов».',
+      runtimeMaxRestCallsDefaultHelp: 'Равен максимуму карточек на выборку, но не меньше 1000 и не выше ограничения сервера. В трассировке видно число запросов каждой выборки.',
       runtimeMaxRestCallsMax: 'Максимум REST-вызовов',
       runtimeMaxRestCallsMaxHelp: 'Верхний предел REST-вызовов к CMDBuild за одно выполнение.',
       runtimeMaxTraversalDepthDefault: 'Глубина раскрытия по умолчанию',
@@ -12564,9 +12558,9 @@ function dynamicPagesClientScript() {
       assistantSemanticPlanResponseFormatAction: 'Измените формат ответа в Runtime-настройках (assistant.llm.responseFormat) или настройте поддержку формата у провайдера, затем запустите новый запрос семантического плана.',
       assistantSemanticPlanTruncatedAction: 'Проверьте бюджет генерации (assistant.llm.maxTokens) и лимиты контекста провайдера перед новым запросом. Лимиты автоматически не увеличиваются.',
       assistantSemanticPlanRetryUnavailable: 'Повтор недоступен. Запустите новый запрос семантического плана.',
-      assistantFeedbackTimeoutSummary: 'Ожидание ответа LiteLLM прервано: локальный лимит {effectiveLimit} мс.',
+      assistantFeedbackTimeoutSummary: 'Ожидание ответа LiteLLM прервано: локальный лимит {seconds} с.',
       assistantFeedbackTimeoutCause: '{settingPath} = {effectiveLimit} мс на этапе {stage}. Это локальный лимит ожидания, а не подтвержденная ошибка LiteLLM.',
-      assistantFeedbackTimeoutAction: 'Измените тайм-аут MCP в Runtime-настройках ({settingPath}) и повторите запрос.',
+      assistantFeedbackTimeoutAction: 'Измените «{field}» в настройках помощника ({settingPath}) и повторите запрос.',
       assistantFeedbackCheckpoint: 'MCP-контекст сохранен; продолжение использует его повторно.',
       assistantFeedbackClassSummary: 'Семантический план не подготовлен: для «{blockName}» не удалось проверить класс «{className}».',
       assistantFeedbackClassCause: 'Проверка класса: {reasonText}. Прочитано классов: {fetched}, доступно: {visible}. Это не подтверждает отсутствие класса.',
@@ -12581,13 +12575,17 @@ function dynamicPagesClientScript() {
       assistantFeedbackClassMismatch: 'Блок «{blockName}» должен использовать класс «{expectedClassName}», но Assistant вернул «{actualClassName}».',
       assistantFeedbackClassMismatchAction: 'Подготовьте план повторно. Подтвержденное соответствие класса обязательно; черновик не изменен.',
       assistantFeedbackContextSummary: 'Семантический план не подготовлен: метаданные для «{blockName}» неполны.',
-      assistantFeedbackContextCause: '{reasonText}. Классы: {classNames}. Обязательных классов: {requiredCount}; действующее значение настройки: {effectiveLimit}. Настройка: {settingPath}.',
-      assistantFeedbackLimitAction: 'Проверьте Runtime-настройку {settingPath}, измените сработавший лимит и повторите запрос.',
+      assistantFeedbackDomainSummary: 'Семантический план не подготовлен: не удалось подтвердить обязательные связи.',
+      assistantFeedbackDomainCause: '{reasonText}. Домены: {domainNames}.',
+      assistantFeedbackReason_missingDomain: 'в CMDBuild недоступны сведения о домене',
+      assistantFeedbackContextCause: '{reasonText}. Классы: {classNames}. Обязательных классов: {requiredCount}.',
+      assistantFeedbackContextBytes: 'Классы: {classNames}. Требуется: {requiredKb} КБ ({requiredBytes} байт). Лимит: {effectiveKb} КБ ({effectiveLimit} байт).',
+      assistantFeedbackContextAction: 'Увеличьте «{field}» в настройках помощника ({settingPath}) или сократите запрос.',
+      assistantFeedbackLimitAction: 'Проверьте {settingPath} в настройках помощника, измените лимит и повторите запрос.',
       assistantFeedbackMetadataAction: 'Проверьте доступ к метаданным CMDBuild и разрешенные инструменты MCP; повторите запрос. Не меняйте описание блока до завершения проверки.',
       assistantFeedbackPermissionAction: 'Проверьте доступ к классу и его атрибутам под текущим пользователем и ролью CMDBuild.',
       assistantFeedbackReason_permission: 'CMDBuild запретил чтение метаданных',
       assistantFeedbackReason_timeout: 'проверка метаданных превысила временной бюджет',
-      assistantFeedbackReason_maxClasses: 'достигнут лимит количества классов',
       assistantFeedbackReason_maxContextBytes: 'достигнут лимит размера контекста',
       assistantFeedbackReason_maxReferencePathDepth: 'достигнут лимит глубины reference-пути',
       assistantFeedbackReason_missingFields: 'отсутствуют обязательные поля класса',
@@ -12761,18 +12759,15 @@ function dynamicPagesClientScript() {
       assistantMcpEnabled: 'Использовать контекст MCP',
       assistantMcpAllowedTools: 'Разрешенные инструменты',
       assistantMcpAllowedToolsHelp: 'Пустое значение означает все поддерживаемые инструменты MCP.',
-      assistantMcpMaxContextBytes: 'Лимит контекста MCP, байт',
-      assistantMcpMaxContextBytesHelp: 'Максимальный объем контекста модели CMDBuild, передаваемый Ассистенту.',
-      assistantMcpTimeoutMs: 'Тайм-аут MCP, мс',
-      assistantMcpTimeoutMsHelp: 'Бюджет сбора MCP-контекста и максимальное ожидание каждого запроса LiteLLM, включая получение тела ответа.',
-      assistantMcpMaxClasses: 'Лимит классов MCP',
-      assistantMcpMaxClassesHelp: 'Максимум видимых классов CMDBuild, читаемых для контекста Ассистента.',
-      assistantMcpMaxDomains: 'Лимит доменов MCP',
-      assistantMcpMaxDomainsHelp: 'Максимум видимых доменов CMDBuild, читаемых для сводки модели.',
-      assistantMcpMaxRelationDomains: 'Лимит доменов связей',
-      assistantMcpMaxRelationDomainsHelp: 'Максимум доменов, читаемых для подсказок связей.',
-      assistantMcpMaxCandidateClasses: 'Лимит классов-кандидатов',
-      assistantMcpMaxCandidateClassesHelp: 'Максимум классов-кандидатов, передаваемых из сводки модели в Ассистент.',
+      assistantMcpMaxContextKb: 'Максимальный размер контекста, КБ',
+      assistantMcpMaxContextKbHelp: 'Максимальный объём контекста CMDBuild для помощника. 1 КБ = 1000 байт. Лимит действует на размер, а не на число классов или доменов.',
+      assistantMcpTimeoutSec: 'Время ожидания MCP и LLM, с',
+      assistantMcpTimeoutSecHelp: 'Время на сбор контекста и максимальное ожидание каждого ответа LiteLLM, включая его тело. 1 с = 1000 мс.',
+      assistantMcpRange: '«{field}»: укажите значение от {min} до {max}, не более трёх знаков после запятой.',
+      assistantMcpCatalog: 'Каталог MCP',
+      assistantMcpCatalogCounts: 'Классов: {classes}. Доменов: {domains}. Подходящих классов: {matchedClasses}. Выбрано классов: {selectedClasses}. Выбрано доменов: {selectedDomains}.',
+      assistantMcpCatalogUsage: 'Источник: {source}. Время: {elapsedMs} мс. Контекст: {contextKb} из {maxContextKb} КБ.',
+      assistantMcpCatalogUnused: 'не использовался',
       assistantSemanticPlanCheckpointTtlSec: 'Хранение для повтора семантического плана, сек',
       assistantSemanticPlanCheckpointTtlSecHelp: 'Как долго контекст MCP, привязанный к правам сессии, хранится для повторения этапа LLM после тайм-аута.',
       assistantSemanticPlanMaxReferencePathDepth: 'Глубина пути ссылок',
@@ -12936,7 +12931,7 @@ function dynamicPagesClientScript() {
       dataSelectionClassName: 'Фиксированный класс',
       dataSelectionClassParam: 'Параметр класса',
       dataSelectionClassColumn: 'Колонка класса',
-      dataSelectionLimit: 'Лимит',
+      dataSelectionLimit: 'Ограничить количество карточек',
       dataSelectionFilters: 'Фильтры',
       filterAttribute: 'Атрибут',
       filterOperator: 'Оператор',
@@ -12958,7 +12953,7 @@ function dynamicPagesClientScript() {
       selectionApplied: 'Шаг выбора данных применен к Spec JSON.',
       selectionNeedsClass: 'Для выбора данных нужен фиксированный класс, параметр класса или колонка класса.',
       selectionNeedsAlias: 'Алиас результата выбора данных обязателен.',
-      selectionInvalidLimit: 'Лимит выбора данных должен быть положительным целым числом.',
+      selectionInvalidLimit: 'Количество карточек должно быть положительным целым числом. Оставьте поле пустым, чтобы использовать лимит результата.',
       visualizationEditor: 'Визуализация',
       visualizationEditorHelp: 'Настройте представление таблиц из «Итоговых данных» и необязательных детерминированных диаграмм топологии.',
       diagramEditorHelp: 'Настройте детерминированное сопоставление графа с существующими псевдонимами DSL. При выполнении используется только сохраненная спецификация; LLM/MCP применяется только при подготовке черновика.',
@@ -13386,10 +13381,10 @@ function dynamicPagesClientScript() {
       viewComposerNeedsColumn: 'Для итоговых данных нужна хотя бы одна видимая колонка.',
       viewLargeTable: 'Большая таблица',
       viewLargeMode: 'Просмотр строк',
-      viewLargeNormal: 'Обычная таблица',
-      viewLargeAll: 'Все строки, постранично',
+      viewLargeNormal: 'Автоматически',
+      viewLargeAll: 'Всегда постранично',
       viewLargeKey: 'По выбранному объекту',
-      viewLargeModeHelp: '«Все строки, постранично» показывает результат порциями. «По выбранному объекту» показывает строки для выбранного значения. Лимит подготовки данных не равен размеру страницы.',
+      viewLargeModeHelp: '«Автоматически» разбивает таблицу на страницы, если строк больше {threshold}. «Всегда постранично» выводит по страницам даже небольшие таблицы. «По выбранному объекту» показывает только совпадения. Во всех режимах доступно до {limit} строк. Размер страницы задаётся в «Визуализации».',
       viewLargeSelectorMode: 'Настройка фильтра',
       viewLargeSimple: 'По колонке',
       viewLargeAdvanced: 'Расширенные настройки',
@@ -13570,7 +13565,7 @@ function dynamicPagesClientScript() {
       objectGroupSourceCardDomain: 'Классы связаны через домен. Используйте «Сопоставление по связям».',
       objectGroupDirectAttributes: 'Атрибуты стартового класса',
       objectGroupRelatedFields: 'Поля связанных карточек',
-      objectSelectionLimit: 'Лимит',
+      objectSelectionLimit: 'Ограничить количество карточек',
       objectSelectionColumns: 'Поля результата',
       removeObjectSelection: 'Удалить выборку',
       objectSelectionDeleteDependencies: 'Используется: {items}',
@@ -13837,10 +13832,11 @@ function dynamicPagesClientScript() {
       reportLimitUnit_checks: 'проверки',
       reportLimitMatchAction: 'Сузьте обе входные выборки перед сопоставлением.',
       reportLimitScanAction: 'Сузьте выборку или проверьте «Настройки выполнения → Лимиты выполнения → {field}».',
-      reportLimitScanTechnicalAction: 'Сузьте выборку или попросите администратора проверить технический максимум сканирования.',
-      reportLimitRestAction: 'Сократите число выборок или проверьте «Настройки выполнения → Лимиты выполнения → Запросов к CMDBuild».',
+      reportLimitScanTechnicalAction: 'Сузьте выборку или проверьте расчётные защитные лимиты в настройках выполнения.',
+      reportLimitRestAction: 'Сократите число выборок или разделите отчёт. Лимит запросов рассчитывается автоматически.',
       reportLimitTimeAction: 'Сузьте выборку или разделите отчёт, чтобы уложиться во время выполнения.',
       reportLimitSetting: 'Настройка: «{field}»',
+      reportLimitCalculated: 'Расчётный лимит: «{field}»',
       reportLimitRestBreakdown: 'REST-запросы по операциям: {counts}',
       reportLimitRestOperation_lists: 'списки',
       reportLimitRestOperation_cards: 'карточки',
@@ -13888,6 +13884,7 @@ function dynamicPagesClientScript() {
       largeTablePrevious: 'Предыдущая страница',
       largeTableNext: 'Следующая страница',
       largeTableRange: '{first}–{last} из {total}',
+      autoPageNotice: 'Найдено {total} строк. Включён постраничный вывод, поскольку количество строк превышает {threshold}.',
       largeTableGroupRange: 'Группы: {first}–{last} из {total}',
       largeTableRowRange: 'Строки: {first}–{last} из {total}',
       largeTableView: 'Вид таблицы',
@@ -14096,6 +14093,7 @@ function dynamicPagesClientScript() {
       assistantFlowRejected: null,
       assistantFlowErrors: [],
       assistantFlowDiagnostics: {},
+      assistantFlowCatalog: null,
       assistantFlowRequestDiagnostic: null,
       assistantFlowFeedback: null,
       assistantFlowErrorStage: '',
@@ -14219,6 +14217,7 @@ function dynamicPagesClientScript() {
       if (value !== designerRoot) {
         state.rootSelectionGeneration = Number(state.rootSelectionGeneration || 0) + 1;
         state.config = null;
+        state.assistantFlowCatalog = null;
         state.runtimeSettingsDraft = null;
         state.runtimeConfigWarning = '';
         state.templateEditorInstance = Number(state.templateEditorInstance || 0) + 1;
@@ -14234,6 +14233,7 @@ function dynamicPagesClientScript() {
       if (value !== designerSession) {
         state.sessionInstance = Number(state.sessionInstance || 0) + 1;
         state.runtimeSettingsDraft = null;
+        state.assistantFlowCatalog = null;
         state.templatePublicationNotices.clear();
       }
       designerSession = value;
@@ -14302,9 +14302,7 @@ function dynamicPagesClientScript() {
     var assistant = {
       llm: { enabled: llm.enabled, baseUrl: llm.baseUrl, model: llm.model, responseFormat: llm.responseFormat,
         maxRequestBytes: llm.maxRequestBytes, maxResponseBytes: llm.maxResponseBytes, maxTokens: llm.maxTokens },
-      mcp: { enabled: mcp.enabled, allowedTools: mcp.allowedTools, maxContextBytes: mcp.maxContextBytes,
-        timeoutMs: mcp.timeoutMs, maxClasses: mcp.maxClasses, maxDomains: mcp.maxDomains,
-        maxRelationDomains: mcp.maxRelationDomains, maxCandidateClasses: mcp.maxCandidateClasses },
+      mcp: { enabled: mcp.enabled, allowedTools: mcp.allowedTools, maxContextBytes: mcp.maxContextBytes, timeoutMs: mcp.timeoutMs },
       semanticPlan: { checkpointTtlSec: semanticPlan.checkpointTtlSec, maxReferencePathDepth: semanticPlan.maxReferencePathDepth },
       prompt: { version: prompt.version, system: prompt.system, objectFlowSemantic: prompt.objectFlowSemantic,
         objectFlow: prompt.objectFlow, diagramSemantics: prompt.diagramSemantics, diagramBindingIntent: prompt.diagramBindingIntent,
@@ -14854,6 +14852,11 @@ function dynamicPagesClientScript() {
     if (result?.json?.code === 'report_execution_limits_forbidden') return t('runtimeExecutionLimitsForbidden');
     if (result?.json?.code === 'runtime_config_invalid' && Array.isArray(result.json.errors)) {
       var limits = result.json.errors.flatMap(function (detail) {
+        var mcpField = assistantMcpLimitFields.find(function (field) {
+          var path = 'assistant.mcp.' + field.key;
+          return detail?.settingPath === path || detail?.path === path || detail?.path === '$.runtimeConfig.' + path;
+        });
+        if (mcpField) return [assistantMcpRangeError(mcpField, detail)];
         var key = executionLimitSettingKey(detail?.path);
         if (!key || !Number.isSafeInteger(detail.min) || !Number.isSafeInteger(detail.max)) return [];
         var scale = key === 'executionTimeoutMs' ? 1000 : 1;
@@ -15607,6 +15610,10 @@ function dynamicPagesClientScript() {
 
   function resetAssistantObjectFlowProposal(options) {
     options = options || {};
+    if (!options.preserveCatalog && state.assistantFlowCatalog) {
+      state.assistantFlowCatalog = null;
+      document.querySelector('[data-assistant-mcp-catalog]')?.remove();
+    }
     state.assistantFlowApplied = false;
     state.assistantFlowInvalidated = options.invalidated === true;
     state.assistantFlowProposal = null;
@@ -16147,11 +16154,7 @@ function dynamicPagesClientScript() {
           enabled: true,
           allowedTools: allMcpToolNames(),
           maxContextBytes: 12000,
-          timeoutMs: 10000,
-          maxClasses: 100,
-          maxDomains: 100,
-          maxRelationDomains: 100,
-          maxCandidateClasses: 8
+          timeoutMs: 10000
         },
         semanticPlan: {
           checkpointTtlSec: 900,
@@ -16170,25 +16173,10 @@ function dynamicPagesClientScript() {
         }
       },
       executionLimits: {
-        maxRowsDefault: 500,
-        maxRowsPreviewDefault: 25,
-        maxRowsDataPreviewDefault: 100,
         maxRowsMax: boot.reportRowLimits.ordinary,
-        maxPagedRows: boot.reportRowLimits.paged,
         reportPageSize: boot.reportPaging?.defaultSize || 50,
         executionTimeoutMs: Number(boot.draftPreviewTimeoutMs || 60000),
-        maxRelationsPerCardDefault: 100,
-        maxRelationsPerCardMax: 5000,
-        maxSelectionScanRowsDefault: 10000,
-        maxSelectionScanRowsMax: 50000,
-        maxClassesDefault: 100,
-        maxClassesMax: 500,
-        maxDomainsDefault: 100,
-        maxDomainsMax: 500,
-        maxRestCallsDefault: 250,
-        maxRestCallsMax: 1000,
-        maxTraversalDepthDefault: 1,
-        maxTraversalDepthMax: 5
+        maxSelectionScanRowsDefault: boot.reportRowLimits.paged
       }
     };
   }
@@ -16212,18 +16200,9 @@ function dynamicPagesClientScript() {
     });
   }
 
-  function authoringPreviewMaxRows(key = 'maxRowsDataPreviewDefault') {
-    var settings = state.config?.active === false ? null : state.config?.runtimeConfig?.executionLimits;
-    return boundedReportSetting(settings?.[key], defaultRuntimeConfig().executionLimits[key], currentReportRowLimits(settings).ordinaryThreshold);
-  }
-
   function authoringPreviewPath(options) {
     options = options || {};
-    var query = new URLSearchParams();
-    query.set('root', runtimeRoot());
-    if (state.config?.active !== false && state.config?.runtimeConfig?.executionLimits || options.rowLimitKey !== 'maxRowsPreviewDefault') {
-      query.set('maxRows', String(authoringPreviewMaxRows(options.rowLimitKey)));
-    }
+    var query = runtimeQuery();
     if (options.includeDiagrams === false) query.set('includeDiagrams', 'false');
     if (options.executionScope) query.set('executionScope', String(options.executionScope));
     if (options.extractionSource) {
@@ -16246,6 +16225,29 @@ function dynamicPagesClientScript() {
 
   function allMcpToolNames() {
     return ['cmdbuild_model_summary', 'cmdbuild_class_fields', 'cmdbuild_relation_hints', 'cmdbuild_template_context'];
+  }
+
+  var assistantMcpLimitFields = [
+    { key: 'maxContextBytes', id: 'cmdp-assistant-mcp-max-context-kb', label: 'assistantMcpMaxContextKb',
+      min: 1024, max: boot.assistantMcpCaps?.maxContextBytes || 1048576 },
+    { key: 'timeoutMs', id: 'cmdp-assistant-mcp-timeout-sec', label: 'assistantMcpTimeoutSec',
+      min: 1000, max: boot.assistantMcpCaps?.timeoutMs || 60000 }
+  ];
+
+  function assistantMcpRangeError(field, detail) {
+    return t('assistantMcpRange', {
+      field: t(field.label),
+      min: (Number.isSafeInteger(detail?.min) ? detail.min : field.min) / 1000,
+      max: (Number.isSafeInteger(detail?.max) ? detail.max : field.max) / 1000
+    });
+  }
+
+  function readAssistantMcpLimit(field) {
+    var parts = /^([0-9]+)(?:[.,]([0-9]{1,3}))?$/.exec(readValue(field.id).trim());
+    // Parse thousandths as digits so a byte or millisecond never gets rounded away.
+    var value = parts && Number(parts[1] + (parts[2] || '').padEnd(3, '0'));
+    if (!Number.isSafeInteger(value) || value < field.min || value > field.max) throw new Error(assistantMcpRangeError(field));
+    return value;
   }
 
   function readPositiveIntField(id, label, fallback) {
@@ -16716,7 +16718,10 @@ function dynamicPagesClientScript() {
     var limitDescription = name && source ? name + ' (' + source + ')' : name || (source ? t('reportLimitSourceLabel', { source: source }) : '');
     var counts = [];
     var setting = executionLimitSettingKey(limit.configKey);
-    if (setting) counts.push(t('reportLimitSetting', { field: t(executionLimitLabel(setting)) }));
+    if (setting) {
+      var editable = executionLimitGroups().editable.some(function (field) { return field[0] === setting; });
+      counts.push(t(editable ? 'reportLimitSetting' : 'reportLimitCalculated', { field: t(executionLimitLabel(setting)) }));
+    }
     if (limit.effectiveLimit !== undefined) counts.push(t(limit.unit ? 'reportLimitValueWithUnit' : 'reportLimitValue', {
       count: limit.effectiveLimit, unit: limit.unit && t('reportLimitUnit_' + limit.unit)
     }));
@@ -16727,7 +16732,7 @@ function dynamicPagesClientScript() {
       counts.push(t('reportLimitElapsed', { count: limit.elapsedMs }));
     }
     var action = limit.limitName === 'maxMatchRuleChecks' ? t('reportLimitMatchAction') :
-      limit.limitName === 'maxSelectionScanRows' ? (limit.configKey === 'maxSelectionScanRowsDefault'
+      limit.limitName === 'maxSelectionScanRows' ? (['maxSelectionScanRowsDefault', 'maxSelectionScanRowsMax'].includes(limit.configKey)
         ? t('reportLimitScanAction', { field: t('runtimeMaxSelectionScanRowsDefault') }) : t('reportLimitScanTechnicalAction')) :
       limit.limitName === 'maxRestCalls' ? t('reportLimitRestAction') :
       limit.reason === 'deadline_exceeded' ? t('reportLimitTimeAction') : '';
@@ -16750,18 +16755,15 @@ function dynamicPagesClientScript() {
     else if (limit.observed !== undefined) parts.push(t('reportRowAtLeast', { count: limit.observed }));
     var fields = [];
     if (conflict || causes.includes('stepLimit')) fields.push(t('reportRowStepSetting', { name: stepName }));
-    if (causes.includes('runtimeMaximum')) fields.push(t('reportRowRuntimeSetting'));
-    if (limit.configKey === 'maxPagedRows') fields.push(t('reportRowPagedSetting'));
+    var resultLimit = causes.some(function (cause) { return cause !== 'stepLimit'; });
+    var fixed = resultLimit && limit.effectiveLimit >= (executionLimitCap('maxPagedRows') || 50000);
+    if (resultLimit && !fixed) fields.push(t('reportRowRuntimeSetting'));
     if (fields.length) parts.push(t('reportRowAdjust', { fields: fields.join('; ') }));
     if (conflict) parts.push(t('reportRowClearStepLimit'));
-    else if (causes.includes('stepLimit')) parts.push(t(causes.length > 1 ? 'reportRowInheritedStepLimit' : 'reportRowRaiseStepLimit'));
-    if (causes.includes('runtimeMaximum')) parts.push(t('reportRowRaiseMaximum'));
-    if (causes.includes('ordinaryCeiling') || causes.includes('pagedCeiling') && limit.configKey !== 'maxPagedRows') parts.push(t('reportRowFixedCap'));
-    if (causes.includes('pagedCeiling')) parts.push(t('reportRowPagedBudget'));
-    if (limit.usedByDiagram) parts.push(t('reportRowUsedByDiagram'));
-    if (limit.canUseLargeTable && causes.some(function (cause) { return cause === 'ordinaryCeiling' || cause === 'runtimeMaximum'; })) {
-      parts.push(reportRowUseLargeHint());
-    } else if (!conflict) parts.push(t('reportRowReduce'));
+    else if (!resultLimit) parts.push(t('reportRowRaiseStepLimit'));
+    if (fixed) parts.push(t('reportRowFixedCap'));
+    if (resultLimit) parts.push(t('reportRowPagedBudget'));
+    if (!conflict) parts.push(t('reportRowReduce'));
     return parts.join(' ');
   }
 
@@ -20580,19 +20582,8 @@ function dynamicPagesClientScript() {
     var sourceFieldId = 'cmdp-object-source-' + index;
     var sourceOptions = selections.slice(0, index);
     var missingSource = selection.from && !sourceOptions.some(function (item) { return item.alias === selection.from; });
-    var limits = currentReportRowLimits();
-    var output = publishedReportTables(spec && spec.result)[0];
-    var selector = output && output.presentation && output.presentation.largeTable && output.presentation.largeTable.selector;
-    var aliases = output ? [output.name] : [];
-    if (selector && selector.kind === 'result') aliases.push(selector.source);
-    var reached = executionScopeFromAliases(spec, aliases).includedAliases.includes(selection.alias);
-    var diagram = runtimeResultOutputMode(spec && spec.result) !== 'tables' &&
-      diagramExecutionScope(spec).includedAliases.includes(selection.alias);
-    var paged = reached && !diagram && Boolean(output.presentation && output.presentation.largeTable);
-    var canPage = !paged && reached && !diagram;
-    var modeLimit = paged ? limits.paged : limits.ordinaryThreshold;
-    var rowHelp = paged ? t('reportRowModeCap', { limit: modeLimit }) : reportOrdinaryRowLimitHelp(limits);
-    var help = t('objectSelectionLimitHelp') + ' ' + rowHelp + ' ' + reportRowRecommendationHelp();
+    var resultLimit = currentReportRowLimits().paged;
+    var help = t('objectSelectionLimitHelp', { limit: resultLimit });
     return [
       '<div class="object-selection" data-object-selection data-object-selection-index="' + index + '" data-object-selection-id="' + escapeHtml(selection.id || ('selection:' + selection.alias)) + '" data-object-filter-join="' + escapeHtml(selection.filterJoin) + '">',
       '<div class="section-title-row">' + (assistantManagedObjectFlow(spec)
@@ -20614,11 +20605,11 @@ function dynamicPagesClientScript() {
             }).join('') + '</select>') + '</div>',
       '<div class="setting-field"><div class="field-label-row"><label for="' + limitFieldId + '">' + escapeHtml(t('objectSelectionLimit')) + '</label>' +
       renderFieldHelp(limitFieldId, t('objectSelectionLimit'), help, true) + '</div>' +
-      '<input id="' + limitFieldId + '" type="number" min="1" step="1" aria-describedby="' + limitFieldId + '-help ' + limitFieldId + '-conflict" data-object-selection-field="limit" data-row-mode-limit="' + modeLimit +
-      '" data-row-can-page="' + String(canPage) + '" placeholder="' + escapeHtml(t('reportRowLimitUnset')) +
+      '<input id="' + limitFieldId + '" type="number" min="1" step="1" aria-describedby="' + limitFieldId + '-help ' + limitFieldId + '-conflict" data-object-selection-field="limit" max="' + resultLimit +
+      '" placeholder="' + escapeHtml(t('reportRowLimitUnset', { limit: resultLimit })) +
       '" value="' + escapeHtml(selection.limit == null ? '' : String(selection.limit)) + '">' +
       '<span id="' + limitFieldId + '-conflict" class="muted" data-row-limit-conflict role="status">' +
-      escapeHtml(objectSelectionRowConflict(selection.limit, modeLimit, canPage)) + '</span></div>',
+      escapeHtml(objectSelectionRowConflict(selection.limit, resultLimit)) + '</span></div>',
       '</div>',
       selection.filterJoin === 'all' ? '<p class="muted">Все условия (AND)</p>' : '',
       dependencies.length ? '<p class="notice warning">' + escapeHtml(t('objectSelectionDeleteDependencies', { items: dependencies.join(', ') })) + '</p>' : '',
@@ -21551,41 +21542,24 @@ function dynamicPagesClientScript() {
 
   function currentReportRowLimits(settings = state.config?.active === false ? null : state.config?.runtimeConfig?.executionLimits) {
     var defaults = boot.reportRowLimits;
-    var ordinaryThreshold = boundedReportSetting(settings?.maxRowsMax, defaults.ordinary, executionLimitCap('maxRowsMax') || defaults.ordinary);
-    return Object.assign({}, defaults, {
-      ordinaryThreshold: ordinaryThreshold,
-      paged: Math.max(ordinaryThreshold + 1, boundedReportSetting(settings?.maxPagedRows, defaults.paged, executionLimitCap('maxPagedRows') || defaults.paged)),
-      dynamicDefault: boundedReportSetting(settings?.maxRowsDefault, defaultRuntimeConfig().executionLimits.maxRowsDefault, ordinaryThreshold)
-    });
-  }
-
-  function reportOrdinaryRowLimitHelp(limits) {
-    return t('reportOrdinaryPublicationThreshold', { limit: limits.ordinaryThreshold }) + ' ' +
-      t('reportDynamicRunDefault', { limit: limits.dynamicDefault });
+    var selection = boundedReportSetting(settings?.maxSelectionScanRowsDefault, defaults.paged, executionLimitCap('maxSelectionScanRowsDefault') || 100000);
+    return {
+      threshold: Math.min(selection, boundedReportSetting(settings?.maxRowsMax, defaults.ordinary, executionLimitCap('maxRowsMax') || 10000)),
+      paged: Math.min(selection, boundedReportSetting(settings?.maxPagedRows, selection, executionLimitCap('maxPagedRows') || 50000))
+    };
   }
 
   function executionLimitCap(key) {
     var cap = boot.reportExecutionCaps?.[key];
-    if (key === 'reportPageSize') return Number.isSafeInteger(cap) && cap > 0 ? Math.min(cap, 100) : 100;
-    return Number.isSafeInteger(cap) && cap > 0 ? cap : null;
+    if (!Number.isSafeInteger(cap) || cap < 1) return null;
+    if (key === 'maxRowsMax') return Math.min(cap, 10000, boot.reportExecutionCaps.maxPagedRows || 50000);
+    if (key === 'maxSelectionScanRowsDefault') return Math.min(cap, 100000);
+    return cap;
   }
 
-  function reportRowRecommendationHelp() {
-    return t('reportRowRecommendations', {
-      ordinary: boot.reportRowLimits.recommendedOrdinary, paged: boot.reportRowLimits.recommendedPaged
-    });
-  }
-
-  function objectSelectionRowConflict(value, limit, canPage) {
+  function objectSelectionRowConflict(value, limit) {
     if (!(Number(value) > limit)) return '';
-    return t('reportRowConfigConflict', { requested: value, limit: limit }) + ' ' +
-      (canPage && Number(value) <= currentReportRowLimits().paged ? reportRowUseLargeHint() : t('reportRowClearStepLimit'));
-  }
-
-  function reportRowUseLargeHint() {
-    return t('reportRowUseLarge', { path: ['menuFinalView', 'viewLargeTable', 'viewLargeMode', 'viewLargeAll'].map(function (key) {
-      return t(key);
-    }).join(' → ') });
+    return t('reportRowConfigConflict', { requested: value, limit: limit }) + ' ' + t('reportRowClearStepLimit');
   }
 
   function assistantConfigForEditor(config) {
@@ -21774,6 +21748,31 @@ function dynamicPagesClientScript() {
     }
   }
 
+  function captureAssistantMcpCatalog(diagnostics) {
+    var catalog = diagnostics?.mcp?.catalog;
+    // The plan response may omit the catalog already returned by the context stage.
+    if (!catalog) return;
+    var fields = ['classes', 'domains', 'matchedClasses', 'selectedClasses', 'selectedDomains', 'elapsedMs', 'contextBytes', 'maxContextBytes'];
+    if (!fields.every(function (key) { return Number.isSafeInteger(catalog[key]) && catalog[key] >= 0; }) ||
+      !['redis', 'cmdbuild', 'none'].includes(catalog.source)) {
+      state.assistantFlowCatalog = null;
+      return;
+    }
+    state.assistantFlowCatalog = Object.fromEntries(fields.map(function (key) { return [key, catalog[key]]; }));
+    state.assistantFlowCatalog.source = catalog.source === 'redis' ? 'Redis' : catalog.source === 'cmdbuild' ? 'CMDBuild' : '';
+  }
+
+  function renderAssistantMcpCatalog() {
+    var catalog = state.assistantFlowCatalog;
+    if (!catalog) return '';
+    var usage = t('assistantMcpCatalogUsage', {
+      source: catalog.source || t('assistantMcpCatalogUnused'), elapsedMs: catalog.elapsedMs,
+      contextKb: catalog.contextBytes / 1000, maxContextKb: catalog.maxContextBytes / 1000
+    });
+    return '<div class="assistant-draft-preview" data-assistant-mcp-catalog role="status"><h4>' + t('assistantMcpCatalog') + '</h4>' +
+      '<p>' + escapeHtml(t('assistantMcpCatalogCounts', catalog)) + '</p><p>' + escapeHtml(usage) + '</p></div>';
+  }
+
   function renderAssistantFlowEditor() {
     var intent = normalizeAssistantObjectFlowIntentClient(state.assistantObjectFlowIntent);
     state.assistantObjectFlowIntent = intent;
@@ -21895,6 +21894,7 @@ function dynamicPagesClientScript() {
       unresolvedNotice,
       '<div class="toolbar"><button type="button" data-action="assistant-flow-prepare"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantPrepareSemanticPlan')) + '</button>' + (semanticPlanRetryAvailable ? '<button type="button" data-action="assistant-flow-prepare-retry"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantRetrySemanticPlan')) + '</button>' : '') + '<button type="button" data-action="assistant-flow-generate" aria-describedby="' + (unresolvedBlocks.length ? 'cmdp-assistant-flow-unresolved' : 'cmdp-assistant-flow-apply-status') + '"' + (flowGenerationBlocked ? ' disabled' : '') + '>' + escapeHtml(t('assistantGenerateFlow')) + '</button>' + (flowPlanRetryAvailable ? '<button type="button" data-action="assistant-flow-generate-retry"' + (state.assistantFlowBusy ? ' disabled' : '') + '>' + escapeHtml(t('assistantRetryFlowPlan')) + '</button>' : '') + '</div>',
       '<p class="muted" id="cmdp-assistant-flow-apply-status" data-assistant-flow-apply-status role="status">' + escapeHtml(applyStatus.text) + '</p>',
+      renderAssistantMcpCatalog(),
       semanticPreview,
       flowPreview,
       errors,
@@ -21937,69 +21937,71 @@ function dynamicPagesClientScript() {
   }
 
   function executionLimitGroups() {
-    return [
-      ['runtimeLimitsRows', 'rows', [
-        ['maxRowsMax', 'maxPagedRows'], ['maxPagedRows'], ['reportPageSize'],
-        ['maxRowsDefault', 'maxRowsMax'], ['maxRowsPreviewDefault', 'maxRowsMax'], ['maxRowsDataPreviewDefault', 'maxRowsMax']
-      ]],
-      ['runtimeLimitsBudgets', '', [
-        ['executionTimeoutMs', null, 'seconds'], ['maxRestCallsDefault', 'maxRestCallsMax', 'calls'], ['maxRestCallsMax', null, 'calls'],
-        ['maxSelectionScanRowsDefault', 'maxSelectionScanRowsMax', 'cards'], ['maxSelectionScanRowsMax', null, 'cards']
-      ]],
-      ['runtimeLimitsModel', '', [
-        ['maxRelationsPerCardDefault', 'maxRelationsPerCardMax', 'relations'], ['maxRelationsPerCardMax', null, 'relations'],
-        ['maxClassesDefault', 'maxClassesMax', 'classes'], ['maxClassesMax', null, 'classes'],
-        ['maxDomainsDefault', 'maxDomainsMax', 'domains'], ['maxDomainsMax', null, 'domains'],
-        ['maxTraversalDepthDefault', 'maxTraversalDepthMax', 'hops'], ['maxTraversalDepthMax', null, 'hops']
-      ]]
-    ];
+    return {
+      editable: [
+        ['maxRowsMax', 'maxSelectionScanRowsDefault', 'rows'],
+        ['maxSelectionScanRowsDefault', null, 'cards'],
+        ['executionTimeoutMs', null, 'seconds']
+      ],
+      runtimeLimitsRows: ['maxPagedRows', 'reportPageSize'],
+      runtimeLimitsBudgets: ['maxRestCallsDefault', 'maxRelationsPerCardDefault'],
+      runtimeLimitsModel: ['maxClassesMax', 'maxDomainsMax', 'maxTraversalDepthDefault', 'maxTraversalDepthMax']
+    };
   }
 
   function executionLimitFieldId(key) {
-    if (key === 'reportPageSize') return 'cmdp-report-page-size';
     if (key === 'executionTimeoutMs') return 'cmdp-report-timeout';
     return 'cmdp-runtime-' + key.replace(/[A-Z]/g, function (char) { return '-' + char.toLowerCase(); });
   }
 
   function executionLimitLabel(key) {
     if (key === 'executionTimeoutMs') return 'runtimeReportTimeout';
+    if (key === 'reportPageSize') return 'runtimeDefaultReportPageSize';
     return 'runtime' + key.charAt(0).toUpperCase() + key.slice(1);
   }
 
   function executionLimitSettingKey(path) {
     var key = String(path || '').split('.').pop();
-    return executionLimitGroups().some(function (group) {
-      return group[2].some(function (field) { return field[0] === key; });
-    }) ? key : '';
+    var aliases = {
+      maxRowsDefault: 'maxPagedRows', maxRowsPreviewDefault: 'maxPagedRows', maxRowsDataPreviewDefault: 'maxPagedRows',
+      maxSelectionScanRowsMax: 'maxSelectionScanRowsDefault', maxRestCallsMax: 'maxRestCallsDefault',
+      maxClassesDefault: 'maxClassesMax', maxDomainsDefault: 'maxDomainsMax', maxRelationsPerCardMax: 'maxRelationsPerCardDefault'
+    };
+    if (Object.hasOwn(aliases, key)) return aliases[key];
+    var groups = executionLimitGroups();
+    return groups.editable.some(function (field) { return field[0] === key; }) ||
+      groups.runtimeLimitsRows.includes(key) || groups.runtimeLimitsModel.includes(key) || groups.runtimeLimitsBudgets.includes(key) ? key : '';
   }
 
   function renderExecutionLimitFields(executionLimits, readonly) {
     var defaults = defaultRuntimeConfig().executionLimits;
     var saved = Object.assign({}, defaults, executionLimits);
-    var effectiveRows = currentReportRowLimits(saved);
-    return renderSavedMaximumWarning(saved) + '<div data-report-limit-controls>' + executionLimitGroups().map(function ([groupLabel, groupUnit, fields]) {
-      return '<section class="settings-block"><h4>' + escapeHtml(t(groupLabel)) + '</h4><div class="visual-grid">' + fields.map(function ([key, maxKey, unit]) {
-        var cap = executionLimitCap(key);
-        var timeout = key === 'executionTimeoutMs';
-        var scale = timeout ? 1000 : 1;
+    var { editable, ...diagnostics } = executionLimitGroups();
+    var controls = editable.map(function ([key, maxKey, unit]) {
+      var cap = executionLimitCap(key);
+      var timeout = key === 'executionTimeoutMs';
+      var scale = timeout ? 1000 : 1;
+      var label = executionLimitLabel(key);
+      var effective = boundedReportSetting(saved[key], defaults[key], cap || defaults[key]);
+      if (maxKey) effective = Math.min(effective, saved[maxKey]);
+      return renderNumberSetting(executionLimitFieldId(key), label, label + 'Help', saved[key] / scale, {
+        max: cap && cap / scale, step: timeout ? 0.001 : 1, positionedHelp: true, readonly: readonly,
+        description: t(timeout ? 'runtimeExecutionLimitCurrent' : 'runtimeExecutionCountCurrent', { value: effective / scale, unit: t('reportLimitUnit_' + unit),
+          cap: cap === null ? t('runtimeExecutionLimitUnknownCap') : cap / scale })
+      });
+    }).join('');
+    var computed = Object.entries(diagnostics).map(function ([groupLabel, fields]) {
+      return '<section class="settings-block"><h4>' + escapeHtml(t(groupLabel)) + '</h4><div class="visual-grid">' + fields.map(function (key) {
+        var id = executionLimitFieldId(key);
         var label = executionLimitLabel(key);
-        var help = t(label + 'Help');
-        if (key === 'maxRowsMax' || key === 'maxPagedRows') help += ' ' + reportRowRecommendationHelp();
-        if (key === 'maxRowsMax') help += ' ' + reportRowUseLargeHint();
-        var value = saved[key];
-        var effective = cap ? boundedReportSetting(value, defaults[key], cap) : value;
-        if (maxKey && key !== 'maxRowsMax') {
-          effective = Math.min(effective, boundedReportSetting(saved[maxKey], defaults[maxKey], executionLimitCap(maxKey) || defaults[maxKey]));
-        }
-        if (key === 'maxPagedRows') effective = Math.max(effective, effectiveRows.ordinaryThreshold + 1);
-        if (timeout) effective = Math.max(1000, effective);
-        return renderNumberSetting(executionLimitFieldId(key), label, label + 'Help', value / scale, {
-          max: cap && cap / scale, step: timeout ? 0.001 : 1, help: help, positionedHelp: true, readonly: readonly,
-          description: t('runtimeExecutionLimitCurrent', { value: effective / scale, unit: t('reportLimitUnit_' + (unit || groupUnit)),
-            cap: cap === null ? t('runtimeExecutionLimitUnknownCap') : cap / scale })
-        });
+        var value = Number.isSafeInteger(saved[key]) ? saved[key] : t('runtimeExecutionLimitUnknownCap');
+        return '<div class="setting-field"><div class="field-label-row"><label for="' + id + '">' + escapeHtml(t(label)) + '</label>' +
+          renderFieldHelp(id, t(label), t(label + 'Help'), true) + '</div><output id="' + id + '">' + escapeHtml(String(value)) + '</output></div>';
       }).join('') + '</div></section>';
-    }).join('') + '</div>';
+    }).join('');
+    return renderSavedMaximumWarning(saved) + '<div data-report-limit-controls><div class="visual-grid">' + controls +
+      '</div><details class="help-details" data-report-limit-diagnostics><summary aria-controls="cmdp-limit-diagnostics">' +
+      escapeHtml(t('runtimeLimitsDiagnostics')) + '</summary><div id="cmdp-limit-diagnostics">' + computed + '</div></details></div>';
   }
 
   function schemaFieldValue(name, fallback) {
@@ -22225,17 +22227,19 @@ function dynamicPagesClientScript() {
       '<label>' + t('assistantDiagramConnectionsSystemPrompt') + '<textarea id="cmdp-assistant-diagram-connections-system-prompt" rows="8" style="width:100%">' + escapeHtml(diagramConnectionsPrompt) + '</textarea></label>',
       '<label>' + t('assistantDiagramCritiqueSystemPrompt') + '<textarea id="cmdp-assistant-diagram-critique-system-prompt" rows="8" style="width:100%">' + escapeHtml(diagramCritiquePrompt) + '</textarea></label>',
       '<h3>' + t('assistantMcpSettings') + '</h3>',
+      renderAssistantMcpCatalog(),
       '<div class="checkbox-list">',
       '<label class="checkbox checkbox-stacked"><input id="cmdp-assistant-mcp-enabled" type="checkbox" ' + (mcp.enabled ? 'checked' : '') + '> <span><strong>' + t('assistantMcpEnabled') + '</strong></span></label>',
       '</div>',
       '<div class="visual-grid">',
-      '<label>' + t('assistantMcpAllowedTools') + '<input id="cmdp-assistant-mcp-tools" value="' + escapeHtml(splitToolList(mcp.allowedTools).join(', ')) + '"><span class="muted">' + escapeHtml(t('assistantMcpAllowedToolsHelp')) + '</span></label>',
-      renderNumberSetting('cmdp-assistant-mcp-max-context-bytes', 'assistantMcpMaxContextBytes', 'assistantMcpMaxContextBytesHelp', mcp.maxContextBytes || 12000, { min: 1024 }),
-      renderNumberSetting('cmdp-assistant-mcp-timeout-ms', 'assistantMcpTimeoutMs', 'assistantMcpTimeoutMsHelp', mcp.timeoutMs || 10000, { min: 1000 }),
-      renderNumberSetting('cmdp-assistant-mcp-max-classes', 'assistantMcpMaxClasses', 'assistantMcpMaxClassesHelp', mcp.maxClasses || 100, { min: 1 }),
-      renderNumberSetting('cmdp-assistant-mcp-max-domains', 'assistantMcpMaxDomains', 'assistantMcpMaxDomainsHelp', mcp.maxDomains || 100, { min: 1 }),
-      renderNumberSetting('cmdp-assistant-mcp-max-relation-domains', 'assistantMcpMaxRelationDomains', 'assistantMcpMaxRelationDomainsHelp', mcp.maxRelationDomains || mcp.maxDomains || 100, { min: 1 }),
-      renderNumberSetting('cmdp-assistant-mcp-max-candidate-classes', 'assistantMcpMaxCandidateClasses', 'assistantMcpMaxCandidateClassesHelp', mcp.maxCandidateClasses || 8, { min: 1 }),
+      '<div class="setting-field"><div class="field-label-row"><label for="cmdp-assistant-mcp-tools">' + t('assistantMcpAllowedTools') + '</label>' +
+        renderFieldHelp('cmdp-assistant-mcp-tools', t('assistantMcpAllowedTools'), t('assistantMcpAllowedToolsHelp'), true) + '</div>' +
+        '<input id="cmdp-assistant-mcp-tools" aria-describedby="cmdp-assistant-mcp-tools-help" value="' + escapeHtml(splitToolList(mcp.allowedTools).join(', ')) + '"></div>',
+      assistantMcpLimitFields.map(function (field) {
+        return renderNumberSetting(field.id, field.label, field.label + 'Help', mcp[field.key] / 1000, {
+          min: field.min / 1000, max: field.max / 1000, step: 0.001, positionedHelp: true
+        });
+      }).join(''),
       renderNumberSetting('cmdp-assistant-semantic-plan-checkpoint-ttl-sec', 'assistantSemanticPlanCheckpointTtlSec', 'assistantSemanticPlanCheckpointTtlSecHelp', semanticPlan.checkpointTtlSec || 900, { min: 60 }),
       renderNumberSetting('cmdp-assistant-semantic-plan-max-reference-path-depth', 'assistantSemanticPlanMaxReferencePathDepth', 'assistantSemanticPlanMaxReferencePathDepthHelp', semanticPlan.maxReferencePathDepth || 5, { min: 1 }),
       '</div>'
@@ -22269,9 +22273,9 @@ function dynamicPagesClientScript() {
 
   function renderSavedMaximumWarning(executionLimits) {
     var saved = executionLimits.maxRowsMax;
-    var limit = executionLimitCap('maxRowsMax') || boot.reportRowLimits.ordinary;
+    var limit = currentReportRowLimits(executionLimits).threshold;
     return saved > limit ? '<p class="notice warning" role="status">' +
-      escapeHtml(t('reportRowSavedAboveCeiling', { saved: saved, limit: limit, path: t('reportRowRuntimeSetting') })) + '</p>' : '';
+      escapeHtml(t('reportRowSavedAboveCeiling', { saved: saved, limit: limit, path: t('reportRowThresholdSetting') })) + '</p>' : '';
   }
 
   function renderGeneralSettings() {
@@ -24025,6 +24029,7 @@ function dynamicPagesClientScript() {
       emptyText: result.emptyText || presentation.emptyText || firstTableEmptyText || DEFAULT_EMPTY_RESULT_TEXT,
       permissionDeniedText: result.permissionDeniedText || presentation.permissionDeniedText || DEFAULT_PERMISSION_DENIED_TEXT,
       outputMode: normalizeOutputMode(presentation.outputMode || result.outputMode || 'both'),
+      reportPageSize: presentation.reportPageSize,
       fontSize: presentation.fontSize || 'normal',
       density: presentation.density || 'normal',
       zebra: presentation.zebra !== false,
@@ -24176,13 +24181,18 @@ function dynamicPagesClientScript() {
     var head = columns.map(function (column) {
       return '<th>' + escapeHtml(labels.get(column) || designerColumnCaption(spec, column)) + '</th>';
     }).join('');
-    var body = rows.map(function (row) {
-      return '<tr>' + columns.map(function (column) {
-        var value = row && row[column] !== undefined && row[column] !== null ? row[column] : '';
-        return '<td>' + escapeHtml(String(value)) + '</td>';
-      }).join('') + '</tr>';
-    }).join('');
-    return '<table class="compact"><thead><tr>' + head + '</tr></thead><tbody>' + (body || '<tr><td colspan="' + Math.max(columns.length, 1) + '">' + escapeHtml(table.emptyText || t('noRows')) + '</td></tr>') + '</tbody></table>';
+    function renderGrid(visibleRows) {
+      var body = visibleRows.map(function (row) {
+        return '<tr>' + columns.map(function (column) {
+          var value = row && row[column] !== undefined && row[column] !== null ? row[column] : '';
+          return '<td>' + escapeHtml(String(value)) + '</td>';
+        }).join('') + '</tr>';
+      }).join('');
+      return '<table class="compact"><thead><tr>' + head + '</tr></thead><tbody>' + (body || '<tr><td colspan="' + Math.max(columns.length, 1) + '">' + escapeHtml(table.emptyText || t('noRows')) + '</td></tr>') + '</tbody></table>';
+    }
+    if (!clientAutoPaging(table, state.extractionPreview)) return renderGrid(rows);
+    return '<div class="result-table-wrap runtime-large-table" data-result-table>' +
+      renderAutoPagedRows(table, rows, renderGrid) + '</div>';
   }
 
   function extractionResultOptions(spec, tables) {
@@ -24532,7 +24542,8 @@ function dynamicPagesClientScript() {
       '<label>' + t('dataSelectionClassName') + '<input id="cmdp-select-class-name" value="' + escapeHtml(step.className || '') + '"></label>',
       '<label>' + t('dataSelectionClassParam') + '<input id="cmdp-select-class-param" value="' + escapeHtml(step.classNameParam || '') + '" placeholder="className"></label>',
       '<label>' + t('dataSelectionClassColumn') + '<input id="cmdp-select-class-column" value="' + escapeHtml(step.classColumn || '') + '"></label>',
-      '<label>' + t('dataSelectionLimit') + '<input id="cmdp-select-limit" value="' + escapeHtml(step.limit == null ? '' : String(step.limit)) + '"></label>',
+      '<label>' + t('dataSelectionLimit') + '<input id="cmdp-select-limit" placeholder="' +
+        escapeHtml(t('reportRowLimitUnset', { limit: currentReportRowLimits().paged })) + '" value="' + escapeHtml(step.limit == null ? '' : String(step.limit)) + '"></label>',
       '</div>',
       '<div class="section-title-row"><h3>' + t('dataSelectionFilters') + '</h3>' + renderActionButton('add-selection-filter-row', t('addFilter')) + '</div>',
       '<table class="compact"><thead><tr>',
@@ -29641,12 +29652,8 @@ function dynamicPagesClientScript() {
 
   function renderViewLargeField(id, labelKey, control, picker) {
     var label = t(labelKey);
-    var help = t(labelKey + 'Help');
-    if (labelKey === 'viewLargeMode') {
-      var caps = currentReportRowLimits();
-      help += ' ' + t('ordinaryRowCeiling') + ': ' + caps.ordinaryThreshold + '. ' +
-        t('pagedRowCeiling') + ': ' + caps.paged + '. ' + reportRowRecommendationHelp();
-    }
+    var caps = labelKey === 'viewLargeMode' && currentReportRowLimits();
+    var help = t(labelKey + 'Help', caps ? { threshold: caps.threshold, limit: caps.paged } : {});
     return '<div class="setting-field"><div class="field-label-row">' +
       (picker ? '<span id="' + id + '">' + escapeHtml(label) + '</span>' : '<label for="' + id + '">' + escapeHtml(label) + '</label>') +
       renderFieldHelp(id, label, help, true) + '</div>' + control + '</div>';
@@ -29899,6 +29906,8 @@ function dynamicPagesClientScript() {
     var spec = (selected && selected.spec) || defaultSpec();
     var tables = visualizationTablesForSpec(spec);
     var presentation = getPresentationModel(spec);
+    var globalSize = state.config?.active !== false && state.config?.runtimeConfig?.executionLimits?.reportPageSize;
+    var defaultSize = boundedReportSetting(globalSize, boot.reportPaging?.defaultSize || 50, 100);
     var outputMode = normalizeOutputMode(presentation.outputMode);
     var rows = tables.map(function (table) {
       return renderVisualizationTableRow(table, presentation.tableSettings[table.name] || {}, spec);
@@ -29927,6 +29936,8 @@ function dynamicPagesClientScript() {
       '</div></div>',
       '<div class="settings-block">',
       '<h3>' + t('visualizationRuntimeBehavior') + '</h3>',
+      '<div class="settings-grid">' + renderNumberSetting('cmdp-visual-report-page-size', 'runtimeReportPageSize',
+        'runtimeReportPageSizeHelp', presentation.reportPageSize ?? defaultSize, { max: 100, positionedHelp: true }) + '</div>',
       '<div class="checkbox-list">',
       '<label class="checkbox checkbox-stacked"><input id="cmdp-visual-filters" type="checkbox" ' + (presentation.filters ? 'checked' : '') + '> <span><strong>' + t('visualizationRuntimeFilters') + '</strong><span class="muted">' + escapeHtml(t('visualizationRuntimeFiltersHelp')) + '</span></span></label>',
       '<label class="checkbox checkbox-stacked"><input id="cmdp-visual-sortable" type="checkbox" ' + (presentation.sortable ? 'checked' : '') + '> <span><strong>' + t('visualizationSortable') + '</strong></span></label>',
@@ -30053,7 +30064,7 @@ function dynamicPagesClientScript() {
       if (diagrams.length) html += diagrams.map(function (diagram, diagramIndex) {
         return renderResultDiagram(diagram, renderDraftD2DownloadAction(diagram, diagramIndex), '');
       }).join('');
-      html += tables.map(function (table) { return renderResultTable(table); }).join('');
+      html += tables.map(function (table) { return renderResultTable(table, '', false, result); }).join('');
     } else {
       html += '<pre>' + escapeHtml(pretty(result.json || {})) + '</pre>';
     }
@@ -30665,7 +30676,7 @@ function dynamicPagesClientScript() {
     var title = diagram ? data.title || data.name || t('visualizationDiagramDefaultTitle') : resultTableTitle(data);
     var content = data.accessUnavailable ? runtimeViewerBlockNotice(title, t('runtimeReportBlockUnavailable')) :
       data.awaitingSelection ? runtimeViewerBlockNotice(title, t('runtimeAwaitingSelection')) : diagram ?
-      renderResultDiagram(data, toolbar, runtimeD2DownloadPath(result, data, index)) : renderResultTable(data, toolbar, boot.mode === 'runtime');
+      renderResultDiagram(data, toolbar, runtimeD2DownloadPath(result, data, index)) : renderResultTable(data, toolbar, boot.mode === 'runtime', result);
     return data.viewerBlock ? '<div data-viewer-block="' + escapeHtml(data.viewerBlock) + '">' + content + '</div>' : content;
   }
 
@@ -30746,20 +30757,20 @@ function dynamicPagesClientScript() {
       rows + '</tbody></table>';
   }
 
-  function renderKeyValueTable(table, compact) {
+  function renderKeyValueTable(table, compact, rows, offset) {
     var columns = table.columns || [];
     var columnLabels = table.columnLabels && typeof table.columnLabels === 'object' ? table.columnLabels : {};
-    var rows = table.rows || [];
     if (!rows.length) {
       return '<table class="' + (compact ? 'compact' : '') + '"><tbody><tr><td>' + escapeHtml(table.emptyText || DEFAULT_EMPTY_RESULT_TEXT) + '</td></tr></tbody></table>';
     }
     return rows.map(function (row, rowIndex) {
-      var indexedRow = Object.assign({ __cmdpRowIndex: rowIndex }, row || {});
+      var index = offset + rowIndex;
+      var indexedRow = Object.assign({}, row || {}, { __cmdpRowIndex: index });
       var body = columns.map(function (column) {
         var cell = renderResultCell(indexedRow, column, table, []);
         return '<tr><th>' + escapeHtml(columnLabels[column] || column) + '</th><td>' + cell.html + '</td></tr>';
       }).join('');
-      return (rows.length > 1 ? '<h3>#' + String(rowIndex + 1) + '</h3>' : '') + '<table class="' + (compact ? 'compact' : '') + '"><tbody>' + body + '</tbody></table>';
+      return (table.rows.length > 1 ? '<h3>#' + String(index + 1) + '</h3>' : '') + '<table class="' + (compact ? 'compact' : '') + '"><tbody>' + body + '</tbody></table>';
     }).join('');
   }
 
@@ -30804,19 +30815,36 @@ function dynamicPagesClientScript() {
     return span;
   }
 
-  function sortRowsForPresentation(rows, presentation) {
+  var compareReportCells = createReportCellComparator();
+
+  function syncResultSortHeaders(root, column, direction) {
+    root.querySelectorAll('[data-result-sort]').forEach(function (button) {
+      var active = button.getAttribute('data-result-sort') === column;
+      button.setAttribute('data-sort-direction', active ? direction : 'asc');
+      if (active) button.closest('th').setAttribute('aria-sort', direction === 'desc' ? 'descending' : 'ascending');
+      else button.closest('th').removeAttribute('aria-sort');
+    });
+  }
+
+  function sortRowsForPresentation(rows, presentation, interactiveTable) {
     var sortColumn = presentation.sortColumn || '';
     if (!sortColumn) return rows.slice();
     var direction = presentation.sortDirection === 'desc' ? -1 : 1;
+    // Only an interactive sort on a custom link label replaces the typed cell value.
+    var labels;
+    if (interactiveTable?.presentation?.columnLinks?.[sortColumn]?.textTemplate) {
+      labels = new Map();
+      rows.forEach(function (row) {
+        labels.set(row, renderResultCell(row, sortColumn, interactiveTable, []).text);
+      });
+    }
+    function sortValue(row) {
+      return labels ? labels.get(row) : row[sortColumn];
+    }
     return rows.slice().sort(function (left, right) {
-      var leftText = rowColumnText(left, sortColumn);
-      var rightText = rowColumnText(right, sortColumn);
-      var leftNumber = Number(leftText);
-      var rightNumber = Number(rightText);
-      if (!Number.isNaN(leftNumber) && !Number.isNaN(rightNumber) && leftText !== '' && rightText !== '') {
-        return (leftNumber - rightNumber) * direction;
-      }
-      return leftText.localeCompare(rightText, undefined, { numeric: true, sensitivity: 'base' }) * direction;
+      // A previous header sort must not change the source order of equal keys.
+      return compareReportCells(sortValue(left), sortValue(right)) * direction ||
+        (left.__cmdpRowIndex ?? 0) - (right.__cmdpRowIndex ?? 0);
     });
   }
 
@@ -30892,7 +30920,9 @@ function dynamicPagesClientScript() {
     var linkConfig = hasExplicitLinkConfig ? columnLinks[column] || {} : {};
     var autoLink = (!hasExplicitLinkConfig || linkConfig.mode === 'auto') && meta && isSafeRuntimeLinkUrlClient(meta.autoHref);
     var content = escapeHtml(value);
+    var displayText = value;
     function anchor(href, text, target) {
+      displayText = text;
       return '<a href="' + escapeHtml(href) + '"' + (target === 'blank' ? ' target="_blank" rel="noreferrer"' : '') + '>' + escapeHtml(text) + '</a>';
     }
     if (linkConfig.mode === 'link' && paged) {
@@ -30917,7 +30947,7 @@ function dynamicPagesClientScript() {
       content = '<a href="' + escapeHtml(meta.autoHref) + '"' + autoTarget + '>' + escapeHtml(value) + '</a>';
     }
     var groupIndex = rowGroupColumns.indexOf(column);
-    return { value: value, html: content, groupIndex: groupIndex };
+    return { value: value, text: displayText, html: content, groupIndex: groupIndex };
   }
 
   function resultTableTitle(table, presentation) {
@@ -30934,17 +30964,102 @@ function dynamicPagesClientScript() {
       (actions ? '<div class="result-table-actions">' + actions + '</div>' : '') + '</div>';
   }
 
-  function renderResultTable(table, cacheControlHtml, viewer) {
+  function clientAutoPaging(table, result) {
+    return (!table.presentation?.largeTable || boot.mode !== 'runtime' && !result?.json?.tableView) &&
+      Number.isInteger(table.autoPageSize) && table.autoPageSize >= 1 && table.autoPageSize <= boot.reportPaging.maxSize &&
+      Array.isArray(table.rows) && table.rows.length > 0;
+  }
+
+  function autoPageNotice(total, threshold) {
+    return Number.isInteger(threshold) && threshold >= 0 && total > threshold
+      ? t('autoPageNotice', { total: total, threshold: threshold }) : '';
+  }
+
+  function resultRowSearchText(row, columns) {
+    return columns.map(function (column) { return rowColumnText(row, column); }).join(' ').toLowerCase();
+  }
+
+  var autoPageSequence = 0;
+  function renderAutoPagedRows(table, rows, renderPage, viewerAttributes) {
+    var id = 'cmdp-auto-page-' + (++autoPageSequence);
+    var page = { offset: 0, limit: table.autoPageSize, total: rows.length };
+    var notice = autoPageNotice(rows.length, table.autoPageThreshold);
+    var matches = rows;
+    function gridHtml() {
+      return matches.length ? renderPage(matches.slice(page.offset, page.offset + page.limit), page.offset)
+        : '<div class="runtime-large-message" role="status">' + escapeHtml(t('largeTableNoRows')) + '</div>';
+    }
+    // Designer and Viewer insert the returned HTML synchronously. Keep the rows owned by that DOM instance.
+    queueMicrotask(function () {
+      var grid = document.getElementById(id);
+      if (!grid) return;
+      var wrapper = grid.closest('[data-result-table]');
+      var pager = wrapper.querySelector('[data-auto-pager]');
+      var filter = wrapper.querySelector('[data-result-filter]');
+      var sortColumn;
+      var direction;
+      function update(offset) {
+        page.offset = offset;
+        page.total = matches.length;
+        grid.innerHTML = gridHtml();
+        pager.innerHTML = largeTablePager(page, 'rows');
+        if (viewerAttributes) setViewerRowsScroll?.(grid, 0);
+        if (sortColumn) syncResultSortHeaders(grid, sortColumn, direction);
+      }
+      function search() {
+        var query = filter?.value.toLowerCase();
+        matches = query ? rows.filter(function (row) {
+          return resultRowSearchText(row, table.columns).includes(query);
+        }) : rows;
+        update(0);
+      }
+      if (filter) filter.addEventListener('input', function (event) {
+        event.stopPropagation();
+        search();
+      });
+      grid.addEventListener('click', function (event) {
+        var button = event.target.closest('[data-result-sort]');
+        if (!button) return;
+        event.preventDefault();
+        event.stopPropagation();
+        sortColumn = button.getAttribute('data-result-sort');
+        direction = button.getAttribute('data-sort-direction') === 'desc' ? 'asc' : 'desc';
+        rows = groupRowsForPresentation(rows, table.presentation || {}).flatMap(function (group) {
+          return sortRowsForPresentation(group.rows, { sortColumn: sortColumn, sortDirection: direction }, table);
+        });
+        search();
+        grid.querySelector('[data-result-sort][data-column-index="' + button.getAttribute('data-column-index') + '"]')?.focus();
+      });
+      pager.addEventListener('click', function (event) {
+        var button = event.target.closest('[data-large-action]');
+        if (!button || button.disabled) return;
+        var action = button.getAttribute('data-large-action');
+        update(page.offset + (action === 'rows-next' ? page.limit : -page.limit));
+        var next = pager.querySelector('[data-large-action="' + action + '"]:enabled') || pager.querySelector('button:enabled');
+        next?.focus({ preventScroll: true });
+      });
+    });
+    var controls = '<div class="runtime-large-pager" data-auto-pager>' + largeTablePager(page, 'rows') + '</div>';
+    var grid = '<div class="runtime-large-scroll" id="' + id + '"' + (viewerAttributes || '') + '>' + gridHtml() + '</div>';
+    return (notice ? '<div class="notice" role="status">' + escapeHtml(notice) + '</div>' : '') +
+      (viewerAttributes ? grid + controls : controls + grid);
+  }
+
+  function renderResultTable(table, cacheControlHtml, viewer, result) {
     var allColumns = table.columns || [];
     var columnLabels = table.columnLabels && typeof table.columnLabels === 'object' ? table.columnLabels : {};
     var title = resultTableTitle(table);
     var mode = table.mode || table.view || 'table';
     var presentation = table.presentation && typeof table.presentation === 'object' ? table.presentation : {};
     var compact = mode === 'compact';
+    var autoPaged = clientAutoPaging(table, result);
+    var wrapper = '<div class="result-table-wrap' + (autoPaged ? ' runtime-large-table' : '') + '" data-result-table>';
+    var viewerAttributes = viewer && table.rows?.length
+      ? ' data-viewer-rows tabindex="0" role="region" aria-label="' + escapeHtml(title || t('visualizationSource')) + '"' : '';
     if (mode === 'keyValue') {
-      return '<div class="result-table-wrap" data-result-table>' +
-        resultTableHeader(title, presentation, cacheControlHtml, table.truncated) +
-        renderKeyValueTable(table, compact) + '</div>';
+      var renderValues = function (rows, offset) { return renderKeyValueTable(table, compact, rows, offset); };
+      return wrapper + resultTableHeader(title, presentation, cacheControlHtml, table.truncated) +
+        (autoPaged ? renderAutoPagedRows(table, table.rows, renderValues, viewerAttributes) : renderValues(table.rows || [], 0)) + '</div>';
     }
     // Only the rendered grid uses this projection. Link templates and search need the entire row.
     var columns = allColumns;
@@ -30953,7 +31068,7 @@ function dynamicPagesClientScript() {
       if (visible.length) columns = visible;
     }
     var rows = (table.rows || []).map(function (row, index) {
-      return Object.assign({ __cmdpRowIndex: index }, row || {});
+      return Object.assign({}, row || {}, { __cmdpRowIndex: index });
     });
     var tableClass = presentationClassNames(presentation, compact);
     var rowGroupColumns = presentationRowGroupColumns(presentation, columns);
@@ -30968,14 +31083,17 @@ function dynamicPagesClientScript() {
     });
     var head = columns.map(function (column, index) {
       var label = escapeHtml(columnLabels[column] || column);
-      var open = viewer ? '<th scope="col">' : '<th>';
+      var sorted = sortable && presentation.sortColumn === column;
+      var direction = sorted && presentation.sortDirection === 'desc' ? 'desc' : 'asc';
+      var open = '<th' + (viewer ? ' scope="col"' : '') +
+        (sorted ? ' aria-sort="' + (direction === 'desc' ? 'descending' : 'ascending') + '"' : '') + '>';
       if (!sortable) return open + label + '</th>';
-      return open + '<button class="table-sort" data-result-sort="' + escapeHtml(column) + '" data-column-index="' + index + '" data-sort-direction="asc">' + label + '</button></th>';
+      return open + '<button class="table-sort" data-result-sort="' + escapeHtml(column) + '" data-column-index="' + index + '" data-sort-direction="' + direction + '">' + label + '</button></th>';
     }).join('');
     function renderRows(groupRows) {
       return groupRows.map(function (row, rowIndex) {
-        var filterText = allColumns.map(function (column) { return rowColumnText(row, column); }).join(' ');
-        return '<tr data-result-row data-filter-text="' + escapeHtml(filterText.toLowerCase()) + '">' + columns.map(function (column) {
+        var filterText = autoPaged ? '' : ' data-filter-text="' + escapeHtml(resultRowSearchText(row, allColumns)) + '"';
+        return '<tr data-result-row' + filterText + '>' + columns.map(function (column) {
           var cell = renderResultCell(row, column, table, rowGroupColumns);
           if (cell.groupIndex !== -1) {
             if (rowIndex > 0 && sameRowGroupPrefix(groupRows, rowIndex, rowIndex - 1, rowGroupColumns, cell.groupIndex)) return '';
@@ -30988,19 +31106,27 @@ function dynamicPagesClientScript() {
     var disabledNotice = controlsDisabledByRowGrouping && (presentation.sortable !== false || presentation.filters !== false)
       ? '<div class="muted result-table-note">' + escapeHtml(t('runtimeTableControlsDisabledByGrouping')) + '</div>'
       : '';
-    var tableHtml = rows.length ? groups.map(function (group) {
+    function renderGroup(group) {
       var groupTitleColumnLabel = presentation.groupTitleColumnLabel || columnLabels[presentation.groupBy] || presentation.groupBy;
       var subtitle = presentation.splitSubtables && presentation.groupBy ? '<div class="result-subtitle">' + escapeHtml(renderGroupTitle(presentation.groupTitleTemplate, presentation.groupBy, group.key, groupTitleColumnLabel)) + '</div>' : '';
-      return '<div data-result-group>' + subtitle + '<table class="' + tableClass + '"><thead><tr>' + head + '</tr></thead><tbody>' + renderRows(group.rows) + '</tbody></table></div>';
-    }).join('') : '<table class="' + tableClass + '"><tbody><tr><td>' + escapeHtml(table.emptyText || DEFAULT_EMPTY_RESULT_TEXT) + '</td></tr></tbody></table>';
+      var sortBinding = sortable && !autoPaged ? bindRenderedTableSort(group.rows, table) : '';
+      return '<div data-result-group>' + subtitle + '<table class="' + tableClass + '"><thead><tr>' + head + '</tr></thead><tbody' + sortBinding + '>' + renderRows(group.rows) + '</tbody></table></div>';
+    }
+    var tableHtml;
+    if (autoPaged) {
+      // Page the presentation order, then repeat subtitles and recompute rowspans at page boundaries.
+      tableHtml = renderAutoPagedRows(table, groups.flatMap(function (group) { return group.rows; }), function (pageRows) {
+        return groupRowsForPresentation(pageRows, presentation).map(renderGroup).join('');
+      }, viewerAttributes);
+    } else {
+      tableHtml = rows.length ? groups.map(renderGroup).join('') : '<table class="' + tableClass + '"><tbody><tr><td>' + escapeHtml(table.emptyText || DEFAULT_EMPTY_RESULT_TEXT) + '</td></tr></tbody></table>';
+      if (viewerAttributes) tableHtml = '<div' + viewerAttributes + '>' + tableHtml + '</div>';
+    }
     var actions = [
       filtersEnabled ? '<input class="result-table-filter" data-result-filter placeholder="' + escapeHtml(t('runtimeFilterPlaceholder')) + '">' : '',
       cacheControlHtml || ''
     ].filter(Boolean).join('');
-    return '<div class="result-table-wrap" data-result-table>' +
-      resultTableHeader(title, presentation, actions, table.truncated) +
-      disabledNotice +
-      (viewer && rows.length ? '<div data-viewer-rows tabindex="0" role="region" aria-label="' + escapeHtml(title || t('visualizationSource')) + '">' + tableHtml + '</div>' : tableHtml) + '</div>';
+    return wrapper + resultTableHeader(title, presentation, actions, table.truncated) + disabledNotice + tableHtml + '</div>';
   }
 
   function loadDesigner(options) {
@@ -31345,7 +31471,9 @@ function dynamicPagesClientScript() {
     if (classColumn) step.classColumn = classColumn;
     if (limitText) {
       var limit = Number(limitText);
-      if (!Number.isInteger(limit) || limit <= 0) throw new Error(t('selectionInvalidLimit'));
+      if (!Number.isSafeInteger(limit) || limit <= 0) throw new Error(t('selectionInvalidLimit'));
+      var conflict = objectSelectionRowConflict(limit, currentReportRowLimits().paged);
+      if (conflict) throw new Error(conflict);
       step.limit = limit;
     }
     return step;
@@ -31765,10 +31893,16 @@ function dynamicPagesClientScript() {
     var hasDiagramFields = !state.diagramImportProposal && Boolean(document.querySelector('#cmdp-diagram-editor[data-diagram-fields-edited]'));
     var hasVisualizationEdits = Boolean(document.querySelector('#cmdp-visualization-editor[data-visualization-edited]'));
     if (!hasVisualizationEdits && !hasDiagramFields && !required) return null;
+    var pageSize = document.getElementById('cmdp-visual-report-page-size');
+    if (pageSize && !pageSize.validity.valid) {
+      throw new Error(t('runtimeExecutionLimitRange', { field: t('runtimeReportPageSize'), max: 100 }));
+    }
     var settings = {
       emptyText: hasField('cmdp-visual-empty-text') ? (String(readValue('cmdp-visual-empty-text') || '').trim() || DEFAULT_EMPTY_RESULT_TEXT) : currentPresentation.emptyText,
       permissionDeniedText: hasField('cmdp-visual-permission-denied-text') ? (String(readValue('cmdp-visual-permission-denied-text') || '').trim() || DEFAULT_PERMISSION_DENIED_TEXT) : currentPresentation.permissionDeniedText,
       outputMode: currentPresentation.outputMode,
+      reportPageSize: pageSize && pageSize.value !== '' && (pageSize.value !== pageSize.defaultValue || currentPresentation.reportPageSize != null)
+        ? pageSize.valueAsNumber : undefined,
       fontSize: hasField('cmdp-visual-font-size') ? (String(readValue('cmdp-visual-font-size') || 'normal').trim() || 'normal') : currentPresentation.fontSize,
       density: hasField('cmdp-visual-density') ? (String(readValue('cmdp-visual-density') || 'normal').trim() || 'normal') : currentPresentation.density,
       zebra: hasField('cmdp-visual-zebra') ? readChecked('cmdp-visual-zebra') : Boolean(currentPresentation.zebra),
@@ -31926,6 +32060,7 @@ function dynamicPagesClientScript() {
       emptyText: settings.emptyText || DEFAULT_EMPTY_RESULT_TEXT,
       permissionDeniedText: settings.permissionDeniedText || DEFAULT_PERMISSION_DENIED_TEXT,
       outputMode: normalizeOutputMode(settings.outputMode),
+      ...(settings.reportPageSize !== undefined ? { reportPageSize: settings.reportPageSize } : {}),
       fontSize: ['small', 'normal', 'large'].indexOf(settings.fontSize) === -1 ? 'normal' : settings.fontSize,
       density: settings.density === 'compact' ? 'compact' : 'normal',
       zebra: Boolean(settings.zebra),
@@ -32026,6 +32161,7 @@ function dynamicPagesClientScript() {
     var draft = captureObjectGroupDraftFromDom();
     var selections = objectSelectionsFromModel(draft);
     var params = readCurrentSpec().params;
+    var resultLimit = currentReportRowLimits().paged;
     selections.forEach(function (selection, index) {
       var className = String(selection && selection.className || '').trim();
       var alias = String(selection && selection.alias || '').trim() || objectSelectionAlias(index);
@@ -32033,6 +32169,8 @@ function dynamicPagesClientScript() {
       if (!className) throw new Error(t('objectGroupNeedsClass'));
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) throw new Error(t('invalidParamName'));
       if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error(t('selectionInvalidLimit'));
+      var conflict = objectSelectionRowConflict(limit, resultLimit);
+      if (conflict) throw new Error(selection.name + ' · ' + conflict);
       var source = objectGroupSourceSelection(selections, index, selection.from);
       selection.rules.forEach(function (rule, ruleIndex) {
         if (!rule.path) throw new Error(t('objectGroupNeedsPath'));
@@ -36145,7 +36283,7 @@ function dynamicPagesClientScript() {
       template: template,
       params: params,
       revision: stableClientJsonStringify({
-        path: 'draft/preview?maxRows=' + authoringPreviewMaxRows() + '&executionScope=diagrams',
+        path: authoringPreviewPath({ executionScope: 'diagrams' }),
         mode: mode,
         template: template,
         params: params
@@ -36995,16 +37133,33 @@ function dynamicPagesClientScript() {
     if (['assistant_timeout', 'semanticPlanContextIncomplete', 'semanticPlanClassUnavailable', 'semanticPlanClassAmbiguous', 'semanticPlanOutputClassMismatch'].indexOf(code) < 0) return feedback;
     var params = Object.assign({ blockName: '', className: '', fetched: 0, visible: 0, requiredCount: '', effectiveLimit: '', settingPath: '', stage: '' }, feedback.params || {});
     params.classNames = Array.isArray(params.classNames) ? params.classNames.join(', ') : String(params.classNames || '');
+    params.domainNames = Array.isArray(params.domainNames) ? params.domainNames.join(', ') : String(params.domainNames || '');
     params.candidates = Array.isArray(params.candidates) ? params.candidates.join(', ') : String(params.candidates || '');
-    var reason = ['permission', 'timeout', 'maxClasses', 'maxContextBytes', 'maxReferencePathDepth', 'missingFields', 'missingMetadata', 'toolNotAllowed'].indexOf(params.reason) >= 0 ? params.reason : 'incomplete';
+    var reason = ['permission', 'timeout', 'maxContextBytes', 'maxReferencePathDepth', 'missingFields', 'missingMetadata', 'missingDomain', 'toolNotAllowed'].indexOf(params.reason) >= 0 ? params.reason : 'incomplete';
     params.reasonText = t('assistantFeedbackReason_' + reason);
     var summary = 'assistantFeedbackClassSummary';
     var cause = 'assistantFeedbackClassCause';
     var action = reason === 'permission' ? 'assistantFeedbackPermissionAction' : params.settingPath ? 'assistantFeedbackLimitAction' : 'assistantFeedbackMetadataAction';
+    if (code === 'assistant_timeout' || reason === 'timeout' || params.settingPath === 'assistant.mcp.timeoutMs') {
+      params.settingPath = 'assistant.mcp.timeoutMs';
+      params.field = t('assistantMcpTimeoutSec');
+      action = 'assistantFeedbackTimeoutAction';
+    } else if (reason === 'maxContextBytes' || params.settingPath === 'assistant.mcp.maxContextBytes') {
+      params.settingPath = 'assistant.mcp.maxContextBytes';
+      params.field = t('assistantMcpMaxContextKb');
+      action = 'assistantFeedbackContextAction';
+    }
     if (code === 'assistant_timeout') {
-      summary = 'assistantFeedbackTimeoutSummary'; cause = 'assistantFeedbackTimeoutCause'; action = 'assistantFeedbackTimeoutAction';
+      params.seconds = params.effectiveLimit / 1000;
+      summary = 'assistantFeedbackTimeoutSummary'; cause = 'assistantFeedbackTimeoutCause';
     } else if (code === 'semanticPlanContextIncomplete') {
       summary = 'assistantFeedbackContextSummary'; cause = 'assistantFeedbackContextCause';
+      if (params.domainNames) { summary = 'assistantFeedbackDomainSummary'; cause = 'assistantFeedbackDomainCause'; }
+      if (reason === 'maxContextBytes' && Number.isSafeInteger(params.requiredBytes) && Number.isSafeInteger(params.effectiveLimit)) {
+        params.requiredKb = params.requiredBytes / 1000;
+        params.effectiveKb = params.effectiveLimit / 1000;
+        cause = 'assistantFeedbackContextBytes';
+      }
     } else if (code === 'semanticPlanClassAmbiguous') {
       summary = cause = 'assistantFeedbackClassAmbiguous'; action = 'assistantFeedbackClassAmbiguousAction';
     } else if (code === 'semanticPlanOutputClassMismatch') {
@@ -37013,11 +37168,13 @@ function dynamicPagesClientScript() {
       summary = cause = 'assistantFeedbackClassAbsent'; action = 'assistantFeedbackClassAbsentAction';
     } else if (params.reason === 'descriptionUnverified' || params.reason === 'nameNotFound') {
       cause = params.reason === 'nameNotFound' ? 'assistantFeedbackClassNameNotFound' : 'assistantFeedbackClassDescription';
-      action = params.settingPath ? 'assistantFeedbackLimitAction' : 'assistantFeedbackClassDescriptionAction';
+      if (!params.settingPath) action = 'assistantFeedbackClassDescriptionAction';
     }
+    var evidence = (code === 'semanticPlanClassUnavailable' || cause === 'assistantFeedbackContextCause') &&
+      params.settingPath && Number.isSafeInteger(params.effectiveLimit);
     return Object.assign({}, feedback, {
       summary: t(summary, params),
-      causes: [{ kind: code, message: t(cause, params) + (code === 'semanticPlanClassUnavailable' && params.settingPath && params.effectiveLimit !== '' && params.effectiveLimit != null ? ' ' + t('assistantFeedbackSettingEvidence', params) : '') }],
+      causes: [{ kind: code, message: t(cause, params) + (evidence ? ' ' + t('assistantFeedbackSettingEvidence', params) : '') }],
       action: t(action, params) + (params.checkpointRetained ? ' ' + t('assistantFeedbackCheckpoint') : '')
     });
   }
@@ -37121,7 +37278,7 @@ function dynamicPagesClientScript() {
     var requestRevision = assistantTemplateRevisionSnapshot(state.selectedTemplate, requestSpec, requestGeneration);
     state.assistantFlowBusy = true;
     state.assistantFlowResume = resume;
-    resetAssistantObjectFlowProposal({ preserveResume: true });
+    resetAssistantObjectFlowProposal({ preserveResume: true, preserveCatalog: Boolean(previousResume) });
     state.assistantFlowBusyText = t('flowSemanticInProgress');
     state.message = { type: 'ok', text: state.assistantFlowBusyText, owner: operationOwner };
     renderDesigner();
@@ -37142,6 +37299,7 @@ function dynamicPagesClientScript() {
         if (!uiDiagnosticIsCurrent({ owner: operationOwner }) || Number(state.assistantFlowRequestGeneration || 0) !== requestGeneration) return;
         var mismatch = assistantTemplateRevisionMismatch(requestRevision);
         if (mismatch) throw assistantTemplateRevisionError(requestRevision);
+        captureAssistantMcpCatalog(result.json?.diagnostics);
         if (result.ok && result.json && result.json.checkpoint && !result.json.semanticPlan) {
           resume = Object.assign({}, resume, result.json.checkpoint || {}, { checkpointConfirmed: true });
           state.assistantFlowResume = resume;
@@ -37261,6 +37419,7 @@ function dynamicPagesClientScript() {
       if (!uiDiagnosticIsCurrent({ owner: operationOwner })) return;
       var mismatch = assistantTemplateRevisionMismatch(requestRevision);
       if (mismatch === 'request') throw assistantTemplateRevisionError(requestRevision);
+      if (!mismatch) captureAssistantMcpCatalog(result.json?.diagnostics);
       if (!result.ok && result.json && result.json.retryable) {
         setAssistantObjectFlowPlanRetryState(Object.assign({}, resume, result.json.resume || {}), result.json.diagnostics, 'backend', result.diagnostic);
         return;
@@ -37934,7 +38093,7 @@ function dynamicPagesClientScript() {
       renderDesigner();
       return;
     }
-    request(action === 'preview' ? authoringPreviewPath({ rowLimitKey: 'maxRowsPreviewDefault' }) : apiPrefix + '/draft/' + action + '?' + runtimeQuery({ maxRows: authoringPreviewMaxRows() }), {
+    request(action === 'preview' ? authoringPreviewPath() : apiPrefix + '/draft/' + action + '?' + runtimeQuery(), {
       method: 'POST',
       ...(action === 'preview' ? { timeoutMs: draftPreviewRequestTimeoutMs() } : {}),
       owner: owner,
@@ -38035,7 +38194,7 @@ function dynamicPagesClientScript() {
   }
 
   function readRuntimeExecutionLimits() {
-    var fields = executionLimitGroups().flatMap(function (group) { return group[2]; });
+    var fields = executionLimitGroups().editable;
     var next = {};
     fields.forEach(function ([key]) {
       var max = executionLimitCap(key);
@@ -38053,10 +38212,8 @@ function dynamicPagesClientScript() {
       next[key] = value;
     });
     fields.forEach(function ([key, maxKey]) {
-      if (!maxKey) return;
-      var strict = key === 'maxRowsMax';
-      if (strict ? next[key] >= next[maxKey] : next[key] > next[maxKey]) {
-        throw new Error(t(strict ? 'runtimeExecutionLimitStrictOrder' : 'runtimeExecutionLimitOrder', {
+      if (maxKey && next[key] > next[maxKey]) {
+        throw new Error(t('runtimeExecutionLimitOrder', {
           field: t(executionLimitLabel(key)), maxField: t(executionLimitLabel(maxKey)), max: next[maxKey]
         }));
       }
@@ -38093,15 +38250,11 @@ function dynamicPagesClientScript() {
     }
     if (hasField('cmdp-assistant-mcp-enabled')) {
       next.assistant.mcp.enabled = readChecked('cmdp-assistant-mcp-enabled');
-      next.assistant.mcp.allowedTools = splitToolList(readValue('cmdp-assistant-mcp-tools')).length
-        ? splitToolList(readValue('cmdp-assistant-mcp-tools'))
-        : defaultRuntimeConfig().assistant.mcp.allowedTools.slice();
-      next.assistant.mcp.maxContextBytes = readPositiveIntField('cmdp-assistant-mcp-max-context-bytes', t('assistantMcpMaxContextBytes'), next.assistant.mcp.maxContextBytes);
-      next.assistant.mcp.timeoutMs = readPositiveIntField('cmdp-assistant-mcp-timeout-ms', t('assistantMcpTimeoutMs'), next.assistant.mcp.timeoutMs);
-      next.assistant.mcp.maxClasses = readPositiveIntField('cmdp-assistant-mcp-max-classes', t('assistantMcpMaxClasses'), next.assistant.mcp.maxClasses);
-      next.assistant.mcp.maxDomains = readPositiveIntField('cmdp-assistant-mcp-max-domains', t('assistantMcpMaxDomains'), next.assistant.mcp.maxDomains);
-      next.assistant.mcp.maxRelationDomains = readPositiveIntField('cmdp-assistant-mcp-max-relation-domains', t('assistantMcpMaxRelationDomains'), next.assistant.mcp.maxRelationDomains);
-      next.assistant.mcp.maxCandidateClasses = readPositiveIntField('cmdp-assistant-mcp-max-candidate-classes', t('assistantMcpMaxCandidateClasses'), next.assistant.mcp.maxCandidateClasses);
+      var tools = splitToolList(readValue('cmdp-assistant-mcp-tools'));
+      next.assistant.mcp.allowedTools = tools.length ? tools : allMcpToolNames();
+      assistantMcpLimitFields.forEach(function (field) {
+        next.assistant.mcp[field.key] = readAssistantMcpLimit(field);
+      });
       next.assistant.semanticPlan = next.assistant.semanticPlan || {};
       next.assistant.semanticPlan.checkpointTtlSec = readPositiveIntField('cmdp-assistant-semantic-plan-checkpoint-ttl-sec', t('assistantSemanticPlanCheckpointTtlSec'), next.assistant.semanticPlan.checkpointTtlSec || 900);
       next.assistant.semanticPlan.maxReferencePathDepth = readPositiveIntField('cmdp-assistant-semantic-plan-max-reference-path-depth', t('assistantSemanticPlanMaxReferencePathDepth'), next.assistant.semanticPlan.maxReferencePathDepth || 5);
@@ -38218,7 +38371,7 @@ function dynamicPagesClientScript() {
     state.catalogSyncing = true;
     state.catalogStatus = Object.assign({}, state.catalogStatus || {}, { state: 'syncing', error: '' });
     renderDesigner();
-    request(apiPrefix + '/model/catalog?includeAttributes=true&root=' + encodeURIComponent(state.root || 'Cst_QueryTool')).then(function (result) {
+    request(apiPrefix + '/model/catalog?includeAttributes=true&refreshCatalog=1&root=' + encodeURIComponent(state.root || 'Cst_QueryTool')).then(function (result) {
       if (!result.ok || !result.json || !result.json.catalog) {
         throw createRequestError(result);
       }
@@ -38683,7 +38836,7 @@ function dynamicPagesClientScript() {
     // strict whole-template failure. The diagram endpoint builds only its
     // independently executable bindings and reports omissions explicitly.
     var diagramOnlyPreview = hasDiagram && workflow.state === 'pending';
-    var previewPath = authoringPreviewPath(diagramOnlyPreview ? { executionScope: 'diagrams' } : { rowLimitKey: 'maxRowsPreviewDefault' });
+    var previewPath = authoringPreviewPath(diagramOnlyPreview ? { executionScope: 'diagrams' } : {});
     // The Run view must describe this deterministic request, never a stale
     // Assistant response that happened in another Designer section.
     state.message = null;
@@ -39108,6 +39261,12 @@ function dynamicPagesClientScript() {
       '></div><div class="runtime-large-pager" data-large-pager></div></section>';
   }
 
+  function largeTableSortDirection(item, table, column) {
+    if (item.sort) return item.sort === column ? item.direction : '';
+    if (table.presentation?.sortColumn !== column) return '';
+    return table.presentation.sortDirection === 'desc' ? 'desc' : 'asc';
+  }
+
   function largeTableGrid(item, page) {
     var table = page.table;
     var columns = table.columns || [];
@@ -39116,10 +39275,10 @@ function dynamicPagesClientScript() {
     var head = columns.map(function (column, index) {
       var label = escapeHtml(labels[column] || column);
       if (item.presentation.sortable === false) return '<th scope="col">' + label + '</th>';
-      var sorted = item.sort === column;
-      return '<th scope="col"' + (sorted ? ' aria-sort="' + (item.direction === 'desc' ? 'descending' : 'ascending') + '"' : '') +
+      var direction = largeTableSortDirection(item, table, column);
+      return '<th scope="col"' + (direction ? ' aria-sort="' + (direction === 'desc' ? 'descending' : 'ascending') + '"' : '') +
         '><button type="button" class="table-sort" data-large-action="sort" data-large-index="' + index + '">' + label +
-        (sorted ? ' <span aria-hidden="true">' + (item.direction === 'desc' ? '&#8595;' : '&#8593;') + '</span>' : '') + '</button></th>';
+        (direction ? ' <span aria-hidden="true">' + (direction === 'desc' ? '&#8595;' : '&#8593;') + '</span>' : '') + '</button></th>';
     }).join('');
     var rows = table.rows.map(function (row, index) {
       var indexed = Object.assign({}, row || {}, { __cmdpRowIndex: index });
@@ -39172,6 +39331,8 @@ function dynamicPagesClientScript() {
     updatePagedRuntimeCacheTiming(Date.now());
     showLargeTableReportAccess(item, page.reportAccess);
     var message = page.incomplete ? t('largeTableIncomplete') : !page.table.rows.length ? t('largeTableNoRows') : '';
+    var notice = autoPageNotice(page.total, page.table.autoPageThreshold ?? item.table.autoPageThreshold);
+    if (notice) message = [notice, message].filter(Boolean).join(' ');
     if (!page.incomplete && item.view.kind === 'dynamic' && page.pageCache?.status === 'bypass') {
       message = [message, t('runtimeTableNotStored')].filter(Boolean).join(' ');
     }
@@ -39504,7 +39665,7 @@ function dynamicPagesClientScript() {
       } else if (action === 'sort') {
         var column = item.page && item.page.table.columns[index];
         if (!column) return;
-        item.direction = item.sort === column && item.direction === 'asc' ? 'desc' : 'asc';
+        item.direction = largeTableSortDirection(item, item.page.table, column) === 'asc' ? 'desc' : 'asc';
         item.sort = column;
         largeTableRequest(item, 'rows', 0);
       } else if (action === 'reload') {
@@ -40342,28 +40503,30 @@ function dynamicPagesClientScript() {
     });
   }
 
+  var renderedTableSorts = new WeakMap();
+  var renderedSortSequence = 0;
+  function bindRenderedTableSort(rows, table) {
+    // Bind typed values to this DOM instance without serializing row data into HTML.
+    var id = 'cmdp-sort-' + (++renderedSortSequence);
+    queueMicrotask(function () {
+      var body = document.getElementById(id);
+      if (!body) return;
+      var nodes = new Map(rows.map(function (row, index) { return [row, body.children[index]]; }));
+      renderedTableSorts.set(body, function (presentation) {
+        sortRowsForPresentation(rows, presentation, table).forEach(function (row) { body.appendChild(nodes.get(row)); });
+      });
+    });
+    return ' id="' + id + '"';
+  }
+
   function sortRenderedTable(button) {
     var wrapper = button && button.closest ? button.closest('[data-result-table]') : null;
     if (!wrapper) return;
-    var index = Number(button.getAttribute('data-column-index') || 0);
     var column = button.getAttribute('data-result-sort') || '';
     var direction = button.getAttribute('data-sort-direction') === 'desc' ? 'asc' : 'desc';
-    wrapper.querySelectorAll('[data-result-sort]').forEach(function (item) {
-      item.setAttribute('data-sort-direction', item.getAttribute('data-result-sort') === column ? direction : 'asc');
-    });
+    syncResultSortHeaders(wrapper, column, direction);
     wrapper.querySelectorAll('tbody').forEach(function (body) {
-      var rows = Array.prototype.slice.call(body.querySelectorAll('tr[data-result-row]'));
-      rows.sort(function (left, right) {
-        var leftText = (left.children[index] && left.children[index].textContent || '').trim();
-        var rightText = (right.children[index] && right.children[index].textContent || '').trim();
-        var leftNumber = Number(leftText);
-        var rightNumber = Number(rightText);
-        var result = !Number.isNaN(leftNumber) && !Number.isNaN(rightNumber) && leftText !== '' && rightText !== ''
-          ? leftNumber - rightNumber
-          : leftText.localeCompare(rightText, undefined, { numeric: true, sensitivity: 'base' });
-        return direction === 'desc' ? -result : result;
-      });
-      rows.forEach(function (row) { body.appendChild(row); });
+      renderedTableSorts.get(body)?.({ sortColumn: column, sortDirection: direction });
     });
   }
 
@@ -41302,9 +41465,9 @@ function dynamicPagesClientScript() {
       syncObjectGroupFilterHints(field.closest('[data-object-selection]'));
       return;
     }
-    if (!field || !field.matches || !field.matches('[data-row-mode-limit]')) return;
+    if (!field?.matches('[data-object-selection-field="limit"]')) return;
     var output = field.parentElement.querySelector('[data-row-limit-conflict]');
-    if (output) output.textContent = objectSelectionRowConflict(field.value, Number(field.dataset.rowModeLimit), field.dataset.rowCanPage === 'true');
+    if (output) output.textContent = objectSelectionRowConflict(field.value, Number(field.max));
   });
 
   document.addEventListener('change', function (event) {
@@ -42324,7 +42487,7 @@ function sanitizeVisibleClassAttributes(items, options = {}) {
 }
 
 async function readCmdbuildClassAttributes(authToken, className, options = {}) {
-  const response = await cmdbuildRequest(cmdbuildClassAttributesPath(className), authToken);
+  const response = await cmdbuildRequest(cmdbuildClassAttributesPath(className), authToken, options.requestOptions);
   return {
     response,
     attributes: response.ok
@@ -42368,34 +42531,340 @@ async function mapLimit(items, concurrency, fn) {
   return result;
 }
 
-async function configuredModelCatalogRequestUrl(authToken, root, requestUrl) {
-  const next = new URL(requestUrl.toString());
-  const runtimeConfig = await getRuntimeConfig(authToken, root || DEFAULT_TECHNICAL_ROOT);
-  const assistantConfig = normalizeAssistantRuntimeConfig(runtimeConfig);
-  if (!next.searchParams.has('maxClasses')) next.searchParams.set('maxClasses', String(assistantConfig.mcp.maxClasses));
-  if (!next.searchParams.has('maxDomains')) next.searchParams.set('maxDomains', String(assistantConfig.mcp.maxDomains));
-  if (!next.searchParams.has('includeAttributes')) next.searchParams.set('includeAttributes', 'true');
-  return next;
+export async function configuredModelCatalogRequestUrl(authToken, root, requestUrl) {
+  const startedAt = Date.now();
+  const runtimeConfig = await getRuntimeConfig(authToken, root || DEFAULT_TECHNICAL_ROOT, {
+    deadlineAt: startedAt + DRAFT_PREVIEW_TIMEOUT_MS, deadlineTimeoutMs: DRAFT_PREVIEW_TIMEOUT_MS
+  });
+  const limits = normalizeExecutionLimitConfig(runtimeConfig);
+  return { root: root || DEFAULT_TECHNICAL_ROOT, searchParams: requestUrl.searchParams, limits, deadlineAt: startedAt + limits.executionTimeoutMs };
 }
 
-async function buildModelCatalog(authToken, requestUrl) {
-  const maxClasses = getPositiveInt(requestUrl.searchParams, 'maxClasses', 200, ABSOLUTE_EXECUTION_LIMITS.maxClasses);
-  const maxDomains = getPositiveInt(requestUrl.searchParams, 'maxDomains', 200, ABSOLUTE_EXECUTION_LIMITS.maxDomains);
-  const maxLookups = getPositiveInt(requestUrl.searchParams, 'maxLookups', 200, 1000);
-  const includeAttributes = getBoolean(requestUrl.searchParams, 'includeAttributes', true);
-  const session = await getSessionData(authToken);
-  const classesResponse = await cmdbuildRequest(`/cmdbuild/services/rest/v3/classes?limit=${maxClasses}&detailed=true`, authToken);
-  const rawClasses = Array.isArray(classesResponse.json && classesResponse.json.data) ? classesResponse.json.data : [];
-  const classes = rawClasses
-    .map(sanitizeClass)
-    .filter(Boolean)
-    .filter((item) => item.active !== false && (!item.permissions || item.permissions._can_read !== false));
+const CATALOG_CACHE_TTL_SEC = !REDIS_ENABLED || process.env.CMDP_CATALOG_CACHE_TTL_SEC === '0'
+  ? 0 : toPositiveInt(process.env.CMDP_CATALOG_CACHE_TTL_SEC, 900, 86400);
+
+function readableCatalogMetadata(item) {
+  return assistantClassMetadataReadable(item) && item.active !== false && item.permissions?.canRead !== false;
+}
+
+function modelCatalogCache(authToken, root, current, deadlineAt) {
+  const identity = sanitizeSession(current);
+  if (!CATALOG_CACHE_TTL_SEC || !authToken || !(identity?.userId || identity?.username)) return null;
+  // Bind all grant, role, tenant and locale fields without persisting the session.
+  const namespace = 'model-catalog:v2';
+  const scope = hashJson([CMDBUILD_ORIGIN, root || DEFAULT_TECHNICAL_ROOT, sha256Hex(authToken), current, reportCatalogCap]);
+  const key = cacheKey(namespace, `{${scope}}`);
+  const publishedKey = key + ':published';
+  let generation;
+  // Detailed model metadata can contain user-defined fields. Authenticate the entire pair as one entry.
+  const secret = crypto.createHmac('sha256', authToken).update(key).digest();
+  const command = (parts) => {
+    // Optional I/O must leave time for CMDBuild and must not trip global Redis backoff.
+    const remaining = executionDeadlineRemainingMs(deadlineAt);
+    if (remaining <= 0) throw executionDeadlineTimeoutError();
+    return redisCommand(parts, { isolatedReportSource: true, deadlineAt: Date.now() + Math.min(REDIS_TIMEOUT_MS, remaining / 4) });
+  };
+  return {
+    async begin(refresh) {
+      if (refresh) {
+        // Order refreshes across workers before paging, without invalidating the last complete pair.
+        generation = await command(['INCR', cacheKey(namespace, 'order')]);
+        if (!Number.isSafeInteger(generation) || generation <= 0) throw new Error('Invalid catalog generation.');
+        return null;
+      }
+      const [value, published] = await command(['MGET', key, publishedKey]);
+      generation = published ?? '0';
+      if (value === null) return null;
+      const bytes = Buffer.from(value, 'base64');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', secret, bytes.subarray(0, 12));
+      decipher.setAuthTag(bytes.subarray(12, 28));
+      return JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString('utf8'));
+    },
+    async write(catalog, refresh) {
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', secret, iv);
+      const encrypted = Buffer.concat([cipher.update(JSON.stringify(catalog)), cipher.final()]);
+      const value = Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString('base64');
+      // Only successful syncs advance the fence. Keep it past short data TTLs for in-flight reads.
+      await command(['EVAL', `
+        local published = redis.call('GET', KEYS[2]) or '0'
+        if ARGV[1] == 'refresh' then
+          if tonumber(ARGV[2]) <= tonumber(published) then return 0 end
+          redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[5])
+          return redis.call('SET', KEYS[1], ARGV[3], 'EX', ARGV[4])
+        end
+        if published ~= ARGV[2] then return 0 end
+        return redis.call('SET', KEYS[1], ARGV[3], 'EX', ARGV[4], 'NX')`,
+        2, key, publishedKey, refresh ? 'refresh' : 'fill', generation, value, CATALOG_CACHE_TTL_SEC,
+        Math.max(CATALOG_CACHE_TTL_SEC, Math.ceil(REPORT_EXECUTION_MAX_TIMEOUT_MS / 1000))]);
+    }
+  };
+}
+
+function catalogClassStats(fetched, visible, pages) {
+  return { fetched, total: fetched, visible, denied: fetched - visible, pages };
+}
+
+async function readModelCatalogMetadata(authToken, request, {
+  root, deadlineAt, refresh = false, includeClasses = true, includeDomains = true, editor = false
+}) {
+  const session = editor || CATALOG_CACHE_TTL_SEC ? await request('/cmdbuild/services/rest/v3/sessions/current') : null;
+  request.assertDeadline();
+  const current = session?.ok && session.json?.success !== false ? session.json?.data : null;
+  if (session && (!current || typeof current !== 'object' || Array.isArray(current))) {
+    throw Object.assign(snapshotStoreError('cmdbuild_session_invalid', 'CMDBuild session unavailable.',
+      cmdbuildSessionFailureHttpStatus(session.statusCode)), { cmdbuildStatus: session.statusCode });
+  }
+  let cache = modelCatalogCache(authToken, root, current, deadlineAt);
+  if (cache && (!refresh || (includeClasses && includeDomains))) {
+    let cached;
+    try {
+      cached = await cache.begin(refresh);
+    } catch {
+      cache = null;
+      logDiagnosticBasic('model.catalog_cache_skipped', { operation: refresh ? 'reserve' : 'read' });
+    }
+    request.assertDeadline();
+    if (cached) return { session, source: 'redis', ...cached,
+      classes: includeClasses ? cached.classes : [], domains: includeDomains ? cached.domains : [],
+      classCatalog: includeClasses ? cached.classCatalog : catalogClassStats(0, 0, 0) };
+  }
+
+  const classes = includeClasses ? await readExecutionCatalog(request, 'classes') : null;
+  const domains = includeDomains ? await readExecutionCatalog(request, 'domains') : null;
+  const visibleClasses = classes ? [...classes.items.values()].filter(readableCatalogMetadata) : [];
+  const catalog = {
+    classes: visibleClasses,
+    classCatalog: catalogClassStats(classes?.items.size ?? 0, visibleClasses.length, classes?.pages ?? 0),
+    domains: domains ? [...domains.items.values()].filter(readableCatalogMetadata) : [],
+    classesStatus: classes?.statusCode, domainsStatus: domains?.statusCode
+  };
+  // Publish only after both paginated reads have proved completeness. Never cache projections.
+  request.assertDeadline();
+  if (cache && includeClasses && includeDomains) {
+    try {
+      await cache.write(catalog, refresh);
+    } catch {
+      logDiagnosticBasic('model.catalog_cache_skipped', { operation: 'write' });
+    }
+    request.assertDeadline();
+  }
+  return { session, source: 'cmdbuild', ...catalog };
+}
+
+export async function readAssistantCatalog(authToken, {
+  root, deadlineAt, timeoutMs = CMDBUILD_REQUEST_TIMEOUT_MS, refresh = false, includeClasses = true, includeDomains = true,
+  restBudget, maxRestCalls = REPORT_EXECUTION_CAPS.maxRestCallsMax
+} = {}) {
+  const startedAt = Date.now();
+  const deadline = Math.min(deadlineAt ?? Infinity, startedAt + Number(timeoutMs));
+  if (!Number.isFinite(deadline) || deadline <= startedAt) throw executionDeadlineTimeoutError(timeoutMs);
+  if (!authToken) throw Object.assign(snapshotStoreError('cmdbuild_session_invalid', 'CMDBuild session required.', 401), { cmdbuildStatus: 401 });
+  const request = createExecutionRequest(authToken, { maxRestCalls }, {
+    deadlineAt: deadline, deadlineTimeoutMs: timeoutMs, relationSensitive: true, restBudget
+  });
+  try {
+    const { classes, domains, classCatalog, source } = await waitForExecutionDeadline(readModelCatalogMetadata(authToken, request, {
+      root, deadlineAt: deadline, refresh, includeClasses, includeDomains
+    }), deadline, timeoutMs);
+    return { classes, domains, classCatalog, source, elapsedMs: Date.now() - startedAt };
+  } catch (error) {
+    error.code ||= isPermissionDeniedStatus(error.cmdbuildStatus) ? 'data_access_denied' : 'report_catalog_incomplete';
+    if (error.reportLimits) error.diagnostics = { limits: error.reportLimits };
+    throw error;
+  }
+}
+
+function incompleteMappingCatalog(kind) {
+  return snapshotStoreError('diagram_import_catalog_incomplete', `Required D2 mapping ${kind} metadata is incomplete.`, 502);
+}
+
+async function mappingClassAttributes(request, name) {
+  const response = await request(cmdbuildClassAttributesPath(name));
+  request.assertDeadline();
+  const page = selectionPageEvidence(response, 0, 1000, null);
+  const meta = response.json?.meta;
+  if (page.conflict || page.rows.length > 1000 || (page.total === null ? !page.short : page.total !== page.rows.length) ||
+      meta?.start !== undefined && executionPageCount(meta.start) !== 0 ||
+      meta?.count !== undefined && executionPageCount(meta.count) !== page.rows.length) {
+    throw incompleteMappingCatalog('attribute');
+  }
+  return page.rows.map((raw) => {
+    if (!raw || typeof raw.name !== 'string' || !raw.name.trim()) throw incompleteMappingCatalog('attribute');
+    // A denied override must also mask the same field inherited from a visible superclass.
+    if (raw.active === false || raw._can_read === false || raw.canRead === false ||
+        raw.permissions?._can_read === false || raw.permissions?.canRead === false) {
+      return { name: raw.name, permissions: { _can_read: false } };
+    }
+    return sanitizeAttribute(raw);
+  });
+}
+
+async function mappingDomain(request, domain) {
+  let detail = sanitizeDomain(domain);
+  if (!detail.sources.length || !detail.destinations.length) {
+    const response = await request('/cmdbuild/services/rest/v3/domains/' + encodeURIComponent(domain.name));
+    request.assertDeadline();
+    const data = response.json?.data;
+    if (!response.ok || response.json?.success === false || data?.name !== domain.name || !readableCatalogMetadata(data)) {
+      throw incompleteMappingCatalog('domain');
+    }
+    detail = sanitizeDomain({ ...domain, ...data });
+  }
+  for (const side of ['source', 'destination']) {
+    const endpoints = assistantRelationEndpointClasses(detail, side);
+    if (!endpoints.length || !endpoints.every(isCmdbuildIdentifierText)) throw incompleteMappingCatalog('domain endpoint');
+  }
+  return detail;
+}
+
+async function hydrateDiagramMappingCatalog(request, metadata, stages, depth) {
+  const classes = new Map(metadata.classes.map((item) => [item.name, item]));
+  const domains = new Map(metadata.domains.map((item) => [item.name, item]));
+  const children = new Map();
+  for (const { parent, name } of classes.values()) {
+    if (!parent) continue;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(name);
+  }
+  const required = new Set();
+  const visited = new Set();
+  const expanded = new Set();
+  const loadedClasses = new Map(), loadedDomains = new Map();
+  let frontier = new Set();
+  function addBranch(name, disabled = new Set()) {
+    if (!classes.has(name)) return;
+    const queue = [name];
+    const seen = disabled.size ? new Set() : expanded;
+    for (const current of queue) {
+      if (seen.has(current)) continue;
+      seen.add(current);
+      if (!visited.has(current) && !disabled.has(current)) frontier.add(current);
+      // A generic CMDBuild endpoint is not a request for every business class.
+      if (!/^(class|superclass)$/i.test(current)) queue.push(...(children.get(current) || []));
+    }
+  }
+  for (const stage of stages) {
+    const roots = diagramImportCatalogStrings([stage.className, stage.targetClass, stage.relationSource?.className,
+      stage.connection?.fromClass, stage.connection?.withClass, ...(stage.cardSources || []).map((source) => source.className)]);
+    for (const name of roots) {
+      // Materialized outputs can supply their own columns without a readable CMDBuild class.
+      if (!classes.has(name) && !stage.columns?.length) throw incompleteMappingCatalog('class');
+      addBranch(name);
+    }
+    for (const name of diagramImportCatalogStrings([stage.domain, stage.relationSource?.domain, stage.connection?.domain])) {
+      if (!domains.has(name)) throw incompleteMappingCatalog('domain');
+      required.add(name);
+    }
+  }
+
+  for (let level = 0; level <= depth && (frontier.size || required.size); level++) {
+    request.assertDeadline();
+    const owners = new Map();
+    // Ancestors contribute inherited fields and endpoint matches, not unrelated sibling branches.
+    for (const name of frontier) {
+      visited.add(name);
+      for (let owner = name; classes.has(owner); owner = classes.get(owner).parent) {
+        if (!owners.has(owner)) owners.set(owner, new Set());
+        if (owners.get(owner).has(name)) break;
+        owners.get(owner).add(name);
+      }
+    }
+    const currentLevel = frontier;
+    frontier = new Set();
+    const pending = [...owners.keys()].filter((name) => !loadedClasses.has(name));
+    const attributes = await mapLimit(pending, 5, (name) => mappingClassAttributes(request, name));
+    pending.forEach((name, index) => {
+      const raw = classes.get(name);
+      loadedClasses.set(name, { ...sanitizeClass(raw), active: raw.active !== false, attributes: attributes[index] });
+    });
+    if (level === depth) break;
+    for (const name of currentLevel) {
+      // Resolve overrides from child to parent before following any inherited reference.
+      const seen = new Set(), fields = new Set();
+      for (let owner = loadedClasses.get(name); owner && !seen.has(owner.name); owner = loadedClasses.get(owner.parent)) {
+        seen.add(owner.name);
+        for (const field of owner.attributes) {
+          if (fields.has(field.name)) continue;
+          fields.add(field.name);
+          if (!diagramImportCatalogReferenceAttribute(field)) continue;
+          addBranch(field.targetClass || field.targetType);
+          if (domains.has(field.domain)) required.add(field.domain);
+        }
+      }
+    }
+    const matches = (domain, side) => {
+      const disabled = new Set(domain[side === 'source' ? 'disabledSourceDescendants' : 'disabledDestinationDescendants'] || []);
+      return assistantRelationEndpointClasses(domain, side).some((endpoint) => {
+        const candidates = owners.get(endpoint);
+        return candidates && (!disabled.size || [...candidates].some((name) => !disabled.has(name)));
+      });
+    };
+    const relevant = [...domains.values()].filter((domain) =>
+      required.has(domain.name) || matches(domain, 'source') || matches(domain, 'destination'));
+    const details = await mapLimit(relevant, 5, (domain) => loadedDomains.get(domain.name) || mappingDomain(request, domain));
+    for (const domain of details) {
+      loadedDomains.set(domain.name, domain);
+      domains.set(domain.name, domain);
+      for (const [side, opposite] of [['source', 'destination'], ['destination', 'source']]) {
+        if (!matches(domain, side)) continue;
+        const disabled = new Set(opposite === 'source' ? domain.disabledSourceDescendants : domain.disabledDestinationDescendants);
+        for (const target of assistantRelationEndpointClasses(domain, opposite)) addBranch(target, disabled);
+      }
+    }
+    required.clear();
+  }
+  return { classes: [...loadedClasses.values()], domains: [...loadedDomains.values()] };
+}
+
+export async function readAssistantDiagramMappingCatalog(authToken, {
+  root, stages, depth = 1, timeoutMs = DEFAULT_ASSISTANT_MCP_TIMEOUT_MS, maxRestCalls = REPORT_EXECUTION_CAPS.maxRestCallsMax, signal
+}) {
+  const deadlineAt = Date.now() + timeoutMs;
+  const restBudget = { calls: 0 };
+  const request = createExecutionRequest(authToken, { maxRestCalls }, {
+    deadlineAt, deadlineTimeoutMs: timeoutMs, relationSensitive: true, restBudget
+  });
+  let stopped = false;
+  const detail = (path) => {
+    if (stopped || signal?.aborted) throw snapshotStoreError('assistant_request_cancelled', 'D2 mapping cancelled.', 499);
+    return request(path);
+  };
+  detail.assertDeadline = request.assertDeadline;
+  try {
+    const metadata = await readAssistantCatalog(authToken, { root, deadlineAt, timeoutMs, maxRestCalls, restBudget });
+    return await waitForExecutionDeadline(hydrateDiagramMappingCatalog(detail, metadata, stages, depth), deadlineAt, timeoutMs);
+  } catch (error) {
+    error.assistantPhase = 'catalog';
+    if (error.code === 'draft_preview_timeout') error.message = `CMDBuild D2 mapping catalog timed out after ${timeoutMs}ms.`;
+    if (isPermissionDeniedStatus(error.cmdbuildStatus)) {
+      error.statusCode = error.cmdbuildStatus;
+      error.code = 'data_access_denied';
+    }
+    if (error.reportLimits) error.diagnostics = { limits: error.reportLimits };
+    throw error;
+  } finally {
+    stopped = true;
+  }
+}
+
+export async function buildModelCatalog(authToken, { root, searchParams, limits, deadlineAt }) {
+  const maxLookups = getPositiveInt(searchParams, 'maxLookups', 200, 1000);
+  const includeAttributes = getBoolean(searchParams, 'includeAttributes', true);
+  const request = createExecutionRequest(authToken, { maxRestCalls: limits.maxRestCallsDefault }, {
+    deadlineAt, deadlineTimeoutMs: limits.executionTimeoutMs, relationSensitive: true
+  });
+  const metadata = await readModelCatalogMetadata(authToken, request, {
+    root: root || searchParams.get('root'), deadlineAt, refresh: searchParams.get('refreshCatalog') === '1', editor: true
+  });
+  const { session } = metadata;
+  const classes = readableClassItems(metadata.classes);
   const attributeErrors = [];
   let attributeCount = 0;
 
-  if (classesResponse.ok && includeAttributes) {
+  if (includeAttributes) {
     await mapLimit(classes, 5, async (item) => {
-      const attrs = await readCmdbuildClassAttributes(authToken, item.name);
+      const attrs = await readExecutionClassAttributes(request, item.name);
       if (!attrs.response.ok) {
         item.attributes = [];
         attributeErrors.push({
@@ -42414,27 +42883,20 @@ async function buildModelCatalog(authToken, requestUrl) {
     });
   }
 
-  const domainsResponse = await cmdbuildRequest(`/cmdbuild/services/rest/v3/domains?limit=${maxDomains}&detailed=true`, authToken);
-  const rawDomains = Array.isArray(domainsResponse.json && domainsResponse.json.data) ? domainsResponse.json.data : [];
   const domainDetailErrors = [];
-  const domains = domainsResponse.ok
-    ? (await mapLimit(rawDomains, 5, async (rawDomain) => {
-      const listed = sanitizeDomain(rawDomain);
-      if (!listed || listed.active === false) return listed;
-      const hasEndpoints = diagramImportCatalogStrings(listed.sources).length > 0 && diagramImportCatalogStrings(listed.destinations).length > 0;
-      if (hasEndpoints) return listed;
-      try {
-        const response = await cmdbuildRequest(`/cmdbuild/services/rest/v3/domains/${encodeURIComponent(listed.name)}`, authToken);
-        if (response.ok) return sanitizeDomain(response.json && response.json.data) || listed;
-        domainDetailErrors.push({ domainName: listed.name, cmdbuildStatus: response.statusCode });
-      } catch (error) {
-        domainDetailErrors.push({ domainName: listed.name, cmdbuildStatus: 0 });
-      }
-      return listed;
-    })).filter(Boolean).filter((item) => item.active !== false)
-    : [];
+  const domains = (await mapLimit(metadata.domains, 5, async (rawDomain) => {
+    const listed = sanitizeDomain(rawDomain);
+    if (listed.active === false) return listed;
+    if (diagramImportCatalogStrings(listed.sources).length && diagramImportCatalogStrings(listed.destinations).length) return listed;
+    const response = await request(`/cmdbuild/services/rest/v3/domains/${encodeURIComponent(listed.name)}`);
+    if (response.ok && response.json?.success !== false && response.json?.data?.name === listed.name) {
+      return readableCatalogMetadata(response.json.data) ? sanitizeDomain(response.json.data) : null;
+    }
+    domainDetailErrors.push({ domainName: listed.name, cmdbuildStatus: response.statusCode });
+    return listed;
+  })).filter((item) => item && item.active !== false);
 
-  const lookupTypesResponse = await cmdbuildRequest(`/cmdbuild/services/rest/v3/lookup_types?limit=${maxLookups}`, authToken);
+  const lookupTypesResponse = await request(`/cmdbuild/services/rest/v3/lookup_types?limit=${maxLookups}`);
   let lookupTypes = Array.isArray(lookupTypesResponse.json && lookupTypesResponse.json.data)
     ? lookupTypesResponse.json.data.map(sanitizeLookupType).filter(Boolean)
     : [];
@@ -42451,21 +42913,20 @@ async function buildModelCatalog(authToken, requestUrl) {
     }));
   }
 
+  request.assertDeadline();
   return {
-    success: classesResponse.ok,
-    statusCode: classesResponse.ok ? 200 : 502,
+    success: true,
+    statusCode: 200,
     cmdbuildStatus: {
-      session: session.response.statusCode,
-      classes: classesResponse.statusCode,
-      domains: domainsResponse.statusCode,
+      session: session.statusCode,
+      classes: metadata.classesStatus,
+      domains: metadata.domainsStatus,
       lookupTypes: lookupTypesResponse.statusCode
     },
     catalog: {
       generatedAt: new Date().toISOString(),
-      session: sanitizeSession(session.data),
+      session: sanitizeSession(session.json?.data),
       limits: {
-        maxClasses,
-        maxDomains,
         maxLookups,
         includeAttributes
       },
@@ -42479,15 +42940,15 @@ async function buildModelCatalog(authToken, requestUrl) {
       domains,
       lookupTypes,
       warnings: {
-        domainsUnavailable: !domainsResponse.ok,
+        domainsUnavailable: false,
         domainDetailErrors,
         lookupTypesUnavailable: !lookupTypesResponse.ok,
         attributeErrors
       },
       domainEndpoints: {
         version: 1,
-        attempted: domainsResponse.ok,
-        complete: domainsResponse.ok && domainDetailErrors.length === 0
+        attempted: true,
+        complete: domainDetailErrors.length === 0
       }
     }
   };
@@ -44365,11 +44826,7 @@ function defaultRuntimeConfig() {
         enabled: true,
         allowedTools: allMcpToolNames(),
         maxContextBytes: DEFAULT_ASSISTANT_MCP_MAX_CONTEXT_BYTES,
-        timeoutMs: DEFAULT_ASSISTANT_MCP_TIMEOUT_MS,
-        maxClasses: 100,
-        maxDomains: 100,
-        maxRelationDomains: 100,
-        maxCandidateClasses: DEFAULT_ASSISTANT_MCP_MAX_CANDIDATE_CLASSES
+        timeoutMs: DEFAULT_ASSISTANT_MCP_TIMEOUT_MS
       },
       diagnostics: { ...DEFAULT_ASSISTANT_DIAGNOSTICS },
       semanticPlan: {
@@ -44468,42 +44925,46 @@ function assistantLimitConfigValue(limitName, value, fallback, max, options = {}
   };
 }
 
+// A presentation threshold must never truncate data or constrain a shared D2 source.
+// Old configurations stored several independent working sizes; preserve the largest.
 function normalizeExecutionLimitConfig(runtimeConfig) {
-  const defaults = {
-    maxRowsDefault: 500,
-    maxRowsPreviewDefault: 25,
-    maxRowsDataPreviewDefault: 100,
-    maxRowsMax: REPORT_ROW_LIMITS.ordinary,
-    maxPagedRows: REPORT_ROW_LIMITS.paged,
-    reportPageSize: LARGE_TABLE_DEFAULT_PAGE_SIZE,
-    maxRelationsPerCardDefault: 100,
-    maxRelationsPerCardMax: DEFAULT_REPORT_RELATIONS_PER_CARD_MAX,
-    maxSelectionScanRowsDefault: 10000,
-    maxSelectionScanRowsMax: DEFAULT_REPORT_SELECTION_SCAN_ROWS_MAX,
-    maxClassesDefault: 100,
-    maxClassesMax: 500,
-    maxDomainsDefault: 100,
-    maxDomainsMax: 500,
-    maxRestCallsDefault: 250,
-    maxRestCallsMax: 1000,
-    maxTraversalDepthDefault: 1,
-    maxTraversalDepthMax: 5,
-    executionTimeoutMs: DRAFT_PREVIEW_TIMEOUT_MS
+  const source = runtimeConfig?.executionLimits || {};
+  const positive = (value, fallback) => Number.isSafeInteger(value) && value > 0 ? value : fallback;
+  const caps = REPORT_EXECUTION_CAPS;
+  const configured = Math.max(...['maxSelectionScanRowsDefault', 'maxPagedRows', 'maxRowsDefault',
+    'maxRowsPreviewDefault', 'maxRowsDataPreviewDefault'].map((key) => positive(source[key], 0)));
+  const base = positive(source.maxSelectionScanRowsDefault, 0) || positive(source.maxPagedRows, 0)
+    ? configured : Math.max(configured, REPORT_ROW_LIMITS.paged);
+  const scan = Math.min(base, caps.maxSelectionScanRowsMax);
+  const rows = Math.min(scan, caps.maxPagedRows);
+  const rest = Math.min(caps.maxRestCallsMax, Math.max(1000, scan));
+  const relations = Math.min(caps.maxRelationsPerCardMax, scan);
+  return {
+    maxRowsMax: Math.min(positive(source.maxRowsMax, REPORT_ROW_LIMITS.ordinary), caps.maxRowsMax, rows),
+    maxPagedRows: rows, maxRowsDefault: rows, maxRowsPreviewDefault: rows, maxRowsDataPreviewDefault: rows,
+    reportPageSize: normalizeReportPageSize(source.reportPageSize),
+    maxSelectionScanRowsDefault: scan, maxSelectionScanRowsMax: scan,
+    maxRelationsPerCardDefault: relations, maxRelationsPerCardMax: relations,
+    maxClassesDefault: caps.maxClassesMax, maxClassesMax: caps.maxClassesMax,
+    maxDomainsDefault: caps.maxDomainsMax, maxDomainsMax: caps.maxDomainsMax,
+    maxRestCallsDefault: rest, maxRestCallsMax: rest,
+    maxTraversalDepthDefault: Math.min(positive(source.maxTraversalDepthDefault, 1), caps.maxTraversalDepthMax),
+    maxTraversalDepthMax: caps.maxTraversalDepthMax,
+    executionTimeoutMs: Math.min(caps.executionTimeoutMs,
+      Math.max(REPORT_EXECUTION_MIN_TIMEOUT_MS, positive(source.executionTimeoutMs, DRAFT_PREVIEW_TIMEOUT_MS)))
   };
-  const source = runtimeConfig?.executionLimits;
-  const limits = Object.fromEntries(Object.entries(REPORT_EXECUTION_CAPS).map(([key, cap]) => {
-    const value = source?.[key];
-    const configured = Number.isSafeInteger(value) && value > 0 ? value : defaults[key];
-    const min = key === 'executionTimeoutMs' ? REPORT_EXECUTION_MIN_TIMEOUT_MS : 1;
-    return [key, Math.max(min, Math.min(configured, cap))];
-  }));
-  limits.maxPagedRows = Math.max(limits.maxPagedRows, limits.maxRowsMax + 1);
-  for (const [key, maxKey] of Object.entries(REPORT_EXECUTION_DEFAULT_MAX_KEYS)) {
-    limits[key] = Math.min(limits[key], limits[maxKey]);
-  }
-  return limits;
 }
 
+function storedExecutionLimits(limits) {
+  const { maxRowsMax, maxSelectionScanRowsDefault, executionTimeoutMs, reportPageSize, maxTraversalDepthDefault } = limits;
+  return { maxRowsMax, maxSelectionScanRowsDefault, executionTimeoutMs,
+    ...(reportPageSize !== LARGE_TABLE_DEFAULT_PAGE_SIZE ? { reportPageSize } : {}),
+    ...(maxTraversalDepthDefault !== 1 ? { maxTraversalDepthDefault } : {}) };
+}
+
+function reportPageSizeFor(spec, limits) {
+  return normalizeReportPageSize(spec?.result?.presentation?.reportPageSize ?? limits.reportPageSize);
+}
 function normalizeReportPageSize(value) {
   return toPositiveInt(value, LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE);
 }
@@ -44514,16 +44975,17 @@ function validateReportExecutionLimitConfig(runtimeConfig, currentLimits = norma
   if (!requested || typeof requested !== 'object' || Array.isArray(requested)) {
     return [{ path: 'executionLimits', message: 'executionLimits must be an object.' }];
   }
-  const merged = { ...currentLimits, ...requested };
-  const errors = Object.keys(requested).filter((key) => !Object.hasOwn(REPORT_EXECUTION_CAPS, key))
-    .map((key) => ({ path: `executionLimits.${key}`, message: 'Unknown execution limit.' }));
-  const validMaximum = (key) => Number.isSafeInteger(merged[key]) && merged[key] >= 1 && merged[key] <= REPORT_EXECUTION_CAPS[key];
-  for (const [key, cap] of Object.entries(REPORT_EXECUTION_CAPS)) {
-    const maxKey = REPORT_EXECUTION_DEFAULT_MAX_KEYS[key];
-    const max = maxKey && validMaximum(maxKey) ? merged[maxKey] : cap;
-    const min = key === 'executionTimeoutMs' ? REPORT_EXECUTION_MIN_TIMEOUT_MS
-      : key === 'maxPagedRows' && validMaximum('maxRowsMax') ? merged.maxRowsMax + 1 : 1;
-    const value = merged[key];
+  const merged = { ...storedExecutionLimits(currentLimits), ...requested };
+  const errors = [];
+  for (const [key, value] of Object.entries(merged)) {
+    const cap = REPORT_EXECUTION_CAPS[key];
+    if (!Object.hasOwn(REPORT_EXECUTION_CAPS, key)) {
+      errors.push({ path: `executionLimits.${key}`, message: 'Unknown execution limit.' });
+      continue;
+    }
+    const max = key === 'maxRowsMax' && Number.isSafeInteger(merged.maxSelectionScanRowsDefault)
+      ? Math.min(cap, merged.maxSelectionScanRowsDefault, REPORT_EXECUTION_CAPS.maxPagedRows) : cap;
+    const min = key === 'executionTimeoutMs' ? REPORT_EXECUTION_MIN_TIMEOUT_MS : 1;
     if (Number.isSafeInteger(value) && value >= min && value <= max) continue;
     const path = `executionLimits.${key}`;
     errors.push({ path, min, max, message: `${path} must be an integer from ${min} to ${max}.` });
@@ -44610,11 +45072,17 @@ function validateAssistantResponseFormat(runtimeConfig = {}) {
 
 const ASSISTANT_CONFIG_EDITABLE_FIELDS = {
   llm: ['enabled', 'baseUrl', 'model', 'responseFormat', 'maxRequestBytes', 'maxResponseBytes', 'maxTokens'],
-  mcp: ['enabled', 'allowedTools', 'maxContextBytes', 'timeoutMs', 'maxClasses', 'maxDomains', 'maxRelationDomains', 'maxCandidateClasses'],
+  mcp: ['enabled', 'allowedTools', 'maxContextBytes', 'timeoutMs'],
   semanticPlan: ['checkpointTtlSec', 'maxReferencePathDepth'],
   prompt: ['version', 'system', 'objectFlowSemantic', 'objectFlow', 'diagramSemantics', 'diagramBindingIntent',
     'diagramPlacement', 'diagramConnections', 'diagramCritique']
 };
+
+function withoutRetiredMcpCounts(value) {
+  const mcp = { ...value };
+  for (const key of ['maxClasses', 'maxDomains', 'maxRelationDomains', 'maxCandidateClasses']) delete mcp[key];
+  return mcp;
+}
 
 function readAssistantConfigPatch(value) {
   const path = '$.runtimeConfig.assistant';
@@ -44646,6 +45114,16 @@ function readAssistantConfigPatch(value) {
   return { patch, errors };
 }
 
+function mergeAssistantConfigPatch(storedAssistant, patch) {
+  const assistant = { ...storedAssistant };
+  for (const [section, fields] of Object.entries(patch)) {
+    if (Object.hasOwn(assistant, section) && !isRuntimeConfigObject(assistant[section])) return null;
+    assistant[section] = { ...assistant[section], ...fields };
+  }
+  if (isRuntimeConfigObject(assistant.mcp)) assistant.mcp = withoutRetiredMcpCounts(assistant.mcp);
+  return assistant;
+}
+
 function assistantConfigResponseDiagnostics(runtimeConfig) {
   const limits = assistantConfigurationLimitDiagnostics(runtimeConfig);
   return { diagnostics: { limits }, warnings: limits.map((item) => `${item.settingPath}: requested ${item.requested}; effective ${item.effectiveLimit}; ${item.clampedBy}.`),
@@ -44668,7 +45146,7 @@ function mergeRuntimeConfigDefaults(runtimeConfig) {
     assistant: Object.assign({}, defaults.assistant, sourceAssistant, {
       llm: Object.assign({}, defaults.assistant.llm, sourceAssistant.llm || {}),
       diagnostics: Object.fromEntries(Object.entries(defaults.assistant.diagnostics).map(([key, fallback]) => [key, sourceAssistant.diagnostics?.[key] ?? fallback])),
-      mcp: Object.assign({}, defaults.assistant.mcp, sourceAssistant.mcp || {}),
+      mcp: { ...defaults.assistant.mcp, ...withoutRetiredMcpCounts(sourceAssistant.mcp) },
       semanticPlan: Object.assign({}, defaults.assistant.semanticPlan, sourceAssistant.semanticPlan || {}),
       prompt: normalizeAssistantPromptContract(sourcePrompt, defaults.assistant.prompt)
     }),
@@ -44702,6 +45180,7 @@ function sanitizeConfigCard(card, root) {
 function normalizeConfigPayload(body, root, { preservedAssistantDiagnostics } = {}) {
   const runtimeConfig = body.runtimeConfig ?? safeJsonValue(body.RuntimeConfigJson, {});
   const normalizedRuntimeConfig = mergeRuntimeConfigDefaults(runtimeConfig);
+  normalizedRuntimeConfig.executionLimits = storedExecutionLimits(normalizedRuntimeConfig.executionLimits);
   if (preservedAssistantDiagnostics !== undefined) normalizedRuntimeConfig.assistant.diagnostics = preservedAssistantDiagnostics;
   return {
     Code: root,
@@ -44820,7 +45299,7 @@ const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 2;
 const REPORT_CLASS_ACCESS_CACHE = (process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE ?? '1') === '1';
 const REPORT_CLASS_ACCESS_POLICY = 5;
-const REPORT_RUNTIME_RESULT_VERSION = 4;
+const REPORT_RUNTIME_RESULT_VERSION = 6;
 
 function reportCacheTenantConfirmed(sessionData) {
   const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
@@ -45916,17 +46395,16 @@ async function probeTemplateAccess(authToken, spec, params, executionOptions, de
   }
 
   const limits = {
-    maxClasses: Math.min(executionOptions.maxClasses || 100, executionOptions.maxClassesMax || ABSOLUTE_EXECUTION_LIMITS.maxClasses),
-    maxClassesMax: Math.min(executionOptions.maxClassesMax || ABSOLUTE_EXECUTION_LIMITS.maxClasses, ABSOLUTE_EXECUTION_LIMITS.maxClasses),
-    maxDomains: Math.min(executionOptions.maxDomains || 100, executionOptions.maxDomainsMax || ABSOLUTE_EXECUTION_LIMITS.maxDomains),
+    maxClassesMax: REPORT_EXECUTION_CAPS.maxClassesMax,
     maxRows: Math.min(executionOptions.maxRows || 500, executionOptions.maxRowsMax || ABSOLUTE_EXECUTION_LIMITS.maxRows),
-    maxRestCalls: Math.min(executionOptions.maxRestCalls || 250, executionOptions.maxRestCallsMax || ABSOLUTE_EXECUTION_LIMITS.maxRestCalls),
+    maxRestCalls: executionRestCallBudget(executionOptions),
     maxTraversalDepth: Math.min(executionOptions.maxTraversalDepth || ABSOLUTE_EXECUTION_LIMITS.maxTraversalDepth, executionOptions.maxTraversalDepthMax || ABSOLUTE_EXECUTION_LIMITS.maxTraversalDepth),
     traversalDepthDefault: Math.min(executionOptions.traversalDepthDefault || 1, executionOptions.maxTraversalDepthMax || ABSOLUTE_EXECUTION_LIMITS.maxTraversalDepth)
   };
   const effectiveParams = applyTemplateParamDefaults(spec, params);
   const cmdbuildExecRequest = createExecutionRequest(authToken, limits, {
-    deadlineAt: executionOptions.executionDeadlineAt, deadlineTimeoutMs: executionOptions.executionDeadlineTimeoutMs
+    deadlineAt: executionOptions.executionDeadlineAt, deadlineTimeoutMs: executionOptions.executionDeadlineTimeoutMs,
+    restBudget: executionOptions.restBudget, pageMetrics: executionOptions.pageMetrics
   });
   const requireVisibility = config.scopeMode === 'visibilityHash';
   // Only graphs whose data reads are fully covered by the card and class
@@ -45973,17 +46451,16 @@ async function probeTemplateAccess(authToken, spec, params, executionOptions, de
   let visibilityIncomplete = false;
   const selections = dependencyMap && Array.isArray(dependencyMap.selections) ? dependencyMap.selections : [];
 
-  if (requireVisibility) {
-    const maxClasses = Math.max(limits.maxClasses, limits.maxClassesMax);
-    const catalog = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/classes?limit=${maxClasses}&detailed=true`);
-    if (!catalog.ok || catalog.json?.success === false || !Array.isArray(catalog.json?.data)) {
-      return { ok: false, cmdbuildStatus: catalog.statusCode, reason: 'classes_probe_failed' };
+  if (requireVisibility || selections.length) {
+    try {
+      await getExecutionClasses(cmdbuildExecRequest, limits, classesCache, requireVisibility);
+    } catch (error) {
+      if (isPermissionDeniedStatus(error.cmdbuildStatus)) {
+        return { ok: false, cmdbuildStatus: error.cmdbuildStatus, reason: 'classes_probe_failed' };
+      }
+      throw error;
     }
-    visibilityIncomplete = !completeVisibilityPage(catalog);
-    classesCache.loaded = true;
-    classesCache.ok = true;
-    classesCache.classes = readableClassItemsFromResponse(catalog);
-    visibilityParts.push(['catalog', hashJson(classesCache.classes)]);
+    if (requireVisibility) visibilityParts.push(['catalog', hashJson(classesCache.classes)]);
   }
 
   if (!selections.length) {
@@ -45991,7 +46468,7 @@ async function probeTemplateAccess(authToken, spec, params, executionOptions, de
       await executeTemplateSpec(authToken, spec, effectiveParams, {
         ...executionOptions,
         maxRows: 1,
-        maxRestCalls: Math.min(executionOptions.maxRestCalls || 250, 50),
+        maxRestCalls: limits.maxRestCalls,
         dependencyMap,
         skipD2Render: true
       });
@@ -46074,7 +46551,7 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
       (!executionOptions.liveReportExport && normalizePublishConfig(spec).mode === 'staticSnapshot')) return null;
   const mode = enabled && config.scopeMode === 'visibilityHash' ? 'visibilityHash' : 'permissionOnly';
   const request = createExecutionRequest(authToken, {
-    maxRestCalls: executionOptions.maxRestCalls || 250
+    maxRestCalls: executionRestCallBudget(executionOptions)
   }, {
     deadlineAt: executionOptions.executionDeadlineAt,
     deadlineTimeoutMs: executionOptions.executionDeadlineTimeoutMs,
@@ -46091,6 +46568,8 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
   const metadata = new Map();
   const prove = (scoped) => prepareReportClassAccess({
     spec: scoped, params: applyTemplateParamDefaults(scoped, inputParams), mode,
+    maxClasses: REPORT_EXECUTION_CAPS.maxClassesMax, maxDomains: REPORT_EXECUTION_CAPS.maxDomainsMax,
+    assertDeadline: request.assertDeadline,
     allowReportCalls: executionOptions.allowReportCalls === true,
     verifiedD2: (scoped.result?.diagrams || []).every((item) => verifiedDiagrams.has(item)),
     request(path) {
@@ -46125,6 +46604,10 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
           scoped.steps = scope.steps.map(({ step }) => step);
           const candidate = await prove(scoped);
           if (!candidate.ok) {
+            // An unsupported full plan must not mask a denial if the blocks cannot be combined.
+            if (candidate.denied || (canExecuteWithoutProof(proof, config) && !canExecuteWithoutProof(candidate, config))) {
+              proof = candidate;
+            }
             if (!canOmit(candidate)) compatible = false;
             continue;
           }
@@ -46155,6 +46638,8 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
           fields: [...dependencies.fields.values()], fieldCount: dependencies.fields.size,
           unavailableBlocks: tables.length + diagrams.length - hashes.length, allowedDiagrams,
           executionSpec: { ...spec, result, steps: spec.steps.map(({ as }) => steps.get(as)).filter(Boolean) } };
+      } else if (partial) {
+        proof = { ...proof, partial: true };
       }
     }
   }
@@ -46304,12 +46789,18 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       throw snapshotStoreError('runtime_cache_generation_changed', 'The template cache changed during execution. Run the report again.', 409);
     }
   };
-  // A valid report can use an operation that has no provable field lineage yet.
-  // Execute it in this session only, never via the sample-based sharing policy.
+  // Session-only results can still become paged views. Pin their generation
+  // before reading any data, even when we cannot share the result itself.
+  const sessionView = async () => {
+    if (!configuredCache.enabled || options.cacheDisabled || templateEpoch === null) return {};
+    const viewer = { root, template, params, session: sessionData, cacheConfig: configuredCache, templateEpoch };
+    const ack = refresh && await acknowledgePagedViewerRefresh(viewer, executionOptions, forceRefreshRequested, refreshCooldownMs);
+    if (ack?.status === 'refresh-wait') return { ack };
+    const access = { ...await viewerGenerationEvidence(viewer, executionOptions), unverified: true };
+    return { ack, viewEvidence: { templateEpoch, classAccess: access } };
+  };
   if (canExecuteWithoutProof(classAccess, configuredCache)) {
-    const ack = refresh && !options.cacheDisabled && await acknowledgePagedViewerRefresh({
-      root, template, params, session: sessionData, cacheConfig: configuredCache
-    }, executionOptions, forceRefreshRequested, refreshCooldownMs);
+    const { ack, viewEvidence } = await sessionView();
     const cache = unverifiedRuntimeMetadata(configuredCache, classAccess.reason);
     if (ack?.status === 'refresh-wait') return { result: null, cache: { ...cache, ...ack } };
     const result = await executeTemplateSpec(authToken, template.spec, params, {
@@ -46320,13 +46811,15 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     if (refresh && snapshotExecutionIncomplete(result)) {
       throw snapshotStoreError('snapshot_refresh_incomplete', 'The report did not complete; the result was not refreshed.', 422);
     }
-    return { result, cache: { ...cache, ...ack, ...(forceRefreshRequested ? { status: 'force-refresh' } : {}) } };
+    return { result, viewEvidence, cache: { ...cache, ...ack, ...(forceRefreshRequested ? { status: 'force-refresh' } : {}) } };
   }
   if (classAccess && !classAccess.ok) {
     throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
   }
   const tenantUnconfirmed = configuredCache.enabled && configuredCache.shareMode === 'endpoint' && !reportCacheTenantConfirmed(sessionData);
   if (options.cacheDisabled || templateEpoch === null || tenantUnconfirmed) {
+    const { ack, viewEvidence } = await sessionView();
+    if (ack?.status === 'refresh-wait') return { result: null, cache: { enabled: true, ...ack } };
     const result = await executeTemplateSpec(authToken, classAccess?.executionSpec || template.spec, params, {
       ...executionOptions, selectionPlan, ...(classAccess ? { strictDataReads: true } : {})
     });
@@ -46335,8 +46828,8 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       if (classAccess.partial || classAccess.unavailableBlocks) result.reportAccess = reportClassAccessNotice(classAccess);
     }
     await assertCurrentEpoch();
-    return { result, cache: tenantUnconfirmed && !options.cacheDisabled ? {
-      ...unverifiedRuntimeMetadata(configuredCache, 'active_tenant_unconfirmed'), status: refresh ? 'refresh' : 'bypass'
+    return { result, viewEvidence, cache: tenantUnconfirmed && !options.cacheDisabled ? {
+      ...unverifiedRuntimeMetadata(configuredCache, 'active_tenant_unconfirmed'), ...ack, status: refresh ? 'refresh' : 'bypass'
     } : null };
   }
   if (classAccess) {
@@ -46358,7 +46851,8 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     }
     const status = refresh ? (forceRefreshRequested ? 'force-refresh' : 'refresh') : outcome.status;
     const cache = { ...verifiedRuntimeMetadata(outcome, viewer), ...common, ...ack, status };
-    return { result, cache };
+    return { result, cache, viewEvidence: { templateEpoch, classAccess: outcome.access,
+      expiresAt: outcome.expiresAt, tableCache: outcome.tableCache, pageEvidence: pageCacheMetadata(outcome) } };
   }
   const reportSourceCache = createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
     refresh, forceRefresh: forceRefreshRequested, cooldownMs: refreshCooldownMs, deadlineAt: executionOptions.executionDeadlineAt,
@@ -46480,6 +46974,8 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   let entry = cached.value?.expiresAt > now &&
     await sharedReportSourcesCurrent(cached.value.sharedSourceRefs, executionOptions.executionDeadlineAt) ? cached.value : null;
   const cacheMeta = (entry, status, at, backend) => {
+    if (entry.incomplete) return { enabled: true, status: 'bypass', reason: 'incomplete',
+      configuredScopeMode, scope: 'disabled', scopeMode: 'disabled', allowManualRefresh: templateCacheConfig.allowManualRefresh };
     const next = entry.sourceRefresh?.scope === reportSourceCache?.scope ? entry.sourceRefresh?.nextRefreshAllowedAt : null;
     return runtimeCacheMeta(entry, status, at, {
       backend,
@@ -46487,6 +46983,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       ...(sourceOwnsCooldown ? { nextRefreshAllowedAt: next || null, refreshAllowed: !(Date.parse(next) > at) } : {})
     });
   };
+  const entryViewEvidence = () => ({ templateEpoch, expiresAt: entry.expiresAt, sharedSourceRefs: entry.sharedSourceRefs });
   const serveHit = async () => {
     // Updating the last-read cooldown is unnecessary when the source owns it.
     // A private relation hit must never restore a concurrent refresh's old entry.
@@ -46502,6 +46999,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     await serveHit();
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
+      viewEvidence: entryViewEvidence(),
       cache: {
         ...cacheMeta(entry, 'hit', now, cached.backend),
         message: 'Manual refresh is disabled for this template cache.'
@@ -46524,6 +47022,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     await serveHit();
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
+      viewEvidence: entryViewEvidence(),
       cache: cacheMeta(entry, 'hit', now, cached.backend)
     };
   }
@@ -46534,6 +47033,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     entry.lastServedAt = Date.now();
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
+      viewEvidence: entryViewEvidence(),
       cache: cacheMeta(entry, 'joined', Date.now(), entry.cacheBackend || 'memory')
     };
   }
@@ -46600,7 +47100,8 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       allowManualRefresh: templateCacheConfig.allowManualRefresh
     };
     const storageTtlMs = expiresAt - Date.now();
-    if (storageTtlMs <= 0 || reportSourceCache?.skipResultCache === true) {
+    if (snapshotExecutionIncomplete(result)) newEntry.incomplete = true;
+    if (newEntry.incomplete || storageTtlMs <= 0 || reportSourceCache?.skipResultCache === true) {
       newEntry.cacheBackend = cached.backend;
       if (relationSensitive) {
         const current = REDIS_ENABLED ? await runtimeRelationCacheCommand('read', "return redis.call('GET', KEYS[1])",
@@ -46627,6 +47128,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     await assertCurrentEpoch();
     return {
       result: cloneJsonValueServer(entry.result, { tables: [] }),
+      viewEvidence: entryViewEvidence(),
       cache: cacheMeta(entry, refresh ? refreshStatus : 'miss', Date.now(), entry.cacheBackend || 'memory')
     };
   } finally {
@@ -47830,7 +48332,6 @@ function normalizeAssistantRuntimeConfig(runtimeConfig) {
   const rawMcp = rawAssistant.mcp && typeof rawAssistant.mcp === 'object' && !Array.isArray(rawAssistant.mcp) ? rawAssistant.mcp : {};
   const rawSemanticPlan = rawAssistant.semanticPlan && typeof rawAssistant.semanticPlan === 'object' && !Array.isArray(rawAssistant.semanticPlan) ? rawAssistant.semanticPlan : {};
   const merged = mergeRuntimeConfigDefaults(runtimeConfig || defaultRuntimeConfig());
-  const executionLimits = normalizeExecutionLimitConfig(merged);
   const assistant = merged.assistant || defaultRuntimeConfig().assistant;
   const mcp = assistant.mcp && typeof assistant.mcp === 'object' && !Array.isArray(assistant.mcp) ? assistant.mcp : {};
   const allowedExplicit = Object.prototype.hasOwnProperty.call(rawMcp, 'allowedTools');
@@ -47860,38 +48361,6 @@ function normalizeAssistantRuntimeConfig(runtimeConfig) {
     ASSISTANT_LLM_MAX_RESPONSE_BYTES_ABSOLUTE,
     { min: 64 * 1024, clampedBy: 'CMDP_ASSISTANT_LLM_MAX_RESPONSE_BYTES_ABSOLUTE', tool: 'assistant.llm' }
   );
-  const maxClassesConfig = assistantLimitConfigValue(
-    'maxClasses',
-    Object.prototype.hasOwnProperty.call(rawMcp, 'maxClasses') ? mcp.maxClasses : undefined,
-    executionLimits.maxClassesDefault,
-    ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE,
-    { clampedBy: 'CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE' }
-  );
-  const maxClasses = maxClassesConfig.value;
-  const maxDomainsConfig = assistantLimitConfigValue(
-    'maxDomains',
-    Object.prototype.hasOwnProperty.call(rawMcp, 'maxDomains') ? mcp.maxDomains : undefined,
-    executionLimits.maxDomainsDefault,
-    ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE,
-    { clampedBy: 'CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE' }
-  );
-  const maxDomains = maxDomainsConfig.value;
-  const maxRelationDomainsConfig = assistantLimitConfigValue(
-    'maxRelationDomains',
-    Object.prototype.hasOwnProperty.call(rawMcp, 'maxRelationDomains') ? mcp.maxRelationDomains : undefined,
-    maxDomains,
-    ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE,
-    { clampedBy: 'CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE' }
-  );
-  const maxRelationDomains = maxRelationDomainsConfig.value;
-  const maxCandidateClassesConfig = assistantLimitConfigValue(
-    'maxCandidateClasses',
-    mcp.maxCandidateClasses,
-    DEFAULT_ASSISTANT_MCP_MAX_CANDIDATE_CLASSES,
-    maxClasses,
-    { clampedBy: 'assistant.mcp.maxClasses' }
-  );
-  const maxCandidateClasses = maxCandidateClassesConfig.value;
   const maxContextBytesConfig = assistantLimitConfigValue(
     'maxContextBytes',
     mcp.maxContextBytes,
@@ -47921,10 +48390,6 @@ function normalizeAssistantRuntimeConfig(runtimeConfig) {
     { clampedBy: 'CMDP_ASSISTANT_REFERENCE_PATH_MAX_DEPTH_ABSOLUTE' }
   );
   const limitConfig = {
-    maxClasses: maxClassesConfig.detail,
-    maxDomains: maxDomainsConfig.detail,
-    maxRelationDomains: maxRelationDomainsConfig.detail,
-    maxCandidateClasses: maxCandidateClassesConfig.detail,
     maxContextBytes: maxContextBytesConfig.detail,
     timeoutMs: timeoutMsConfig.detail,
     semanticPlanCheckpointTtlSec: checkpointTtlSecConfig.detail,
@@ -47950,10 +48415,6 @@ function normalizeAssistantRuntimeConfig(runtimeConfig) {
       invalidAllowedTools,
       maxContextBytes: maxContextBytesConfig.value,
       timeoutMs: timeoutMsConfig.value,
-      maxClasses,
-      maxDomains,
-      maxRelationDomains,
-      maxCandidateClasses,
       limitConfig,
       limitClamps
     },
@@ -48197,7 +48658,7 @@ function mcpResultEnvelope(value, metadata) {
     : { items: Array.isArray(value) ? value : [value] };
   return {
     ...payload,
-    complete: metadata.complete,
+    complete: metadata.complete && payload.complete !== false,
     nextCursor: metadata.complete ? null : metadata.nextCursor,
     catalogRevision: metadata.catalogRevision,
     evidence: {
@@ -48224,7 +48685,10 @@ function boundedMcpText(value, maxBytes) {
     returnedBytes: 0,
     maxBytes: limit
   });
-  let text = JSON.stringify(envelope, null, 2);
+  let text = JSON.stringify(envelope);
+  envelope.evidence.returnedBytes = Buffer.byteLength(text);
+  text = JSON.stringify(envelope);
+  const requiredBytes = Buffer.byteLength(text);
   while (Buffer.byteLength(text) > limit && (arrayLimit > 1 || stringLimit > 64)) {
     arrayLimit = Math.max(1, Math.floor(arrayLimit / 2));
     stringLimit = Math.max(64, Math.floor(stringLimit / 2));
@@ -48237,7 +48701,7 @@ function boundedMcpText(value, maxBytes) {
       returnedBytes: 0,
       maxBytes: limit
     });
-    text = JSON.stringify(envelope, null, 2);
+    text = JSON.stringify(envelope);
   }
   if (Buffer.byteLength(text) > limit) {
     envelope = mcpResultEnvelope({}, {
@@ -48248,26 +48712,26 @@ function boundedMcpText(value, maxBytes) {
       returnedBytes: 0,
       maxBytes: limit
     });
-    text = JSON.stringify(envelope, null, 2);
+    text = JSON.stringify(envelope);
   }
   for (let attempt = 0; attempt < 4; attempt += 1) {
     const returnedBytes = Buffer.byteLength(text);
     if (envelope.evidence.returnedBytes === returnedBytes) break;
     envelope.evidence.returnedBytes = returnedBytes;
-    text = JSON.stringify(envelope, null, 2);
+    text = JSON.stringify(envelope);
   }
   return {
     text,
     value: envelope,
-    truncated: envelope.complete === false,
-    bytes,
+    truncated: compacted !== value || envelope.nextCursor !== null,
+    bytes, requiredBytes,
     returnedBytes: envelope.evidence.returnedBytes,
     limit
   };
 }
 
 function mcpTimeoutMs(config) {
-  return Math.max(1000, Math.min(60000, Number(config && config.mcp && config.mcp.timeoutMs || 10000) || 10000));
+  return Math.max(1000, Math.min(ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE, Number(config?.mcp?.timeoutMs) || DEFAULT_ASSISTANT_MCP_TIMEOUT_MS));
 }
 
 function withMcpTimeout(promise, config, toolName, timeoutMs) {
@@ -48325,113 +48789,69 @@ function classNamesFromTemplateSpec(spec) {
 }
 
 async function mcpReadModelSummary(authToken, args, config, options = {}) {
-  const mcp = config && config.mcp ? config.mcp : normalizeAssistantRuntimeConfig(defaultRuntimeConfig()).mcp;
-  const requestedClasses = Number(args && args.maxClasses || mcp.maxClasses);
-  const requestedDomains = Number(args && args.maxDomains || mcp.maxDomains);
-  const maxClasses = toPositiveInt(requestedClasses, mcp.maxClasses, mcp.maxClasses);
-  const maxDomains = toPositiveInt(requestedDomains, mcp.maxDomains, mcp.maxDomains);
-  const deadlineAt = options.deadlineAt || Date.now() + mcpTimeoutMs(config);
-  const requestOptions = { deadlineAt, deadlineTimeoutMs: mcpTimeoutMs(config) };
-  const classItems = [];
-  const seen = new Set();
-  let total = null;
-  let complete = false;
-  let reason = 'maxClasses';
-  let pages = 0;
-  let fetched = 0;
-  while (fetched < maxClasses) {
-    if (Date.now() >= deadlineAt) { reason = 'timeout'; break; }
-    try {
-      const response = await cmdbuildRequest(`/cmdbuild/services/rest/v3/classes?limit=${maxClasses - fetched}&start=${fetched}&detailed=true`, authToken, requestOptions);
-      if (!response.ok) {
-        reason = [401, 403].includes(response.statusCode) ? 'permission' : 'requestFailed';
-        break;
-      }
-      pages += 1;
-      if (!Array.isArray(response.json?.data)) { reason = 'incomplete'; break; }
-      total = responseTotalCount(response) ?? total;
-      const page = responseDataArray(response).slice(0, maxClasses - fetched);
-      if (!page.length) {
-        complete = total === null || classItems.length >= total;
-        reason = complete ? '' : 'incomplete';
-        break;
-      }
-      fetched += page.length;
-      const newItems = page.filter((item) => {
-        if (!item || !isCmdbuildIdentifierText(item.name) || seen.has(item.name)) return false;
-        seen.add(item.name);
-        return true;
-      });
-      classItems.push(...newItems);
-      if (!newItems.length) { reason = 'incomplete'; break; }
-      if (total !== null && classItems.length >= total) { complete = true; reason = ''; break; }
-    } catch (error) {
-      reason = Date.now() >= deadlineAt || /timeout/i.test(String(error && (error.code || error.message))) ? 'timeout' : 'requestFailed';
-      break;
-    }
-  }
-  let domains;
+  const timeoutMs = mcpTimeoutMs(config);
+  const deadlineAt = options.deadlineAt || Date.now() + timeoutMs;
+  const internal = options.internal === true;
+  let catalog;
   try {
-    domains = Date.now() < deadlineAt
-      ? await cmdbuildRequest(`/cmdbuild/services/rest/v3/domains?limit=${maxDomains}`, authToken, requestOptions)
-      : null;
-  } catch { domains = null; }
-  const visibleClasses = classItems.filter(assistantClassMetadataReadable).map(assistantClassMetadataSummary);
-  const domainItems = responseDataArray(domains).slice(0, maxDomains);
+    if (Date.now() >= deadlineAt) throw new Error('MCP catalog timeout');
+    catalog = await readAssistantCatalog(authToken, {
+      root: options.root, deadlineAt, timeoutMs, includeClasses: options.includeClasses !== false
+    });
+  } catch (error) {
+    const timeout = Date.now() >= deadlineAt || /timeout/i.test(String(error.code || error.message));
+    const reason = timeout ? 'timeout' : [401, 403].includes(error.cmdbuildStatus) ? 'permission' : 'incomplete';
+    return {
+      complete: false, classes: [], domains: [],
+      classCatalog: { fetched: 0, visible: 0, total: null, complete: false, reason },
+      limits: [assistantLimitDiagnostic({ source: 'mcp', tool: 'cmdbuild_model_summary',
+        limitName: timeout ? 'timeoutMs' : 'catalog', limit: timeout ? timeoutMs : 0,
+        reason, timeout, complete: false, limitHit: true, ...(error.diagnostics?.limits?.[0] || {}) })]
+    };
+  }
+  const visibleClasses = catalog.classes.filter(assistantClassMetadataReadable);
+  const visibleDomains = catalog.domains.filter(assistantClassMetadataReadable);
+  const limits = [];
+  const select = (items, key, cap) => {
+    if (internal) return items;
+    const limit = toPositiveInt(args?.[key], Math.min(100, cap), cap);
+    limits.push(assistantLimitDiagnostic({ source: 'mcp', tool: 'cmdbuild_model_summary',
+      limitName: key, limit, absoluteCap: cap, returned: Math.min(items.length, limit),
+      total: items.length, complete: items.length <= limit, truncated: items.length > limit }));
+    return items.slice(0, limit);
+  };
+  const classes = select(visibleClasses, 'maxClasses', ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE)
+    .map(assistantClassMetadataSummary);
+  const domains = select(visibleDomains, 'maxDomains', ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE);
   return {
+    complete: classes.length === visibleClasses.length && domains.length === visibleDomains.length,
     classCatalog: {
-      fetched, visible: visibleClasses.length, total, pages, complete, reason,
-      denied: classItems.filter((item) => item && !assistantClassMetadataReadable(item)).length
+      fetched: catalog.classes.length, visible: visibleClasses.length, total: catalog.classes.length,
+      complete: classes.length === visibleClasses.length, reason: classes.length < visibleClasses.length ? 'maxClasses' : '',
+      denied: catalog.classes.length - visibleClasses.length, ...catalog.classCatalog,
+      source: catalog.source, elapsedMs: catalog.elapsedMs
     },
-    limits: [
-      { ...assistantLimitDiagnostic({
-        source: 'mcp',
-        tool: 'cmdbuild_model_summary',
-        limitName: 'maxClasses',
-        rawConfigured: mcp.limitConfig && mcp.limitConfig.maxClasses && mcp.limitConfig.maxClasses.rawConfigured,
-        configuredLimit: mcp.maxClasses,
-        effectiveLimit: mcp.maxClasses,
-        requested: requestedClasses,
-        limit: maxClasses,
-        absoluteCap: ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE,
-        returned: classItems.length,
-        total,
-        limitHit: !complete,
-        timeout: reason === 'timeout',
-        reason
-      }), complete, limitHit: reason === 'maxClasses' },
-      assistantLimitDiagnostic({
-        source: 'mcp',
-        tool: 'cmdbuild_model_summary',
-        limitName: 'maxDomains',
-        rawConfigured: mcp.limitConfig && mcp.limitConfig.maxDomains && mcp.limitConfig.maxDomains.rawConfigured,
-        configuredLimit: mcp.maxDomains,
-        effectiveLimit: mcp.maxDomains,
-        requested: requestedDomains,
-        limit: maxDomains,
-        absoluteCap: ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE,
-        returned: domainItems.length,
-        total: responseTotalCount(domains),
-        limitHit: !domains || !domains.ok,
-        reason: !domains || !domains.ok ? 'domains-unavailable' : ''
-      })
-    ],
-    classes: visibleClasses,
-    domains: domainItems.map((item) => ({
-      name: item.name || '',
+    limits, classes,
+    domains: domains.map((item) => ({
+      name: item.name,
       description: item._description_translation || item.description || '',
       directDescription: item._descriptionDirect_translation || item.descriptionDirect || item.directDescription || '',
       inverseDescription: item._descriptionInverse_translation || item.descriptionInverse || item.inverseDescription || '',
       source: item.source || '',
       destination: item.destination || '',
-      cardinality: item.cardinality || ''
+      cardinality: item.cardinality || '',
+      ...(internal ? {
+        sources: item.sources, destinations: item.destinations,
+        disabledSourceDescendants: item.disabledSourceDescendants,
+        disabledDestinationDescendants: item.disabledDestinationDescendants
+      } : {})
     }))
   };
 }
 
-async function mcpReadClassFields(authToken, args) {
+async function mcpReadClassFields(authToken, args, requestOptions) {
   const className = validateCmdbuildIdentifier(args && args.className, 'className');
-  const attrs = await readCmdbuildClassAttributes(authToken, className);
+  const attrs = await readCmdbuildClassAttributes(authToken, className, { requestOptions });
   if (!attrs.response.ok) throw new Error(`CMDBuild class attributes request failed with status ${attrs.response.statusCode}.`);
   return {
     className,
@@ -48455,55 +48875,66 @@ async function mcpReadClassFields(authToken, args) {
   };
 }
 
-async function mcpReadRelationHints(authToken, args, config) {
+async function mcpReadRelationHints(authToken, args, config, options = {}) {
   const sourceClass = args && args.sourceClass ? validateCmdbuildIdentifier(args.sourceClass, 'sourceClass') : '';
   const targetClass = args && args.targetClass ? validateCmdbuildIdentifier(args.targetClass, 'targetClass') : '';
   const requestedDomainNames = uniqueStrings(Array.isArray(args && args.domainNames) ? args.domainNames : [])
     .filter((name) => isCmdbuildIdentifierText(name));
-  const mcp = config && config.mcp ? config.mcp : normalizeAssistantRuntimeConfig(defaultRuntimeConfig()).mcp;
-  const requestedDomains = Number(args && args.maxDomains || mcp.maxRelationDomains || mcp.maxDomains);
-  const maxDomains = toPositiveInt(requestedDomains, mcp.maxRelationDomains || mcp.maxDomains, mcp.maxRelationDomains || mcp.maxDomains);
-  const domains = await cmdbuildRequest(`/cmdbuild/services/rest/v3/domains?limit=${maxDomains}`, authToken);
-  if (!domains.ok) throw new Error(`CMDBuild domains request failed with status ${domains.statusCode}.`);
-  const domainItems = responseDataArray(domains);
-  const selectedDomainItems = requestedDomainNames.length
-    ? domainItems.filter((item) => requestedDomainNames.includes(String(item && item.name || ''))).slice(0, maxDomains)
-    : domainItems.slice(0, maxDomains);
-  const detailed = await Promise.all(selectedDomainItems.map(async (item) => {
-    const name = String(item && item.name || '').trim();
-    if (!name) return item;
-    const response = await cmdbuildRequest(`/cmdbuild/services/rest/v3/domains/${encodeURIComponent(name)}`, authToken);
-    if (!response.ok || !response.json || !response.json.data || typeof response.json.data !== 'object') return item;
-    return response.json.data;
-  }));
-  const endpointClasses = (item, side) => uniqueStrings([
-    item && item[side],
-    ...(Array.isArray(item && item[`${side}s`]) ? item[`${side}s`] : [])
-  ]);
-  const matchesEndpoint = (item, className) => !className || endpointClasses(item, 'source').includes(className) || endpointClasses(item, 'destination').includes(className);
-  const filtered = detailed.filter((item) => {
-    if (!item) return false;
-    if (sourceClass && !matchesEndpoint(item, sourceClass)) return false;
-    if (targetClass && !matchesEndpoint(item, targetClass)) return false;
-    return true;
-  }).slice(0, maxDomains);
+  const timeoutMs = mcpTimeoutMs(config);
+  const deadlineAt = options.deadlineAt || Date.now() + timeoutMs;
+  const summary = options.summary || await mcpReadModelSummary(authToken, {}, config, {
+    root: options.root, deadlineAt, internal: true,
+    includeClasses: !config?.mcp?.allowedTools || config.mcp.allowedTools.includes('cmdbuild_model_summary')
+  });
+  const names = new Set(requestedDomainNames);
+  const helpers = assistantRelationClassHelpers({ result: summary });
+  const matches = (domain) => {
+    const allows = (side, name) => !name || helpers.endpointAllows(domain, side, name);
+    return allows('source', sourceClass) && allows('destination', targetClass)
+      || allows('destination', sourceClass) && allows('source', targetClass);
+  };
+  const candidates = summary.domains.filter((domain) =>
+    (!names.size || names.has(domain.name)) && matches(domain));
+  const cap = ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE;
+  const limit = options.internal ? candidates.length : toPositiveInt(args.maxDomains, Math.min(100, cap), cap);
+  let complete = summary.complete !== false && candidates.length <= limit;
+  const unavailable = [];
+  const detailed = await mapLimit(candidates.slice(0, limit), 5, async (item) => {
+    if (Date.now() >= deadlineAt) throw Object.assign(new Error('MCP deadline reached'), { code: 'mcp_tool_timeout' });
+    const failed = (reason) => {
+      complete = false;
+      unavailable.push({ name: item.name, reason });
+      return null;
+    };
+    let response;
+    try {
+      response = await cmdbuildRequest('/cmdbuild/services/rest/v3/domains/' + encodeURIComponent(item.name),
+        authToken, { deadlineAt, deadlineTimeoutMs: timeoutMs });
+    } catch (error) {
+      if (!options.internal || Date.now() >= deadlineAt) throw error;
+      return failed(/timeout/i.test(String(error.code)) ? 'timeout' : 'missingDomain');
+    }
+    if (!response.ok || !response.json?.data || typeof response.json.data !== 'object' || Array.isArray(response.json.data)) {
+      return failed([401, 403].includes(response.statusCode) ? 'permission' : 'missingDomain');
+    }
+    const domain = { ...item, ...response.json.data };
+    if (domain.name !== item.name) return failed('missingDomain');
+    if (!assistantClassMetadataReadable(domain)) return failed('permission');
+    return matches(domain) ? domain : null;
+  });
+  const filtered = detailed.filter(Boolean);
+  const endpointClasses = assistantRelationEndpointClasses;
   return {
-    sourceClass,
-    targetClass,
+    sourceClass, targetClass, complete,
+    ...(options.internal && unavailable.length ? { unavailable } : {}),
     limits: [
-      assistantLimitDiagnostic({
-        source: 'mcp',
-        tool: 'cmdbuild_relation_hints',
-        limitName: 'maxRelationDomains',
-        rawConfigured: mcp.limitConfig && mcp.limitConfig.maxRelationDomains && mcp.limitConfig.maxRelationDomains.rawConfigured,
-        configuredLimit: mcp.maxRelationDomains || mcp.maxDomains,
-        effectiveLimit: mcp.maxRelationDomains || mcp.maxDomains,
-        requested: requestedDomains,
-        limit: maxDomains,
-        absoluteCap: ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE,
-        returned: selectedDomainItems.length,
-        total: requestedDomainNames.length ? requestedDomainNames.length : responseTotalCount(domains)
-      })
+      ...(summary.limits || []),
+      ...(!options.internal || !complete ? [assistantLimitDiagnostic({
+        source: 'mcp', tool: 'cmdbuild_relation_hints', limitName: complete || candidates.length > limit ? 'maxDomains' : 'domainDetails',
+        limit, absoluteCap: options.internal ? undefined : cap, returned: filtered.length, total: candidates.length,
+        complete, limitHit: !complete, truncated: candidates.length > limit,
+        reason: complete ? '' : candidates.length > limit ? 'output' : 'incomplete'
+      })] : [])
     ],
     domains: filtered.map((item) => ({
       name: item.name || '',
@@ -48525,12 +48956,12 @@ async function mcpReadRelationHints(authToken, args, config) {
   };
 }
 
-async function callMcpTool(authToken, name, args, config) {
+async function callMcpTool(authToken, name, args, config, options = {}) {
   const capture = assistantTraceContext.getStore();
   const span = startAssistantSpan('mcp', name);
   if (capture) capture.mcpDepth = (capture.mcpDepth || 0) + 1;
   try {
-    const result = await callMcpToolUntraced(authToken, name, args, config);
+    const result = await callMcpToolUntraced(authToken, name, args, config, options);
     finishAssistantSpan(span, { request: args, response: result });
     return result;
   } catch (error) {
@@ -48539,7 +48970,7 @@ async function callMcpTool(authToken, name, args, config) {
   } finally { if (capture) capture.mcpDepth -= 1; }
 }
 
-async function callMcpToolUntraced(authToken, name, args, config) {
+async function callMcpToolUntraced(authToken, name, args, config, options = {}) {
   const configured = config && config.mcp && Array.isArray(config.mcp.allowedTools) ? config.mcp.allowedTools : allMcpToolNames();
   const allowed = new Set(configured);
   if (!allowed.has(name)) {
@@ -48548,16 +48979,18 @@ async function callMcpToolUntraced(authToken, name, args, config) {
     throw error;
   }
   validateMcpToolArguments(name, args || {});
-  if (name === 'cmdbuild_model_summary') return mcpReadModelSummary(authToken, args || {}, config);
-  if (name === 'cmdbuild_class_fields') return mcpReadClassFields(authToken, args || {});
-  if (name === 'cmdbuild_relation_hints') return mcpReadRelationHints(authToken, args || {}, config);
+  if (name === 'cmdbuild_model_summary') return mcpReadModelSummary(authToken, args || {}, config, options);
+  if (name === 'cmdbuild_class_fields') return mcpReadClassFields(authToken, args || {}, {
+    deadlineAt: options.deadlineAt || Date.now() + mcpTimeoutMs(config), deadlineTimeoutMs: mcpTimeoutMs(config)
+  });
+  if (name === 'cmdbuild_relation_hints') return mcpReadRelationHints(authToken, args || {}, config, options);
   if (name === 'cmdbuild_template_context') return templateContextSummary(args && (args.currentSpec || args.spec));
   const error = new Error(`Unknown MCP tool: ${name}`);
   error.code = 'mcp_tool_unknown';
   throw error;
 }
 
-async function handleMcpJsonRpc(authToken, body, config) {
+async function handleMcpJsonRpc(authToken, body, config, root) {
   const id = body && Object.prototype.hasOwnProperty.call(body, 'id') ? body.id : null;
   const method = String(body && body.method || '');
   if (method === 'initialize') {
@@ -48575,7 +49008,7 @@ async function handleMcpJsonRpc(authToken, body, config) {
     const name = String(params.name || '');
     const args = params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments) ? params.arguments : {};
     try {
-      const result = await withMcpTimeout(callMcpTool(authToken, name, args, config), config, name);
+      const result = await withMcpTimeout(callMcpTool(authToken, name, args, config, { root }), config, name);
       const bounded = boundedMcpText(result, config && config.mcp && config.mcp.maxContextBytes);
       const limitDiagnostics = collectAssistantLimitDiagnostics(result);
       addAssistantLimitDiagnostics(limitDiagnostics, (config && config.mcp && config.mcp.limitClamps || []).concat(config && config.llm && config.llm.limitClamps || []));
@@ -48609,54 +49042,116 @@ async function handleMcpJsonRpc(authToken, body, config) {
   return mcpJsonRpcError(id, -32601, `Unsupported MCP method: ${method}`);
 }
 
-function assistantMcpRelationPathHints(results, classNames) {
-  const summary = (results || []).find((item) => item && item.tool === 'cmdbuild_model_summary' && item.ok && item.result);
-  const relationHints = (results || []).find((item) => item && item.tool === 'cmdbuild_relation_hints' && item.ok && item.result);
-  const domainsByName = new Map((relationHints && Array.isArray(relationHints.result && relationHints.result.domains) ? relationHints.result.domains : [])
-    .map((domain) => [String(domain && domain.name || ''), domain])
-    .filter(([name]) => name));
-  const candidates = uniqueStrings(classNames || []);
-  if (!domainsByName.size || candidates.length < 2) return [];
-  const helpers = assistantRelationClassHelpers(summary);
-  const paths = [];
-  const seen = new Set();
-  for (const sourceClass of candidates) {
-    for (const targetClass of candidates) {
-      if (sourceClass === targetClass) continue;
-      for (const path of assistantRelationPathCandidates(domainsByName, sourceClass, targetClass, helpers)) {
-        const key = [path.domain, path.direction, path.sourceClass, path.targetClass].join(':');
-        if (seen.has(key)) continue;
-        seen.add(key);
-        paths.push(path);
+// Visit each eligible class/domain side only once, in class relevance order.
+// Returning false skips all remaining classes, including dense descendant sets.
+function assistantRelationMemberships(summary, domains, classes, budget, visit) {
+  const parents = assistantRelationClassHelpers({ result: summary }).classParents;
+  const endpoints = new Map();
+  const expired = () => budget.deadlineAt && Date.now() >= budget.deadlineAt;
+  for (const domain of domains) {
+    if (expired()) { budget.timedOut = true; return; }
+    const state = { domain, source: [], destination: [] };
+    for (const side of ['source', 'destination']) {
+      const disabled = side === 'source' ? domain.disabledSourceDescendants : domain.disabledDestinationDescendants;
+      const member = { state, side, disabled: new Set(Array.isArray(disabled) ? disabled : []) };
+      for (const endpoint of assistantRelationEndpointClasses(domain, side)) {
+        if (!endpoints.has(endpoint)) endpoints.set(endpoint, []);
+        endpoints.get(endpoint).push(member);
       }
     }
   }
-  return paths;
-}
-
-function assistantRelationDomainNamesForClasses(modelSummary, classNames) {
-  const summary = modelSummary && typeof modelSummary === 'object' ? modelSummary : {};
-  const classes = uniqueStrings(classNames || []);
-  const domains = Array.isArray(summary.domains) ? summary.domains : [];
-  if (classes.length < 2 || !domains.length) return [];
-  const helpers = assistantRelationClassHelpers({ result: summary });
-  const names = [];
-  for (const sourceClass of classes) {
-    for (const targetClass of classes) {
-      if (sourceClass === targetClass) continue;
-      domains.forEach((domain) => {
-        const direct = helpers.endpointAllows(domain, 'source', sourceClass) && helpers.endpointAllows(domain, 'destination', targetClass);
-        const inverse = helpers.endpointAllows(domain, 'destination', sourceClass) && helpers.endpointAllows(domain, 'source', targetClass);
-        if ((direct || inverse) && isCmdbuildIdentifierText(domain && domain.name)) names.push(domain.name);
-      });
+  for (const [index, name] of classes.entries()) {
+    const ancestors = new Set();
+    const seen = new Set();
+    for (let ancestor = name; ancestor && !ancestors.has(ancestor); ancestor = parents.get(ancestor)) {
+      if (expired()) { budget.timedOut = true; return; }
+      ancestors.add(ancestor);
+      for (const member of endpoints.get(ancestor) || []) {
+        if (seen.has(member) || member.disabled.has(name)) continue;
+        seen.add(member);
+        if (visit(member.state, member.side, name, index) === false) return;
+      }
     }
   }
-  return uniqueStrings(names);
+}
+
+function assistantMcpRelationPathHints(results, classNames, budget = {}) {
+  const summary = assistantMcpResult(results, 'cmdbuild_model_summary');
+  const hints = assistantMcpResult(results, 'cmdbuild_relation_hints');
+  const domains = new Map((hints?.domains || []).filter((item) => item?.name).map((item) => [item.name, item]));
+  const classes = uniqueStrings(classNames || []);
+  if (!domains.size || classes.length < 2) return [];
+  const paths = [];
+  let bytes = 0;
+  let previousIndex = -1;
+  let prefixLength = 0;
+  assistantRelationMemberships(summary, domains.values(), classes, budget, (state, side, name, index) => {
+    if (index !== previousIndex) {
+      previousIndex = index;
+      prefixLength = paths.length;
+    }
+    const { domain } = state;
+    for (const other of state[side === 'source' ? 'destination' : 'source']) {
+      if (other === name) continue;
+      if (budget.deadlineAt && Date.now() >= budget.deadlineAt) { budget.timedOut = true; return false; }
+      const sourceClass = side === 'source' ? name : other;
+      const targetClass = side === 'source' ? other : name;
+      const forward = { domain: domain.name, direction: 'source', sourceClass, targetClass,
+        sourceRoot: domain.source || '', targetRoot: domain.destination || '' };
+      const inverse = { domain: domain.name, direction: 'destination', sourceClass: targetClass, targetClass: sourceClass,
+        sourceRoot: forward.targetRoot, targetRoot: forward.sourceRoot };
+      bytes += Buffer.byteLength(JSON.stringify(forward)) + Buffer.byteLength(JSON.stringify(inverse)) + 2;
+      // Paths alone cannot fit. Roll back the entire class, never a single direction.
+      if (bytes > budget.maxBytes) {
+        paths.length = prefixLength;
+        budget.prefix = index;
+        return false;
+      }
+      paths.push(forward, inverse);
+    }
+    state[side].push(name);
+  });
+  const rank = new Map(classes.map((name, index) => [name, index]));
+  const order = new Map([...domains.keys()].map((name, index) => [name, index]));
+  return paths.sort((a, b) => rank.get(a.sourceClass) - rank.get(b.sourceClass)
+    || rank.get(a.targetClass) - rank.get(b.targetClass) || order.get(a.domain) - order.get(b.domain)
+    || (a.direction === b.direction ? 0 : a.direction === 'source' ? -1 : 1));
+}
+
+function assistantRelationDomainNamesForClasses(modelSummary, classNames, budget = {}) {
+  const classes = uniqueStrings(classNames || []);
+  if (classes.length < 2 || !modelSummary?.domains?.length) return [];
+  const matches = new Set();
+  assistantRelationMemberships(modelSummary, modelSummary.domains, classes, budget, (state, side, name) => {
+    if (matches.has(state.domain)) return;
+    const opposite = state[side === 'source' ? 'destination' : 'source'][0];
+    if (opposite && opposite !== name) matches.add(state.domain);
+    if (!state[side].length) state[side].push(name);
+  });
+  return modelSummary.domains.filter((item) => matches.has(item)).map((item) => item.name);
 }
 
 function assistantMcpResult(results, tool) {
   const entry = (results || []).find((item) => item && item.tool === tool && item.ok && item.result);
   return entry && entry.result ? entry.result : null;
+}
+
+function assistantRequireMcpDomains(results, diagnostics, required, config, timedOut = false) {
+  if (!required.length) return;
+  const hints = assistantMcpResult(results, 'cmdbuild_relation_hints');
+  const available = new Set((hints?.domains || []).map((item) => item.name));
+  const missing = required.filter((name) => !available.has(name));
+  if (!missing.length) return;
+  const reason = timedOut ? 'timeout' : !config.mcp.allowedTools.includes('cmdbuild_relation_hints') ? 'toolNotAllowed'
+    : hints?.unavailable?.find((item) => item.name === missing[0])?.reason || 'missingDomain';
+  const detail = {
+    kind: 'semanticPlanContextIncomplete', reason, domainNames: missing, requiredCount: required.length,
+    ...(reason === 'timeout' ? { settingPath: 'assistant.mcp.timeoutMs', effectiveLimit: config.mcp.timeoutMs } : {})
+  };
+  diagnostics.semanticContext = { ...detail, complete: false };
+  const error = assistantSemanticPlanError('Required CMDBuild relation metadata is unavailable.', detail);
+  error.diagnostics = { mcp: diagnostics };
+  throw error;
 }
 
 function assistantObjectFlowMcpPayload(results, diagnostics) {
@@ -48665,8 +49160,9 @@ function assistantObjectFlowMcpPayload(results, diagnostics) {
   const classFields = assistantMcpResult(results, 'cmdbuild_class_fields');
   const relationHints = assistantMcpResult(results, 'cmdbuild_relation_hints') || {};
   const selectedClassNames = uniqueStrings(diagnostics && diagnostics.contextClassNames || []);
+  const names = new Set(selectedClassNames);
   const selectedClasses = (Array.isArray(modelSummary.classes) ? modelSummary.classes : [])
-    .filter((item) => selectedClassNames.includes(String(item && item.name || '')))
+    .filter((item) => names.has(String(item && item.name || '')))
     .map((item) => ({
       name: String(item && item.name || ''),
       description: String(item && item.description || ''),
@@ -48677,21 +49173,27 @@ function assistantObjectFlowMcpPayload(results, diagnostics) {
       parent: String(item && item.parent || '')
     }));
   const selectedFields = (classFields && Array.isArray(classFields) ? classFields : [])
-    .filter((item) => selectedClassNames.includes(String(item && item.className || '')))
+    .filter((item) => names.has(String(item && item.className || '')))
     .map((item) => ({
       className: String(item && item.className || ''),
       attributes: Array.isArray(item && item.attributes) ? item.attributes : []
     }));
   const relationPaths = (Array.isArray(diagnostics && diagnostics.relationPaths) ? diagnostics.relationPaths : [])
-    .filter((path) => selectedClassNames.includes(path.sourceClass) && selectedClassNames.includes(path.targetClass));
+    .filter((path) => names.has(path.sourceClass) && names.has(path.targetClass));
   const relationPathDomains = new Set(relationPaths
     .map((item) => String(item && item.domain || ''))
     .filter(Boolean));
   (Array.isArray(diagnostics && diagnostics.requestedContextDomainNames) ? diagnostics.requestedContextDomainNames : []).forEach((name) => relationPathDomains.add(String(name || '')));
   const selectedDomains = (Array.isArray(relationHints.domains) ? relationHints.domains : [])
-    .filter((item) => relationPathDomains.has(String(item && item.name || '')));
+    .filter((item) => relationPathDomains.has(String(item && item.name || '')))
+    .map(({ sources, destinations, disabledSourceDescendants, disabledDestinationDescendants, ...domain }) => ({
+      ...domain,
+      sources: (sources || []).filter((name) => names.has(name)),
+      destinations: (destinations || []).filter((name) => names.has(name))
+    }));
   return {
-    scope: 'objectFlow',
+    scope: diagnostics.contextScope || 'objectFlow',
+    ...(diagnostics.catalog?.complete === false ? { complete: false } : {}),
     templateContext,
     classes: selectedClasses,
     classFields: selectedFields,
@@ -48700,7 +49202,54 @@ function assistantObjectFlowMcpPayload(results, diagnostics) {
   };
 }
 
-async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
+// Keep mandatory metadata intact. Optional classes are ranked, so use the
+// longest prefix that fits the actual UTF-8 envelope, not a fixed class count.
+function fitAssistantMcpPayload(results, diagnostics, classNames, required, maxBytes, deadlineAt) {
+  const budget = { maxBytes, deadlineAt, prefix: classNames.length };
+  const generated = assistantMcpRelationPathHints(results, classNames, budget);
+  const fail = (reason) => {
+    const timeout = reason === 'timeout';
+    const detail = {
+      kind: 'semanticPlanContextIncomplete', reason, requiredCount: required, classNames: classNames.slice(0, required),
+      settingPath: timeout ? 'assistant.mcp.timeoutMs' : 'assistant.mcp.maxContextBytes',
+      effectiveLimit: timeout ? diagnostics.effectiveLimits?.timeoutMs : maxBytes
+    };
+    diagnostics.semanticContext = { ...detail, complete: false };
+    addAssistantLimitDiagnostics(diagnostics.limits, [assistantLimitDiagnostic({
+      source: 'assistant', tool: 'semanticPlanContext', limitName: timeout ? 'timeoutMs' : 'maxContextBytes',
+      limit: detail.effectiveLimit, timeout, truncated: !timeout, reason: 'required-relation-context'
+    })]);
+    const error = assistantSemanticPlanError('Required CMDBuild relation graph exceeded the MCP budget.', detail);
+    error.diagnostics = { mcp: diagnostics };
+    throw error;
+  };
+  if (budget.timedOut) fail('timeout');
+  if (budget.prefix < required) fail('maxContextBytes');
+  const relationPaths = [...new Map([...generated, ...(diagnostics.relationPaths || [])]
+    .map((path) => [[path.domain, path.direction, path.sourceClass, path.targetClass].join(':'), path])).values()];
+  if (diagnostics.catalog) diagnostics.catalog.generatedPaths = generated.length;
+  const fit = (count) => {
+    const selected = classNames.slice(0, count);
+    const payload = assistantObjectFlowMcpPayload(results, { ...diagnostics, relationPaths, contextClassNames: selected });
+    const bounded = boundedMcpText(payload, maxBytes);
+    if (deadlineAt && Date.now() >= deadlineAt && relationPaths.length) fail('timeout');
+    return { selected, payload, bounded };
+  };
+  let upper = budget.prefix;
+  let best = fit(upper);
+  if (!best.bounded.truncated || required === upper) return best;
+  best = fit(required);
+  if (best.bounded.truncated) return best;
+  while (upper - best.selected.length > 1) {
+    const count = Math.floor((best.selected.length + upper) / 2);
+    const candidate = fit(count);
+    if (candidate.bounded.truncated) upper = count;
+    else best = candidate;
+  }
+  return best;
+}
+
+async function buildAssistantMcpContext(authToken, body, runtimeConfig, root) {
   const config = normalizeAssistantRuntimeConfig(runtimeConfig);
   if (!config.mcp.enabled) return { enabled: false, tools: [], results: [] };
   const contextStartedAt = Date.now();
@@ -48742,10 +49291,6 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
     requestedContextDomainNames,
     limits: [],
     effectiveLimits: {
-      maxClasses: config.mcp.maxClasses,
-      maxDomains: config.mcp.maxDomains,
-      maxRelationDomains: config.mcp.maxRelationDomains,
-      maxCandidateClasses: config.mcp.maxCandidateClasses,
       maxContextBytes: config.mcp.maxContextBytes,
       timeoutMs: config.mcp.timeoutMs,
       maxReferencePathDepth: config.semanticPlan.maxReferencePathDepth
@@ -48785,13 +49330,13 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
     }
     try {
       const operation = name === 'cmdbuild_model_summary'
-        ? mcpReadModelSummary(authToken, args, config, { deadlineAt: contextDeadlineAt })
-        : callMcpTool(authToken, name, args, config);
+        ? mcpReadModelSummary(authToken, args, config, { root, internal: true, deadlineAt: contextDeadlineAt })
+        : callMcpTool(authToken, name, args, config, { root, internal: true, deadlineAt: contextDeadlineAt, summary: modelSummary });
       return await withMcpTimeout(operation, config, name, remaining);
     } catch (error) {
       // This call always receives the remaining shared context budget, so its
       // timeout means the collection deadline was reached even at a timer edge.
-      if (error && error.code === 'mcp_tool_timeout') markContextDeadline(name);
+      if (error?.code === 'mcp_tool_timeout' || !remainingContextTimeoutMs() || error?.code === 'draft_preview_timeout') markContextDeadline(name);
       throw error;
     }
   };
@@ -48829,10 +49374,20 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
     handledTools.add('cmdbuild_template_context');
     await runTool('cmdbuild_template_context', { currentSpec });
   }
+  const catalog = diagnostics.catalog = {
+    classes: 0, domains: 0, matchedClasses: 0, selectedClasses: 0, selectedDomains: 0,
+    source: 'none', elapsedMs: 0, contextBytes: 0, maxContextBytes: config.mcp.maxContextBytes
+  };
+  const requiredNames = new Set(classNames);
   if (toolSet.has('cmdbuild_model_summary')) {
     handledTools.add('cmdbuild_model_summary');
-    modelSummary = await runTool('cmdbuild_model_summary', { maxClasses: config.mcp.maxClasses, maxDomains: config.mcp.maxDomains });
+    modelSummary = await runTool('cmdbuild_model_summary', {});
+    if (modelSummary?.classCatalog?.reason === 'timeout') markContextDeadline('cmdbuild_model_summary');
     const summaryClasses = Array.isArray(modelSummary && modelSummary.classes) ? modelSummary.classes : [];
+    catalog.classes = summaryClasses.length;
+    catalog.domains = modelSummary?.domains?.length || 0;
+    catalog.source = modelSummary?.classCatalog?.source || 'cmdbuild';
+    catalog.complete = modelSummary?.classCatalog?.complete === true;
     const expandMention = (mention) => {
       const exact = assistantExactClassMatches(summaryClasses, mention);
       return exact.length ? [mention] : assistantClassMentionAlternatives(mention).length
@@ -48859,43 +49414,43 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
       && resolvedMentions.length > 0 && resolvedMentions.every(mentionResolved);
     // Explicit bindings must remain candidates even beyond the generic search-term budget.
     const candidateTerms = objectFlowScope ? uniqueStrings(intentTerms.concat(resolvedMentions)) : intentTerms;
-    const candidates = assistantCandidateClassesFromSummary(modelSummary, candidateTerms, config.mcp.maxCandidateClasses)
+    const candidates = assistantCandidateClassesFromSummary(modelSummary, candidateTerms)
       .filter((item) => !pruneFallback || confirmedClassNames.includes(item.name));
-    diagnostics.candidateClasses = candidates.map((item) => ({
+    confirmedClassNames.forEach((name) => requiredNames.add(name));
+    catalog.matchedClasses = candidates.length;
+    // An optional class cannot fit if even its metadata exceeds the remaining budget.
+    let remainingBytes = config.mcp.maxContextBytes;
+    diagnostics.candidateClasses = candidates.filter((item) => {
+      if (requiredNames.has(item.name)) return true;
+      const bytes = Buffer.byteLength(JSON.stringify(item));
+      if (bytes > remainingBytes) return false;
+      remainingBytes -= bytes;
+      return true;
+    }).map((item) => ({
       name: item.name,
       description: item.description,
       score: item.score,
       matchedTerms: item.matchedTerms
     }));
     diagnostics.confirmedClassNames = confirmedClassNames;
-    classNames = uniqueStrings(classNames.concat(confirmedClassNames, candidates.map((item) => item.name)));
-  }
-  if (classNames.length > config.mcp.maxClasses) {
-    addAssistantLimitDiagnostics(diagnostics.limits, [assistantLimitDiagnostic({
-      source: 'assistant',
-      tool: 'cmdbuild_class_fields',
-      limitName: 'maxClasses',
-      configuredLimit: config.mcp.maxClasses,
-      effectiveLimit: config.mcp.maxClasses,
-      requested: classNames.length,
-      limit: config.mcp.maxClasses,
-      returned: config.mcp.maxClasses,
-      limitHit: true,
-      reason: 'resolved-class-context'
-    })]);
-    classNames = classNames.slice(0, config.mcp.maxClasses);
+    classNames = uniqueStrings([...requiredNames, ...diagnostics.candidateClasses.map((item) => item.name)]);
   }
   if (toolSet.has('cmdbuild_class_fields')) {
     handledTools.add('cmdbuild_class_fields');
     if (classNames.length) {
       const classResults = [];
+      let fieldBytes = 0;
       const referenceDepthByClass = new Map(classNames.map((className) => [className, 0]));
       for (let index = 0; index < classNames.length; index += 1) {
-        if (contextDeadlineReached) break;
+        if (contextDeadlineReached || fieldBytes >= config.mcp.maxContextBytes && !requiredNames.has(classNames[index])) {
+          classNames.length = index;
+          break;
+        }
         const className = classNames[index];
         const referenceDepth = Number(referenceDepthByClass.get(className) || 0);
         try {
           const result = await callWithinContextDeadline('cmdbuild_class_fields', { className });
+          fieldBytes += Buffer.byteLength(JSON.stringify(result));
           classResults.push(result);
           diagnostics.classFields.push({
             className: result.className || className,
@@ -48908,21 +49463,6 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
               .filter((targetClass) => ASSISTANT_CMDBUILD_CLASS_IDENTIFIER_PATTERN.test(targetClass)));
             referenceTargets.forEach((targetClass) => {
               if (referenceDepthByClass.has(targetClass)) return;
-              if (classNames.length >= config.mcp.maxClasses) {
-                addAssistantLimitDiagnostics(diagnostics.limits, [assistantLimitDiagnostic({
-                  source: 'assistant',
-                  tool: 'cmdbuild_class_fields',
-                  limitName: 'maxClasses',
-                  configuredLimit: config.mcp.maxClasses,
-                  effectiveLimit: config.mcp.maxClasses,
-                  requested: classNames.length + 1,
-                  limit: config.mcp.maxClasses,
-                  returned: classNames.length,
-                  limitHit: true,
-                  reason: 'reference-target-context'
-                })]);
-                return;
-              }
               referenceDepthByClass.set(targetClass, referenceDepth + 1);
               classNames.push(targetClass);
             });
@@ -48960,18 +49500,22 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
     }
   }
   diagnostics.contextClassNames = classNames.slice();
+  if (objectFlowScope) {
+    const byName = new Map((modelSummary?.domains || []).map(({ name }) => [name.toLowerCase(), name]));
+    for (const match of intentText.matchAll(/(?:^|[\s(])(?:домен(?:а|у|ом|е)?|domain)\s*[:=]?\s+["'«`]?([a-z_][a-z0-9_]*)/giu)) {
+      const name = byName.get(match[1].toLowerCase());
+      if (name && !requestedContextDomainNames.includes(name)) requestedContextDomainNames.push(name);
+    }
+  }
   if (!contextDeadlineReached && toolSet.has('cmdbuild_relation_hints')) {
     handledTools.add('cmdbuild_relation_hints');
-    const domainNames = objectFlowScope
-      ? uniqueStrings(requestedContextDomainNames.concat(assistantRelationDomainNamesForClasses(modelSummary, classNames)))
-      : [];
-    diagnostics.contextDomainNames = domainNames;
-    await runTool('cmdbuild_relation_hints', {
-      maxDomains: config.mcp.maxRelationDomains,
-      ...(domainNames.length ? { domainNames } : {})
-    });
-    diagnostics.relationPaths = assistantMcpRelationPathHints(results, classNames);
-    diagnostics.contextDomainNames = uniqueStrings(diagnostics.relationPaths.map((item) => item && item.domain));
+    const budget = { deadlineAt: contextDeadlineAt };
+    const domainNames = uniqueStrings(requestedContextDomainNames.concat(assistantRelationDomainNamesForClasses(modelSummary, classNames, budget)));
+    if (budget.timedOut) markContextDeadline('cmdbuild_relation_hints');
+    else if (domainNames.length) {
+      const hints = await runTool('cmdbuild_relation_hints', { domainNames });
+      if (!hints || hints.complete === false) catalog.complete = false;
+    }
   }
   for (const name of toolNames) {
     if (contextDeadlineReached) break;
@@ -48981,10 +49525,27 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
   results.filter((item) => item && !item.ok).forEach((item) => {
     warnings.push(`MCP tool ${item.tool || 'unknown'} did not return context: ${item.error || 'unknown error'}`);
   });
-  const contextPayload = objectFlowScope
-    ? assistantObjectFlowMcpPayload(results, diagnostics)
-    : { enabled: true, diagnostics, results };
-  const bounded = boundedMcpText(contextPayload, config.mcp.maxContextBytes);
+  if (contextDeadlineReached) catalog.complete = false;
+  assistantRequireMcpDomains(results, diagnostics, requestedContextDomainNames, config, contextDeadlineReached);
+  const mandatoryCount = Math.min(requiredNames.size, classNames.length);
+  const { selected, payload, bounded } = fitAssistantMcpPayload(results, diagnostics, classNames, mandatoryCount, config.mcp.maxContextBytes, contextDeadlineAt);
+  const selectedSet = new Set(selected);
+  diagnostics.excludedOptionalClassNames = uniqueStrings([
+    ...classNames.slice(selected.length),
+    ...diagnostics.candidateClasses.map((item) => item.name).filter((name) => !selectedSet.has(name) && !requiredNames.has(name))
+  ]);
+  classNames = selected;
+  diagnostics.contextClassNames = selected;
+  diagnostics.contextDomainNames = payload.relationHints.domains.map((domain) => domain.name);
+  diagnostics.relationPaths = payload.relationPaths;
+  catalog.selectedClasses = selected.length;
+  catalog.selectedDomains = diagnostics.contextDomainNames.length;
+  catalog.selectedPaths = diagnostics.relationPaths.length;
+  catalog.elapsedMs = Date.now() - contextStartedAt;
+  catalog.contextBytes = bounded.returnedBytes;
+  if (catalog.matchedClasses > selected.length || diagnostics.excludedOptionalClassNames.length) {
+    warnings.push('MCP: отобрана часть дополнительных классов. Уточните запрос или увеличьте размер контекста в настройках помощника.');
+  }
   diagnostics.contextAssembly = {
     beforeBytes: Buffer.byteLength(JSON.stringify({ enabled: true, results })),
     afterBytes: bounded.returnedBytes,
@@ -48993,6 +49554,7 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
     classNames: classNames.slice()
   };
   if (bounded.truncated) {
+    diagnostics.requiredContextBytes = bounded.requiredBytes;
     addAssistantLimitDiagnostics(diagnostics.limits, [assistantLimitDiagnostic({
       source: 'assistant',
       tool: 'buildAssistantMcpContext',
@@ -49000,7 +49562,7 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
       rawConfigured: config.mcp.limitConfig && config.mcp.limitConfig.maxContextBytes && config.mcp.limitConfig.maxContextBytes.rawConfigured,
       configuredLimit: config.mcp.maxContextBytes,
       effectiveLimit: config.mcp.maxContextBytes,
-      requested: bounded.bytes,
+      requested: bounded.requiredBytes,
       limit: bounded.limit,
       absoluteCap: ASSISTANT_MCP_MAX_CONTEXT_BYTES_ABSOLUTE,
       returned: bounded.bytes,
@@ -49022,6 +49584,15 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig) {
     warnings
   };
   if (objectFlowScope) diagnostics.contextAssembly = assistantObjectFlowSemanticReferenceContext(context).contextAssembly;
+  if (bounded.truncated && (requestedContextClassNames.length || requestedContextDomainNames.length || !contextIntent)) {
+    const error = assistantSemanticPlanError('Required CMDBuild metadata exceeds the MCP context budget.', {
+      kind: 'semanticPlanContextIncomplete', reason: 'maxContextBytes',
+      classNames: [...requiredNames], requiredCount: requiredNames.size,
+      settingPath: 'assistant.mcp.maxContextBytes', requiredBytes: bounded.requiredBytes, effectiveLimit: bounded.limit
+    });
+    error.diagnostics = { mcp: diagnostics };
+    throw error;
+  }
   return context;
 }
 
@@ -49333,7 +49904,7 @@ function assistantClassTextScore(classItem, terms) {
   return { score: score + (exactScore === 2 ? 1000000 : exactScore === 1 ? 100000 : 0), matchedTerms };
 }
 
-function assistantCandidateClassesFromSummary(summary, terms, limit = 8) {
+function assistantCandidateClassesFromSummary(summary, terms) {
   const classes = Array.isArray(summary && summary.classes) ? summary.classes : [];
   return classes
     .map((item) => {
@@ -49356,8 +49927,7 @@ function assistantCandidateClassesFromSummary(summary, terms, limit = 8) {
       };
     })
     .filter(Boolean)
-    .sort((left, right) => right.score - left.score || left.name.localeCompare(right.name))
-    .slice(0, Math.max(1, Math.min(20, Number(limit || 8) || 8)));
+    .sort((left, right) => right.score - left.score || left.name.localeCompare(right.name));
 }
 
 function assistantExactClassCandidatesFromSummary(summary, mentions) {
@@ -50665,7 +51235,7 @@ async function createAssistantTemplateDraft(body, options = {}) {
   const runtimeConfig = options.runtimeConfig || defaultRuntimeConfig();
   ensureAssistantRequestIntent(body);
   ensureAssistantReady(runtimeConfig);
-  const mcpContext = await buildAssistantMcpContext(options.authToken || '', body || {}, runtimeConfig);
+  const mcpContext = await buildAssistantMcpContext(options.authToken || '', body || {}, runtimeConfig, options.root);
   const content = await callLiteLLM(assistantMessages(body || {}, mcpContext, runtimeConfig), runtimeConfig);
   const parsed = parseAssistantJson(content);
   const parsedObject = isAssistantDraftObject(parsed) ? parsed : {};
@@ -50910,7 +51480,7 @@ async function createAssistantObjectFlowStageDraft(input, options = {}) {
   const mcpContext = await buildAssistantMcpContext(options.authToken || '', {
     prompt: input.prompt,
     currentSpec: contextSpec
-  }, runtimeConfig);
+  }, runtimeConfig, options.root);
   const content = await callLiteLLM(assistantObjectFlowStageMessages(input, mcpContext, runtimeConfig), runtimeConfig);
   const parsed = parseAssistantJson(content);
   const parsedObject = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
@@ -51596,7 +52166,7 @@ function assistantSemanticPlanValidationFeedback(error) {
       params: { effectiveLimit: timeoutMs, settingPath: 'assistant.mcp.timeoutMs', stage: limit && limit.stage || 'llmResponse', checkpointRetained: Boolean(error.semanticPlanResume) },
       summary: `Ожидание ответа LiteLLM прервано: сработал лимит ${timeoutMs} мс.`,
       causes: [{ kind: 'assistant_timeout', message: `Достигнут assistant.mcp.timeoutMs = ${timeoutMs} мс на этапе «${limit && limit.stage || 'llmResponse'}». Это локальный лимит ожидания, а не подтвержденная ошибка LiteLLM.` }],
-      action: `Измените «Тайм-аут MCP, мс» в Runtime-настройках (assistant.mcp.timeoutMs) и повторите запрос.${error.semanticPlanResume ? ' MCP-контекст сохранен; продолжение использует его повторно.' : ''}`,
+      action: `Измените «Время ожидания MCP и LLM» в настройках помощника (assistant.mcp.timeoutMs) и повторите запрос.${error.semanticPlanResume ? ' MCP-контекст сохранен; продолжение использует его повторно.' : ''}`,
       affectedStages: [], confirmedRelations: []
     };
   }
@@ -51606,14 +52176,22 @@ function assistantSemanticPlanValidationFeedback(error) {
     const params = {
       blockName: String(contextIssue.blockName || contextIssue.blockId || ''),
       blockId: String(contextIssue.blockId || ''), reason: String(contextIssue.reason || 'missingMetadata'),
-      settingPath: String(contextIssue.settingPath || ''), requiredCount: contextIssue.requiredCount,
-      effectiveLimit: contextIssue.effectiveLimit, classNames: Array.isArray(contextIssue.classNames) ? contextIssue.classNames : []
+      settingPath: String(contextIssue.settingPath || ''), requiredCount: contextIssue.requiredCount, requiredBytes: contextIssue.requiredBytes,
+      effectiveLimit: contextIssue.effectiveLimit, classNames: Array.isArray(contextIssue.classNames) ? contextIssue.classNames : [],
+      ...(Array.isArray(contextIssue.domainNames) ? { domainNames: contextIssue.domainNames } : {})
+    };
+    if (params.domainNames?.length) return {
+      code: 'semanticPlanContextIncomplete', params,
+      summary: 'Семантический план не подготовлен: не удалось подтвердить обязательные связи.',
+      causes: [{ kind: 'semanticPlanContextIncomplete', message: `${params.reason}: ${params.domainNames.join(', ')}.` }],
+      action: 'Проверьте доступ к доменам в CMDBuild и повторите запрос.',
+      affectedStages: [], confirmedRelations: []
     };
     return {
       code: 'semanticPlanContextIncomplete', params,
       summary: `Семантический план не подготовлен: метаданные для «${params.blockName}» неполны.`,
-      causes: [{ kind: 'semanticPlanContextIncomplete', message: `${params.reason}: ${params.classNames.join(', ')}. ${params.settingPath}; требуется ${params.requiredCount ?? ''}, лимит ${params.effectiveLimit ?? ''}.` }],
-      action: params.settingPath ? `Проверьте Runtime-настройку ${params.settingPath} и повторите запрос.` : 'Проверьте доступ к метаданным CMDBuild и повторите запрос.',
+      causes: [{ kind: 'semanticPlanContextIncomplete', message: `${params.reason}: ${params.classNames.join(', ')}. ${params.settingPath}; требуется ${params.requiredBytes ?? params.requiredCount ?? ''}, лимит ${params.effectiveLimit ?? ''}${params.reason === 'maxContextBytes' ? ' байт' : ''}.` }],
+      action: params.reason === 'maxContextBytes' ? 'Увеличьте «Максимальный размер контекста» в настройках помощника или сократите запрос.' : params.settingPath ? `Проверьте Runtime-настройку ${params.settingPath} и повторите запрос.` : 'Проверьте доступ к метаданным CMDBuild и повторите запрос.',
       affectedStages: [{ label: params.blockName, alias: params.blockId }], confirmedRelations: []
     };
   }
@@ -51717,7 +52295,7 @@ function assistantSemanticPlanValidationFeedback(error) {
         blockId: String(classBindingIssue.blockId || ''), className, reason: reason || 'incomplete',
         fetched: catalog.fetched || 0, visible: catalog.visible || 0,
         requiredCount: classBindingIssue.requiredCount, effectiveLimit: classBindingIssue.effectiveLimit,
-        settingPath: String(classBindingIssue.settingPath || (['maxClasses', 'maxContextBytes'].includes(reason) ? `assistant.mcp.${reason}` : reason === 'timeout' ? 'assistant.mcp.timeoutMs' : catalog.reason === 'maxClasses' ? 'assistant.mcp.maxClasses' : '')),
+        settingPath: String(classBindingIssue.settingPath || (reason === 'maxContextBytes' ? 'assistant.mcp.maxContextBytes' : reason === 'timeout' ? 'assistant.mcp.timeoutMs' : '')),
         candidates: (classBindingIssue.candidates || []).map((candidate) => candidate.name).filter(Boolean),
         expectedClassName: String(classBindingIssue.expectedClassName || ''), actualClassName: String(classBindingIssue.actualClassName || '')
       }
@@ -51767,9 +52345,9 @@ function assistantSemanticPlanValidationFeedback(error) {
         summary: `Семантический план не подготовлен: для «${blockName}» не удалось проверить класс «${className}».`,
         causes: [{ kind: classBindingIssue.kind, message: `${detail}${limitText} Прочитано классов: ${catalog.fetched || 0}, доступно: ${catalog.visible || 0}. Это не подтверждает отсутствие класса.` }],
         action: denied ? 'Проверьте доступ к классу и его атрибутам под текущим пользователем и ролью CMDBuild.'
-          : timeout ? 'Измените «Тайм-аут MCP, мс» в Runtime-настройках (assistant.mcp.timeoutMs) и повторите подготовку плана.'
-            : ['maxClasses', 'maxContextBytes'].includes(reason) || catalog.reason === 'maxClasses'
-              ? `Проверьте Runtime-настройки MCP: assistant.mcp.${['maxClasses', 'maxContextBytes'].includes(reason) ? reason : 'maxClasses'}. Измените сработавшее ограничение и повторите запрос.`
+          : timeout ? 'Измените «Время ожидания MCP и LLM» в настройках помощника (assistant.mcp.timeoutMs) и повторите подготовку плана.'
+            : reason === 'maxContextBytes'
+              ? 'Увеличьте размер контекста в настройках помощника и повторите запрос.'
               : 'Проверьте доступность CMDBuild и разрешенные инструменты MCP в Runtime-настройках; повторите подготовку плана. Описание блока менять не требуется, пока проверка метаданных не завершена.',
         affectedStages: [{ label: blockName, alias: String(classBindingIssue.blockId || '') }], confirmedRelations: []
       };
@@ -52947,7 +53525,6 @@ async function assistantResolveExplicitClassMetadata(intent, mcpContext, authTok
       lookup.reason = 'toolNotAllowed';
       continue;
     }
-    if (diagnostics.classLookups.length > config.mcp.maxClasses) { lookup.reason = 'maxClasses'; continue; }
     if (Date.now() >= deadlineAt) { lookup.status = 'timeout'; lookup.reason = 'timeout'; continue; }
     const requestOptions = { deadlineAt, deadlineTimeoutMs: mcpTimeoutMs(config) };
     try {
@@ -52993,7 +53570,8 @@ async function assistantResolveExplicitClassMetadata(intent, mcpContext, authTok
   diagnostics.classCatalog = summary?.classCatalog || { fetched: 0, visible: 0, total: null, pages: 0, complete: false, reason: 'incomplete' };
   diagnostics.contextClassNames = uniqueStrings(verified.concat(diagnostics.contextClassNames || []));
   if (verified.length) {
-    diagnostics.relationPaths = assistantMcpRelationPathHints(results, diagnostics.contextClassNames);
+    diagnostics.relationPaths = assistantMcpRelationPathHints(results, uniqueStrings(verified.concat(diagnostics.confirmedClassNames || [])),
+      { maxBytes: config.mcp.maxContextBytes, deadlineAt });
     diagnostics.contextDomainNames = uniqueStrings(diagnostics.relationPaths.map((path) => path.domain));
   }
 }
@@ -53028,23 +53606,14 @@ async function assistantFinalizeSemanticContext(intent, mcpContext, bindings, ru
     const blocks = affected.length ? affected : bindings;
     const details = uniqueStrings(blocks.map((binding) => JSON.stringify({
       kind: 'semanticPlanContextIncomplete', blockId: binding.blockId, blockName: binding.blockName,
-      reason, classNames, requiredCount: required.size, effectiveLimit, settingPath
+      reason, classNames, requiredCount: required.size, effectiveLimit, settingPath,
+      ...(reason === 'maxContextBytes' ? { requiredBytes: diagnostics.requiredContextBytes } : {})
     }))).map((value) => JSON.parse(value));
     const error = assistantSemanticPlanError('Required CMDBuild metadata does not fit the confirmed semantic context.', details);
     error.diagnostics = { mcp: diagnostics };
     throw error;
   };
-  const checkCount = () => {
-    if (required.size <= config.mcp.maxClasses) return;
-    addAssistantLimitDiagnostics(diagnostics.limits || (diagnostics.limits = []), [assistantLimitDiagnostic({
-      source: 'assistant', tool: 'semanticPlanContext', limitName: 'maxClasses',
-      limit: config.mcp.maxClasses, requested: required.size, returned: required.size, limitHit: true,
-      reason: 'required-class-context'
-    })]);
-    fail('maxClasses', [...required.keys()], 'assistant.mcp.maxClasses', config.mcp.maxClasses);
-  };
   const ensureClass = async (className) => {
-    checkCount();
     let metadata = summary && summary.classes.find((item) => item.name === className);
     let fields = fieldsEntry.result.find((item) => item.className === className && !item.error && Array.isArray(item.attributes));
     if (metadata && fields) return fields.attributes;
@@ -53097,50 +53666,76 @@ async function assistantFinalizeSemanticContext(intent, mcpContext, bindings, ru
       }
     }
   }
-  const relationPaths = Array.from(new Map([
-    ...assistantMcpRelationPathHints(results, uniqueStrings([...required.keys(), ...(diagnostics.contextClassNames || [])])),
-    ...(diagnostics.relationPaths || [])
-  ].map((path) => [[path.domain, path.direction, path.sourceClass, path.targetClass].join(':'), path])).values());
-  relationPaths.forEach((path) => {
+  const hints = assistantMcpResult(results, 'cmdbuild_relation_hints');
+  const domains = new Map((hints?.domains || []).map((item) => [item.name, item]));
+  if (diagnostics.requestedContextDomainNames?.length) {
+    assistantRequireMcpDomains(results, diagnostics, diagnostics.requestedContextDomainNames, config);
+  }
+  // A failed detail read must not erase the only known link for a declared dependency.
+  if (diagnostics.catalog?.complete === false && summary?.domains?.length) {
+    const byBlock = new Map();
+    for (const { blockId, className } of bindings) {
+      if (!byBlock.has(blockId)) byBlock.set(blockId, new Set());
+      byBlock.get(blockId).add(className);
+    }
+    const budget = { deadlineAt };
+    for (const block of intent.blocks || []) {
+      for (const parent of block.uses || []) {
+        const from = byBlock.get(parent);
+        const to = byBlock.get(block.id);
+        if (from?.size !== 1 || to?.size !== 1) continue;
+        const links = assistantRelationDomainNamesForClasses(summary, [...from, ...to], budget);
+        if (budget.timedOut) fail('timeout', [...from, ...to], 'assistant.mcp.timeoutMs', config.mcp.timeoutMs);
+        if (links.length === 1 && !domains.has(links[0])) {
+          assistantRequireMcpDomains(results, diagnostics, links, config, diagnostics.limits?.some((item) => item.timeout));
+        }
+      }
+    }
+  }
+  (diagnostics.relationPaths || []).forEach((path) => {
+    // Inherited endpoint candidates are not confirmed intermediate hops.
+    const domain = domains.get(path.domain);
+    const reverse = path.direction === 'destination';
+    if (domain && path.sourceRoot === (reverse ? domain.destination : domain.source)
+      && path.targetRoot === (reverse ? domain.source : domain.destination)) return;
     if (required.has(path.sourceRoot || path.sourceClass) && required.has(path.targetRoot || path.targetClass)) {
       const owners = [...(required.get(path.sourceRoot || path.sourceClass) || []), ...(required.get(path.targetRoot || path.targetClass) || [])];
       owners.forEach((owner) => { addRequired(path.sourceClass, owner); addRequired(path.targetClass, owner); });
     }
   });
-  checkCount();
   for (const className of required.keys()) await ensureClass(className);
   diagnostics.requiredClassNames = [...required.keys()];
   const optional = (diagnostics.contextClassNames || []).filter((name) => !required.has(name));
-  let selected = [...required.keys(), ...optional].slice(0, config.mcp.maxClasses);
-  let bounded;
-  while (true) {
-    diagnostics.contextClassNames = selected;
-    const payload = assistantObjectFlowMcpPayload(results, { ...diagnostics, relationPaths });
-    diagnostics.relationPaths = payload.relationPaths;
-    diagnostics.contextDomainNames = uniqueStrings(payload.relationHints.domains.map((domain) => domain.name));
-    bounded = boundedMcpText(payload, config.mcp.maxContextBytes);
-    if (!bounded.truncated || selected.length === required.size) break;
-    selected = selected.slice(0, -1);
-  }
+  const { selected, bounded, payload } = fitAssistantMcpPayload(results, diagnostics,
+    [...required.keys(), ...optional], required.size, config.mcp.maxContextBytes, deadlineAt);
+  diagnostics.contextClassNames = selected;
+  diagnostics.relationPaths = payload.relationPaths;
+  diagnostics.contextDomainNames = payload.relationHints.domains.map((domain) => domain.name);
   if (bounded.truncated) {
     addAssistantLimitDiagnostics(diagnostics.limits || (diagnostics.limits = []), [assistantLimitDiagnostic({
       source: 'assistant', tool: 'semanticPlanContext', limitName: 'maxContextBytes',
-      limit: config.mcp.maxContextBytes, requested: bounded.bytes, returned: bounded.returnedBytes,
+      limit: config.mcp.maxContextBytes, requested: bounded.requiredBytes, returned: bounded.returnedBytes,
       truncated: true, reason: 'required-class-context'
     })]);
+    diagnostics.requiredContextBytes = bounded.requiredBytes;
     fail('maxContextBytes', [...required.keys()], 'assistant.mcp.maxContextBytes', config.mcp.maxContextBytes);
   }
   for (const className of required.keys()) {
     if (!bounded.value.classes.some((item) => item.name === className)) fail('missingMetadata', [className]);
     if (!bounded.value.classFields.some((item) => item.className === className && Array.isArray(item.attributes))) fail('missingFields', [className]);
   }
+  const selectedNames = new Set(selected);
   diagnostics.excludedOptionalClassNames = uniqueStrings([
     ...(diagnostics.excludedOptionalClassNames || []), ...optional
-  ]).filter((name) => !selected.includes(name));
+  ]).filter((name) => !selectedNames.has(name));
   diagnostics.semanticContext = {
     complete: true, requiredCount: required.size, selectedCount: selected.length,
     excludedOptionalCount: diagnostics.excludedOptionalClassNames.length, serializedBytes: bounded.returnedBytes
   };
+  if (diagnostics.catalog) Object.assign(diagnostics.catalog, {
+    selectedClasses: selected.length, selectedDomains: diagnostics.contextDomainNames.length,
+    contextBytes: bounded.returnedBytes, selectedPaths: diagnostics.relationPaths.length
+  });
   mcpContext.text = bounded.text;
   mcpContext.truncated = false;
 }
@@ -53161,7 +53756,7 @@ async function prepareAssistantObjectFlowSemanticPlanContext(input, options = {}
   if (checkpointOptions) {
     const cached = await cacheGetJson('assistant-semantic-plan', checkpointOptions.key, assistantSemanticPlanCheckpointCache);
     cacheBackend = cached.backend;
-    if (cached.value) {
+    if (cached.value && cached.value.version === ASSISTANT_SEMANTIC_PLAN_CHECKPOINT_VERSION) {
       if (String(cached.value.inputHash || '') !== inputHash) {
         const error = new Error('Saved semantic-plan context belongs to different template data. Start the semantic plan again.');
         error.statusCode = 409;
@@ -53181,7 +53776,7 @@ async function prepareAssistantObjectFlowSemanticPlanContext(input, options = {}
       assistantContextIntent: intent,
       currentSpec: contextSpec,
       mcpContextScope: 'objectFlow'
-    }, runtimeConfig);
+    }, runtimeConfig, options.root);
     await assistantResolveExplicitClassMetadata(intent, mcpContext, options.authToken || '', config, contextDeadlineAt);
     const classBindingResult = assistantSemanticClassBindings(intent, mcpContext);
     if (classBindingResult.errors.length) {
@@ -53220,6 +53815,12 @@ async function prepareAssistantObjectFlowSemanticPlanContext(input, options = {}
   }
   await assistantFinalizeSemanticContext(intent, checkpoint.mcpContext, classBindingResult.bindings, runtimeConfig, { allowReads: false });
   checkpoint.mcpContext.diagnostics.contextAssembly = assistantObjectFlowSemanticReferenceContext(checkpoint.mcpContext).contextAssembly;
+  const catalog = checkpoint.mcpContext.diagnostics.catalog;
+  if (catalog) logDiagnosticVerbose('assistant.mcp.catalog', {
+    requestId: currentRequestId(), mcpContextReused, complete: catalog.complete, elapsedMs: catalog.elapsedMs,
+    matchedClasses: catalog.matchedClasses, selectedClasses: catalog.selectedClasses, selectedDomains: catalog.selectedDomains,
+    generatedPaths: catalog.generatedPaths, selectedPaths: catalog.selectedPaths, contextBytes: catalog.contextBytes
+  });
   return {
     intent,
     contextSpec,
@@ -56156,7 +56757,9 @@ function assistantCandidateComparisonPaths(mcpContext, sourceClass, block, maxDe
   const blockText = [block && block.entities, block && block.algorithm, block && block.expectedResult].filter(Boolean).join('\n');
   const resolvedClasses = new Set((Array.isArray(block && block.resolvedEntities) ? block.resolvedEntities : []).map(String));
   const relationPaths = Array.from(new Map(diagnosticPaths
-    .concat(assistantMcpRelationPathHints(mcpContext && mcpContext.results, uniqueStrings([sourceClass, ...resolvedClasses])))
+    .concat(mcpContext?.diagnostics?.semanticContext?.complete ? [] :
+      assistantMcpRelationPathHints(mcpContext && mcpContext.results, uniqueStrings([sourceClass, ...resolvedClasses]),
+        { maxBytes: mcpContext?.diagnostics?.effectiveLimits?.maxContextBytes || DEFAULT_ASSISTANT_MCP_MAX_CONTEXT_BYTES }))
     .map((path) => [`${path && path.sourceClass}\u0000${path && path.domain}\u0000${path && path.direction}\u0000${path && path.targetClass}`, path]))
     .values());
   const normalizedText = normalizedAssistantLookupText(blockText);
@@ -56331,6 +56934,7 @@ function assistantCompleteCandidateFilters(semanticPlan, intent, mcpContext, cur
     if (!candidateFilter) return;
     const contract = semanticBlock.resultContract;
     contract.candidateFilter = candidateFilter;
+    semanticBlock.relationPaths = uniqueStrings(candidateFilter.comparisonPath.map((hop) => hop.domain));
     contract.dependencyPaths = [];
     contract.relationPredicates = [];
     contract.attributePredicates = [];
@@ -56633,7 +57237,8 @@ function assistantObjectFlowSemanticContextRequirements(semanticPlan) {
     (Array.isArray(block && block.resolvedEntities) ? block.resolvedEntities : []).forEach((className) => {
       if (ASSISTANT_CMDBUILD_CLASS_IDENTIFIER_PATTERN.test(String(className || ''))) classNames.add(String(className));
     });
-    (Array.isArray(block && block.relationPaths) ? block.relationPaths : []).forEach((domainName) => {
+    // A compiled candidate filter replaces the proposed (possibly invalid) LLM path.
+    (!block?.resultContract?.candidateFilter && Array.isArray(block?.relationPaths) ? block.relationPaths : []).forEach((domainName) => {
       if (ASSISTANT_CMDBUILD_IDENTIFIER_PATTERN.test(String(domainName || ''))) domainNames.add(String(domainName));
     });
     const contract = block && block.resultContract && typeof block.resultContract === 'object' ? block.resultContract : {};
@@ -56684,6 +57289,7 @@ function assistantObjectFlowMcpContextForSemanticPlan(mcpContext, semanticPlan, 
   };
   const payload = assistantObjectFlowMcpPayload(mcpContext.results, diagnostics);
   const assistantConfig = normalizeAssistantRuntimeConfig(runtimeConfig);
+  assistantRequireMcpDomains(mcpContext.results, diagnostics, requirements.domainNames, assistantConfig);
   const bounded = boundedMcpText(payload, assistantConfig.mcp.maxContextBytes);
   const limits = Array.isArray(sourceDiagnostics.limits) ? sourceDiagnostics.limits.slice() : [];
   const warnings = Array.isArray(mcpContext.warnings) ? mcpContext.warnings.slice() : [];
@@ -56695,13 +57301,19 @@ function assistantObjectFlowMcpContextForSemanticPlan(mcpContext, semanticPlan, 
       rawConfigured: assistantConfig.mcp.limitConfig && assistantConfig.mcp.limitConfig.maxContextBytes && assistantConfig.mcp.limitConfig.maxContextBytes.rawConfigured,
       configuredLimit: assistantConfig.mcp.maxContextBytes,
       effectiveLimit: assistantConfig.mcp.maxContextBytes,
-      returned: bounded.limit,
-      total: bounded.bytes,
+      returned: bounded.returnedBytes,
+      total: bounded.requiredBytes,
       truncated: true,
       reason: 'object-flow-checkpoint-context'
     });
     addAssistantLimitDiagnostics(limits, [limit]);
-    warnings.push(`Object-flow checkpoint context limit reached: produced ${bounded.bytes} bytes with configured maxContextBytes=${assistantConfig.mcp.maxContextBytes}. Results may be incomplete.`);
+    const error = assistantSemanticPlanError('Required checkpoint metadata exceeds the MCP context budget.', {
+      kind: 'semanticPlanContextIncomplete', reason: 'maxContextBytes',
+      classNames: requirements.classNames, requiredCount: requirements.classNames.length,
+      settingPath: 'assistant.mcp.maxContextBytes', requiredBytes: bounded.requiredBytes, effectiveLimit: bounded.limit
+    });
+    error.diagnostics = { mcp: { ...diagnostics, limits } };
+    throw error;
   }
   diagnostics.limits = limits;
   return {
@@ -57166,7 +57778,7 @@ async function createAssistantObjectFlowDraft(input, options = {}) {
       mcpContextScope: 'objectFlow',
       assistantContextClassNames: semanticContext.classNames,
       assistantContextDomainNames: semanticContext.domainNames
-    }, runtimeConfig);
+    }, runtimeConfig, options.root);
   const normalizedSemanticPlan = normalizeAssistantObjectFlowSemanticPlan(input.semanticPlan, intent, {
     mcpContext,
     maxReferencePathDepth: normalizeAssistantRuntimeConfig(runtimeConfig).semanticPlan.maxReferencePathDepth
@@ -61743,6 +62355,36 @@ function publicLargeTableSettings(settings) {
   return { mode: config.mode, groupKeys: config.groupKeys };
 }
 
+// Decide after projection and aggregation. Never run a second, potentially different
+// selection just because the finished table needs a paging index.
+function prepareReportDisplay(result, spec, limits, params, indexes = null) {
+  if (!Array.isArray(result?.tables) || runtimeResultOutputMode(result) === 'diagrams') return result;
+  const pageSize = reportPageSizeFor(spec, limits);
+  const threshold = limits.maxRowsMax;
+  const tables = result.tables.map((table) => {
+    const presentation = table.presentation || {};
+    const forced = presentation.largeTable;
+    if (!Array.isArray(table.rows) || table.truncated || !table.rows.length ||
+        (forced ? indexes || table.rows.length <= pageSize : table.rows.length <= threshold)) return table;
+    const display = { ...table, ...(forced ? {} : { autoPageThreshold: threshold }) };
+    if (!indexes || hasReportCalls(spec) || presentation.splitSubtables || presentation.groupBy ||
+        presentation.rowGroupBy?.length || table.mode && table.mode !== 'table' ||
+        !table.name || !spec.result?.tables?.some((item) => item.name === table.name) ||
+        result.tables.filter((entry) => entry.name === table.name).length !== 1) {
+      if (Buffer.byteLength(JSON.stringify(table)) > REPORT_DYNAMIC_INDEX_MAX_BYTES) {
+        throw snapshotStoreError('table_view_too_large', 'The report exceeds the browser table storage budget.', 422);
+      }
+      return { ...display, autoPageSize: pageSize };
+    }
+    display.presentation = { ...presentation, largeTable: { mode: 'all' } };
+    indexes[table.name] = buildLargeTableIndex(display, [], { maxRows: limits.maxPagedRows,
+      resolveCellLinks: hasExplicitResultLinks(display)
+        ? (row, index, columns) => runtimeJsonCellLinks(row, index, columns, display, params, true) : undefined });
+    return display;
+  });
+  return { ...result, tables };
+}
+
 function reportTableShell(payload, tableView) {
   const result = payload.result;
   const tables = result?.tables;
@@ -61906,8 +62548,9 @@ async function assertPagedViewerGeneration(evidence, options) {
 }
 
 function canExecuteWithoutProof(proof, cache) {
-  return proof && !proof.ok && !proof.denied && (['unsupported_plan', 'metadata_permission_unconfirmed'].includes(proof.reason) ||
-    cache.scopeMode === 'privateUser');
+  if (!proof || proof.ok || proof.denied || proof.partial) return false;
+  return ['unsupported_plan', 'metadata_permission_unconfirmed'].includes(proof.reason) ||
+    (cache.scopeMode === 'privateUser' && proof.reason === 'metadata_unconfirmed');
 }
 
 function unverifiedRuntimeMetadata(config, reason) {
@@ -62348,14 +62991,13 @@ function publicationRowScope(spec, shell, paged, ordinaryLimit, pagedLimit, incl
     for (const alias of aliases) {
       const current = into.get(alias);
       if (current) {
-        current.canUseLargeTable = false;
         if (current.sourceAlias !== sourceAlias) {
           delete current.sourceAlias;
           delete current.sourceLabel;
         }
       } else {
         into.set(alias, { sourceAlias, sourceLabel: labels.get(sourceAlias), stepLabel: labels.get(alias),
-          canUseLargeTable: canSwitch && !diagramAliases.has(alias),
+          canUseLargeTable: false,
           ...(canSwitch && diagramAliases.has(alias) ? { usedByDiagram: true } : {}) });
       }
     }
@@ -62380,7 +63022,7 @@ function publicationRowScope(spec, shell, paged, ordinaryLimit, pagedLimit, incl
       entry.sourceLabel = pagedSources[0].sourceLabel;
     }
   }
-  const ordinaryCauses = [ordinaryLimit >= REPORT_EXECUTION_CAPS.maxRowsMax ? 'ordinaryCeiling' : 'runtimeMaximum'];
+  const ordinaryCauses = [ordinaryLimit >= REPORT_EXECUTION_CAPS.maxPagedRows ? 'ordinaryCeiling' : 'runtimeMaximum'];
   const stepIndexes = new Map((spec.steps || []).map((step, index) => [step.as, index]));
   const check = (scope, mode, limit, causes, table) => {
     const context = { table, phase: 'rows', limits: [], rowLimitMode: mode, rowLimitPresentation: scope, pagedLimit };
@@ -62402,14 +63044,23 @@ function publicationRowScope(spec, shell, paged, ordinaryLimit, pagedLimit, incl
   return { ordinary, pagedScopes, ordinaryCauses, stepIndexes };
 }
 
+function reportExecutionBudget(limits, search) {
+  const requested = (key, value) => search ? getPositiveInt(search, key, value, value) : value;
+  return {
+    maxRows: requested('maxRows', limits.maxPagedRows), maxRowsMax: limits.maxPagedRows,
+    maxRelationsPerCard: limits.maxRelationsPerCardDefault, maxRelationsPerCardMax: limits.maxRelationsPerCardMax,
+    maxSelectionScanRows: limits.maxSelectionScanRowsDefault, maxSelectionScanRowsMax: limits.maxSelectionScanRowsMax,
+    maxClasses: limits.maxClassesDefault, maxClassesMax: limits.maxClassesMax,
+    maxDomains: limits.maxDomainsDefault, maxDomainsMax: limits.maxDomainsMax,
+    maxRestCalls: requested('maxRestCalls', limits.maxRestCallsDefault), maxRestCallsMax: limits.maxRestCallsMax,
+    maxTraversalDepth: requested('maxTraversalDepth', limits.maxTraversalDepthMax),
+    traversalDepthDefault: limits.maxTraversalDepthDefault, maxTraversalDepthMax: limits.maxTraversalDepthMax
+  };
+}
+
 function reportTableExecutionOptions(limits, deadlineAt, settings) {
   return {
-    ...limits,
-    maxClasses: limits.maxClassesDefault, maxDomains: limits.maxDomainsDefault,
-    maxRestCalls: limits.maxRestCallsDefault, maxRelationsPerCard: limits.maxRelationsPerCardDefault,
-    maxSelectionScanRows: limits.maxSelectionScanRowsDefault,
-    maxTraversalDepth: limits.maxTraversalDepthMax, traversalDepthDefault: limits.maxTraversalDepthDefault,
-    maxRows: limits.maxPagedRows, maxRowsMax: limits.maxPagedRows, largeTableExecution: true,
+    ...limits, ...reportExecutionBudget(limits), largeTableExecution: true,
     reportRowLimitCauses: ['pagedCeiling'],
     includeDiagrams: false, executionScope: 'tables', strictDataReads: true,
     executionDeadlineAt: deadlineAt, executionDeadlineTimeoutMs: limits.executionTimeoutMs, reportLimitSettings: settings
@@ -62436,7 +63087,7 @@ function reportRowBudget(limits, step) {
   const requested = Number(step?.limit) || undefined;
   if (!limits.reportRowLimitCauses) return requested
     ? { source: 'object-flow-step', configKey: 'limit', requested }
-    : limits.largeTableExecution ? {} : { source: 'runtime-settings', configKey: 'maxRowsDefault' };
+    : { source: 'runtime-settings', configKey: 'maxSelectionScanRowsDefault' };
   const atStep = requested !== undefined && requested <= limits.maxRows;
   const rowLimitCauses = [
     ...(atStep ? ['stepLimit'] : []),
@@ -62445,8 +63096,8 @@ function reportRowBudget(limits, step) {
   return {
     source: atStep || requested !== undefined ? 'object-flow-step'
       : rowLimitCauses.some((cause) => cause === 'runtimeMaximum' || cause === 'pagedCeiling') ? 'runtime-settings' : 'product',
-    configKey: requested !== undefined ? 'limit' : rowLimitCauses.includes('runtimeMaximum') ? 'maxRowsMax'
-      : rowLimitCauses.includes('pagedCeiling') ? 'maxPagedRows' : undefined,
+    configKey: requested !== undefined ? 'limit'
+      : limits.maxRows < REPORT_EXECUTION_CAPS.maxPagedRows ? 'maxSelectionScanRowsDefault' : 'maxPagedRows',
     requested, rowLimitCauses
   };
 }
@@ -62468,10 +63119,6 @@ function recordReportLimit(context, evidence, terminal = false) {
   if (evidence.rowLimitCauses && context.rowLimitMode) {
     Object.assign(item, { rowLimitMode: context.rowLimitMode }, context.rowLimitPresentation?.get(step?.alias));
     if (context.rowLimitMode === 'paged' && !item.sourceLabel && context.sourceLabel) item.sourceLabel = context.sourceLabel;
-    if (item.canUseLargeTable && (evidence.rowLimitCauses.includes('stepLimit') ||
-        Math.max(evidence.requested || 0, evidence.total || 0, evidence.observed || 0) > (context.pagedLimit ?? REPORT_ROW_LIMITS.paged))) {
-      item.canUseLargeTable = false;
-    }
   }
   if (item.source === 'runtime-settings' && item.requested === undefined) {
     const requested = Number(settings?.[item.configKey]);
@@ -62810,7 +63457,7 @@ async function materializePublishedReport(authToken, spec, params, options, runt
   const tableName = paged.length === 1 ? paged[0].name : '';
   const includeDiagrams = options.includeDiagrams !== false;
   const shell = tableShellSpec(spec, includeDiagrams);
-  const ordinaryLimit = executionLimits.maxRowsMax;
+  const ordinaryLimit = executionLimits.maxPagedRows;
   const labels = reportSavedResultLabels(spec);
   const rowScope = publicationRowScope(spec, shell, paged, ordinaryLimit, executionLimits.maxPagedRows, includeDiagrams, labels);
   const evidence = { table: shell.result.tables.length === 1 ? shell.result.tables[0].name : '', phase: 'rows',
@@ -62830,8 +63477,9 @@ async function materializePublishedReport(authToken, spec, params, options, runt
     throw incompleteReportTable(evidence);
   }
   const shellRefs = await checkSources();
-  if (!paged.length) return { result, sharedSourceRefs: shellRefs };
   const indexes = Object.create(null);
+  const display = prepareReportDisplay(result, spec, executionLimits, applyTemplateParamDefaults(spec, params), indexes);
+  if (!paged.length && !Object.keys(indexes).length) return { result: display, sharedSourceRefs: shellRefs };
   const tables = new Map();
   let indexTable = tableName;
   try {
@@ -62856,7 +63504,7 @@ async function materializePublishedReport(authToken, spec, params, options, runt
           ...reportLimitEvidence('maxIndexStorageBytes', REPORT_TABLE_VIEW_MAX_BYTES / 2, indexBytes, 'bytes') }]
       });
     }
-    const prepared = attachPagedTableResults(spec, result, applyTemplateParamDefaults(spec, params), tables);
+    const prepared = paged.length ? attachPagedTableResults(spec, display, applyTemplateParamDefaults(spec, params), tables) : display;
     if (prepared.limits) prepared.limits = { ...prepared.limits, restCalls: restBudget.calls };
     assertSnapshotDeadline(remainingMs);
     return { result: prepared, indexes, sharedSourceRefs: await checkSources() };
@@ -62935,7 +63583,10 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       throw snapshotStoreError('table_template_unavailable', 'The saved report could not be read.', 502);
     }
     const template = sanitizeTemplateCard(found.card);
-    const table = template?.active && reportPagedTables(template.spec).find((entry) => entry.name === query.table);
+    // Automatic pagination leaves no largeTable marker in the authored spec.
+    // Only an existing, owned view may serve an ordinary table through this route.
+    const table = template?.active && (reportPagedTables(template.spec).find((entry) => entry.name === query.table) ||
+      (query.viewId && template.spec.result?.tables?.find((entry) => entry.name === query.table)));
     if (!table) throw snapshotStoreError('table_not_available', 'Report table not found.', 404);
     const conflicts = reportSelectorOwnerConflicts(template.spec);
     if (conflicts.length) {
@@ -62952,7 +63603,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       if (!view?.indexes || view.expiresAt <= Date.now() || view.owner !== owner ||
         !Object.hasOwn(view.indexes, query.table) || view.key && view.key !== query.key) {
         throw Object.assign(snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409), {
-          recoverable: (!view || (view.expiresAt <= Date.now() && view.owner === owner)) &&
+          recoverable: Boolean(table.presentation?.largeTable) && (!view || (view.expiresAt <= Date.now() && view.owner === owner)) &&
             normalizePublishConfig(template.spec).mode !== 'staticSnapshot'
         });
       }
@@ -63318,21 +63969,7 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
       ? createReportSourceCache(authToken, root, template, session.data, normalizeTemplateCacheConfig(template.spec, runtimeConfig),
         { deadlineAt, refresh: true, sharedOnly: true }) : null;
     const { result, indexes, sharedSourceRefs } = await materializePublishedReport(authToken, template.spec, params, {
-      maxRows: limits.maxRowsDefault,
-      maxRowsMax: limits.maxRowsMax,
-      maxRelationsPerCard: limits.maxRelationsPerCardDefault,
-      maxRelationsPerCardMax: limits.maxRelationsPerCardMax,
-      maxSelectionScanRows: limits.maxSelectionScanRowsDefault,
-      maxSelectionScanRowsMax: limits.maxSelectionScanRowsMax,
-      maxClasses: limits.maxClassesDefault,
-      maxClassesMax: limits.maxClassesMax,
-      maxDomains: limits.maxDomainsDefault,
-      maxDomainsMax: limits.maxDomainsMax,
-      maxRestCalls: limits.maxRestCallsDefault,
-      maxRestCallsMax: limits.maxRestCallsMax,
-      maxTraversalDepth: limits.maxTraversalDepthMax,
-      traversalDepthDefault: limits.maxTraversalDepthDefault,
-      maxTraversalDepthMax: limits.maxTraversalDepthMax,
+      ...reportExecutionBudget(limits),
       includeDiagrams,
       ...(includeDiagrams ? {} : { executionScope: 'tables' }),
       strictDataReads: true,
@@ -63359,7 +63996,7 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
           fail('template_update_forbidden', 'Replacing the shared snapshot requires permission to publish this report.', 403);
         }
         const replacement = await writeStaticSnapshot(root, current, params, result, session.data, publish, snapshot.generation, lookup, indexes,
-          { remainingMs, response: res, pageSize: limits.reportPageSize, sharedSourceRefs });
+          { remainingMs, response: res, pageSize: reportPageSizeFor(template.spec, limits), sharedSourceRefs });
         if (replacement && res.cmdpReportRefresh) res.cmdpReportRefresh.snapshotReplaced = true;
         if (!replacement && !res.destroyed) conflict();
         return replacement;
@@ -63382,8 +64019,8 @@ async function handleSnapshotRefresh(req, res, requestUrl, authToken, root, temp
     let personalView;
     if (indexes && browserTableShellRequested(requestUrl)) {
       const tableView = mode === 'shared'
-        ? { kind: 'public', snapshotRevision: staticSnapshotViewRevision(saved), pageSize: limits.reportPageSize }
-        : { kind: 'personal', viewId: crypto.randomUUID(), pageSize: limits.reportPageSize };
+        ? { kind: 'public', snapshotRevision: staticSnapshotViewRevision(saved), pageSize: reportPageSizeFor(template.spec, limits) }
+        : { kind: 'personal', viewId: crypto.randomUUID(), pageSize: reportPageSizeFor(template.spec, limits) };
       response = reportTableShell(response, tableView);
       if (mode === 'personal') personalView = tableView;
     }
@@ -63599,6 +64236,10 @@ function validateTemplateSpec(spec, parameterSpec = spec) {
   if (spec.execution !== undefined && (!spec.execution || typeof spec.execution !== 'object' || Array.isArray(spec.execution) ||
     spec.execution.requireSourceRestriction !== undefined && typeof spec.execution.requireSourceRestriction !== 'boolean')) {
     errors.push({ path: '$.execution.requireSourceRestriction', message: 'Source restriction policy must be a boolean.' });
+  }
+  const pageSize = spec.result?.presentation?.reportPageSize;
+  if (pageSize !== undefined && (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > LARGE_TABLE_MAX_PAGE_SIZE)) {
+    errors.push({ path: '$.result.presentation.reportPageSize', message: 'Page size must be an integer from 1 to 100.' });
   }
   errors.push(...reportSelectorOwnerConflicts(spec), ...validateReportTables(spec));
   if (spec.publish !== undefined) {
@@ -67759,22 +68400,20 @@ function uniqueStrings(values) {
   return result;
 }
 
-function readableClassItemsFromResponse(response) {
-  const rawItems = Array.isArray(response && response.json && response.json.data) ? response.json.data : [];
+function readableClassItems(rawItems) {
   return rawItems
+    .filter((item) => item.permissions?._can_read !== false)
     .map(sanitizeClass)
     .filter(Boolean)
     .filter((item) => item.name && item.active !== false && (!item.permissions || item.permissions._can_read !== false));
 }
 
-async function getExecutionClasses(cmdbuildExecRequest, limits, cache) {
+async function getExecutionClasses(cmdbuildExecRequest, limits, cache, requireTotal = false) {
   if (cache.loaded) return cache.classes;
+  const { items } = await readExecutionCatalog(cmdbuildExecRequest, 'classes', { pageSize: limits.maxClassesMax, requireTotal });
+  cache.classes = readableClassItems([...items.values()]);
+  cache.ok = true;
   cache.loaded = true;
-  const maxClasses = Math.max(limits.maxClasses || 100, limits.maxClassesMax || limits.maxClasses || 100);
-  const response = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/classes?limit=${maxClasses}&detailed=true`, { catalogPage: true });
-  recordIncompleteExecutionCatalog(cmdbuildExecRequest, response, maxClasses, 'maxClasses', 'maxClassesMax', 'classes');
-  cache.classes = response.ok ? readableClassItemsFromResponse(response) : [];
-  cache.ok = response.ok;
   return cache.classes;
 }
 
@@ -67798,76 +68437,53 @@ function classNamesForSelection(classes, requestedClassName) {
   const selected = byName.get(requested.toLowerCase());
   if (!selected) return [requested];
 
-  const visited = new Set();
+  const visited = new Set([requested.toLowerCase()]);
   const descendants = [];
-  function collectDescendants(item) {
-    if (!item || !item.name) return;
-    const key = String(item.name).toLowerCase();
-    if (visited.has(key)) return;
+  const pending = [...(childrenByParent.get(requested.toLowerCase()) || [])].reverse();
+  while (pending.length) {
+    const item = pending.pop();
+    const key = item.name.toLowerCase();
+    if (visited.has(key)) continue;
     visited.add(key);
-    (childrenByParent.get(key) || []).forEach((child) => {
-      descendants.push(child);
-      collectDescendants(child);
-    });
+    descendants.push(item);
+    const children = childrenByParent.get(key) || [];
+    for (let i = children.length - 1; i >= 0; i -= 1) pending.push(children[i]);
   }
 
-  collectDescendants(selected);
   const descendantNames = descendants.filter((item) => !item.prototype).map((item) => item.name);
-  if (descendantNames.length) return uniqueStrings(descendantNames);
-  return uniqueStrings(selected.prototype ? descendants.map((item) => item.name) : [selected.name]);
-}
-
-async function readSelectionClassPage(request, catalog, pageLimit) {
-  const path = '/cmdbuild/services/rest/v3/classes?scope=service&detailed=true&limit=' + pageLimit;
-  const response = await request(catalog.items.size ? path + '&start=' + catalog.items.size : path);
-  const page = selectionPageEvidence(response, catalog.items.size, pageLimit, catalog.total);
-  catalog.total = page.total;
-  catalog.invalid = page.conflict || page.rows.length > pageLimit;
-  if (catalog.invalid) return;
-  for (const item of page.rows) {
-    const name = typeof item?.name === 'string' ? item.name : '';
-    const key = name.toLowerCase();
-    if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(name) || catalog.items.has(key)) {
-      catalog.invalid = true;
-      break;
-    }
-    catalog.items.set(key, item);
-  }
-  catalog.complete = !catalog.invalid && (catalog.total === catalog.items.size ||
-    catalog.total === null && page.short);
-  if (!page.rows.length && !catalog.complete) catalog.invalid = true;
+  if (descendantNames.length) return descendantNames;
+  return selected.prototype ? descendants.map((item) => item.name) : [selected.name];
 }
 
 async function resolveCompleteSelectionBranch(request, limits, requested, cache) {
-  const maxClasses = limits.maxClasses || 100;
-  const pageLimit = limits.maxClassesMax || maxClasses;
   const key = requested.toLowerCase();
-  if (!cache.selectionCatalog) {
-    cache.selectionCatalog = { items: new Map(), total: null };
-    await readSelectionClassPage(request, cache.selectionCatalog, pageLimit);
-  }
-  const catalog = cache.selectionCatalog;
   let detailItem;
-  if (!catalog.invalid && !catalog.complete) {
-    const name = catalog.items.get(key)?.name || requested;
-    const detail = await request(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(name)}?scope=service`,
-      { optionalMissing: true });
-    const item = detail.ok && detail.json?.success !== false ? detail.json?.data : null;
-    if (item?.name === name) detailItem = item;
-    // Class detail proves identity and access, not the absence of descendants.
-    while (!catalog.complete && !catalog.invalid) await readSelectionClassPage(request, catalog, pageLimit);
+  if (!cache.selectionCatalog) {
+    try {
+      cache.selectionCatalog = await readExecutionCatalog(request, 'classes', {
+        service: true, pageSize: limits.maxClassesMax,
+        async onMore(items) {
+          // A detail confirms access, never the absence of descendants.
+          const name = items.get(key)?.name || requested;
+          const detail = await request(`/cmdbuild/services/rest/v3/classes/${encodeURIComponent(name)}?scope=service`,
+            { optionalMissing: true });
+          if (isPermissionDeniedStatus(detail.statusCode)) {
+            throw Object.assign(new Error('CMDBuild class read denied.'), { cmdbuildStatus: detail.statusCode });
+          }
+          const item = detail.ok && detail.json?.success !== false ? detail.json?.data : null;
+          if (item?.name === name) detailItem = item;
+        }
+      });
+    } catch (error) {
+      if (error.code === 'table_result_incomplete' && !error.reportLimits) return null;
+      throw error;
+    }
   }
-  if (!catalog.complete) {
-    request.recordReportLimit?.(reportLimitEvidence('maxClasses', maxClasses, 0, 'classes', {
-      source: 'upstream', reason: 'completeness_unconfirmed'
-    }));
-    return null;
-  }
-  const root = catalog.items.get(key);
+  const root = cache.selectionCatalog.items.get(key);
   if (root?.active === false || detailItem?.active === false) return [];
 
   const children = new Map();
-  for (const item of catalog.items.values()) {
+  for (const item of cache.selectionCatalog.items.values()) {
     const parent = String(item.parent || '').toLowerCase();
     if (!children.has(parent)) children.set(parent, []);
     children.get(parent).push(item);
@@ -67880,13 +68496,14 @@ async function resolveCompleteSelectionBranch(request, limits, requested, cache)
     const childKey = item.name.toLowerCase();
     if (visited.has(childKey)) continue;
     visited.add(childKey);
-    if (item.active === true && item._can_read !== false && item.prototype !== true) names.push(item.name);
+    if (item.active === true && item._can_read !== false && item.permissions?._can_read !== false && item.prototype !== true) names.push(item.name);
     const descendants = children.get(childKey) || [];
     for (let i = descendants.length - 1; i >= 0; i -= 1) pending.push(descendants[i]);
   }
   if (names.length) return names;
   if (root?.prototype === true || detailItem?.prototype === true) return [];
-  if (root?._can_read === false || detailItem?._can_read === false) {
+  if (root?._can_read === false || detailItem?._can_read === false ||
+      root?.permissions?._can_read === false || detailItem?.permissions?._can_read === false) {
     throw Object.assign(new Error('CMDBuild class read failed with status 403.'), { cmdbuildStatus: 403 });
   }
   // A complete service catalog can omit an addressable class. Its cards are still permission-checked.
@@ -67895,9 +68512,7 @@ async function resolveCompleteSelectionBranch(request, limits, requested, cache)
 
 function selectionClassBudgetExceeded(request, limits, count) {
   if (!(count > limits.maxClasses)) return false;
-  request.recordReportLimit?.(reportLimitEvidence('maxClasses', limits.maxClasses, count, 'classes', {
-    source: 'runtime-settings', configKey: 'maxClassesDefault'
-  }));
+  request.recordReportLimit?.(reportLimitEvidence('maxClasses', limits.maxClasses, count, 'classes'));
   return true;
 }
 
@@ -67909,13 +68524,8 @@ async function resolveExecutionClassNames(cmdbuildExecRequest, limits, requested
     resolvedCache.set(cacheKey, branch);
     return branch;
   }
-  let classNames = [String(requestedClassName || '').trim()].filter(Boolean);
-  try {
-    const classes = await getExecutionClasses(cmdbuildExecRequest, limits, classesCache);
-    if (classes.length) classNames = classNamesForSelection(classes, requestedClassName);
-  } catch {
-    classNames = [String(requestedClassName || '').trim()].filter(Boolean);
-  }
+  const classes = await getExecutionClasses(cmdbuildExecRequest, limits, classesCache);
+  const classNames = classNamesForSelection(classes, requestedClassName);
   resolvedCache.set(cacheKey, classNames);
   return classNames;
 }
@@ -68647,17 +69257,58 @@ function selectionPageEvidence(response, start, limit, knownTotal) {
   };
 }
 
-function recordIncompleteExecutionCatalog(request, response, limit, limitName, configKey, unit) {
-  if (!request.recordReportLimit || !response.ok) return;
-  const { rows, total, conflict } = selectionPageEvidence(response, 0, limit, null);
-  const observed = rows.length;
-  const exceeded = observed > limit || total > limit;
-  if (exceeded || conflict || (total === null ? observed >= limit : total > observed)) {
-    request.recordReportLimit(reportLimitEvidence(limitName, limit, observed, unit, {
-      source: 'runtime-settings', configKey, total,
-      reason: exceeded ? 'limit_exceeded' : 'completeness_unconfirmed'
-    }));
+function failExecutionCatalog(request, kind, observed, total, reason = 'completeness_unconfirmed') {
+  const name = kind === 'classes' ? 'maxClasses' : 'maxDomains';
+  const evidence = reportLimitEvidence(name, REPORT_EXECUTION_CAPS[name + 'Max'], observed, kind, {
+    source: reason === 'limit_exceeded' ? 'product' : 'upstream', reason, total
+  });
+  if (request.recordReportLimit) {
+    request.recordReportLimit(evidence, true);
+    throw incompleteReportTable();
   }
+  throw attachReportLimits(snapshotStoreError('report_catalog_incomplete',
+    `CMDBuild ${kind} catalog is incomplete.`, 422), { limits: [evidence] });
+}
+
+async function readExecutionCatalog(request, kind, { service = false, pageSize = 500, onMore, requireTotal = false } = {}) {
+  const cap = kind === 'classes' ? REPORT_EXECUTION_CAPS.maxClassesMax : REPORT_EXECUTION_CAPS.maxDomainsMax;
+  const items = new Map();
+  let total = null;
+  let pages = 0;
+  do {
+    const start = items.size;
+    // A server may cap a page below the requested size. Never skip the gap.
+    const limit = Math.min(pageSize, 500, Math.max(1, cap - start));
+    const path = `/cmdbuild/services/rest/v3/${kind}?limit=${limit}&detailed=true` +
+      (service ? '&scope=service' : '') + (start ? '&start=' + start : '');
+    const response = await request(path, { catalogPage: true });
+    pages += 1;
+    request.assertDeadline?.();
+    if (!response.ok || isPermissionDeniedStatus(response.statusCode)) {
+      throw Object.assign(new Error(`CMDBuild ${kind} request failed with status ${response.statusCode}.`),
+        { cmdbuildStatus: response.statusCode });
+    }
+    const page = selectionPageEvidence(response, start, limit, total);
+    const meta = response.json?.meta;
+    const observed = start + page.rows.length;
+    if (page.conflict || page.rows.length > limit || requireTotal && page.total === null ||
+        meta?.start !== undefined && executionPageCount(meta.start) !== start ||
+        meta?.count !== undefined && (executionPageCount(meta.count) === null || Number(meta.count) > (page.total ?? observed)) ||
+        !page.rows.length && page.total > start) {
+      failExecutionCatalog(request, kind, observed);
+    }
+    total = page.total;
+    if (total > cap || observed > cap) failExecutionCatalog(request, kind, observed, total, 'limit_exceeded');
+    for (const item of page.rows) {
+      const name = item?.name;
+      if (typeof name !== 'string' || !/^[A-Za-z][A-Za-z0-9_]*$/.test(name) || items.has(name.toLowerCase())) {
+        failExecutionCatalog(request, kind, observed, total);
+      }
+      items.set(name.toLowerCase(), item);
+    }
+    if (total === items.size || !page.rows.length) return { items, pages, statusCode: response.statusCode };
+    if (!start && onMore) await onMore(items);
+  } while (true);
 }
 
 function recordIncompleteRelationRead(request, response, items, limit, requested) {
@@ -69727,15 +70378,21 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
           if (seenCards.has(cardIdentity)) continue;
           seenCards.add(cardIdentity);
         }
-        if (requireComplete && rows.length >= maxRows) {
+        if (rows.length >= maxRows) {
           cmdbuildExecRequest.recordReportLimit?.(reportLimitEvidence('maxRows', maxRows, rows.length + 1, 'rows', reportRowBudget(limits, step)));
           return cappedResult();
         }
         const resultRow = outputRow || buildSelectionResultRow(className, card, driverRow, columns, step);
         if (outputRow) Object.keys(outputRow).forEach((field) => addColumnOnce(columns, field));
         await materializeRowPathColumns(cmdbuildExecRequest, pathCache, resultRow, className, card, requestedColumns, columns);
+        if (cmdbuildExecRequest.extractionCards && card._id != null) {
+          assertExtractionCardReadable(card);
+          const key = `${className}:${card._id}`;
+          if (!cmdbuildExecRequest.extractionCards.has(key)) cmdbuildExecRequest.extractionCards.set(key, { card, fromList: true });
+        }
         rows.push(resultRow);
-        if (!requireComplete && rows.length >= maxRows) return cappedResult();
+        // Reaching the exact budget is not overflow when CMDBuild confirmed the end.
+        if (!requireComplete && scanTruncated && rows.length >= maxRows) return cappedResult();
       }
     }
   }
@@ -69753,25 +70410,137 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   };
 }
 
-async function materializeExtractionTableRows(cmdbuildExecRequest, sourceRows, sourceColumns) {
-  const rows = [];
-  const columns = Array.isArray(sourceColumns) ? sourceColumns.slice() : [];
-  const cards = new Map();
-  for (const sourceRow of Array.isArray(sourceRows) ? sourceRows : []) {
-    const row = { ...(sourceRow && typeof sourceRow === 'object' ? sourceRow : {}) };
-    const className = String(row.Class || '').trim();
-    const cardId = row._id === undefined || row._id === null ? '' : String(row._id).trim();
-    if (className && cardId && /^[A-Za-z][A-Za-z0-9_]*$/.test(className)) {
-      const related = await readRelatedCard(cmdbuildExecRequest, cards, className, cardId);
-      if (related.card) {
-        for (const key of Object.keys(related.card)) {
-          if (!key || key.startsWith('_')) continue;
-          row[key] = cardAttributeDisplayValue(related.card, key);
-          addColumnOnce(columns, key);
-        }
-      }
+function assertExtractionCardReadable(card, statusCode) {
+  if (isPermissionDeniedStatus(statusCode) || card?._can_read === false || card?.permissions?._can_read === false) {
+    throw sharedReportProjectionDenied();
+  }
+}
+
+function incompleteExtractionCards(reason, requested, observed) {
+  return attachReportLimits(snapshotStoreError('extraction_cards_incomplete',
+    `CMDBuild extraction is incomplete: ${reason}. No partial table was returned.`, 422), {
+    limits: [{ table: '', phase: 'rows', source: 'upstream', reason: 'completeness_unconfirmed',
+      unit: 'cards', requested, observed, limitHit: false, truncated: true }]
+  });
+}
+
+async function completeExtractionCards(request, className, ids, fields) {
+  const cards = request.extractionCards;
+  const pending = [];
+  const cardsForDetails = new Map();
+  const missing = new Set();
+  for (const id of ids) {
+    const entry = cards.get(`${className}:${id}`);
+    // A detail read is authoritative. A list may omit fields, but null is a value.
+    if (entry && !entry.fromList) continue;
+    const absent = fields.filter((field) => !entry || !Object.hasOwn(entry.card, field));
+    if (entry && !absent.length) continue;
+    if (!sourceFilterId(id)) {
+      await readRelatedCard(request, cardsForDetails, className, id);
+      continue;
     }
-    rows.push(row);
+    absent.forEach((field) => missing.add(field));
+    pending.push(id);
+  }
+
+  // Match the bounded Id predicates used by selectCards. Never retry a denial
+  // or a rejected filter with a broader read.
+  const projection = [...missing];
+  for (let start = 0; start < pending.length;) {
+    const batch = pending.slice(start, start + 20);
+    let filter;
+    // Reserve room for start on later pages without dropping the projection.
+    while (batch.length) {
+      filter = { attribute: combineSourcePredicates('or', batch.map((id) => ({
+        simple: { attribute: 'Id', operator: 'equal', value: [id] }
+      }))) };
+      if (Buffer.byteLength(cardListPath(className, batch.length, projection, batch.length - 1, filter)) <= 4096) break;
+      batch.pop();
+    }
+    if (!batch.length) throw incompleteExtractionCards('the requested attributes exceed the URL budget', 1, 0);
+    start += batch.length;
+
+    const received = new Map();
+    const incomplete = (reason) => incompleteExtractionCards(reason, batch.length, received.size);
+    let offset = 0;
+    while (received.size < batch.length) {
+      const path = cardListPath(className, batch.length - offset, projection, offset, filter);
+      const response = await request(path);
+      request.assertDeadline?.();
+      if (isPermissionDeniedStatus(response.statusCode)) throw sharedReportProjectionDenied();
+      if (!response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) {
+        throw incomplete(`invalid cards response (HTTP ${response.statusCode})`);
+      }
+      const { data, meta } = response.json;
+      if (meta?.start !== undefined && executionPageCount(meta.start) !== offset ||
+          meta?.total != null && (executionPageTotal(response) !== batch.length || offset + data.length > batch.length) ||
+          meta?.count != null && (executionPageCount(meta.count) === null || Number(meta.count) > batch.length)) {
+        throw incomplete('the card page does not match the requested IDs or offset');
+      }
+      if (!data.length) throw incomplete('the card page was empty before all requested IDs were returned');
+      for (const card of data) {
+        const id = sourceFilterId(card?._id);
+        if (!id || !ids.has(id) || card._type && card._type !== className) {
+          throw incomplete('unexpected card ID or class');
+        }
+        // An already complete selected card must never overwrite or count toward this batch.
+        if (!batch.includes(id)) continue;
+        assertExtractionCardReadable(card);
+        if (received.has(id)) throw incomplete('duplicate card ID');
+        received.set(id, card);
+      }
+      offset += data.length;
+      if (received.size < batch.length && received.size !== offset) throw incomplete('missing requested card IDs');
+    }
+    for (const [id, card] of received) {
+      const key = `${className}:${id}`;
+      // A projection can still contain Code and other fields already used by the selection.
+      cards.set(key, { card: { ...card, ...cards.get(key)?.card } });
+    }
+  }
+}
+
+export async function materializeExtractionTableRows(request, sourceRows, sourceColumns, pathCache) {
+  const columns = Array.isArray(sourceColumns) ? sourceColumns.slice() : [];
+  const byClass = new Map();
+  const rows = sourceRows.map((sourceRow) => {
+    const row = { ...sourceRow };
+    const className = String(row.Class || '').trim();
+    const id = String(row._id ?? '').trim();
+    if (id && isCmdbuildIdentifierText(className)) {
+      if (!byClass.has(className)) byClass.set(className, { ids: new Set(), denied: new Set() });
+      byClass.get(className).ids.add(id);
+    }
+    return row;
+  });
+  for (const [className, { ids, denied }] of byClass) {
+    const { response, attributes } = await readExecutionClassAttributes(request, className);
+    if (isPermissionDeniedStatus(response.statusCode)) throw sharedReportProjectionDenied();
+    for (const attribute of Array.isArray(response.json?.data) ? response.json.data : []) {
+      if (attribute?.name && !attributeReadable(attribute)) denied.add(attribute.name);
+    }
+    const readable = attributes.filter(({ name }) => name && !denied.has(name));
+    pathCache.attributes.set(className.toLowerCase(), readable);
+    const fields = readable.map(({ name }) => name).filter((name) => !name.startsWith('_') && name !== 'Id' && name !== 'Class');
+    await completeExtractionCards(request, className, ids, fields);
+  }
+  for (const row of rows) {
+    const className = String(row.Class || '').trim();
+    const group = byClass.get(className);
+    if (!group) continue;
+    for (const field of group.denied) delete row[field];
+    const id = String(row._id ?? '').trim();
+    if (!id) continue;
+    const { card, statusCode } = request.extractionCards.get(`${className}:${id}`) || {};
+    assertExtractionCardReadable(card, statusCode);
+    if (!card || String(card._id) !== id || card._type && card._type !== className) {
+      throw incompleteExtractionCards('missing or mismatched card', 1, 0);
+    }
+    for (const key of Object.keys(card)) {
+      if (!key || key.startsWith('_') || key === 'permissions' || group.denied.has(key)) continue;
+      row[key] = cardAttributeDisplayValue(card, key);
+      addColumnOnce(columns, key);
+    }
   }
   return { rows, columns };
 }
@@ -69953,6 +70722,7 @@ async function readRelatedCard(cmdbuildExecRequest, cache, className, id) {
     statusCode: response.statusCode
   };
   cache.set(key, value);
+  cmdbuildExecRequest.extractionCards?.set(key, value);
   return value;
 }
 
@@ -71120,6 +71890,11 @@ function recordPageSourceRead(state, evidence) {
   }
 }
 
+function executionRestCallBudget(options) {
+  const cap = REPORT_EXECUTION_CAPS.maxRestCallsMax;
+  return Math.min(options.maxRestCalls || cap, options.maxRestCallsMax || cap, cap);
+}
+
 function createExecutionRequest(authToken, limits, options = {}) {
   const restBudget = options.restBudget || { calls: 0 };
   const breakdown = restBudget.byOperation ||= Object.create(null);
@@ -71197,6 +71972,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
     }
   };
   request.getRestCalls = () => restBudget.calls;
+  request.assertDeadline = () => assertExecutionDeadline(deadlineAt, deadlineTimeoutMs);
   request.extendDeadline = (elapsed) => { if (deadlineAt) deadlineAt += elapsed; };
   request.hasCachedSourceRead = (path) => memo?.responses.has(path) === true;
   request.getRestCallBreakdown = () => ({ ...breakdown });
@@ -71221,25 +71997,25 @@ function createExecutionRequest(authToken, limits, options = {}) {
   return request;
 }
 
+async function reportClassAttributes(request, name) {
+  const { response, attributes } = await readExecutionClassAttributes(request, name);
+  if (!response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) {
+    throw Object.assign(new Error('CMDBuild class attributes unavailable.'), { cmdbuildStatus: response.statusCode });
+  }
+  return attributes;
+}
+
 async function executeFindClassesByAttributeType(cmdbuildExecRequest, step, params, limits) {
   const attrType = step.attributeType || params[step.attributeTypeParam];
   if (!attrType) {
     throw new Error(`Missing attribute type parameter: ${step.attributeTypeParam}`);
   }
 
-  const classes = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/classes?limit=${limits.maxClasses}&detailed=true`, { catalogPage: true });
-  recordIncompleteExecutionCatalog(cmdbuildExecRequest, classes, limits.maxClasses, 'maxClasses', 'maxClassesDefault', 'classes');
-  if (!classes.ok) {
-    throw new Error(`CMDBuild classes request failed with status ${classes.statusCode}.`);
-  }
-
+  const classes = await readExecutionCatalog(cmdbuildExecRequest, 'classes');
   const rows = [];
-  const classItems = Array.isArray(classes.json && classes.json.data) ? classes.json.data : [];
-  for (const classItem of classItems.slice(0, limits.maxClasses)) {
-    if (classItem._can_read === false) continue;
-    const attrs = await readExecutionClassAttributes(cmdbuildExecRequest, classItem.name);
-    if (!attrs.response.ok) continue;
-    const attrItems = attrs.attributes;
+  for (const classItem of classes.items.values()) {
+    if (classItem._can_read === false || classItem.permissions?._can_read === false) continue;
+    const attrItems = await reportClassAttributes(cmdbuildExecRequest, classItem.name);
     for (const attr of attrItems) {
       if (attr.type !== attrType) continue;
       rows.push({
@@ -71266,18 +72042,22 @@ async function executeFindClassesByAttributeType(cmdbuildExecRequest, step, para
   };
 }
 
-async function executeListDomains(cmdbuildExecRequest, limits) {
-  const domains = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/domains?limit=${limits.maxDomains}`, { catalogPage: true });
-  recordIncompleteExecutionCatalog(cmdbuildExecRequest, domains, limits.maxDomains, 'maxDomains', 'maxDomainsDefault', 'domains');
-  if (!domains.ok) {
-    throw new Error(`CMDBuild domains request failed with status ${domains.statusCode}.`);
+async function* executionDomains(request) {
+  const domains = await readExecutionCatalog(request, 'domains');
+  for (const domain of domains.items.values()) {
+    // Domain detail can be denied even when the list includes both endpoints.
+    const detail = await request(`/cmdbuild/services/rest/v3/domains/${encodeURIComponent(domain.name)}`);
+    const item = detail.json?.data;
+    if (!detail.ok || detail.json?.success === false || item?.name !== domain.name || !item.source || !item.destination) {
+      throw Object.assign(new Error('CMDBuild domain detail unavailable.'), { cmdbuildStatus: detail.statusCode });
+    }
+    yield item;
   }
+}
 
+async function executeListDomains(cmdbuildExecRequest, limits) {
   const rows = [];
-  const domainItems = Array.isArray(domains.json && domains.json.data) ? domains.json.data : [];
-  for (const domain of domainItems.slice(0, limits.maxDomains)) {
-    const detail = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/domains/${encodeURIComponent(domain.name)}`);
-    const item = detail.ok && detail.json && detail.json.data ? detail.json.data : domain;
+  for await (const item of executionDomains(cmdbuildExecRequest)) {
     rows.push({
       Domain: item.name,
       Description: item._description_translation || item.description || '',
@@ -71301,6 +72081,17 @@ async function executeListDomains(cmdbuildExecRequest, limits) {
   };
 }
 
+function reportSourceClassNames(request, rows, column, referenceClass) {
+  const names = new Set();
+  if (referenceClass) names.add(String(referenceClass).trim());
+  for (const row of rows || []) {
+    const name = String(row[column] || '').trim();
+    if (name) names.add(name);
+    if (names.size > REPORT_EXECUTION_CAPS.maxClassesMax) failExecutionCatalog(request, 'classes', names.size, null, 'limit_exceeded');
+  }
+  return [...names];
+}
+
 async function executeTraverseDomains(cmdbuildExecRequest, step, params, context, limits) {
   const source = context[step.from];
   if (!source) {
@@ -71308,26 +72099,12 @@ async function executeTraverseDomains(cmdbuildExecRequest, step, params, context
   }
 
   const classColumn = step.classColumn || 'Class';
-  const allClasses = uniqueStrings((source.rows || []).map((row) => row[classColumn]));
-  const classNames = allClasses.slice(0, limits.maxClasses);
-  if (allClasses.length > classNames.length) cmdbuildExecRequest.recordReportLimit?.(
-    reportLimitEvidence('maxClasses', limits.maxClasses, allClasses.length, 'classes', { source: 'runtime-settings', configKey: 'maxClassesDefault' }));
+  const classNames = reportSourceClassNames(cmdbuildExecRequest, source.rows, classColumn);
   const direction = step.direction || 'both';
   const requestedDepth = step.depthParam ? params[step.depthParam] : step.depth;
   const maxDepth = toPositiveInt(requestedDepth, limits.traversalDepthDefault, limits.maxTraversalDepth);
-  const domains = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/domains?limit=${limits.maxDomains}`, { catalogPage: true });
-  recordIncompleteExecutionCatalog(cmdbuildExecRequest, domains, limits.maxDomains, 'maxDomains', 'maxDomainsDefault', 'domains');
-  if (!domains.ok) {
-    throw new Error(`CMDBuild domains request failed with status ${domains.statusCode}.`);
-  }
-
-  const domainItems = Array.isArray(domains.json && domains.json.data) ? domains.json.data : [];
   const detailedDomains = [];
-  for (const domain of domainItems.slice(0, limits.maxDomains)) {
-    const detail = await cmdbuildExecRequest(`/cmdbuild/services/rest/v3/domains/${encodeURIComponent(domain.name)}`);
-    const item = detail.ok && detail.json && detail.json.data ? detail.json.data : domain;
-    detailedDomains.push(item);
-  }
+  for await (const item of executionDomains(cmdbuildExecRequest)) detailedDomains.push(item);
 
   const rows = [];
   const seenClasses = new Set(classNames);
@@ -71337,11 +72114,16 @@ async function executeTraverseDomains(cmdbuildExecRequest, step, params, context
   const matchesDirection = (sourceMatch, destinationMatch) =>
     direction === 'source' ? sourceMatch : direction === 'destination' ? destinationMatch : sourceMatch || destinationMatch;
   function* unseenEdgesAtDepth(depth, classesAtDepth) {
+    const order = new Map(classesAtDepth.map((name, index) => [name, index]));
     for (const item of detailedDomains) {
+      cmdbuildExecRequest.assertDeadline?.();
       const sourceName = item.source || '';
       const destinationName = item.destination || '';
-
-      for (const className of classesAtDepth) {
+      // Preserve domain and frontier order without scanning every class for each domain.
+      const endpoints = sourceName === destinationName ? [sourceName] : [sourceName, destinationName];
+      if (order.get(sourceName) > order.get(destinationName)) endpoints.reverse();
+      for (const className of endpoints) {
+        if (!order.has(className)) continue;
         const sourceMatch = className === sourceName;
         const destinationMatch = className === destinationName;
         if (!matchesDirection(sourceMatch, destinationMatch)) continue;
@@ -71380,11 +72162,8 @@ async function executeTraverseDomains(cmdbuildExecRequest, step, params, context
         };
       }
     }
-    const uniqueFrontier = uniqueStrings(nextFrontier);
-    reachableAtNextDepth = uniqueFrontier;
-    frontier = uniqueFrontier.slice(0, limits.maxClasses);
-    if (depth < maxDepth && uniqueFrontier.length > frontier.length) cmdbuildExecRequest.recordReportLimit?.(
-      reportLimitEvidence('maxClasses', limits.maxClasses, uniqueFrontier.length, 'classes', { source: 'runtime-settings', configKey: 'maxClassesDefault' }));
+    reachableAtNextDepth = nextFrontier;
+    frontier = nextFrontier;
   }
 
   if (cmdbuildExecRequest.recordReportLimit && Number(requestedDepth) > maxDepth &&
@@ -71431,17 +72210,8 @@ function formatAttributeForCompare(attribute) {
 }
 
 async function readClassAttributeMap(cmdbuildExecRequest, className, compareFields, includeInherited) {
-  const attrs = await readExecutionClassAttributes(cmdbuildExecRequest, className);
-  if (!attrs.response.ok) {
-    return {
-      className,
-      signatures: new Map(),
-      readStatus: attrs.response.statusCode
-    };
-  }
-
   const signatures = new Map();
-  const attrItems = attrs.attributes;
+  const attrItems = await reportClassAttributes(cmdbuildExecRequest, className);
   for (const attr of attrItems) {
     if (!includeInherited && attr.inherited === true) continue;
     const signature = buildAttributeSignature(attr, compareFields);
@@ -71451,11 +72221,7 @@ async function readClassAttributeMap(cmdbuildExecRequest, className, compareFiel
     }
   }
 
-  return {
-    className,
-    signatures,
-    readStatus: attrs.response.statusCode
-  };
+  return { className, signatures };
 }
 
 async function executeCompareClassAttributes(cmdbuildExecRequest, step, params, context, limits) {
@@ -71469,29 +72235,25 @@ async function executeCompareClassAttributes(cmdbuildExecRequest, step, params, 
   const includeInherited = Boolean(step.includeInherited);
   const minCommon = toPositiveInt(step.minCommon, 1, 100000);
   const referenceClass = step.referenceClass || params[step.referenceClassParam];
-  const classNames = uniqueStrings((source.rows || []).map((row) => row[classColumn]));
-  const classesToRead = uniqueStrings(referenceClass ? [referenceClass].concat(classNames) : classNames).slice(0, limits.maxClasses);
+  const classesToRead = reportSourceClassNames(cmdbuildExecRequest, source.rows, classColumn, referenceClass);
   const attributeMaps = new Map();
 
   for (const className of classesToRead) {
     attributeMaps.set(className, await readClassAttributeMap(cmdbuildExecRequest, className, compareFields, includeInherited));
   }
 
-  const pairs = [];
-  if (referenceClass) {
-    for (const className of classNames) {
-      if (className !== referenceClass) pairs.push([referenceClass, className]);
-    }
-  } else {
-    for (let left = 0; left < classesToRead.length; left += 1) {
+  function* pairs() {
+    const end = referenceClass ? 1 : classesToRead.length;
+    for (let left = 0; left < end; left += 1) {
       for (let right = left + 1; right < classesToRead.length; right += 1) {
-        pairs.push([classesToRead[left], classesToRead[right]]);
+        yield [classesToRead[left], classesToRead[right]];
       }
     }
   }
 
   const rows = [];
-  for (const pair of pairs) {
+  for (const pair of pairs()) {
+    cmdbuildExecRequest.assertDeadline?.();
     const left = attributeMaps.get(pair[0]);
     const right = attributeMaps.get(pair[1]);
     if (!left || !right) continue;
@@ -71766,7 +72528,7 @@ async function executeReportCall(authToken, step, parentParams, options) {
   const limits = normalizeExecutionLimitConfig(runtime);
   const ownDeadline = Date.now() + limits.executionTimeoutMs;
   const childOptions = { ...reportTableExecutionOptions(limits, ownDeadline, runtime.executionLimits),
-    maxRows: limits.maxRowsDefault, maxRowsMax: limits.maxRowsMax, largeTableExecution: false,
+    largeTableExecution: false,
     executionScope: undefined, reportRowLimitCauses: undefined, reportFunctionChild: true,
     restBudget: { calls: 0 }, matchBudget: { checked: 0 }, isDisconnected: options.isDisconnected };
   const exportAccessOptions = { ...childOptions, requireReportExportAccess: options.requireReportExportAccess === true };
@@ -71904,26 +72666,21 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
   const executionDeadlineTimeoutMs = Number(options.executionDeadlineTimeoutMs || DRAFT_PREVIEW_TIMEOUT_MS);
   const matchBudget = options.matchBudget || { checked: 0 };
   assertExecutionDeadline(executionDeadlineAt, executionDeadlineTimeoutMs);
-  const paged = options.largeTableExecution === true;
-  const rowCap = paged ? REPORT_EXECUTION_CAPS.maxPagedRows : ABSOLUTE_EXECUTION_LIMITS.maxRows;
-  const maxRowsMax = Math.min(options.maxRowsMax || (paged ? REPORT_ROW_LIMITS.paged : REPORT_ROW_LIMITS.ordinary), rowCap);
+  const maxRowsMax = Math.min(options.maxRowsMax || REPORT_ROW_LIMITS.paged, REPORT_EXECUTION_CAPS.maxPagedRows);
   const maxRelationsPerCardMax = Math.min(options.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard, ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard);
   const maxSelectionScanRowsMax = Math.min(options.maxSelectionScanRowsMax || ABSOLUTE_EXECUTION_LIMITS.maxSelectionScanRows, ABSOLUTE_EXECUTION_LIMITS.maxSelectionScanRows);
-  const maxClassesMax = Math.min(options.maxClassesMax || ABSOLUTE_EXECUTION_LIMITS.maxClasses, ABSOLUTE_EXECUTION_LIMITS.maxClasses);
-  const maxDomainsMax = Math.min(options.maxDomainsMax || ABSOLUTE_EXECUTION_LIMITS.maxDomains, ABSOLUTE_EXECUTION_LIMITS.maxDomains);
-  const maxRestCallsMax = Math.min(options.maxRestCallsMax || ABSOLUTE_EXECUTION_LIMITS.maxRestCalls, ABSOLUTE_EXECUTION_LIMITS.maxRestCalls);
   const maxTraversalDepthMax = Math.min(options.maxTraversalDepthMax || ABSOLUTE_EXECUTION_LIMITS.maxTraversalDepth, ABSOLUTE_EXECUTION_LIMITS.maxTraversalDepth);
   const limits = {
-    maxClasses: Math.min(options.maxClasses || 100, maxClassesMax),
-    maxClassesMax,
-    maxDomains: Math.min(options.maxDomains || 100, maxDomainsMax),
+    maxClasses: REPORT_EXECUTION_CAPS.maxClassesMax,
+    maxClassesMax: REPORT_EXECUTION_CAPS.maxClassesMax,
+    maxDomains: REPORT_EXECUTION_CAPS.maxDomainsMax,
     maxRows: Math.min(options.maxRows || 500, maxRowsMax),
     maxRowsMax,
     maxRelationsPerCard: Math.min(options.maxRelationsPerCard || 100, maxRelationsPerCardMax),
     maxRelationsPerCardMax,
     maxSelectionScanRows: Math.min(options.maxSelectionScanRows || 10000, maxSelectionScanRowsMax),
     maxSelectionScanRowsMax,
-    maxRestCalls: Math.min(options.maxRestCalls || 250, maxRestCallsMax),
+    maxRestCalls: executionRestCallBudget(options),
     maxTraversalDepth: Math.min(options.maxTraversalDepth || maxTraversalDepthMax, maxTraversalDepthMax),
     traversalDepthDefault: Math.min(options.traversalDepthDefault || 1, maxTraversalDepthMax),
     reportRowLimitCauses: options.reportRowLimitCauses,
@@ -71962,8 +72719,8 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     cmdbuildExecRequest.assertAccess();
     if (cmdbuildExecRequest.recordReportLimit) {
       const catalogLimits = {
-        classes: ['maxClasses', 'classes', 'maxClassesDefault'],
-        domains: ['maxDomains', 'domains', 'maxDomainsDefault'],
+        classes: ['maxClasses', 'classes'],
+        domains: ['maxDomains', 'domains'],
         classAttributes: ['maxClassAttributes', 'attributes'],
         domainDetail: ['domainDetail', 'domains'],
         domainAttributes: ['maxDomainAttributes', 'attributes'],
@@ -71971,16 +72728,17 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         lookupValues: ['maxLookupValues', 'lookupValues']
       };
       for (const { catalog, limit, observed, total, reason } of result.meta.catalogIssues) {
-        const [limitName, unit, configKey] = catalogLimits[catalog];
-        const evidence = reportLimitEvidence(limitName, limit, observed, unit, {
-          configKey, source: configKey ? 'runtime-settings' : 'product', total, reason
-        });
+        const [limitName, unit] = catalogLimits[catalog];
+        const evidence = reportLimitEvidence(limitName, limit, observed, unit, { total, reason });
         if (reason === 'read_failed') evidence.limitHit = false;
         cmdbuildExecRequest.recordReportLimit(evidence);
       }
     }
     return result;
   }
+  const extractionSource = String(options.extractionSource || '').trim();
+  // Keep raw cards local to this execution, outside step rows, traces and exports.
+  if (extractionSource) cmdbuildExecRequest.extractionCards = new Map();
   const assistantSelectionAliases = assistantObjectFlowSelectionAliases(spec);
   const trace = [];
   const stageResults = [];
@@ -72010,7 +72768,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     const operationCounts = () => Object.fromEntries(Object.entries(cmdbuildExecRequest.getRestCallBreakdown())
       .map(([operation, count]) => [operation, count - (operationsBefore[operation] || 0)])
       .filter(([, count]) => count > 0));
-    const stageLimits = (options.largeTableExecution || options.reportLimitContext) && !['selectCards', 'expandRelations', 'enrichRows', 'callReport'].includes(step.type)
+    const stageLimits = !['selectCards', 'expandRelations', 'enrichRows', 'callReport'].includes(step.type)
       ? { ...limits, maxRows: limits.maxRows + 1 } : limits;
     const restriction = options.reportTableRestriction;
     const tableRestriction = restriction?.pushdown?.alias === step.as ? { ...restriction, ...restriction.pushdown } : null;
@@ -72250,7 +73008,6 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
   const resultTables = Array.isArray(spec.result && spec.result.tables) ? spec.result.tables : [];
   const finalTableNormalizationCache = { attributes: new Map() };
   const tables = [];
-  const extractionSource = String(options.extractionSource || '').trim();
   for (const table of resultTables) {
     const source = context[table.name] || { columns: [], rows: [], truncated: false };
     let columns = Array.isArray(table.columns) && table.columns.length ? table.columns : source.columns;
@@ -72260,7 +73017,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     options.captureReportTableRows?.(sourceRows);
     let rows = sourceRows;
     if (extractionSource && table.name === extractionSource) {
-      const materialized = await materializeExtractionTableRows(cmdbuildExecRequest, sourceRows, columns);
+      const materialized = await materializeExtractionTableRows(cmdbuildExecRequest, sourceRows, columns, finalTableNormalizationCache);
       columns = materialized.columns;
       rows = materialized.rows;
     }
@@ -72453,14 +73210,14 @@ function draftExtractionSource(requestUrl) {
     ? (query.get('extractionSource') || '').trim() : '';
 }
 
-function captureAssistantExtractionSpec(capture, spec) {
+function captureAssistantExtractionSpec(capture, spec, scope) {
   if (capture?.trace?.mode !== 'Verbose') return;
   const tables = Array.isArray(spec.result?.tables) ? spec.result.tables : [];
   capture.selectedExtractionAlias = tables.some((table) => table.name === capture.extractionSource)
     ? assistantTraceIdentifier(capture.extractionSource) : undefined;
   finishAssistantSpan(capture.bffSpan, { request: {
-    executionScope: 'tables',
-    extractionSource: capture.selectedExtractionAlias,
+    executionScope: scope || 'report',
+    ...(capture.selectedExtractionAlias ? { extractionSource: capture.selectedExtractionAlias } : {}),
     tableCount: tables.length,
     steps: (Array.isArray(spec.steps) ? spec.steps : []).map((step, index) => ({
       index,
@@ -72536,7 +73293,7 @@ function initializeAssistantTrace(capture, body = {}, includeRequest = true) {
   if (capture.initialized) return;
   capture.initialized = true;
   if (!REDIS_ENABLED) return;
-  const root = capture.extractionSource ? capture.root
+  const root = capture.preview ? capture.root
     : (!capture.draft && body?.templateRef?.root) || body?.root || capture.root;
   try {
     capture.root = buildTechnicalSchema(root).root;
@@ -72546,7 +73303,7 @@ function initializeAssistantTrace(capture, body = {}, includeRequest = true) {
     capture.policy = normalizeAssistantDiagnosticsPolicy(status.policy, ASSISTANT_DIAGNOSTICS_CAPS);
     const startedAt = new Date().toISOString();
     const template = body?.template && typeof body.template === 'object' && !Array.isArray(body.template) ? body.template : body;
-    const templateCode = capture.extractionSource ? assistantTraceIdentifier(template?.code || template?.Code || 'DraftTemplate')
+    const templateCode = capture.preview ? assistantTraceIdentifier(template?.code || template?.Code || 'DraftTemplate')
       : capture.draft ? assistantTraceIdentifier(body?.templateCode)
         : String(body?.templateRef?.templateCode || body?.templateCode || '');
     capture.storageStatus = 'pending';
@@ -72973,14 +73730,14 @@ async function handleBackend(req, res, requestUrl) {
   }
   const reportReceipt = bindReportRefreshCapture(req, res, requestUrl);
   if (reportReceipt) return handleReportRefreshReceipt(req, res, reportReceipt);
-  const extractionSource = req.method === 'POST' && requestUrl.pathname.replace(/\/+$/, '') === `${BACKEND_PREFIX}/draft/preview`
-    ? draftExtractionSource(requestUrl) : '';
-  const draft = Boolean(extractionSource) || (req.method === 'POST' && requestUrl.pathname === `${BACKEND_PREFIX}/draft/object-flow/apply`);
+  const preview = req.method === 'POST' && requestUrl.pathname.replace(/\/+$/, '') === `${BACKEND_PREFIX}/draft/preview`;
+  const extractionSource = preview ? draftExtractionSource(requestUrl) : '';
+  const draft = preview || (req.method === 'POST' && requestUrl.pathname === `${BACKEND_PREFIX}/draft/object-flow/apply`);
   if ((draft || requestUrl.pathname.startsWith(`${BACKEND_PREFIX}/assistant/`)) && !assistantTraceContext.getStore()) {
     const capture = { requestId: req.cmdpRequestId || currentRequestId() || crypto.randomUUID(),
       root: requestUrl.searchParams.get('root') || DEFAULT_TECHNICAL_ROOT,
       action: requestUrl.pathname.slice(BACKEND_PREFIX.length),
-      draft, extractionSource,
+      draft, preview, extractionSource,
       authToken: backendAuthFromRequest(req, requestUrl).token,
       secrets: [LITELLM_API_KEY, backendAuthFromRequest(req, requestUrl).token].filter(Boolean),
       queue: Promise.resolve(), pending: null, saving: false, bytes: 0 };
@@ -74034,13 +74791,25 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
 
   if (requestUrl.pathname === `${BACKEND_PREFIX}/model/catalog`) {
     if (!methodAllowed(req, res, 'GET')) return;
-    const configuredRequestUrl = await configuredModelCatalogRequestUrl(authToken, requestUrl.searchParams.get('root') || DEFAULT_TECHNICAL_ROOT, requestUrl);
-    const catalog = await buildModelCatalog(authToken, configuredRequestUrl);
-    sendJson(res, catalog.statusCode, {
-      success: catalog.success,
-      cmdbuildStatus: catalog.cmdbuildStatus,
-      catalog: catalog.catalog
-    });
+    try {
+      const configuredRequestUrl = await configuredModelCatalogRequestUrl(authToken, requestUrl.searchParams.get('root') || DEFAULT_TECHNICAL_ROOT, requestUrl);
+      const catalog = await buildModelCatalog(authToken, configuredRequestUrl);
+      sendJson(res, catalog.statusCode, {
+        success: catalog.success,
+        cmdbuildStatus: catalog.cmdbuildStatus,
+        catalog: catalog.catalog
+      });
+    } catch (error) {
+      const denied = isPermissionDeniedStatus(error.cmdbuildStatus);
+      const status = denied ? error.cmdbuildStatus : error.statusCode || 502;
+      const code = denied ? (status === 401 ? 'cmdbuild_session_invalid' : 'data_access_denied')
+        : error.reason || (status === 504 ? 'draft_preview_timeout' : 'model_catalog_unavailable');
+      sendJson(res, status, {
+        success: false, code, reason: code, cmdbuildStatus: error.cmdbuildStatus,
+        message: denied ? 'CMDBuild catalog access denied.' : 'CMDBuild model catalog unavailable.',
+        ...reportLimitErrorDetails(error, denied, authToken)
+      });
+    }
     return;
   }
 
@@ -74428,13 +75197,10 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         }
 
         if (assistantOnly) {
-          const assistant = { ...stored.assistant };
-          for (const [section, patch] of Object.entries(assistantUpdate.patch)) {
-            if (Object.hasOwn(assistant, section) && !isRuntimeConfigObject(assistant[section])) {
-              return sendJson(res, 502, { success: false, code: 'runtime_config_unavailable',
-                message: 'Could not read existing Assistant settings. No settings were saved.' });
-            }
-            assistant[section] = { ...assistant[section], ...patch };
+          const assistant = mergeAssistantConfigPatch(stored.assistant, assistantUpdate.patch);
+          if (!assistant) {
+            return sendJson(res, 502, { success: false, code: 'runtime_config_unavailable',
+              message: 'Could not read existing Assistant settings. No settings were saved.' });
           }
           const runtimeConfig = { ...stored, assistant };
           payload = found.card ? { RuntimeConfigJson: cmdbuildJsonAttribute(runtimeConfig) }
@@ -74449,12 +75215,21 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           const errors = validateReportExecutionLimitConfig({
             executionLimits: executionOnly && requestedLimits === undefined ? null : requestedLimits
           }, currentLimits);
+          if (executionOnly && isRuntimeConfigObject(requestedLimits)) {
+            for (const field of Object.keys(requestedLimits)) {
+              if (!['maxRowsMax', 'maxSelectionScanRowsDefault', 'executionTimeoutMs'].includes(field)) {
+                errors.push({ path: 'executionLimits.' + field, message: 'This limit is calculated by the server.' });
+              }
+            }
+          }
           if (errors.length) return sendJson(res, 422, { success: false, code: 'runtime_config_invalid',
             message: 'Runtime settings contain invalid values.', errors });
-          const executionLimits = { ...currentLimits, ...requestedLimits };
+          const executionLimits = normalizeExecutionLimitConfig({ executionLimits: {
+            ...storedExecutionLimits(currentLimits), ...requestedLimits
+          } });
           if (executionOnly) {
             payload = found.card ? {
-              RuntimeConfigJson: cmdbuildJsonAttribute({ ...stored, executionLimits: { ...stored.executionLimits, ...executionLimits } })
+              RuntimeConfigJson: cmdbuildJsonAttribute({ ...stored, executionLimits: storedExecutionLimits(executionLimits) })
             } : normalizeConfigPayload({ runtimeConfig: { executionLimits } }, found.schema.root);
           } else {
             const requested = isRuntimeConfigObject(requestedRuntimeConfig) ? requestedRuntimeConfig : {};
@@ -74512,7 +75287,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
     const runtimeConfig = await getRuntimeConfig(authToken, root);
     const assistantConfig = normalizeAssistantRuntimeConfig(runtimeConfig);
     const body = await readJsonBody(req, 256 * 1024);
-    const response = await handleMcpJsonRpc(authToken, body, assistantConfig);
+    const response = await handleMcpJsonRpc(authToken, body, assistantConfig, root);
     const mcpLimits = response.result && response.result.structuredContent
       ? collectAssistantLimitDiagnostics(response.result.structuredContent).filter((item) => item.limitHit)
       : [];
@@ -74885,7 +75660,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         currentSpec,
         templateCode: templateRef.templateCode,
         baseSpecHash: templateRef.baseSpecHash
-      }, { authToken, runtimeConfig, stage: semanticStage, checkpoint });
+      }, { authToken, root, runtimeConfig, stage: semanticStage, checkpoint });
       if (semanticStage === 'context') {
         const contextLimits = collectAssistantLimitDiagnostics(plan.diagnostics || {}).filter((item) => item.limitHit);
         logLimitDiagnostics('assistant.object_flow.semantic_plan.context_limit_hit', {
@@ -75032,7 +75807,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         semanticPlan: body.semanticPlan,
         currentSpec
       }, {
-        authToken,
+        authToken, root,
         runtimeConfig,
         mcpContext: checkpoint && checkpoint.checkpoint && checkpoint.checkpoint.mcpContext
       });
@@ -75121,11 +75896,12 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         message: error.message || String(error),
         errors: semanticErrors,
         feedback: error && error.code === 'assistant_semantic_plan_invalid'
-          ? assistantSemanticPlanValidationFeedback(semanticErrors)
+          ? assistantSemanticPlanValidationFeedback(error)
           : null,
         retryable,
         resume,
         diagnostics: {
+          ...(error.diagnostics?.mcp ? { mcp: error.diagnostics.mcp } : {}),
           stage,
           mcpContextReused: Boolean(checkpoint),
           configuredTimeoutMs: assistantLiteLlmTimeoutMs(runtimeConfig)
@@ -75265,7 +76041,6 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       assertDiagramImportStoredSource(proposalInput, sourceSpec, 'using Assistant');
       const reviewProposal = diagramImportV3WithOverrides(proposalInput, body.roles, body.relationRules, body.structureTree, sourceSpec);
       let stages = [];
-      let mappingCatalog = null;
       if (mapTask) {
         const flow = objectFlowFromSpecServer(sourceSpec);
         const flowErrors = validateObjectFlow(flow);
@@ -75277,15 +76052,6 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           throw error;
         }
         stages = assistantObjectFlowDiagramStages(sourceSpec, flow);
-        const catalogRequestUrl = await configuredModelCatalogRequestUrl(authToken, root, new URL('http://127.0.0.1/model/catalog?includeAttributes=true'));
-        const catalogResult = await buildModelCatalog(authToken, catalogRequestUrl);
-        if (!catalogResult.success) {
-          const catalogError = new Error('CMDBuild class catalog is unavailable for D2 mapping.');
-          catalogError.code = 'diagram_import_catalog_unavailable';
-          catalogError.statusCode = 502;
-          throw catalogError;
-        }
-        mappingCatalog = catalogResult.catalog;
       }
       const roles = reviewProposal.roles.map((role) => ({
         id: role.id,
@@ -75309,6 +76075,14 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         await getRuntimeConfig(authToken, root),
         sourceSpec
       );
+      const assistantConfig = normalizeAssistantRuntimeConfig(runtimeConfig);
+      const limits = normalizeExecutionLimitConfig(runtimeConfig);
+      const traversalDepth = Math.max(1, Math.min(5, limits.maxTraversalDepthMax,
+        Number(runtimeConfig.executionLimits?.maxTraversalDepthMax) || 5, Math.trunc(Number(body.traversalDepth) || 1)));
+      const mappingCatalog = mapTask ? await readAssistantDiagramMappingCatalog(authToken, {
+        root, stages, depth: traversalDepth, timeoutMs: mcpTimeoutMs(assistantConfig),
+        maxRestCalls: limits.maxRestCallsDefault, signal: abortContext.signal
+      }) : null;
       const placements = assistantDiagramPlacementTargets(reviewProposal, stages, mappingCatalog);
       const materializationErrors = placements.filter((placement) => placement && placement.materializationError).map((placement) => ({
         path: `$.placements.${String(placement.structureItemId || '')}.materialization`,
@@ -75327,8 +76101,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         throw materializationError;
       }
       const dataSemanticModel = assistantDataSemanticModel(stages, mappingCatalog || {}, {
-        depth: Math.max(1, Math.min(runtimeConfig.executionLimits?.maxTraversalDepthMax || 5, Number(body.traversalDepth) || 1)),
-        maxBytes: normalizeAssistantRuntimeConfig(runtimeConfig).mcp.maxContextBytes,
+        depth: traversalDepth,
+        maxBytes: assistantConfig.mcp.maxContextBytes,
         maxStates: Number(body.maxCatalogPathCandidates) || 5000,
         queries: [String(body.prompt || ''), ...roles.map((role) => role.notes),
           ...placements.map((placement) => placement.notes)]
@@ -75383,7 +76157,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           relationRules: reviewProposal.relationRules,
           endpointProfiles: reviewProposal.endpointProfiles,
           structureTree: reviewProposal.structureTree,
-          traversalDepth: Math.max(1, Math.min(5, Number(body.traversalDepth) || 1)),
+          traversalDepth,
           kind: 'mapping',
           roleModelRevision: D2_IMPORT_SEMANTIC_MODEL_REVISION,
           prompt: String(body.prompt || '').trim(),
@@ -76252,7 +77026,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       return;
     }
 
-    captureAssistantExtractionSpec(capture, draft.spec);
+    captureAssistantExtractionSpec(capture, draft.spec, draftExecutionScope);
     const root = requestUrl.searchParams.get('root') || DEFAULT_TECHNICAL_ROOT;
     const draftPreviewStartedAt = Date.now();
     const draftPreviewLogContext = {
@@ -76310,21 +77084,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
     const executionSpec = partialDiagramPlan ? partialDiagramPlan.spec : draft.spec;
     const previewExecutionOptions = {
       isDisconnected: () => res.destroyed,
-      maxRows: getPositiveInt(requestUrl.searchParams, 'maxRows', executionLimits.maxRowsPreviewDefault, executionLimits.maxRowsMax),
-      maxRowsMax: executionLimits.maxRowsMax,
-      maxRelationsPerCard: executionLimits.maxRelationsPerCardDefault,
-      maxRelationsPerCardMax: executionLimits.maxRelationsPerCardMax,
-      maxSelectionScanRows: executionLimits.maxSelectionScanRowsDefault,
-      maxSelectionScanRowsMax: executionLimits.maxSelectionScanRowsMax,
-      maxClasses: getPositiveInt(requestUrl.searchParams, 'maxClasses', executionLimits.maxClassesDefault, executionLimits.maxClassesMax),
-      maxClassesMax: executionLimits.maxClassesMax,
-      maxDomains: getPositiveInt(requestUrl.searchParams, 'maxDomains', executionLimits.maxDomainsDefault, executionLimits.maxDomainsMax),
-      maxDomainsMax: executionLimits.maxDomainsMax,
-      maxRestCalls: getPositiveInt(requestUrl.searchParams, 'maxRestCalls', executionLimits.maxRestCallsDefault, executionLimits.maxRestCallsMax),
-      maxRestCallsMax: executionLimits.maxRestCallsMax,
-      maxTraversalDepth: getPositiveInt(requestUrl.searchParams, 'maxTraversalDepth', executionLimits.maxTraversalDepthMax, executionLimits.maxTraversalDepthMax),
-      traversalDepthDefault: executionLimits.maxTraversalDepthDefault,
-      maxTraversalDepthMax: executionLimits.maxTraversalDepthMax,
+      ...reportExecutionBudget(executionLimits, requestUrl.searchParams),
       includeDiagrams: includeDraftDiagrams,
       executionScope: draftExecutionScope,
       extractionSource: draftExtractionSource(requestUrl),
@@ -76335,6 +77095,9 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       executionDeadlineAt: draftPreviewDeadlineAt,
       executionDeadlineTimeoutMs: executionLimits.executionTimeoutMs
     };
+    if (capture?.trace) capture.previewBudget = { threshold: executionLimits.maxRowsMax, maxRows: previewExecutionOptions.maxRows,
+      maxRestCalls: previewExecutionOptions.maxRestCalls, maxSelectionScanRows: previewExecutionOptions.maxSelectionScanRows,
+      executionTimeoutMs: executionLimits.executionTimeoutMs };
     if (capture?.trace?.mode === 'Verbose') capture.extractionLimits = previewExecutionOptions;
     const draftPreviewEffectiveLimits = {
       effectiveMaxRows: previewExecutionOptions.maxRows,
@@ -76348,7 +77111,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
     });
     if (!executionSlot) return;
     try {
-      const result = await executeTemplateSpec(authToken, executionSpec, draft.params, previewExecutionOptions);
+      const result = prepareReportDisplay(await executeTemplateSpec(authToken, executionSpec, draft.params, previewExecutionOptions),
+        executionSpec, executionLimits, draft.params);
       const partialPreviewHasMaterializedData = Array.isArray(result.diagrams) && result.diagrams.some((diagram) =>
         (Array.isArray(diagram && diagram.nodes) && diagram.nodes.length) ||
         (Array.isArray(diagram && diagram.edges) && diagram.edges.length));
@@ -76882,22 +77646,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         isDisconnected: () => res.destroyed,
         executionDeadlineAt: startedAt + executionLimits.executionTimeoutMs,
         executionDeadlineTimeoutMs: executionLimits.executionTimeoutMs,
-        maxRows: getPositiveInt(requestUrl.searchParams, 'maxRows',
-          templateAction === 'preview' ? executionLimits.maxRowsPreviewDefault : executionLimits.maxRowsDefault, executionLimits.maxRowsMax),
-        maxRowsMax: executionLimits.maxRowsMax,
-        maxRelationsPerCard: executionLimits.maxRelationsPerCardDefault,
-        maxRelationsPerCardMax: executionLimits.maxRelationsPerCardMax,
-        maxSelectionScanRows: executionLimits.maxSelectionScanRowsDefault,
-        maxSelectionScanRowsMax: executionLimits.maxSelectionScanRowsMax,
-        maxClasses: getPositiveInt(requestUrl.searchParams, 'maxClasses', executionLimits.maxClassesDefault, executionLimits.maxClassesMax),
-        maxClassesMax: executionLimits.maxClassesMax,
-        maxDomains: getPositiveInt(requestUrl.searchParams, 'maxDomains', executionLimits.maxDomainsDefault, executionLimits.maxDomainsMax),
-        maxDomainsMax: executionLimits.maxDomainsMax,
-        maxRestCalls: getPositiveInt(requestUrl.searchParams, 'maxRestCalls', executionLimits.maxRestCallsDefault, executionLimits.maxRestCallsMax),
-        maxRestCallsMax: executionLimits.maxRestCallsMax,
-        maxTraversalDepth: getPositiveInt(requestUrl.searchParams, 'maxTraversalDepth', executionLimits.maxTraversalDepthMax, executionLimits.maxTraversalDepthMax),
-        traversalDepthDefault: executionLimits.maxTraversalDepthDefault,
-        maxTraversalDepthMax: executionLimits.maxTraversalDepthMax,
+        ...reportExecutionBudget(executionLimits, requestUrl.searchParams),
         includeDiagrams,
         disallowPartialReport: d2Output,
         ...(!includeDiagrams ? { executionScope: 'tables' } : templateAction === 'run'
@@ -76960,7 +77709,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           });
           return;
         }
-        const viewerPayload = pagedShell && lookup.snapshot ? reportTableShell(payload, {
+        const viewerPayload = browserTableShellRequested(requestUrl) && lookup.snapshot ? reportTableShell(payload, {
           kind: 'public', snapshotRevision: staticSnapshotViewRevision(lookup.snapshot), pageSize: normalizeReportPageSize(lookup.snapshot.reportPageSize)
         }) : payload;
         sendJson(res, 200, jsonOutput ? runtimeJsonResponsePayload(payload) : runtimeDisplayResponsePayload(viewerPayload));
@@ -77024,6 +77773,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       let publicationDeadlineAt = 0;
       let publicationTimeoutMs = DRAFT_PREVIEW_TIMEOUT_MS;
       let publicationPhase = 'rows';
+      let viewEvidence;
+      let automaticViewId;
       try {
         if (scopedD2 && !await runtimeD2ExecutableAttested(template.spec, scopedD2.diagram, scopedD2.spec)) {
           throw snapshotStoreError('diagram_access_unconfirmed', 'The selected diagram no longer matches its approved D2 mapping.', 422);
@@ -77087,7 +77838,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             }
             const saved = await writeStaticSnapshot(root, currentTemplate, params, result, session.data, publishConfig,
               baseline.generation, baseline, preparedReport.indexes,
-              { remainingMs: publicationRemainingMs, response: res, pageSize: executionLimits.reportPageSize,
+              { remainingMs: publicationRemainingMs, response: res, pageSize: reportPageSizeFor(template.spec, executionLimits),
                 sharedSourceRefs: preparedReport.sharedSourceRefs });
             if (!saved && !res.destroyed) {
               throw snapshotStoreError('snapshot_publish_conflict', 'The published snapshot changed. Check the current snapshot before publishing again.', 409);
@@ -77214,6 +77965,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           });
           result = cached.result;
           cache = cached.cache;
+          viewEvidence = cached.viewEvidence;
           if (cache?.status === 'refresh-wait') {
             sendJson(res, 200, { success: true, action: templateAction, cache });
             return;
@@ -77241,6 +77993,23 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             ...executionOptions,
             skipD2Render: Boolean(d2Output)
           });
+        }
+        if (templateAction !== 'publish' && !jsonOutput && !d2Output && result) {
+          const indexes = !dynamicShell && templateAction === 'run' && browserTableShellRequested(requestUrl)
+            ? Object.create(null) : null;
+          result = prepareReportDisplay(indexes ? publishedReportResult(result) : result, template.spec, executionLimits,
+            applyTemplateParamDefaults(template.spec, params), indexes);
+          if (indexes && Object.keys(indexes).length) {
+            const owner = reportTableOwner(authToken, session.data, root, template, params);
+            const { executionDeadlineAt, executionDeadlineTimeoutMs } = executionOptions;
+            const epoch = await requireReportTableEpoch(root, template.code, executionDeadlineAt, executionDeadlineTimeoutMs);
+            if (viewEvidence?.templateEpoch !== undefined && viewEvidence.templateEpoch !== epoch) {
+              throw snapshotStoreError('table_view_expired', 'The report changed during execution. Run the report again.', 409);
+            }
+            await assertPagedViewerGeneration(viewEvidence?.classAccess, executionOptions);
+            await assertPinnedReportSources(viewEvidence?.sharedSourceRefs, executionDeadlineAt, executionDeadlineTimeoutMs, viewEvidence?.expiresAt);
+            automaticViewId = putReportTableView(owner, indexes, { ...viewEvidence, templateEpoch: epoch, optionEvidence: [] });
+          }
         }
       } catch (error) {
         if (res.cmdpReportRefresh && error.reportRefreshStage) {
@@ -77329,7 +78098,8 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
         return;
       }
       sendJson(res, 200, jsonOutput ? runtimeJsonResponsePayload(payload) :
-        runtimeDisplayResponsePayload(pagedShell ? reportTableShell(payload, { kind: 'dynamic', pageSize: executionLimits.reportPageSize,
+        runtimeDisplayResponsePayload(pagedShell || automaticViewId ? reportTableShell(payload, { kind: 'dynamic',
+          ...(automaticViewId ? { viewId: automaticViewId } : {}), pageSize: reportPageSizeFor(template.spec, executionLimits),
           executionTimeoutMs: executionLimits.executionTimeoutMs }) : payload));
       return;
     }
@@ -78020,6 +78790,8 @@ export {
   assistantConfigurationLimitDiagnostics,
   validateAssistantConfigurationNumbers,
   validateAssistantResponseFormat,
+  readAssistantConfigPatch,
+  mergeAssistantConfigPatch,
   ASSISTANT_DIAGNOSTICS_CAPS,
   ASSISTANT_LLM_MAX_TOKENS_ABSOLUTE,
   mergeRuntimeConfigDefaults,

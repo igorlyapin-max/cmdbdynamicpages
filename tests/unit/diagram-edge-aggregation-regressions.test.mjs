@@ -63,7 +63,10 @@ test('real selected lookup IDs remain distinct when their display descriptions a
   spec.steps = [step];
   const cards = [10, 20].map((Category, index) => ({ _id: index + 1, Code: `link-${index}`, Category,
     _Category_description: 'Same category', Source: 'source', Target: 'target-1', Value: index + 1 }));
-  const request = async () => ({ ok: true, statusCode: 200, json: { data: cards, meta: { total: 2 } } });
+  const request = async (path) => {
+    const data = path.includes('/classes?') ? [{ name: 'Connection', active: true }] : cards;
+    return { ok: true, statusCode: 200, json: { data, meta: { total: data.length } } };
+  };
   const links = await executeSelectCards(request, step, {}, {}, limits, dependencyMapWithHash(spec));
   assert.deepEqual(links.rows.map(row => row.Category), ['Same category', 'Same category']);
   assert.deepEqual(links.rows.map(row => runtimeRowValue(row, 'Category')), [10, 20]);
@@ -140,6 +143,10 @@ test(`catalog-confirmed deep fields on ${sourceKind} match cards are materialize
   const other = { _id: 2, Code: 'same', ...(sourceKind !== 'current' ? { owner: 10 } : {}) };
   const request = async path => {
     calls.push(path);
+    if (path.includes('/classes?')) {
+      const data = catalog.classes.map(({ name }) => ({ name, active: true }));
+      return { ok: true, statusCode: 200, json: { data, meta: { total: data.length } } };
+    }
     if (/\/classes\/Connection\/attributes/.test(path)) return { ok: true, statusCode: 200, json: { data: catalog.classes[0].attributes } };
     if (/\/classes\/Connection\/cards\/1/.test(path)) return { ok: true, statusCode: 200, json: { data: connection } };
     if (/\/classes\/Other\/cards\/2/.test(path)) return { ok: true, statusCode: 200, json: { data: other } };

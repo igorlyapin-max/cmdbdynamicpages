@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { renderCellTemplate, tablePageResult } from '../../scripts/dev-proxy-server.mjs';
+import { renderCellTemplate, renderDynamicPagesShell, tablePageResult } from '../../scripts/dev-proxy-server.mjs';
 import {
   LARGE_TABLE_DEFAULT_PAGE_SIZE,
   LARGE_TABLE_MAX_PAGE_SIZE,
@@ -10,6 +10,7 @@ import {
   normalizeLargeTablePresentation,
   validateLargeTablePresentation,
   buildLargeTableIndex,
+  createReportCellComparator,
   encodeLargeTableKey,
   resolveLargeTableKey,
   queryLargeTablePage
@@ -115,8 +116,56 @@ test('pages 6,000 rows after global numeric sorting and visible search, with det
     5000, 5100, 5200, 5300, 5400
   ]);
   assert.deepEqual(queryLargeTablePage(index, { sort: 'Text', direction: 'asc', limit: 2 }).table.rows.map((row) => row.Key), [5999, 5998]);
-  const typed = buildLargeTableIndex(table(allConfig, ['Value'], [null, '2', 10, 2, '10', true, false].map((Value) => ({ Value }))));
-  assert.deepEqual(queryLargeTablePage(typed, { sort: 'Value' }).table.rows.map((row) => row.Value), [false, true, 2, 10, '10', '2', null]);
+  const values = [null, '2', 10, 2, '10', true, false, '-2', '-10', '1.2', '1.10'];
+  const typed = buildLargeTableIndex(table(allConfig, ['Value'], values.map((Value) => ({ Value }))));
+  assert.deepEqual(queryLargeTablePage(typed, { sort: 'Value' }).table.rows.map((row) => row.Value),
+    [false, true, 2, 10, '-10', '-2', '1.10', '1.2', '2', '10', null]);
+});
+
+test('presentation and interactive sorts use the same stable natural order before page slicing', () => {
+  const rows = ['A10', 'a2', null, ['A10'], 'A3', 'A2', ['a2', 10], ['A2'], ['A2', 2], '', false, 10, 2, undefined]
+    .map((Value, Id) => ({ Value, Id }));
+  const source = table(allConfig, ['Value', 'Id'], rows);
+  const shell = renderDynamicPagesShell({ mode: 'designer', session: {} });
+  const start = shell.indexOf('  var compareReportCells =');
+  const end = shell.indexOf('  function groupRowsForPresentation(', start);
+  assert.ok(start >= 0 && end > start);
+  assert.ok(shell.includes(createReportCellComparator.toString()));
+  const sortRows = Function('createReportCellComparator', shell.slice(start, end) +
+    '\nreturn sortRowsForPresentation;')(createReportCellComparator);
+  const ids = (items) => items.map(({ Id }) => Id);
+  const unsorted = buildLargeTableIndex(source);
+  const indexed = rows.map((row) => ({ ...row, __cmdpRowIndex: row.Id }));
+  for (const [direction, expected] of [
+    ['asc', [10, 12, 11, 9, 1, 5, 4, 0, 7, 8, 6, 3, 2, 13]],
+    ['desc', [2, 13, 3, 6, 8, 7, 0, 4, 1, 5, 9, 11, 12, 10]]
+  ]) {
+    const presentation = { ...source.presentation, sortColumn: 'Value', sortDirection: direction };
+    const index = buildLargeTableIndex({ ...source, presentation });
+    assert.deepEqual(ids(queryLargeTablePage(index).table.rows), expected);
+    for (let offset = 0; offset < rows.length; offset += 5) {
+      const page = queryLargeTablePage(unsorted, { sort: 'Value', direction, limit: 5, offset });
+      assert.deepEqual(ids(page.table.rows), expected.slice(offset, offset + 5));
+    }
+    assert.deepEqual(ids(sortRows(indexed, presentation)), expected);
+    const previous = sortRows(indexed, { sortColumn: 'Id', sortDirection: 'desc' }, source);
+    assert.deepEqual(ids(sortRows(previous, presentation, source)), expected);
+    assert.deepEqual(ids(indexed), ids(rows));
+  }
+});
+
+test('header sorts use resolved link labels before slicing while configured sorts use cell values', () => {
+  const source = table(allConfig, ['Value'], [{ Value: 1 }, { Value: 2 }, { Value: 3 }]);
+  source.presentation.sortColumn = 'Value';
+  source.presentation.columnLinks = { Value: { mode: 'link', urlTemplate: '/item', textTemplate: '${mysource.label}' } };
+  const labels = ['A10', 'A2', 'A3'];
+  const index = buildLargeTableIndex(source, [], {
+    resolveCellLinks: (_, i) => ({ Value: { text: labels[i], href: '/item/' + i } })
+  });
+  assert.deepEqual(queryLargeTablePage(index, { limit: 1 }).table.rows, [{ Value: 1 }]);
+  const page = queryLargeTablePage(index, { sort: 'Value', direction: 'asc', offset: 1, limit: 1 });
+  assert.deepEqual(page.table.rows, [{ Value: 3 }]);
+  assert.equal(page.table.cellLinks[0].Value.text, 'A3');
 });
 
 test('prebuilds scoped groups, keeps tuple associations and paginates original details', () => {

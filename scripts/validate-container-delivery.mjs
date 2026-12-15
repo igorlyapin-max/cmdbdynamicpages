@@ -39,7 +39,10 @@ const requiredEnv = [
   'CMDBDYNAMIC_HEALTH_REDIS_REQUIRED',
   'CMDBDYNAMICPAGES_CSRF_SECRET',
   'CMDP_NGINX_CUSTOM_API_READ_TIMEOUT',
-  'CMDP_EXECUTION_MAX_SELECTION_SCAN_ROWS_ABSOLUTE',
+  'CMDP_REPORT_SCAN_CAP', 'CMDP_REPORT_RESULT_CAP', 'CMDP_REPORT_REST_CAP',
+  'CMDP_REPORT_RELATIONS_CAP', 'CMDP_REPORT_CATALOG_CAP', 'CMDP_REPORT_TRAVERSAL_CAP',
+  'CMDP_CATALOG_CACHE_TTL_SEC',
+  'CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE', 'CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE',
   'CMDP_D2_RENDER_ENABLED',
   'CMDP_D2_BINARY',
   'CMDP_D2_TIMEOUT_MS',
@@ -161,6 +164,10 @@ requiredEnv.forEach((name) => {
 requireEnvValue('PROXY_HOST', '127.0.0.1');
 requireEnvValue('CMDBDYNAMIC_REDIS_URL', 'rediss://redis.example.local:6380/0');
 requireEnvValue('CMDP_LOG_TARGET', 'stdout');
+requireEnvValue('CMDP_REPORT_CATALOG_CAP', '50000');
+requireEnvValue('CMDP_CATALOG_CACHE_TTL_SEC', '900');
+requireEnvValue('CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE', '5000');
+requireEnvValue('CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE', '5000');
 requireEnvValue('CMDP_ASSISTANT_LLM_MAX_REQUEST_BYTES_ABSOLUTE', '2097152');
 requireEnvValue('CMDP_ASSISTANT_LLM_MAX_RESPONSE_BYTES_ABSOLUTE', '4194304');
 requireEnvValue('LITELLM_API_KEY_FILE_HOST', '');
@@ -194,7 +201,14 @@ requireText('docker-compose.runtime.yml', 'target: /run/certs/cmdbdynamicpages-c
 requireText('docker-compose.runtime.yml', 'CMDP_LITELLM_ALLOWED_BASE_URLS', 'LiteLLM base URL allowlist wiring');
 requireText('docker-compose.runtime.yml', 'CMDP_ASSISTANT_LLM_MAX_REQUEST_BYTES_ABSOLUTE: ${CMDP_ASSISTANT_LLM_MAX_REQUEST_BYTES_ABSOLUTE:-2097152}', 'LiteLLM absolute request cap wiring');
 requireText('docker-compose.runtime.yml', 'CMDP_ASSISTANT_LLM_MAX_RESPONSE_BYTES_ABSOLUTE: ${CMDP_ASSISTANT_LLM_MAX_RESPONSE_BYTES_ABSOLUTE:-4194304}', 'LiteLLM absolute response cap wiring');
-requireText('docker-compose.runtime.yml', 'CMDP_EXECUTION_MAX_SELECTION_SCAN_ROWS_ABSOLUTE: ${CMDP_EXECUTION_MAX_SELECTION_SCAN_ROWS_ABSOLUTE:-50000}', 'absolute selection scan limit wiring');
+requireText('docker-compose.runtime.yml', 'CMDP_REPORT_CATALOG_CAP: ${CMDP_REPORT_CATALOG_CAP-50000}', 'shared catalog ceiling');
+requireText('docker-compose.runtime.yml', 'CMDP_CATALOG_CACHE_TTL_SEC: ${CMDP_CATALOG_CACHE_TTL_SEC:-900}', 'session catalog cache TTL');
+requireText('docker-compose.runtime.yml', 'CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE: ${CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE:-5000}', 'MCP class output ceiling');
+requireText('docker-compose.runtime.yml', 'CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE: ${CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE:-5000}', 'MCP domain output ceiling');
+for (const cap of ['SCAN', 'RESULT', 'REST', 'RELATIONS', 'TRAVERSAL']) {
+  const key = 'CMDP_REPORT_' + cap + '_CAP';
+  requireText('docker-compose.runtime.yml', key + ': ${' + key + '-', 'report budget wiring for ' + key);
+}
 requireText('docker-compose.runtime.yml', 'CMDP_D2_RENDER_ENABLED', 'D2 render wiring');
 requireText('docker-compose.runtime.yml', 'CMDP_D2_MAX_DIAGRAMS', 'D2 max diagrams wiring');
 requireText('docker-compose.runtime.yml', 'CMDP_D2_CONCURRENCY', 'D2 render concurrency wiring');
@@ -315,7 +329,10 @@ requireText('.dockerignore', '.tmp-*', 'local temporary artifact exclusion');
   'CMDP_TLS_CA_FILE',
   'CMDP_TLS_CA_FILE_HOST',
   'CMDP_NGINX_CUSTOM_API_READ_TIMEOUT',
-  'CMDP_EXECUTION_MAX_SELECTION_SCAN_ROWS_ABSOLUTE',
+  'CMDP_REPORT_SCAN_CAP', 'CMDP_REPORT_RESULT_CAP', 'CMDP_REPORT_REST_CAP',
+  'CMDP_REPORT_RELATIONS_CAP', 'CMDP_REPORT_CATALOG_CAP', 'CMDP_REPORT_TRAVERSAL_CAP',
+  'CMDP_CATALOG_CACHE_TTL_SEC',
+  'CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE', 'CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE',
   'CMDP_LITELLM_ALLOWED_BASE_URLS',
   'CMDP_D2_RENDER_ENABLED',
   'CMDP_D2_MAX_DIAGRAMS',

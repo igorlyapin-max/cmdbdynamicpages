@@ -1018,7 +1018,7 @@ test('invalid deployment row ceilings refuse startup and name the offending vari
   for (const [ordinary, paged, expected] of [
     ['0', '7', 'CMDP_EXECUTION_MAX_ROWS_ABSOLUTE'],
     ['4', '', 'CMDP_LARGE_TABLE_MAX_ROWS'],
-    ['4', '4', 'CMDP_LARGE_TABLE_MAX_ROWS']
+    ['4', 'not-a-number', 'CMDP_LARGE_TABLE_MAX_ROWS']
   ]) {
     const child = spawn(process.execPath, ['scripts/dev-proxy-server.mjs'], {
       env: { ...process.env, CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: ordinary, CMDP_LARGE_TABLE_MAX_ROWS: paged,
@@ -1047,7 +1047,7 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
   });
   const templates = {
     Ordinary: spec(TABLE),
-    OrdinaryConflict: spec(TABLE, ordinaryCap + 1),
+    OrdinaryConflict: spec(TABLE, pagedCap + 1),
     ExplicitLower: spec(TABLE, 3),
     Paged: spec(PAGED),
     PagedConflict: spec(PAGED, pagedCap + 1)
@@ -1070,7 +1070,7 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
   const mock = await upstream(t, templates, (url) => {
     if (url.pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{
       _id: 1, Code: ROOT, RootCode: ROOT, Active: true,
-      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRowsDefault: 2, maxRowsMax: ordinaryCap, reportPageSize: 3 } })
+      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRowsDefault: 2, maxRowsMax: ordinaryCap, maxSelectionScanRowsDefault: pagedCap, reportPageSize: 3 } })
     }] };
     if (!/\/classes\/Asset\/cards(?:\/|$)/.test(url.pathname)) return;
     sourceReads += 1;
@@ -1098,19 +1098,28 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
     }
   };
 
-  await t.test('ordinary steps without a limit inherit the ordinary ceiling, not maxRowsDefault', async () => {
+  await t.test('ordinary publication switches to an indexed snapshot only above the threshold', async () => {
     total = ordinaryCap;
     const published = await publishTemplate('Ordinary');
     assert.equal(published.status, 200, JSON.stringify(published.json));
     const before = await publicRun('Ordinary');
     assert.equal(before.status, 200);
     assert.deepEqual(before.json.tables[0].rows, Array.from({ length: ordinaryCap }, (_, i) => ({ Code: 'asset-' + (i + 1) })));
+    assert.equal((await publicRun('Ordinary', 'cmdpTableShell=1')).json.tableView, undefined);
     total += 1;
-    assertRowLimit(await publishTemplate('Ordinary'), {
-      rowLimitMode: 'ordinary', reason: 'limit_exceeded', effectiveLimit: ordinaryCap, observed: total,
-      rowLimitCauses: ['runtimeMaximum'], canUseLargeTable: true
-    });
-    assert.deepEqual(await publicRun('Ordinary'), before);
+    const next = await publishTemplate('Ordinary');
+    assert.equal(next.status, 200, JSON.stringify(next.json));
+    const shell = (await publicRun('Ordinary', 'cmdpTableShell=1')).json;
+    assert.equal(shell.result.tables[0].autoPageThreshold, ordinaryCap);
+    assert.deepEqual(shell.result.tables[0].rows, []);
+    const last = await togglePage(request, 'public-snapshots', 'Ordinary',
+      { snapshotRevision: shell.tableView.snapshotRevision, offset: total - 1, limit: 1 });
+    assert.equal(last.json.table.rows[0].Code, 'asset-' + total);
+    assert.equal((await publicRun('Ordinary')).json.tables[0].rows.length, total);
+    const previous = await publicRun('Ordinary');
+    total = pagedCap + 1;
+    assert.equal((await publishTemplate('Ordinary')).status, 422);
+    assert.deepEqual(await publicRun('Ordinary'), previous);
   });
 
   await t.test('ordinary and paged configuration conflicts fail before reading source data', async () => {
@@ -1118,7 +1127,7 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
     const readsBefore = sourceReads;
     const commitsBefore = redis.commits.length;
     for (const [code, rowLimitMode, cap, cause, canUseLargeTable] of [
-      ['OrdinaryConflict', 'ordinary', ordinaryCap, 'runtimeMaximum', true],
+      ['OrdinaryConflict', 'ordinary', pagedCap, 'runtimeMaximum', false],
       ['PagedConflict', 'paged', pagedCap, 'pagedCeiling', false]
     ]) {
       assertRowLimit(await publishTemplate(code), {
@@ -1153,15 +1162,11 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
     assert.deepEqual(await publicRun('ExplicitLower'), before);
   });
 
-  await t.test('enabling pagination removes an ordinary threshold conflict in a matching input', async () => {
-    const readsBefore = sourceReads;
-    const failed = await publishTemplate('Matching');
-    assertRowLimit(failed, {
-      table: 'view', rowLimitMode: 'ordinary', reason: 'row_limit_configuration_conflict',
-      requested: ordinaryCap + 1, effectiveLimit: ordinaryCap, canUseLargeTable: true, sourceLabel: 'Matched assets'
-    });
-    assert.equal(sourceReads, readsBefore);
+  await t.test('a matching input uses the same row budget regardless of presentation', async () => {
     total = ordinaryCap + 1;
+    const automatic = await publishTemplate('Matching');
+    assert.equal(automatic.status, 200, JSON.stringify(automatic.json));
+    assert.equal(automatic.json.result.tables[0].rows.length, total);
     const published = await publishTemplate('MatchingPaged');
     assert.equal(published.status, 200, JSON.stringify(published.json));
     assert.equal(published.json.result.tables[0].rows.length, total);
@@ -1184,16 +1189,92 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
     assert.equal(lastPage.json.incomplete, false);
     assert.deepEqual(lastPage.json.table.rows, [{ Code: 'asset-' + pagedCap }]);
     total += 1;
-    assertRowLimit(await publishTemplate('Paged'), {
-      rowLimitMode: 'paged', reason: 'limit_exceeded', effectiveLimit: pagedCap, observed: total,
-      rowLimitCauses: ['pagedCeiling'], canUseLargeTable: false
-    });
+    const over = await publishTemplate('Paged');
+    assert.equal(over.status, 422);
+    assert.ok(over.json.diagnostics.limits.some((entry) => entry.limitName === 'maxSelectionScanRows' &&
+      entry.effectiveLimit === pagedCap && entry.observed === pagedCap && entry.total === total));
     assert.deepEqual(await publicRun('Paged', 'cmdpTableShell=1'), shell);
     assert.deepEqual(await request(pagePath), lastPage);
   });
 });
 
-test('paged snapshot publication ignores retained diagram mappings only in tables output mode', async (t) => {
+test('automatic paging never publishes intermediate tables and expires unshared views on refresh', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = { version: 1, steps: [{ ...SELECT, as: 'objects' }, SELECT],
+    result: { tables: [{ ...TABLE, name: 'objects' }, { ...TABLE, published: true }] } };
+  let marker = 'old';
+  const origin = await upstream(t, { Auto: spec }, (url) => {
+    if (url.pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (url.pathname.endsWith('/Asset/attributes')) return { data: [{ name: 'Code', type: 'string', active: true }] };
+    if (url.pathname.endsWith('/Asset/cards')) return { data: [1, 2, 3].map((_id) => ({ _id, Code: marker + _id })) };
+  });
+  const request = await backend(t, origin, redis.origin, {
+    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1', CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '2'
+  });
+  const run = (refresh) => request('/templates/Auto/run?cmdpTableShell=1', { token: 'editor',
+    ...(refresh ? { method: 'POST', body: { forceRefresh: true } } : {}) });
+  const page = (viewId, table = 'items') => togglePage(request, 'templates', 'Auto', { table, viewId, offset: 2 }, { token: 'editor' });
+  const first = await run(false);
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.deepEqual(first.json.result.tables.map((table) => table.name), ['items']);
+  const id = first.json.tableView.viewId;
+  assert.equal((await page(id)).json.table.rows[0].Code, 'old3');
+  assert.notEqual((await page(id, 'objects')).status, 200);
+  marker = 'new';
+  const refreshed = await run(true);
+  assert.equal(refreshed.status, 200, JSON.stringify(refreshed.json));
+  assert.equal((await page(id)).status, 409);
+  assert.equal((await page(refreshed.json.tableView.viewId)).json.table.rows[0].Code, 'new3');
+});
+
+test('automatic paging reuses one complete dynamic result and preserves the per-template page size', async (t) => {
+  const redis = await redisFixture(t);
+  const sizes = [100, 2000, 2001, 4257, 10000, 15000];
+  const templates = Object.fromEntries(sizes.map((size) => ['Auto' + size, {
+    version: 1, steps: [SELECT], result: { tables: [TABLE], presentation: { reportPageSize: 80 } }
+  }]));
+  let total = 0;
+  let reads = 0;
+  const mock = await upstream(t, templates, (url) => {
+    if (url.pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{
+      _id: 1, Code: ROOT, Active: true,
+      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxSelectionScanRowsDefault: 15000 } })
+    }] };
+    if (!url.pathname.endsWith('/classes/Asset/cards')) return;
+    reads++;
+    const start = Number(url.searchParams.get('start'));
+    const limit = Number(url.searchParams.get('limit') || total);
+    return { data: Array.from({ length: Math.min(total - start, limit) }, (_, i) =>
+      ({ _id: start + i + 1, Code: 'asset-' + (start + i + 1) })), total };
+  });
+  const request = await backend(t, mock, redis.origin);
+  for (total of sizes) {
+    const code = 'Auto' + total;
+    const { status, json } = await request('/templates/' + code + '/run?cmdpTableShell=1', { token: 'editor' });
+    assert.equal(status, 200, json.message);
+    const [table] = json.result.tables;
+    if (total <= 2000) {
+      assert.equal(json.tableView, undefined);
+      assert.equal(table.rows.length, total);
+      continue;
+    }
+    assert.equal(table.autoPageThreshold, 2000, JSON.stringify({ total, rows: table.rows.length,
+      truncated: table.truncated, limits: json.result.limits, diagnostics: json.result.limitDiagnostics, view: json.tableView }));
+    assert.equal(table.rows.length, 0);
+    assert.equal(json.tableView.pageSize, 80);
+    assert.ok(json.tableView.viewId);
+    const before = reads;
+    const query = { viewId: json.tableView.viewId, offset: total - 1, limit: 1 };
+    const last = await togglePage(request, 'templates', code, query, { token: 'editor' });
+    assert.equal(last.status, 200, last.json.message);
+    assert.equal(last.json.total, total);
+    assert.deepEqual(last.json.table.rows, [{ Code: 'asset-' + total }]);
+    assert.notEqual((await togglePage(request, 'templates', code, query, { token: 'reader' })).status, 200);
+    assert.equal(reads, before);
+  }
+});
+
+test('paged tables and diagrams use the same selection budget regardless of the page threshold', async (t) => {
   const stepLimit = 5000;
   const ordinaryMax = 200;
   const pageSize = 100;
@@ -1251,20 +1332,14 @@ test('paged snapshot publication ignores retained diagram mappings only in table
   assert.equal(sourceReads, readsAfterPublish, 'public paging reads the snapshot, not the source');
 
   const commitsBefore = redis.commits.length;
-  const conflict = await publish(request, 'TablesAndDiagram', templates.TablesAndDiagram);
-  assert.equal(conflict.status, 422, JSON.stringify(conflict.json));
-  assert.equal(conflict.json.code, 'table_result_incomplete');
-  const diagnostic = conflict.json.diagnostics?.limits?.find(({ limitName }) => limitName === 'maxRows');
-  assert.ok(diagnostic, JSON.stringify(conflict.json));
-  for (const [key, value] of Object.entries({
-    stepAlias: 'items', rowLimitMode: 'ordinary', reason: 'row_limit_configuration_conflict',
-    requested: stepLimit, effectiveLimit: ordinaryMax, rowLimitCauses: ['runtimeMaximum'],
-    usedByDiagram: true, canUseLargeTable: false
-  })) {
-    assert.deepEqual(diagnostic[key], value, `${key}: ${JSON.stringify(diagnostic)}`);
-  }
-  assert.equal(sourceReads, readsAfterPublish, 'the configuration conflict must not read source data');
-  assert.equal(redis.commits.length, commitsBefore, 'the configuration conflict must not commit a snapshot');
+  const both = await publish(request, 'TablesAndDiagram', templates.TablesAndDiagram);
+  assert.equal(both.status, 200, both.json.message);
+  const combined = (await request('/public-snapshots/TablesAndDiagram/run')).json;
+  // The fixture references an input from a retained mapping but has no imported D2 source.
+  assert.equal(combined.result.d2Workflow.state, 'none');
+  assert.equal(combined.result.trace.find(({ as }) => as === 'items').truncated, false);
+  assert.equal(combined.result.tables[0].rows.length, cards.length);
+  assert.equal(redis.commits.length, commitsBefore + 1);
 });
 
 test('hidden titles survive static publication and dynamic runs without removing subtable keys', async (t) => {
@@ -2162,10 +2237,7 @@ test('a stored page size reaches the public table and details only after shared 
   assert.equal(initialShell.result.tables[0].title, 'Report for Default system');
   const before = initialShell.tableView;
   await verify(before, 3);
-  const saved = await request(`/config?root=${ROOT}&scope=execution`, {
-    token: 'admin', method: 'PUT', body: { runtimeConfig: { executionLimits: { reportPageSize: 2 } } }
-  });
-  assert.equal(saved.status, 200, JSON.stringify(saved.json));
+  config.RuntimeConfigJson = JSON.stringify({ executionLimits: { reportPageSize: 2 } });
   assert.deepEqual((await request(shellPath)).json.tableView, before);
   const readerRefresh = await request('/templates/' + code + '/refresh-snapshot?cmdpTableShell=1', { token: 'reader', method: 'POST',
     body: { expectedMode: 'personal', expectedSnapshotRevision: before.snapshotRevision } });
@@ -2238,15 +2310,15 @@ test('scoped execution settings require admin and CSRF, validate bounds without 
   } });
   const original = await getConfig();
   const other = await getConfig(anotherRoot);
-  const changes = { maxPagedRows: 15000, executionTimeoutMs: 90000, maxRestCallsDefault: 1200, maxRestCallsMax: 1500 };
+  const changes = { maxRowsMax: 1500, maxSelectionScanRowsDefault: 15000, executionTimeoutMs: 90000 };
   const { executionLimits: defaults } = original.runtimeConfig;
   assert.equal(defaults.maxRowsMax, 2000);
   assert.equal(defaults.maxPagedRows, 10000);
   assert.equal(defaults.executionTimeoutMs, 60000);
-  assert.equal(defaults.maxRestCallsDefault, 250);
-  assert.equal(defaults.maxRestCallsMax, 1000);
+  assert.equal(defaults.maxRestCallsDefault, 10000);
+  assert.equal(defaults.maxRestCallsMax, 10000);
   assert.equal(defaults.maxSelectionScanRowsDefault, 10000);
-  assert.equal(defaults.maxSelectionScanRowsMax, 50000);
+  assert.equal(defaults.maxSelectionScanRowsMax, 10000);
 
   const readerDenied = await putLimits(changes, { token: 'editor' });
   assert.equal(readerDenied.status, 403, JSON.stringify(readerDenied.json));
@@ -2259,7 +2331,7 @@ test('scoped execution settings require admin and CSRF, validate bounds without 
     ['maxPagedRows', '15000'], ['executionTimeoutMs', 999], ['executionTimeoutMs', 1000.5],
     ['maxPagedRows', defaults.maxRowsMax], ['maxRestCallsDefault', defaults.maxRestCallsMax + 1]
   ]) {
-    const invalid = await putLimits({ reportPageSize: 2, [key]: value });
+    const invalid = await putLimits({ [key]: value });
     assert.equal(invalid.status, 422, `${key}: ${JSON.stringify(invalid.json)}`);
     assert.equal(invalid.json.code, 'runtime_config_invalid');
     assert.ok(invalid.json.errors.some(({ path }) => path === 'executionLimits.' + key), JSON.stringify(invalid.json));
@@ -2272,7 +2344,10 @@ test('scoped execution settings require admin and CSRF, validate bounds without 
   } });
   assert.equal(saved.status, 200, JSON.stringify(saved.json));
   const expected = { ...original, runtimeConfig: { ...original.runtimeConfig,
-    executionLimits: { ...defaults, ...changes } } };
+    executionLimits: { ...defaults, ...changes, maxRowsDefault: 15000, maxRowsPreviewDefault: 15000,
+      maxRowsDataPreviewDefault: 15000, maxPagedRows: 15000, maxSelectionScanRowsMax: 15000,
+      maxRelationsPerCardDefault: 15000, maxRelationsPerCardMax: 15000 } } };
+  assert.deepEqual(JSON.parse(payloads[0].RuntimeConfigJson).executionLimits, { ...changes, reportPageSize: 13 });
   assert.deepEqual(saved.json.config, expected);
   assert.deepEqual(await getConfig(), expected);
   assert.deepEqual(await getConfig(anotherRoot), other);
@@ -2440,16 +2515,10 @@ test('scoped execution settings let the same BFF scan and publish 15000 rows in 
   assert.ok(blockedByOutput.json.diagnostics.limits.some(({ rowLimitCauses, effectiveLimit }) =>
     effectiveLimit === 10000 && rowLimitCauses?.includes('pagedCeiling')), JSON.stringify(blockedByOutput.json));
 
-  await save({ maxPagedRows: 15000, maxSelectionScanRowsMax: 10000 });
-  const blockedByScan = await publish(request, code, spec);
-  assert.equal(blockedByScan.status, 422, JSON.stringify(blockedByScan.json));
-  assert.equal(blockedByScan.json.code, 'table_result_incomplete');
-  assert.ok(blockedByScan.json.diagnostics.limits.some(({ limitName, effectiveLimit, observed, total }) =>
-    limitName === 'maxSelectionScanRows' && effectiveLimit === 10000 && observed === 10000 && total === 15000),
-  JSON.stringify(blockedByScan.json));
+  assert.equal((await putLimits({ maxSelectionScanRowsDefault: 15000, maxSelectionScanRowsMax: 10000 })).status, 422);
   assert.equal(redis.commits.length, 0);
 
-  await save({ maxSelectionScanRowsDefault: 15000, maxSelectionScanRowsMax: 15000 });
+  await save({ maxSelectionScanRowsDefault: 15000 });
   const published = await publish(request, code, spec);
   assert.equal(published.status, 200, JSON.stringify(published.json).slice(0, 2000));
   assert.equal(redis.commits.length, 1);
@@ -2496,7 +2565,7 @@ test('scoped execution settings raise a 1000-call REST budget without replacing 
     return { data: { _id: Number(card[1]), Code: `detail-${card[1]}` } };
   } });
   const setBudget = async (budget) => {
-    const response = await putLimits({ maxRestCallsDefault: budget, maxRestCallsMax: budget });
+    const response = await putLimits({ maxRowsMax: 900, maxSelectionScanRowsDefault: budget });
     assert.equal(response.status, 200, JSON.stringify(response.json));
     const { maxRestCallsDefault, maxRestCallsMax } = (await getConfig()).runtimeConfig.executionLimits;
     assert.equal(maxRestCallsDefault, budget);
@@ -2511,7 +2580,7 @@ test('scoped execution settings raise a 1000-call REST budget without replacing 
   assert.deepEqual(before.json.tables[0].rows, [{ Code: 'asset-1', Detail: 'detail-1' }]);
   assert.ok(before.json.cache.snapshotRevision);
 
-  total = 1005;
+  total = 1000;
   listReads = detailReads = 0;
   const failed = await publish(request, code, spec);
   assert.equal(failed.status, 422, JSON.stringify(failed.json));
@@ -2545,7 +2614,7 @@ test('scoped execution settings raise a 1000-call REST budget without replacing 
   assert.equal(after.json.cache.snapshotRevision, published.json.cache.snapshotRevision);
   assert.notEqual(after.json.cache.snapshotRevision, before.json.cache.snapshotRevision);
   assert.equal(after.json.tables[0].rows.length, total);
-  assert.deepEqual(after.json.tables[0].rows.at(-1), { Code: 'asset-1005', Detail: 'detail-1005' });
+  assert.deepEqual(after.json.tables[0].rows.at(-1), { Code: 'asset-' + total, Detail: 'detail-' + total });
 });
 
 function toggleSpec(mode, publish = STATIC) {
@@ -3040,7 +3109,7 @@ test('verified access budget exhaustion is not a permission change', async (t) =
     if (url.pathname.endsWith('/Asset/cards')) return { data: rows('current') };
   });
   const request = await backend(t, origin, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
-  const result = await request('/templates/Checked/run?json=1', { token: 'reader' });
+  const result = await request('/templates/Checked/run?json=1&maxRestCalls=6', { token: 'reader' });
   assert.equal(result.status, 422, JSON.stringify(result.json).slice(0, 500));
   const limit = result.json.diagnostics.limits[0];
   assert.equal(limit.phase, 'access');
@@ -3509,6 +3578,9 @@ async function sharedCardSourceScenario(t, redis, cardCount = 2) {
     cards: (_, token) => token === 'other-role' ? sourceCacheFixtureRows('Role')
       : token === 'other-tenant' ? sourceCacheFixtureRows('Tenant') : records,
     readExtra(url, token) {
+      if (url.pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [
+        { Code: ROOT, RuntimeConfigJson: JSON.stringify({ executionLimits: { maxSelectionScanRowsDefault: 15001 } }) }
+      ] };
       if (url.pathname.endsWith('/sessions/current')) {
         return { data: { username: token, role: token === 'other-role' ? 'Auditor' : 'Reader',
           tenant: token === 'other-tenant' ? 'TenantB' : 'TenantA' } };
@@ -4270,11 +4342,13 @@ test('Extraction and Run select the same IDs for literal and parameter Code, wit
       spec.params = { is: { type: 'string', required: true, default: 'Old' } };
       const ids = (result) => result.tables[0].rows.map((row) => Number(row._id));
       const run = await preview(spec, false, { is: input });
+      const nextRead = reads.length;
       const extracted = await preview(spec, true, { is: input }, ['is']);
       assert.deepEqual(ids(run), caseSensitive ? [1] : [1, 2]);
       assert.deepEqual(ids(extracted), ids(run));
       assert.equal(run.trace[0].sourceRead.filters, undefined);
-      assert.deepEqual(reads.at(-1).terms, caseSensitive ? [['Code', input]] : []);
+      assert.deepEqual(reads[nextRead].terms, caseSensitive ? [['Code', input]] : []);
+      assert.ok(reads.slice(nextRead + 1).every(({ terms }) => terms.length && terms.every(([field]) => field === 'Id')));
       const [condition] = extracted.trace[0].sourceRead.filters;
       assert.equal(condition.execution, caseSensitive ? 'upstream_and_local' : 'local');
       assert.equal(condition.evaluated, caseSensitive ? 1 : 3);
@@ -4453,6 +4527,25 @@ test('selectCards optional parameter: preserves source policy, defaults and filt
   assert.deepEqual(miss.json.result.tables[0].rows, []);
   assertSourceRead(miss.json.result, 'items', 'filtered', 0, 0);
   assert.deepEqual(reads.map(({ terms }) => terms), [[['Id', '501']], [['Id', '999']]]);
+});
+
+test('an incomplete selection is not reused as a complete runtime result', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = { ...sourceSpec([{ ...SELECT, limit: 2 }], { requireSourceRestriction: false }),
+    cache: { scopeMode: 'privateUser', ttlSeconds: 90 } };
+  let cards = rows('one', 'two', 'three');
+  const fixture = await sourceReadFixture(t, { redis, templates: { Incomplete: spec }, cards: () => cards });
+  const run = () => fixture.request('/templates/Incomplete/run?cmdpTableShell=1', { token: 'editor' });
+  const initial = await run();
+  assert.equal(initial.status, 200);
+  assert.equal(initial.json.result.tables[0].truncated, true);
+  assert.equal(initial.json.cache.status, 'bypass');
+  cards = rows('changed', 'two');
+  const next = await run();
+  assert.equal(next.json.cache.status, 'miss');
+  assert.equal(next.json.result.tables[0].rows[0].Code, 'changed');
+  assert.equal(next.json.result.tables[0].truncated, false);
+  assert.equal((await run()).json.cache.status, 'hit');
 });
 
 test('selectCards optional parameter: caches absent and explicit inputs separately in Run', async (t) => {
@@ -5248,7 +5341,7 @@ test('Redis source cache measures a cold and warm CIDR run for 15000 cards', asy
   const redis = await redisFixture(t);
   const spec = sourceCacheParamSpec({}, 15001);
   const { request, reads } = await sourceReadFixture(t, {
-    redis, templates: { LargeSource: spec }, cards: () => cards
+    redis, templates: { LargeSource: spec }, cards: () => cards, env: { CMDP_LARGE_TABLE_MAX_ROWS: '15001' }
   });
   const run = (network) => request(sourceCacheRunPath('LargeSource', network, { json: '1' }), { token: 'editor' });
   const elapsed = async (network) => {
@@ -5298,6 +5391,7 @@ test('Redis does not exceed the REST budget to verify a source or mask a verific
     let assetReads = 0;
     const { request, reads } = await sourceReadFixture(t, {
       redis, templates: { GuardedSource: sourceCacheParamSpec({}, 1100) }, cards: () => records,
+      env: { CMDP_REPORT_REST_CAP: deny ? '10000' : '3' },
       readExtra: (url) => {
         if (!deny && url.pathname.endsWith('/Cst_QueryToolConfig/cards')) {
           return { data: [{ Code: ROOT, RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault: 3 } }) }] };

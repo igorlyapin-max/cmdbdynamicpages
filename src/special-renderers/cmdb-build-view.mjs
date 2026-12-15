@@ -91,6 +91,7 @@ export async function executeCmdbBuildViewSpec(cmdbuildExecRequest, spec, params
   const restBefore = cmdbuildExecRequest.getRestCalls ? cmdbuildExecRequest.getRestCalls() : 0;
   const model = await loadCmdbBuildModel(cmdbuildExecRequest, config, limits);
   const html = renderCmdbBuildView(model, config);
+  cmdbuildExecRequest.assertDeadline?.();
   trace.push({
     index: 0,
     type: CMDB_BUILD_VIEW_KIND,
@@ -151,10 +152,9 @@ async function loadCmdbBuildModel(cmdbuildExecRequest, config, limits) {
     }
     return rows;
   };
-  const classLimit = positiveLimit(limits.maxClasses, 500);
-  const rawClasses = await readCatalog(`/cmdbuild/services/rest/v3/classes?limit=${classLimit}&detailed=true`, classLimit, 'classes') || [];
+  const rawClasses = await readModelCatalog(cmdbuildExecRequest, 'classes', limits.maxClasses, issues);
   const orderedClasses = sortClassesByInheritance(rawClasses);
-  // Apply the requested subtree after collecting evidence about the upstream page.
+  // A parent or a descendant may be on a later page.
   const includedNames = includedClassNames(orderedClasses, config.rootClass);
   const classAnchors = modelAnchors('cmdp-build-class', config.sections.includes('classes') ? includedNames : []);
   const classLabels = Object.create(null);
@@ -185,6 +185,58 @@ async function loadCmdbBuildModel(cmdbuildExecRequest, config, limits) {
   return { classes, domains, lookupTables, issues };
 }
 
+async function readModelCatalog(request, catalog, configuredLimit, issues) {
+  const limit = Math.min(positiveLimit(configuredLimit, 50000), 50000);
+  const rows = [];
+  const names = new Set();
+  let total = null;
+  const incomplete = (reason, observed, confirmedTotal = total) => {
+    issues.push({ catalog, limit, observed, ...(confirmedTotal === null ? {} : { total: confirmedTotal }), reason });
+    return rows;
+  };
+  while (true) {
+    const start = rows.length;
+    // Without a total, only an empty page proves the end, including at the ceiling.
+    const size = Math.min(500, Math.max(1, limit - start));
+    const path = `/cmdbuild/services/rest/v3/${catalog}?limit=${size}` +
+      (catalog === 'classes' ? '&detailed=true' : '') + (start ? '&start=' + start : '');
+    let page;
+    try {
+      page = await readCmdbList(request, path);
+    } catch (error) {
+      propagateCatalogAccessError(error);
+      issues.push({ catalog, reason: 'read_failed' });
+      return rows;
+    }
+    request.assertDeadline?.();
+    const { rows: items, meta } = page;
+    const observed = start + items.length;
+    const reported = catalogCount(meta?.total);
+    if (meta?.start !== undefined && catalogCount(meta.start) !== start ||
+        total !== null && reported !== null && reported !== total) {
+      return incomplete('completeness_unconfirmed', start, null);
+    }
+    total = reported ?? total;
+    if (observed > limit) return incomplete('limit_exceeded', observed);
+    if (items.length > size) return incomplete('completeness_unconfirmed', start);
+    for (const item of items) {
+      const id = catalog === 'domains' ? item?.name || item?._id : item?.name;
+      const key = typeof id === 'string' || Number.isSafeInteger(id) ? String(id).trim().toLowerCase() : '';
+      if (!key || names.has(key)) return incomplete('completeness_unconfirmed', start);
+      names.add(key);
+    }
+    rows.push(...items);
+    if (total > limit) return incomplete('limit_exceeded', observed);
+    const count = catalogCount(meta?.count);
+    if (meta?.total != null && reported === null || total !== null && total < observed ||
+        meta?.count !== undefined && (count === null || count > (total ?? observed))) {
+      return incomplete('completeness_unconfirmed', observed, null);
+    }
+    if (total === observed) return rows;
+    if (!items.length) return total === null ? rows : incomplete('completeness_unconfirmed', observed);
+  }
+}
+
 async function readCmdbData(cmdbuildExecRequest, path) {
   return (await readCmdbList(cmdbuildExecRequest, path)).rows;
 }
@@ -213,7 +265,9 @@ function isCatalogAccessDenied(status) {
 }
 
 function propagateCatalogAccessError(error) {
-  if (isCatalogAccessDenied(error?.cmdbuildStatus) || isCatalogAccessDenied(error?.statusCode)) throw error;
+  if (isCatalogAccessDenied(error?.cmdbuildStatus) || isCatalogAccessDenied(error?.statusCode) ||
+      error?.reportLimits || ['report_execution_limit', 'table_result_incomplete', 'draft_preview_timeout',
+        'execution_cancelled'].includes(error?.code)) throw error;
 }
 
 async function loadTranslationMap(cmdbuildExecRequest) {
@@ -241,8 +295,7 @@ async function loadAttributes(readCatalog, resource, catalog, owner, translation
 }
 
 async function loadDomains(cmdbuildExecRequest, readCatalog, issues, includedNames, classAnchors, classLabels, translations, showSystemAttributes, limits) {
-  const limit = positiveLimit(limits.maxDomains, 500);
-  const rows = await readCatalog(`/cmdbuild/services/rest/v3/domains?limit=${limit}`, limit, 'domains') || [];
+  const rows = await readModelCatalog(cmdbuildExecRequest, 'domains', limits.maxDomains, issues);
   const domains = [];
   for (const row of rows) {
     const domainName = row.name || row._id;

@@ -84,11 +84,13 @@ function modelFixture({ snapshot, incomplete, domainsUnavailable }) {
       if (domainsUnavailable && path === rest + '/domains?limit=500') return { ok: false, statusCode: 503 };
       if (metadata.has(path)) return { ok: true, statusCode: 200, json: {
         success: true, data: metadata.get(path),
-        ...(incomplete && path === rest + '/domains?limit=500' ? { meta: { total: 501 } } : {})
+        ...(Array.isArray(metadata.get(path)) ? { meta: {
+          total: incomplete && path === rest + '/domains?limit=500' ? 501 : metadata.get(path).length
+        } } : {})
       } };
       unexpected.push(path);
       return { ok: false, statusCode: 404 };
-    }, spec);
+    }, spec, {}, { limits: { maxDomains: 500 } });
     assert.deepEqual(unexpected, [], 'unexpected CMDBuild reads');
     return { success: true, template, result };
   }

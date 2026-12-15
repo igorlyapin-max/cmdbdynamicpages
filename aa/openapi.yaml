@@ -261,6 +261,20 @@ paths:
       x-flow-id: OAPI3
       tags: [model]
       summary: Каталог модели, доступный текущему пользователю
+      description: >
+        Классы и домены читаются постранично до общего технического предела
+        CMDP_REPORT_CATALOG_CAP (по умолчанию 50000 для каждого каталога).
+        Designer и Assistant могут повторно использовать полный каталог из Redis
+        только для того же root и той же пользовательской сессии CMDBuild.
+        CMDP_CATALOG_CACHE_TTL_SEC=900 по умолчанию; 0 отключает этот кэш.
+      parameters:
+        - name: root
+          in: query
+          schema: { type: string, default: Cst_QueryTool }
+        - name: refreshCatalog
+          in: query
+          description: Значение 1 пропускает чтение из кэша и запрашивает каталог в CMDBuild.
+          schema: { type: integer, enum: [0, 1], default: 0 }
       responses:
         "200":
           description: Классы, атрибуты, домены и справочники, доступные текущему пользователю
@@ -435,6 +449,8 @@ paths:
         а также запрошенные RAW assistant.llm.maxTokens и числовую policy
         assistant.diagnostics без подмены effective caps. diagnostics.limits и
         warnings объясняют clamp; effectiveAssistantDiagnostics содержит effective policy.
+        Устаревшие поля assistant.mcp (maxClasses, maxDomains, maxRelationDomains,
+        maxCandidateClasses) в старых карточках игнорируются и не возвращаются.
       parameters:
         - name: root
           in: query
@@ -461,14 +477,15 @@ paths:
         значениями только выбранного корня. Остальные секции runtimeConfig, описание,
         активность и неуказанные лимиты не меняются. Требуется право CMDBuild admin_classes_modify,
         запрос с того же origin и CSRF-токен текущей сессии. Числа проверяются после
-        объединения: Default и PreviewDefault не больше соответствующего Max,
-        maxPagedRows строго больше maxRowsMax. Значения применяются к следующему выполнению
+        объединения: maxRowsMax не больше maxSelectionScanRowsDefault и предела результата.
+        Вычисляемые лимиты доступны только для чтения. Настройки применяются к следующему выполнению
         без перезапуска BFF и не пересчитывают уже опубликованный снимок.
-        executionLimits.reportPageSize принимает целое от 1 до 100; при публикации
-        новой версии снимка сохраняется только как настройка отображения.
+        Размер страницы задаётся в result.presentation.reportPageSize шаблона (1–100).
         С scope=assistant объединяет переданные редактируемые поля
         runtimeConfig.assistant.llm, mcp, semanticPlan и prompt с текущими настройками
-        выбранного корня. Требуется хотя бы одно редактируемое поле. Другие поля
+        выбранного корня. Требуется хотя бы одно редактируемое поле.
+        При scope=assistant и полной записи без scope устаревшие счётчики
+        классов и доменов удаляются из assistant.mcp. Другие поля при scope=assistant
         (в том числе assistant.diagnostics), активация и описание карточки не меняются.
         Требуются текущая сессия, тот же origin, CSRF и права CMDBuild на запись
         конфигурации. При неоднозначном или неполном чтении запись не выполняется.
@@ -503,10 +520,12 @@ paths:
                   type: object
                   properties:
                     executionLimits:
-                      $ref: "#/components/schemas/ReportExecutionSettings"
+                      $ref: "#/components/schemas/ReportExecutionInput"
                     assistant:
                       type: object
                       properties:
+                        mcp:
+                          $ref: "#/components/schemas/AssistantMcpSettings"
                         diagnostics:
                           $ref: "#/components/schemas/AssistantDiagnosticsPolicyInput"
             examples:
@@ -515,9 +534,9 @@ paths:
                 value:
                   runtimeConfig:
                     executionLimits:
-                      maxPagedRows: 15000
+                      maxRowsMax: 2000
                       maxSelectionScanRowsDefault: 15000
-                      maxSelectionScanRowsMax: 50000
+                      executionTimeoutMs: 60000
               assistantDiagnostics:
                 summary: Сохранение policy с scope=assistant-diagnostics без включения capture
                 value:
@@ -552,6 +571,8 @@ paths:
           description: Сессия CMDBuild недействительна либо истекла
         "403":
           description: Не пройдена проверка origin, CSRF-токена, права admin_classes_modify или доступа к карточке конфигурации
+        "413":
+          $ref: "#/components/responses/InputCollectionLimit"
         "422":
           description: Некорректные настройки выполнения; CMDBuild write не выполнялся
           content:
@@ -714,6 +735,10 @@ paths:
         CMDBuild. Предоставляет узкий разрешённый набор инструментов только для
         чтения, управляемый RuntimeConfigJson.assistant.mcp. Выполнение шаблонов,
         кэш endpoints и статические снимки не вызывают этот endpoint.
+        В tools/call аргументы maxClasses и maxDomains для cmdbuild_model_summary
+        и maxDomains для cmdbuild_relation_hints ограничивают только выдачу.
+        Они не изменяют настройки, чтение каталога или содержимое кэша.
+        Общий технический предел чтения задаёт CMDP_REPORT_CATALOG_CAP.
       security:
         - cmdbuildCookie: []
           csrfHeader: []
@@ -1940,8 +1965,8 @@ paths:
       tags: [templates]
       summary: Предварительный просмотр несохранённого черновика
       description: >
-        Assistant capture применяется только к Extraction: includeDiagrams=false,
-        непустой extractionSource и без executionScope=diagrams. Trace scope задаётся
+        Режим захвата охватывает «Прогон» и «Извлечение» (includeDiagrams=false,
+        непустой extractionSource и без executionScope=diagrams). Область трассировки задаётся
         query-параметром root и кодом черновика (в том числе template.code).
         В Extraction result.trace[].sourceRead.filters содержит сведения о маршруте
         и локальных проверках условий selectCards (до 64 условий на запрос).
@@ -2712,8 +2737,8 @@ paths:
         CMDP_INPUT_MAX_COLLECTION_ITEMS default 5000 / absolute 50000,
         CMDP_INPUT_MAX_TOTAL_ITEMS default 50000 / absolute 500000.
         Target checks используют runtime executionLimits назначения:
-        maxClassesDefault=100, maxDomainsDefault=100, maxRestCallsDefault=250,
-        maxTraversalDepthMax=5 по умолчанию. Фактические бюджеты возвращаются
+        предел классов и доменов задаёт CMDP_REPORT_CATALOG_CAP, бюджет
+        REST вычисляет сервер. Фактические бюджеты возвращаются
         в checks.summary.limits; достижение бюджета даёт issue для review,
         а не автоматическое расширение поиска или вызов LLM.
       security:
@@ -3852,31 +3877,67 @@ components:
               description: Ревизия назначения на момент Prepare; возвращается для replace
               type: string
               pattern: '^sha256:[a-f0-9]{64}$'
+    AssistantMcpSettings:
+      type: object
+      description: >
+        Настройки MCP выбранного корня. Количество классов, доменов и
+        кандидатов здесь не задаётся. Таймаут не увеличивается автоматически.
+      properties:
+        enabled:
+          type: boolean
+          default: true
+        allowedTools:
+          type: array
+          maxItems: 50000
+          items: { type: string }
+          description: >
+            Пустой список разрешает все известные инструменты; список только неизвестных имён
+            не разрешает ни одного. CMDP_INPUT_MAX_COLLECTION_ITEMS по умолчанию 5000;
+            абсолютный предел 50000.
+        maxContextBytes:
+          type: integer
+          minimum: 1
+          default: 12000
+          description: Бюджет сериализованного контекста в байтах.
+        timeoutMs:
+          type: integer
+          minimum: 1
+          default: 10000
+          description: Бюджет всего сбора контекста и отдельно каждой попытки LiteLLM в миллисекундах.
+    ReportExecutionInput:
+      type: object
+      description: Три редактируемых поля scope=execution. Допускается частичное обновление.
+      properties:
+        maxRowsMax: { type: integer, minimum: 1, maximum: 10000, default: 2000, description: Порог перехода на страницы без усечения результата }
+        maxSelectionScanRowsDefault: { type: integer, minimum: 1, maximum: 100000, default: 10000, description: Просматриваемые карточки одной выборки }
+        executionTimeoutMs: { type: integer, minimum: 1000, maximum: 300000, default: 60000 }
+      additionalProperties: false
     ReportExecutionSettings:
       type: object
       description: >
-        Бюджеты выполнения одного корня. Все значения являются целыми JSON-числами.
-        Defaults указаны для установки без переопределений окружения и сохранённых настроек.
+        Действующие настройки корня с вычисленными техническими лимитами.
+        Пределы развёртывания возвращаются в reportExecutionCaps.
+        Для классов и доменов действует общий предел CMDP_REPORT_CATALOG_CAP.
       properties:
-        maxRowsDefault: { type: integer, minimum: 1, maximum: 10000, default: 500 }
-        maxRowsPreviewDefault: { type: integer, minimum: 1, maximum: 10000, default: 25 }
-        maxRowsDataPreviewDefault: { type: integer, minimum: 1, maximum: 10000, default: 100 }
         maxRowsMax: { type: integer, minimum: 1, maximum: 10000, default: 2000 }
-        maxPagedRows: { type: integer, minimum: 2, maximum: 50000, default: 10000 }
-        reportPageSize: { type: integer, minimum: 1, maximum: 100, default: 50 }
-        maxRelationsPerCardDefault: { type: integer, minimum: 1, maximum: 50000, default: 100 }
-        maxRelationsPerCardMax: { type: integer, minimum: 1, maximum: 50000, default: 5000 }
         maxSelectionScanRowsDefault: { type: integer, minimum: 1, maximum: 100000, default: 10000 }
-        maxSelectionScanRowsMax: { type: integer, minimum: 1, maximum: 100000, default: 50000 }
-        maxClassesDefault: { type: integer, minimum: 1, maximum: 500, default: 100 }
-        maxClassesMax: { type: integer, minimum: 1, maximum: 500, default: 500 }
-        maxDomainsDefault: { type: integer, minimum: 1, maximum: 500, default: 100 }
-        maxDomainsMax: { type: integer, minimum: 1, maximum: 500, default: 500 }
-        maxRestCallsDefault: { type: integer, minimum: 1, maximum: 10000, default: 250 }
-        maxRestCallsMax: { type: integer, minimum: 1, maximum: 10000, default: 1000 }
+        executionTimeoutMs: { type: integer, minimum: 1000, maximum: 300000, default: 60000 }
+        maxRowsDefault: { type: integer, minimum: 1, maximum: 50000, default: 10000 }
+        maxRowsPreviewDefault: { type: integer, minimum: 1, maximum: 50000, default: 10000 }
+        maxRowsDataPreviewDefault: { type: integer, minimum: 1, maximum: 50000, default: 10000 }
+        maxPagedRows: { type: integer, minimum: 1, maximum: 50000, default: 10000 }
+        reportPageSize: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        maxRelationsPerCardDefault: { type: integer, minimum: 1, maximum: 50000, default: 10000 }
+        maxRelationsPerCardMax: { type: integer, minimum: 1, maximum: 50000, default: 10000 }
+        maxSelectionScanRowsMax: { type: integer, minimum: 1, maximum: 100000, default: 10000 }
+        maxClassesDefault: { type: integer, minimum: 1, maximum: 50000, default: 50000 }
+        maxClassesMax: { type: integer, minimum: 1, maximum: 50000, default: 50000 }
+        maxDomainsDefault: { type: integer, minimum: 1, maximum: 50000, default: 50000 }
+        maxDomainsMax: { type: integer, minimum: 1, maximum: 50000, default: 50000 }
+        maxRestCallsDefault: { type: integer, minimum: 1, maximum: 10000, default: 10000 }
+        maxRestCallsMax: { type: integer, minimum: 1, maximum: 10000, default: 10000 }
         maxTraversalDepthDefault: { type: integer, minimum: 1, maximum: 5, default: 1 }
         maxTraversalDepthMax: { type: integer, minimum: 1, maximum: 5, default: 5 }
-        executionTimeoutMs: { type: integer, minimum: 1000, maximum: 300000, default: 60000 }
       additionalProperties: true
     RuntimeConfigResponse:
       type: object
@@ -3902,6 +3963,8 @@ components:
                 assistant:
                   type: object
                   properties:
+                    mcp:
+                      $ref: "#/components/schemas/AssistantMcpSettings"
                     llm:
                       type: object
                       properties:

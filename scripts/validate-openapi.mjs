@@ -201,6 +201,11 @@ export function validateOpenapiText(source) {
     validateSchemaContract(contract);
   }
 
+  assertExactSet(collectDirectSchemaProperties(extractSchemaBlock('AssistantMcpSettings')),
+    new Set(['enabled', 'allowedTools', 'maxContextBytes', 'timeoutMs']), 'Assistant MCP settings drift');
+  assertPropertyContains('AssistantMcpSettings', 'maxContextBytes', 'default: 12000');
+  assertPropertyContains('AssistantMcpSettings', 'timeoutMs', 'default: 10000');
+
   assertPropertyContains('AssistantDiagramImportMapSelectionsRequest', 'stage', 'enum: [roles, topology]');
   assertPropertyContains('AssistantDiagramImportMapSelectionsRequest', 'traversalDepth', 'minimum: 1');
   assertPropertyContains('AssistantDiagramImportMapSelectionsRequest', 'traversalDepth', 'maximum: 5');
@@ -341,7 +346,7 @@ function assertPropertyContains(schemaName, propertyName, expectedText) {
   const schemaBlock = extractSchemaBlock(schemaName);
   const propertyBlock = extractIndentedBlock(schemaBlock, `        ${propertyName}:`, 8);
   if (!propertyBlock.includes(expectedText)) {
-    errors.push(`Diagram Assistant property contract drift: ${schemaName}.${propertyName} must contain ${expectedText}`);
+    errors.push(`Assistant property contract drift: ${schemaName}.${propertyName} must contain ${expectedText}`);
   }
 }
 

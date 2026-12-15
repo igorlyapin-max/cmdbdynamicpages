@@ -118,11 +118,66 @@ test('cmdbBuildView distinguishes a selected class subtree from a truncated clas
   const path = '/cmdbuild/services/rest/v3/classes?limit=20&detailed=true';
   const data = [{ name: 'Asset' }, { name: 'Router', parent: 'Asset' }, { name: 'Unrelated' }];
   for (const [total, truncated] of [[3, false], [4, true]]) {
-    const result = await renderModel({ sections: ['classes'] }, { [path]: { data, meta: { total } } });
+    const result = await renderModel({ sections: ['classes'] }, {
+      [path]: { data, meta: { total } },
+      '/cmdbuild/services/rest/v3/classes?limit=17&detailed=true&start=3': { data: [], meta: { total } }
+    });
     assert.equal(result.meta.classes, 2);
     assert.equal(result.trace[0].truncated, truncated);
+    if (truncated) assert.deepEqual(result.meta.catalogIssues, [
+      { catalog: 'classes', limit: 20, observed: 3, total: 4, reason: 'completeness_unconfirmed' }
+    ]);
     assert.doesNotMatch(result.html, /Unrelated/);
   }
+});
+
+test('cmdbBuildView joins later parents and domains after 500 rows before filtering the subtree', async () => {
+  const spec = defaultCmdbBuildViewSpec();
+  Object.assign(spec.cmdbBuildView, { sections: ['classes', 'domains'], rootClass: 'Asset' });
+  const classes = [{ name: 'Router', parent: 'Asset' },
+    ...Array.from({ length: 500 }, (_, i) => ({ name: 'Other' + i })), { name: 'Asset' }];
+  const domains = Array.from({ length: 500 }, (_, i) => ({ name: 'Link' + i, source: 'Other' + i, destination: 'Other0' }));
+  domains.push({ name: 'AssetRouter', source: 'Asset', destination: 'Router' });
+  const details = new Map(domains.map((item) => ['/domains/' + item.name, item]));
+  const pages = [];
+  let calls = 0;
+  const request = async (path) => {
+    calls++;
+    const url = new URL(path, 'http://fixture.invalid');
+    const route = url.pathname.slice('/cmdbuild/services/rest/v3'.length);
+    let data;
+    let meta;
+    if (route === '/classes' || route === '/domains') {
+      const start = Number(url.searchParams.get('start'));
+      const limit = Number(url.searchParams.get('limit'));
+      pages.push([route, start, limit]);
+      assert.equal(url.searchParams.get('detailed'), route === '/classes' ? 'true' : null);
+      const source = route === '/classes' ? classes : domains;
+      data = source.slice(start, start + Math.min(limit, 250));
+      // The class total is reported only once; domains require an empty probe.
+      meta = { start: String(start), count: data.length };
+      if (route === '/classes' && !start) meta.total = String(classes.length);
+    } else if (details.has(route)) data = details.get(route);
+    else if (['/translations', '/classes/Asset/attributes', '/classes/Router/attributes',
+      '/domains/AssetRouter/attributes'].includes(route)) data = [];
+    else assert.fail(route);
+    return { ok: true, statusCode: 200, json: { data, meta } };
+  };
+  request.getRestCalls = () => calls;
+  const result = await executeCmdbBuildViewSpec(request, spec);
+  assert.deepEqual(pages, [
+    ['/classes', 0, 500], ['/classes', 250, 500], ['/classes', 500, 500],
+    ['/domains', 0, 500], ['/domains', 250, 500], ['/domains', 500, 500], ['/domains', 501, 500]
+  ]);
+  assert.deepEqual(result.meta.catalogIssues, []);
+  assert.equal(result.trace[0].truncated, false);
+  assert.equal(result.trace[0].restCalls, 1 + pages.length + 2 + domains.length + 1);
+  assert.equal(result.meta.classes, 2);
+  assert.equal(result.meta.domains, 1);
+  assert.match(result.html, /id="cmdp-build-class-Asset"[\s\S]*data-cmdp-model-children><details id="cmdp-build-class-Router"/);
+  assert.match(result.html, /href="#cmdp-build-domain-AssetRouter"/);
+  assert.doesNotMatch(result.html, /Other0|catalog is incomplete/);
+  assertLocalLinksResolve(result.html);
 });
 
 test('cmdbBuildView composes evidence from every requested metadata list before view filtering', async () => {
@@ -158,6 +213,56 @@ test('cmdbBuildView requires evidence at the cap and rejects contradictory total
     const result = await renderModel({ sections: ['classes'] }, { [path]: { data, meta } });
     assert.equal(result.meta.classes, 1);
     assert.equal(result.trace[0].truncated, incomplete, JSON.stringify(meta));
+  }
+});
+
+test('cmdbBuildView confirms an exact cap without a total and never renders the extra row', async () => {
+  const path = '/cmdbuild/services/rest/v3/classes?limit=20&detailed=true';
+  const probe = '/cmdbuild/services/rest/v3/classes?limit=1&detailed=true&start=20';
+  const data = [{ name: 'Asset' }, ...Array.from({ length: 19 }, (_, i) => ({ name: 'Other' + i }))];
+  for (const extra of [[], [{ name: 'Overflow', parent: 'Asset' }]]) {
+    const result = await renderModel({ sections: ['classes'] }, {
+      [path]: { data, meta: {} }, [probe]: { data: extra, meta: {} }
+    });
+    assert.deepEqual(result.meta.catalogIssues, extra.length
+      ? [{ catalog: 'classes', limit: 20, observed: 21, reason: 'limit_exceeded' }] : []);
+    assert.equal(result.trace[0].truncated, !!extra.length);
+    assert.doesNotMatch(result.html, /Overflow/);
+  }
+});
+
+test('cmdbBuildView preserves the first page with a warning on a conflicting or failed continuation', async () => {
+  const path = '/cmdbuild/services/rest/v3/domains?limit=20';
+  const next = '/cmdbuild/services/rest/v3/domains?limit=19&start=1';
+  for (const second of [
+    { data: [{ name: 'assetrouter' }], meta: { total: 2 } },
+    { data: [{ name: 'Other' }], meta: { total: 3 } },
+    { data: [{ name: 'Other' }], meta: { start: 0 } },
+    { data: [], meta: { total: 2 } },
+    { ok: false, statusCode: 503 }
+  ]) {
+    const result = await renderModel({ sections: ['domains'] }, {
+      [path]: { data: [{ name: 'AssetRouter' }], meta: { total: 2 } }, [next]: second
+    });
+    assert.equal(result.meta.domains, 1);
+    assert.equal(result.trace[0].truncated, true);
+    assert.deepEqual(result.meta.catalogIssues.map(({ catalog, reason }) => [catalog, reason]),
+      [['domains', second.statusCode ? 'read_failed' : 'completeness_unconfirmed']]);
+    assert.match(result.html, /CMDBuild model catalog is incomplete/);
+    assert.match(result.html, /id="cmdp-build-domain-AssetRouter"/);
+  }
+});
+
+test('cmdbBuildView never downgrades a denied page, exhausted REST budget or timeout to a warning', async () => {
+  for (const error of [
+    { statusCode: 401 }, { cmdbuildStatus: 403 }, { code: 'draft_preview_timeout' },
+    { code: 'report_execution_limit' }, { code: 'table_result_incomplete', reportLimits: [{}] }
+  ]) {
+    const failure = Object.assign(new Error('terminal catalog failure'), error);
+    await assert.rejects(renderModel({ sections: ['classes'] }, {
+      '/cmdbuild/services/rest/v3/classes?limit=20&detailed=true': { data: [{ name: 'Asset' }], meta: { total: 2 } },
+      '/cmdbuild/services/rest/v3/classes?limit=19&detailed=true&start=1': failure
+    }), (caught) => caught === failure);
   }
 });
 
@@ -337,7 +442,7 @@ function mockCmdbuildRequest(fixtures) {
       statusCode: 200,
       json: {
         success: true,
-        ...(value?.meta ? value : { data: value })
+        ...(value?.meta ? value : { data: value, ...(Array.isArray(value) ? { meta: { total: value.length } } : {}) })
       }
     };
   };

@@ -3052,7 +3052,7 @@ for (const language of ['ru', 'en']) {
         await route.fulfill({ status: retryable ? 504 : 422, json: {
           success: false, code: retryable ? 'assistant_timeout' : 'assistant_semantic_plan_invalid',
           retryable, feedback,
-          ...(retryable ? { resume: { resumeId: body.resumeId, stage: 'mcpContextReady' } } : { errors: [] })
+          ...(retryable ? { resume: { resumeId: body.resumeId, stage: 'mcpContextReady', expiresAt: new Date(Date.now() + 60000).toISOString() } } : { errors: [] })
         } });
       });
       await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
@@ -3076,19 +3076,25 @@ for (const language of ['ru', 'en']) {
         assert.equal(await page.locator('button[data-action="assistant-flow-apply"]').count(), 0);
         return text;
       };
-      for (const reason of ['maxClasses', 'maxContextBytes', 'timeout', 'missingFields', 'missingMetadata']) {
-        const settingPath = reason === 'timeout' ? 'assistant.mcp.timeoutMs' : ['maxClasses', 'maxContextBytes'].includes(reason) ? `assistant.mcp.${reason}` : '';
+      const paths = { timeout: 'assistant.mcp.timeoutMs', maxContextBytes: 'assistant.mcp.maxContextBytes' };
+      for (const reason of ['maxContextBytes', 'timeout', 'missingFields', 'missingMetadata']) {
+        const settingPath = paths[reason] || '';
         feedback = { code: 'semanticPlanContextIncomplete', params: {
-          blockName: 'Network result', classNames: ['Network', 'CustomClass'], reason, settingPath, requiredCount: 23, effectiveLimit: 10
+          blockName: 'Network result', classNames: ['Network', 'CustomClass'], reason, settingPath, requiredCount: 23,
+          requiredBytes: reason === 'maxContextBytes' ? 12002 : undefined, effectiveLimit: settingPath ? 12001 : undefined
         }, summary: 'SERVER HUMAN TEXT', action: 'SERVER HUMAN TEXT' };
         const text = await checkFeedback(language === 'en' ? /metadata.*incomplete/ : /метаданные.*неполны/);
-        for (const value of ['Network result', 'Network, CustomClass', '23', '10', settingPath].filter(Boolean)) assert.ok(text.includes(value), text);
+        for (const value of ['Network result', 'Network, CustomClass', settingPath].filter(Boolean)) assert.ok(text.includes(value), text);
+        if (reason === 'maxContextBytes') {
+          assert.match(text, language === 'en' ? /12\.002 KB.*12\.001 KB/ : /12\.002 КБ.*12\.001 КБ/);
+          assert.match(text, language === 'en' ? /Maximum context size, KB/ : /Максимальный размер контекста, КБ/);
+        } else assert.ok(text.includes('23'), text);
         if (language === 'en') assert.doesNotMatch(text, /[А-Яа-яЁё]/);
       }
-      for (const reason of ['permission', 'timeout', 'maxClasses', 'maxContextBytes', 'toolNotAllowed', 'incomplete', 'descriptionUnverified', 'nameNotFound', 'absent']) {
+      for (const reason of ['permission', 'timeout', 'maxContextBytes', 'toolNotAllowed', 'incomplete', 'descriptionUnverified', 'nameNotFound', 'absent']) {
         feedback = { code: 'semanticPlanClassUnavailable', params: {
           blockName: 'Network result', className: 'CustomClass', reason, fetched: 50, visible: 45,
-          settingPath: reason === 'timeout' ? 'assistant.mcp.timeoutMs' : ['maxClasses', 'maxContextBytes'].includes(reason) ? `assistant.mcp.${reason}` : ''
+          settingPath: paths[reason] || ''
         }, summary: 'SERVER HUMAN TEXT', action: 'SERVER HUMAN TEXT' };
         const text = await checkFeedback(/CustomClass/);
         assert.ok(text.includes('Network result'));
@@ -5325,7 +5331,9 @@ test('Assistant generates an ARM by router Location object group and preview ren
     const finalExtractionSource = extractionOptions.find((item) => item.text === 'АРМ в местоположении маршрутизатора')?.value || '';
     assert.ok(finalExtractionSource, `Extraction source options do not include a final matching stage: ${JSON.stringify(extractionOptions)}`);
     await page.locator('#cmdp-extraction-source').selectOption(finalExtractionSource);
-    const extractionPreviewRoute = /\/cmdbuild\/custom-api\/draft\/preview\?maxRows=100&includeDiagrams=false&root=[^&]+&extractionSource=[^&]+$/;
+    const extractionPreviewRoute = (url) => url.pathname === '/cmdbuild/custom-api/draft/preview' &&
+      url.searchParams.get('includeDiagrams') === 'false' && url.searchParams.has('root') &&
+      url.searchParams.get('extractionSource') === finalExtractionSource;
     let delayedExtractionPreview = false;
     await page.route(extractionPreviewRoute, async (route) => {
       const response = await route.fetch();
@@ -5337,6 +5345,7 @@ test('Assistant generates an ARM by router Location object group and preview ren
     const extractionResponsePromise = page.waitForResponse((response) => response.url().includes('/cmdbuild/custom-api/draft/preview'), { timeout: 60_000 });
     await page.locator('button[data-action="extract-template"]').first().click();
     const extractionResponse = await extractionResponsePromise;
+    assert.equal(new URL(extractionResponse.url()).searchParams.has('maxRows'), false);
     const extractionBody = await extractionResponse.json();
     assert.equal(extractionResponse.status(), 200, `Assistant extraction failed: ${JSON.stringify(extractionBody)}`);
     assert.equal(delayedExtractionPreview, true, 'The browser regression must delay the extraction preview past the legacy 15s timeout.');
@@ -5869,7 +5878,7 @@ test('[required:publication-limit-diagnostics] Snapshot publish and refresh expl
       const refreshFailure = await assertLimitResponse(refresh);
       const refreshNotice = page.locator('[data-snapshot-status].snapshot-error');
       await refreshNotice.waitFor();
-      assert.match(await refreshNotice.innerText(), /Could not refresh the report.*Limit exceeded.*Limit for this mode: 2 rows.*Found at least 3 rows.*Object group/);
+      assert.match(await refreshNotice.innerText(), /Could not refresh the report.*Limit exceeded.*Result limit: 2 rows.*Found at least 3 rows.*Object group/);
       assert.equal(await row(first).isVisible(), true);
       assert.equal(await row(third).count(), 0);
       const viewerDetails = page.locator('[data-snapshot-diagnostics] [data-ui-error-diagnostics]');
@@ -5897,7 +5906,7 @@ test('[required:publication-limit-diagnostics] Snapshot publish and refresh expl
       const alert = notice.getByRole('alert');
       await alert.waitFor();
       const summary = await alert.innerText();
-      assert.match(summary, /Не удалось опубликовать снимок.*Лимит превышен.*Лимит для этого режима: 2 строк.*Найдено не менее 3 строк.*Группа объектов/);
+      assert.match(summary, /Не удалось опубликовать снимок.*Лимит превышен.*Лимит строк результата: 2.*Найдено строк: не менее 3.*Группа объектов/);
       assert.doesNotMatch(summary, /table_result_incomplete|maxRows|limit_exceeded|Запрошено/);
       const details = notice.locator('[data-ui-error-diagnostics]');
       assert.equal(await details.isVisible(), true);
@@ -6699,12 +6708,11 @@ test('Assistant timeout preserves the triggering setting and checkpoint feedback
       }
       await route.fulfill({ status: 504, json: {
         success: false, code: 'assistant_timeout', retryable: true,
-        resume: { resumeId: body.resumeId, stage: 'mcpContextReady' },
+        resume: { resumeId: body.resumeId, stage: 'mcpContextReady', expiresAt: new Date(Date.now() + 60000).toISOString() },
         diagnostics: { limits: [{ settingPath: 'assistant.mcp.timeoutMs', effectiveLimit: 10000, timeout: true }] },
         feedback: {
-          summary: 'Ожидание ответа LiteLLM прервано: сработал лимит 10000 мс.',
-          action: 'Измените «Тайм-аут MCP, мс» в Runtime-настройках (assistant.mcp.timeoutMs). MCP-контекст сохранен.',
-          causes: [{ kind: 'assistant_timeout', message: 'Достигнут assistant.mcp.timeoutMs = 10000 мс.' }]
+          code: 'assistant_timeout',
+          params: { effectiveLimit: 10000, settingPath: 'assistant.mcp.timeoutMs', stage: 'semanticPlan', checkpointRetained: true }
         }
       } });
     });
@@ -6713,7 +6721,8 @@ test('Assistant timeout preserves the triggering setting and checkpoint feedback
     await page.locator('a[data-designer-section="assistant"]').click();
     await addAssistantBusinessBlock(page, { name: 'Networks', description: 'Выбрать все карточки класса ipRange.' });
     await page.locator('button[data-action="assistant-flow-prepare"]').click();
-    await page.waitForFunction(() => document.body.textContent.includes('MCP-контекст сохранен.'));
+    await page.waitForFunction(() => document.body.textContent.includes('MCP-контекст сохранен'));
+    assert.match(await page.locator('#cmdp-assistant-editor').innerText(), /Время ожидания MCP и LLM, с/);
     assert.match(await page.locator('#cmdp-assistant-editor').innerText(), /assistant\.mcp\.timeoutMs/);
     assert.match(await page.locator('#cmdp-assistant-editor').innerText(), /10000 мс/);
     assert.ok(await page.locator('button[data-action="assistant-flow-prepare-retry"]').isVisible());

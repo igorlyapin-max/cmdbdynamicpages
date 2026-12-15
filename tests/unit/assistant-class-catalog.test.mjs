@@ -6,6 +6,8 @@ import vm from 'node:vm';
 const source = readFileSync(new URL('../../scripts/dev-proxy-server.mjs', import.meta.url), 'utf8');
 const functionNames = [
   'responseDataArray', 'responseTotalCount', 'assistantLimitDiagnostic', 'mcpReadModelSummary',
+  'executionPageCount', 'executionPageTotal', 'selectionPageEvidence', 'readExecutionCatalog',
+  'mcpReadRelationHints', 'mapLimit',
   'assistantClassMetadataReadable', 'assistantClassMetadataSummary', 'assistantClassExactScore',
   'assistantExactClassMatches', 'assistantClassTextScore', 'assistantCandidateClassesFromSummary',
   'assistantExactClassCandidatesFromSummary', 'normalizedAssistantLookupText', 'isCmdbuildIdentifierText',
@@ -15,7 +17,7 @@ const functionNames = [
   'cmdbuildClassAttributesPath', 'sanitizeVisibleClassAttributes', 'sanitizeAttribute',
   'boundedMcpText', 'compactMcpValue', 'mcpResultEnvelope', 'mcpTimeoutMs',
   'prepareAssistantObjectFlowSemanticPlanContext', 'assistantSemanticPlanError',
-  'assistantMcpRelationPathHints', 'assistantRelationClassHelpers',
+  'assistantMcpRelationPathHints', 'assistantRelationClassHelpers', 'assistantRelationMemberships',
   'assistantRelationEndpointClasses', 'assistantRelationPathCandidates',
   'assistantSemanticDependencyPathCandidates', 'assistantPreferredSemanticDependencyPathCandidates',
   'assistantSemanticDependencyPathError', 'normalizeAssistantDependencyPath'
@@ -25,6 +27,16 @@ const functionNames = [
 function harness(overrides = {}) {
   const globals = {
     Buffer, Date, Set, Map,
+    ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE: 120000, DEFAULT_ASSISTANT_MCP_TIMEOUT_MS: 10000,
+    REPORT_EXECUTION_CAPS: { maxClassesMax: 50000, maxDomainsMax: 50000 },
+    failExecutionCatalog: () => { throw new Error('incomplete'); },
+    isPermissionDeniedStatus: (status) => status === 401 || status === 403,
+    validateCmdbuildIdentifier: (name) => name,
+    readAssistantCatalog: async (token, options) => {
+      const read = async (kind) => [...(await globals.readExecutionCatalog(
+        (path) => globals.cmdbuildRequest(path, token, options), kind)).items.values()];
+      return { classes: await read('classes'), domains: await read('domains') };
+    },
     uniqueStrings: (items) => [...new Set(items)],
     toPositiveInt: (value, fallback, max) => Math.min(max, Math.max(1, Number(value) || fallback)),
     hashJson: () => 'test-revision',
@@ -116,22 +128,22 @@ test('exact descriptions stay ambiguous and a conjunction resolves all classes',
   assert.equal(h.assistantSemanticClassBindings(intent('One and Two'), context(classes)).bindings.length, 2);
 });
 
-test('summary paginates overlapping pages with raw offsets and hides denied metadata', async () => {
+test('summary follows short pages to the total and hides denied metadata', async () => {
   const requests = [];
   const h = harness({ cmdbuildRequest: async (path, token, options) => {
     requests.push({ path, token, options });
     if (path.includes('/domains?')) return response([]);
     const start = Number(new URL(path, 'http://test').searchParams.get('start'));
     if (start === 0) return response([{ name: 'One' }, { name: 'Two' }], { total: null, meta: { total: 4 } });
-    if (start === 2) return response([{ name: 'Two' }, { name: 'Hidden', description: 'DO_NOT_EXPOSE', permissions: { _can_read: false } }], { meta: { total: 4 } });
+    if (start === 2) return response([{ name: 'Hidden', description: 'DO_NOT_EXPOSE', permissions: { _can_read: false } }], { meta: { total: 4 } });
     return response([{ name: 'Four', description: 'Original', _description_translation: 'Translated' }], { meta: { total: 4 } });
   } });
   const summary = await h.mcpReadModelSummary('same-session', {}, config());
-  assert.equal(summary.classCatalog.fetched, 5);
+  assert.equal(summary.classCatalog.fetched, 4);
   assert.equal(summary.classCatalog.visible, 3);
   assert.equal(summary.classCatalog.complete, true);
   assert.equal(summary.classCatalog.denied, 1);
-  assert.deepEqual(requests.filter((item) => item.path.includes('/classes?')).map((item) => new URL(item.path, 'http://test').searchParams.get('start')), ['0', '2', '4']);
+  assert.deepEqual(requests.filter((item) => item.path.includes('/classes?')).map((item) => new URL(item.path, 'http://test').searchParams.get('start')), [null, '2', '3']);
   assert.ok(requests.every((item) => item.token === 'same-session' && item.options.deadlineAt > 0));
   assert.equal(JSON.stringify(summary).includes('Hidden'), false);
   assert.equal(JSON.stringify(summary).includes('DO_NOT_EXPOSE'), false);
@@ -154,15 +166,46 @@ test('unknown totals, repeated pages and invalid identifiers cannot spin or impl
   }
 });
 
-test('fetched budget caps scans and known exact boundary is complete, not cap-hit', async () => {
+test('public output limit applies after full discovery, not to internal search', async () => {
   for (const total of [8, 20]) {
     const h = harness({ cmdbuildRequest: async (path) => path.includes('/domains?') ? response([])
-      : response(Array.from({ length: 8 }, (_, i) => ({ name: `Item${i}` })), { total }) });
-    const summary = await h.mcpReadModelSummary('s', {}, config());
-    assert.equal(summary.classCatalog.fetched, 8);
+      : response(Array.from({ length: total }, (_, i) => ({ name: `Item${i}` })), { meta: { total } }) });
+    const summary = await h.mcpReadModelSummary('s', { maxClasses: 8 }, config());
+    assert.equal(summary.classCatalog.fetched, total);
+    assert.equal(summary.classes.length, 8);
+    assert.equal(h.boundedMcpText(summary, 12000).value.complete, total === 8);
+    assert.equal((await h.mcpReadModelSummary('s', {}, config(), { internal: true })).classes.length, total);
     assert.equal(summary.classCatalog.complete, total === 8);
     assert.equal(summary.limits[0].limitHit, total !== 8);
   }
+});
+
+test('relation hints filter before output limits and detail only the relevant domains on either inherited endpoint', async () => {
+  const classes = [{ name: 'Root' }, { name: 'Child', parent: 'Root' }, { name: 'Target' }];
+  const domains = Array.from({ length: 1000 }, (_, i) => ({
+    name: 'D' + i, source: i >= 995 ? 'Root' : 'Other', destination: 'Target'
+  }));
+  domains[994].source = 'Root';
+  domains[994].disabledSourceDescendants = ['Child'];
+  const details = [];
+  const h = harness({
+    readAssistantCatalog: async () => ({ classes, domains }),
+    cmdbuildRequest: async (path) => {
+      const name = path.split('/').at(-1);
+      details.push(name);
+      return response(domains.find((d) => d.name === name));
+    }
+  });
+  const query = { sourceClass: 'Target', targetClass: 'Child', maxDomains: 1 };
+  const result = await h.mcpReadRelationHints('s', query, config());
+  assert.deepEqual(details, ['D995']);
+  assert.equal(result.complete, false);
+  assert.equal(result.limits[0].total, 5);
+  details.length = 0;
+  const all = await h.mcpReadRelationHints('s', { ...query, maxDomains: 5 }, config());
+  assert.equal(all.complete, true);
+  assert.deepEqual(details, ['D995', 'D996', 'D997', 'D998', 'D999']);
+  assert.equal(h.mcpTimeoutMs({ mcp: { timeoutMs: 90000 } }), 90000);
 });
 
 test('empty catalog distinguishes absence, permission, request failure and deadline', async () => {
@@ -172,7 +215,8 @@ test('empty catalog distinguishes absence, permission, request failure and deadl
     const issue = h.assistantSemanticClassBindings(intent('Missing'), context(summary.classes, summary.classCatalog)).errors[0];
     assert.equal(issue.kind, 'semanticPlanClassUnavailable');
     assert.equal(issue.reason, reason === 'incomplete' ? 'incomplete' : reason);
-    assert.equal(summary.limits[0].limitHit, false);
+    assert.equal(summary.limits[0].limitHit, statusCode !== 200);
+    assert.equal(summary.complete, statusCode === 200);
   }
   const h = harness({ cmdbuildRequest: () => { throw new Error('Must not request after deadline'); } });
   const summary = await h.mcpReadModelSummary('s', {}, config(), { deadlineAt: Date.now() - 1 });

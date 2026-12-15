@@ -5,7 +5,11 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('../../scripts/dev-proxy-server.mjs', import.meta.url), 'utf8');
 const names = [
-  'buildAssistantMcpContext', 'assistantObjectFlowMcpPayload', 'assistantMcpResult',
+  'buildAssistantMcpContext', 'fitAssistantMcpPayload', 'assistantObjectFlowMcpPayload', 'assistantMcpResult',
+  'assistantRelationMemberships', 'assistantMcpRelationPathHints', 'assistantRelationClassHelpers',
+  'assistantRelationEndpointClasses', 'assistantRelationDomainNamesForClasses', 'assistantSemanticPlanError',
+  'assistantRequireMcpDomains', 'assistantObjectFlowMcpContextForSemanticPlan', 'assistantObjectFlowSemanticContextRequirements',
+  'mapLimit', 'mcpReadRelationHints',
   'assistantObjectFlowSemanticMessages', 'assistantObjectFlowSemanticReferenceContext', 'assistantIntentText', 'assistantSearchTermsFromText',
   'assistantClassMentionsFromText', 'assistantTrimClassMentionText', 'assistantExactDescriptionFiltersFromText',
   'normalizedAssistantLookupText', 'assistantClassMetadataReadable', 'isCmdbuildIdentifierText',
@@ -72,6 +76,38 @@ const body = (prompt) => ({
   prompt, assistantContextIntent: { blocks: [{ description: prompt }] }, mcpContextScope: 'objectFlow', currentSpec: {}
 });
 const fieldClasses = (calls) => calls.filter((call) => call.tool === 'cmdbuild_class_fields').map((call) => call.args.className);
+
+test('required domain failures block fresh and checkpoint context, optional failures stay diagnostic', async () => {
+  const classes = [{ name: 'Asset' }, { name: 'Site' }];
+  const domains = [{ name: 'LocatedAt', source: 'Asset', destination: 'Site' }];
+  const settings = config();
+  settings.mcp.allowedTools.push('cmdbuild_relation_hints');
+  for (const statusCode of [403, 503]) {
+    const { globals: h } = harness(classes, {}, {
+      ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE: 10000,
+      mcpReadModelSummary: async () => ({ classes, domains, classCatalog: { complete: true } }),
+      cmdbuildRequest: async () => ({ ok: false, statusCode })
+    });
+    const original = h.callMcpTool;
+    h.callMcpTool = (auth, name, ...args) => name === 'cmdbuild_relation_hints'
+      ? h.mcpReadRelationHints(auth, ...args) : original(auth, name, ...args);
+    const fails = (error) => {
+      assert.equal(error.statusCode, 422);
+      assert.equal(error.details[0].reason, statusCode === 403 ? 'permission' : 'missingDomain');
+      assert.deepEqual(plain(error.details[0].domainNames), ['LocatedAt']);
+      assert.equal(error.diagnostics.mcp.semanticContext.complete, false);
+      return true;
+    };
+    const request = body('класс "Asset"; класс "Site"');
+    const optional = await h.buildAssistantMcpContext('session', request, settings);
+    assert.equal(optional.diagnostics.catalog.complete, false);
+    assert.equal(JSON.parse(optional.text).complete, false);
+    await assert.rejects(h.buildAssistantMcpContext('session', { ...request, assistantContextDomainNames: ['LocatedAt'] }, settings), fails);
+    await assert.rejects(h.buildAssistantMcpContext('session', body('класс "Asset"; класс "Site"; домен LocatedAt'), settings), fails);
+    const plan = { blocks: [{ resultContract: { dependencyPaths: [{ domain: 'LocatedAt', sourceClass: 'Asset', targetClass: 'Site' }] } }] };
+    assert.throws(() => h.assistantObjectFlowMcpContextForSemanticPlan(optional, plan, settings), fails);
+  }
+});
 
 test('semantic messages send structured reference data before the complete final task', () => {
   const { globals: h } = harness();
@@ -230,15 +266,34 @@ test('unquoted Cyrillic descriptions with slash and backslash bind exactly witho
   assert.equal(fieldClasses(calls).length, 2);
 });
 
-test('tool allowlist, denied fields and class-count limits remain enforced', async () => {
+test('a generous context can include more than twenty ranked classes, while a small one keeps whole fields', async () => {
+  const classes = Array.from({ length: 32 }, (_, i) => ({ name: 'Item' + i, description: 'equipment sample' }));
+  const fields = Object.fromEntries(classes.map((c) => [c.name, [{ name: 'CompleteField' }]]));
+  const { globals: h } = harness(classes, fields);
+  for (const maxContextBytes of [32000, 2048]) {
+    const settings = config();
+    settings.mcp.maxContextBytes = maxContextBytes;
+    const result = await h.buildAssistantMcpContext('session', body('equipment sample'), settings);
+    const payload = JSON.parse(result.text);
+    assert.equal(payload.complete, true);
+    assert.equal(result.diagnostics.catalog.matchedClasses, 32);
+    assert.equal(result.diagnostics.catalog.contextBytes, Buffer.byteLength(result.text));
+    assert.ok(Buffer.byteLength(result.text) <= maxContextBytes);
+    assert.ok(maxContextBytes === 32000 ? payload.classes.length === 32 : payload.classes.length > 0 && payload.classes.length < 32);
+    assert.equal(payload.classes.length, payload.classFields.length);
+    assert.ok(payload.classFields.every((entry) => entry.attributes[0].name === 'CompleteField'));
+  }
+});
+
+test('tool allowlist and denied fields remain enforced independently of retired counts', async () => {
   const classes = [{ name: 'Asset' }, { name: 'Owner' }];
   const { globals: h, calls } = harness(classes, { Asset: new Error('permission denied') });
   const limited = config();
   limited.mcp.maxClasses = 1;
   const result = await h.buildAssistantMcpContext('session', body('класс "Asset"; класс "Owner"'), limited);
-  assert.deepEqual(fieldClasses(calls), ['Asset']);
+  assert.deepEqual(fieldClasses(calls), ['Asset', 'Owner']);
   assert.match(result.diagnostics.classFields[0].error, /permission denied/);
-  assert.ok(result.diagnostics.limits.some((limit) => limit.limitName === 'maxClasses'));
+  assert.ok(!result.diagnostics.limits.some((limit) => limit.limitName === 'maxClasses'));
   const disabled = config();
   disabled.mcp.allowedTools = ['cmdbuild_model_summary'];
   calls.length = 0;

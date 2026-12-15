@@ -337,6 +337,8 @@ Applied D2 mapping has a signed `mappingInputRevision`: canonical D2 `sourceHash
 
 Assistant authoring calls use the configured LiteLLM-compatible `/v1/chat/completions` endpoint and may include bounded read-only CMDBuild model context through `POST /cmdbuild/custom-api/mcp` tools controlled by `Cst_QueryToolConfig.RuntimeConfigJson.assistant.mcp`. `assistant.mcp.timeoutMs` bounds the complete MCP-context collection phase and one individual LiteLLM attempt; its effective range is 1000-60000 ms. A context deadline returns partial context with an explicit warning instead of silently starting more MCP reads. D2 interpretation permits up to two LiteLLM attempts. D2 mapping is split into resumable `roles` and `topology` stages: every HTTP request performs exactly one LiteLLM call, then the browser may make one automatic retry using the same session-bound TTL checkpoint. A successful `roles` stage is preserved while `topology` is retried, so the connection retry never queries roles again. The browser budget covers one LiteLLM attempt plus transport grace and remains below the default nginx custom API timeout. Closing or aborting the browser request cancels the active LiteLLM attempt and releases the execution slot. The authoring-only `Cst_QueryToolConfig.RuntimeConfigJson.assistant.prompt.system` setting may add deployment-specific naming and relation semantics without hardcoding customer classes in the default contract. Runtime page rendering, runtime cache construction, static snapshot serving, and publication never call LLM or MCP. The assistant is disabled by default and is enabled by `Cst_QueryToolConfig.RuntimeConfigJson.assistant.llm.enabled`; the LiteLLM API key is supplied only through env or a secret file. `CMDP_ASSISTANT_ENABLED` is kept as a deprecated no-op for older deployment templates. `CMDP_ASSISTANT_TIMEOUT_MS` is unsupported. This section defines the approved API contract and does not claim runtime implementation verification.
 
+Reports, Designer and Assistant use the same catalog ceiling, `CMDP_REPORT_CATALOG_CAP` (50,000 classes or domains). Designer and Assistant cache catalog metadata in Redis per root and CMDBuild session (`CMDP_CATALOG_CACHE_TTL_SEC=900`; `0` disables this cache). External MCP `maxClasses` and `maxDomains` arguments limit output only. See [model catalog settings](docs/deployment-guide.md#model-catalog).
+
 Redis dev helper:
 
 ```bash
@@ -517,8 +519,6 @@ Run/preview endpoints support bounded execution query parameters:
 
 ```text
 maxRows
-maxClasses
-maxDomains
 maxRestCalls
 maxTraversalDepth
 ```
@@ -534,7 +534,7 @@ CMDBDYNAMIC_REGEX_MAX_INPUT_LENGTH=100000
 
 Patterns over the configured length, obviously nested quantified groups, and oversized input strings are rejected before execution.
 
-Runtime executor defaults/caps are stored in `Cst_QueryToolConfig.RuntimeConfigJson`. Designer edits them as individual described fields in `Runtime-настройки`; the raw JSON is not shown in the UI. The stored shape is:
+Designer stores editable executor settings in `Cst_QueryToolConfig.RuntimeConfigJson`. Catalog and REST ceilings are calculated by the server. Example of stored settings:
 
 ```json
 {
@@ -542,17 +542,9 @@ Runtime executor defaults/caps are stored in `Cst_QueryToolConfig.RuntimeConfigJ
     "refreshCooldownSec": 180
   },
   "executionLimits": {
-    "maxRowsDefault": 300,
-    "maxRowsPreviewDefault": 20,
-    "maxRowsMax": 1200,
-    "maxClassesDefault": 60,
-    "maxClassesMax": 120,
-    "maxDomainsDefault": 70,
-    "maxDomainsMax": 140,
-    "maxRestCallsDefault": 180,
-    "maxRestCallsMax": 220,
-    "maxTraversalDepthDefault": 1,
-    "maxTraversalDepthMax": 2
+    "maxRowsMax": 2000,
+    "maxSelectionScanRowsDefault": 10000,
+    "executionTimeoutMs": 60000
   }
 }
 ```
@@ -594,7 +586,7 @@ PUT /cmdbuild/custom-api/templates/<targetCode>?root=<targetRoot>
 
 `baseSpecHash` and an existing `targetCode` are required in Prepare for replacement; a stale hash is rejected. The returned revision covers the root, target identity, definition, schemas, description, activity, owner and timestamp. The backend rechecks it before the partial CMDBuild PUT, which writes only the definition, schemas, description and `UpdatedAt`. This is an optimistic recheck, not an atomic CMDBuild compare-and-swap. Keep the downloaded file unchanged; submit overrides separately using the returned `$.spec` paths. See [OpenAPI](aa/openapi.yaml).
 
-Transfer shares Save's request-byte budget (`CMDP_TEMPLATE_REQUEST_MAX_BYTES`) and HTTP structural limits. Target checks use destination `executionLimits` (defaults: `maxClassesDefault=100`, `maxDomainsDefault=100`, `maxRestCallsDefault=250`, `maxTraversalDepthMax=5`); effective values appear in `checks.summary.limits`. These are backend request/check budgets, not global limits inside the pure package module.
+Transfer shares Save's request-byte budget (`CMDP_TEMPLATE_REQUEST_MAX_BYTES`) and HTTP structural limits. Target checks use destination `executionLimits`, including the shared catalog ceiling; effective values appear in `checks.summary.limits`. These are backend request/check budgets, not global limits inside the pure package module.
 
 Important fields:
 

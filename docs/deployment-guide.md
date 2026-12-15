@@ -67,18 +67,30 @@ In every case the value must come from deployment secret/env, not from git. Prec
 
 ### Report row limits
 
-| Deployment variable | Default and recommendation | What it controls |
-| --- | ---: | --- |
-| `CMDP_EXECUTION_MAX_ROWS_ABSOLUTE` | `2000` | Initial **Rows in an ordinary report** setting (`executionLimits.maxRowsMax`) when none is saved for the root. |
-| `CMDP_LARGE_TABLE_MAX_ROWS` | `10000` | Initial total row budget per paged table (`executionLimits.maxPagedRows`), not the browser page size. |
+In **Runtime settings** an administrator sets a pagination threshold (2,000 rows), maximum cards per selection (10,000) and execution time (60 seconds) for each root. They apply on the next run without restarting or editing templates. The threshold counts output rows, not scanned cards. Set page size in **Visualization** (1–100, default 50). See the [runbook](runbook.md#large-table).
 
-Use positive integers. After the product safeguards of `10000` and `50000` respectively are applied, the initial paged budget must exceed the ordinary budget. Empty values or an invalid order prevent startup. These variables seed defaults; they do not cap saved Designer settings. When changing the deployment variables themselves, recreate the backend to apply the new environment.
+`CMDP_EXECUTION_MAX_ROWS_ABSOLUTE`, `CMDP_LARGE_TABLE_MAX_ROWS` and `CMDP_DRAFT_PREVIEW_TIMEOUT_MS` (milliseconds) seed those settings. The threshold can equal but cannot exceed the effective result budget.
 
-Administrators can change the selected root's budgets in **Runtime settings → Execution limits** without a restart, including `executionLimits.executionTimeoutMs`. `CMDP_DRAFT_PREVIEW_TIMEOUT_MS` seeds the initial time budget; reverse proxy timeouts are separate deployment settings. **Rows per page** (`executionLimits.reportPageSize`, default `50`, range `1–100`) controls delivery, not total rows.
+| Safeguard | Deployment variable | Default and maximum |
+| --- | --- | ---: |
+| Cards scanned per selection | `CMDP_REPORT_SCAN_CAP` | 100,000 |
+| Result rows | `CMDP_REPORT_RESULT_CAP` | 50,000 |
+| REST reads | `CMDP_REPORT_REST_CAP` | 10,000 |
+| Relations per card | `CMDP_REPORT_RELATIONS_CAP` | 50,000 |
+| Classes or domains per catalog | `CMDP_REPORT_CATALOG_CAP` | 50,000 |
+| Traversal depth | `CMDP_REPORT_TRAVERSAL_CAP` | 5 |
 
-Keep the recommended ceilings unless a measured workload justifies raising them. When a report needs more rows than **Rows in an ordinary report**, select **Final data → Large table → Row browsing → All rows, paginated**. If the large-table budget is already exhausted, narrow the selection or split the report. Leave **Limit** blank in new **Object group** selections unless an intentional restriction is needed. Existing explicit step limits are not rewritten or removed. If a row limit makes a result incomplete, publication and refresh report the problem instead of silently trimming the result. Check the [runbook diagnostics](runbook.md#large-table) before raising the ceilings.
+Use positive integers to lower these safeguards. Recreate the backend after changing deployment variables. When `CMDP_REPORT_SCAN_CAP` is absent, the previous `CMDP_EXECUTION_MAX_SELECTION_SCAN_ROWS_ABSOLUTE` still applies if set. Assistant context bytes, D2 rendering limits, proxy timeouts and the 5,000,000 match-rule check budget are separate.
 
-Raising a row ceiling does not raise the card scan maximum, the D2 visual limits, or the matching budget. If diagnostics report `maxMatchRuleChecks`, narrow both input selections. One execution can check up to 5,000,000 match rules, regardless of how many rows match.
+### Model catalog
+
+`CMDP_REPORT_CATALOG_CAP` is the shared technical ceiling for paginated catalog reads by reports, Designer and Assistant. It applies separately to classes and domains. It does not change timeouts.
+
+`CMDP_CATALOG_CACHE_TTL_SEC=900` caches complete class and domain metadata in Redis for 15 minutes. Set `0` to disable this cache. Designer and Assistant can reuse an entry only for the same root and current CMDBuild session, never across sessions, even for the same user. Without Redis the backend reads CMDBuild directly. This TTL is independent of report results and Assistant checkpoints.
+
+`assistant.mcp` keeps `enabled`, `allowedTools`, `maxContextBytes` (default `12000`) and `timeoutMs` (default `10000`). Old cards remain readable. The backend ignores `maxClasses`, `maxDomains`, `maxRelationDomains` and `maxCandidateClasses` and removes them on a full or `scope=assistant` settings save. Other scopes do not rewrite MCP settings.
+
+External MCP JSON-RPC callers can still pass `maxClasses` and `maxDomains` to `cmdbuild_model_summary`, and `maxDomains` to `cmdbuild_relation_hints`. These arguments limit output only. Their ceilings (`CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE` and `CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE`, both `5000` by default) do not narrow the source catalog or the cache.
 
 ## 3. Redis
 
@@ -266,7 +278,7 @@ http://127.0.0.1:8093/metrics
 
 - Serve backend and embedded editor from the same updated build. Transfer uses the existing same-origin JSON/CSRF request pipeline and CMDBuild session; it needs no separate service, port, LLM key, or database migration.
 - Export/prepare share Save's `TEMPLATE_REQUEST_MAX_BYTES` body budget, configured by `CMDP_TEMPLATE_REQUEST_MAX_BYTES`, and the existing structural collection limits. Preserve the corresponding reverse-proxy body limit; oversized inputs return HTTP 413.
-- HTTP structural budgets are `CMDP_INPUT_MAX_COLLECTION_ITEMS` (default 5000, absolute 50000) and `CMDP_INPUT_MAX_TOTAL_ITEMS` (default 50000, absolute 500000), not global caps enforced by the pure transfer module. Target catalog checks use destination runtime `executionLimits`: defaults `maxClassesDefault=100`, `maxDomainsDefault=100`, `maxRestCallsDefault=250`, `maxTraversalDepthMax=5`. Review the effective `checks.summary.limits` and any budget-exhaustion issue; the backend does not expand those budgets or invoke LLM.
+- HTTP structural budgets are `CMDP_INPUT_MAX_COLLECTION_ITEMS` (default 5000, absolute 50000) and `CMDP_INPUT_MAX_TOTAL_ITEMS` (default 50000, absolute 500000), not global caps enforced by the pure transfer module. Target catalog checks use destination runtime `executionLimits`: catalog and REST allowances are calculated by the server. Review the effective `checks.summary.limits` and any budget-exhaustion issue; the backend does not expand those budgets or invoke LLM.
 - Target environments must have the same CMDBuild model and appropriate template permissions: source read for export, create for new, and target update/read for replacement. Model differences are review findings, not automatic schema migration.
 - Verify export of an unsaved description, schemas, Diagram edit, D2 source and Assistant prompt. Download must not create/update a template or version.
 - Check Diagram -> list -> export, all four default sources, and an override of a shadowed ID: unconfirmed active dependencies must not get `executionReady:true`. For DSL without visual models, verify the terminal field of a nested reference/domain path. Editing an Assistant prompt during a request must not leave preparation disabled after the request finishes.

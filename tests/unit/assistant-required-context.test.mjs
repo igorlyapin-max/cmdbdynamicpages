@@ -14,7 +14,7 @@ function harness(overrides = {}) {
     ...overrides
   });
   for (const name of [
-    'assistantFinalizeSemanticContext', 'assistantSemanticPlanError', 'isCmdbuildIdentifierText',
+    'assistantFinalizeSemanticContext', 'fitAssistantMcpPayload', 'assistantSemanticPlanError', 'isCmdbuildIdentifierText',
     'assistantMcpResult', 'assistantObjectFlowMcpPayload', 'assistantLimitDiagnostic',
     'addAssistantLimitDiagnostics', 'assistantLimitDiagnosticKey',
     'boundedMcpText', 'compactMcpValue', 'mcpResultEnvelope',
@@ -22,7 +22,8 @@ function harness(overrides = {}) {
     'assistantMcpPreferredFieldMatches', 'assistantReferenceTargetClass', 'normalizedAssistantLookupText',
     'cmdbuildClassAttributesPath', 'responseDataArray', 'sanitizeVisibleClassAttributes', 'sanitizeAttribute',
     'assistantClassMetadataReadable', 'assistantClassMetadataSummary',
-    'assistantMcpRelationPathHints', 'assistantRelationClassHelpers',
+    'assistantMcpRelationPathHints', 'assistantRelationClassHelpers', 'assistantRelationMemberships',
+    'assistantRequireMcpDomains', 'assistantRelationDomainNamesForClasses',
     'assistantRelationEndpointClasses', 'assistantRelationPathCandidates'
   ]) {
     const match = new RegExp(`^(?:async )?function ${name}\\(`, 'm').exec(source);
@@ -45,22 +46,44 @@ function context(names, attributes = {}) {
   ] };
 }
 
-test('required classes exceeding the budget fail explicitly without evicting a binding', async () => {
+test('retired count does not evict required bindings', async () => {
   const mcp = context(['Existing', 'NewAsset']);
-  await assert.rejects(harness().assistantFinalizeSemanticContext(intent, mcp, bindings(['Existing', 'NewAsset']), config(1)), (error) => {
-    assert.equal(error.details[0].kind, 'semanticPlanContextIncomplete');
-    assert.equal(error.details[0].reason, 'maxClasses');
-    assert.equal(error.details[0].requiredCount, 2);
-    assert.equal(error.details[0].effectiveLimit, 1);
-    assert.equal(error.details[0].settingPath, 'assistant.mcp.maxClasses');
-    assert.equal(error.details.length, 2);
-    return true;
-  });
-  assert.deepEqual(mcp.diagnostics.contextClassNames, ['Existing', 'NewAsset']);
+  await harness().assistantFinalizeSemanticContext(intent, mcp, bindings(['Existing', 'NewAsset']), config(1));
+  assert.deepEqual(Array.from(mcp.diagnostics.contextClassNames), ['Existing', 'NewAsset']);
+  assert.equal(JSON.parse(mcp.text).complete, true);
+});
+
+test('dense inherited graph work is budget-bound before payload serialization, including repeated finalization', async () => {
+  const h = harness();
+  for (const count of [500, 1000]) {
+    const names = Array.from({ length: count }, (_, i) => 'Item' + i);
+    const mcp = context(names);
+    mcp.diagnostics.catalog = {};
+    mcp.results[0].result.classes.forEach((item) => { item.parent = 'Base'; });
+    const domains = Array.from({ length: 12 }, (_, i) => ({ name: 'Link' + i, source: 'Base', destination: 'Base',
+      sources: ['Base', 'Item1'], disabledSourceDescendants: ['Item0'] }));
+    mcp.results.push({ tool: 'cmdbuild_relation_hints', ok: true, result: { domains } });
+    const finalize = (required) => h.assistantFinalizeSemanticContext(intent, mcp, bindings(required), config(1, 100000), { allowReads: false });
+    await finalize(['Item0', 'Item1']);
+    const before = mcp.text;
+    const paths = JSON.parse(before).relationPaths;
+    assert.ok(paths.length > 0 && paths.length <= mcp.diagnostics.catalog.generatedPaths);
+    assert.ok(mcp.diagnostics.catalog.generatedPaths < 1000);
+    assert.equal(paths.some((path) => path.sourceClass === path.targetClass), false);
+    assert.deepEqual(paths.filter((path) => path.sourceClass === 'Item0' && path.targetClass === 'Item1' && path.domain === 'Link0')
+      .map((path) => path.direction), ['destination']);
+    assert.ok(Buffer.byteLength(before) <= 100000);
+    await finalize(['Item0', 'Item1']);
+    assert.equal(mcp.text, before);
+    await assert.rejects(finalize(names.slice(0, 15)), (error) =>
+      error.statusCode === 422 && error.details[0].reason === 'maxContextBytes' && !error.diagnostics.mcp.semanticContext.complete);
+    await assert.rejects(h.assistantFinalizeSemanticContext(intent, mcp, bindings(['Item0', 'Item1']), config(),
+      { allowReads: false, deadlineAt: Date.now() - 1 }), (error) => error.details[0].reason === 'timeout');
+  }
 });
 
 test('required classes displace optional candidates, never each other or their attributes', async () => {
-  const mcp = context(['Optional', 'Existing', 'NewAsset']);
+  const mcp = context(['Optional', 'Existing', 'NewAsset'], { Optional: [{ name: 'Extra', description: 'x'.repeat(34000) }] });
   await harness().assistantFinalizeSemanticContext(intent, mcp, bindings(['Existing', 'NewAsset']), config(2), { allowReads: false });
   const payload = JSON.parse(mcp.text);
   assert.deepEqual(payload.classes.map((item) => item.name), ['Existing', 'NewAsset']);
@@ -75,6 +98,7 @@ test('byte limit rejects a clipped required field before it can reach LiteLLM', 
   await assert.rejects(harness().assistantFinalizeSemanticContext(intent, mcp, bindings(['Existing']), config(8, 2048)), (error) => {
     assert.equal(error.details[0].reason, 'maxContextBytes');
     assert.equal(error.details[0].settingPath, 'assistant.mcp.maxContextBytes');
+    assert.ok(error.details[0].requiredBytes > 10000);
     assert.equal(error.diagnostics.mcp.semanticContext.complete, false);
     return true;
   });

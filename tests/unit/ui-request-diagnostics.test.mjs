@@ -243,7 +243,8 @@ test('publication notice localizes limit and source, shows a different requested
   assert.doesNotMatch(notice([limit, timeout], 504).text, /Варианты выбора|commit|executionTimeoutMs/);
   const rest = notice([{ ...limit, limitName: 'maxRestCalls', configKey: 'maxRestCallsMax', unit: 'calls',
     restCallsByOperation: { lists: 20, cards: 4, lookups: 1, schema: 'private-schema', unauthorized: 12345 } }]);
-  assert.match(rest.text, /Настройка: «Максимум REST-вызовов»/);
+  assert.match(rest.text, /Расчётный лимит: «Запросов к CMDBuild»/);
+  assert.doesNotMatch(rest.text, /Настройка:/);
   const breakdown = sandbox.renderRestCallBreakdown(rest.diagnostic.diagnostics.limits);
   assert.match(breakdown, /REST-запросы по операциям: списки: 20; карточки: 4; поиск: 1/);
   assert.doesNotMatch(breakdown, /private-schema|12345/);

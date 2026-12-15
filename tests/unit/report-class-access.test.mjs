@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { prepareReportClassAccess } from '../../scripts/report-class-access.mjs';
+import { reportSourceAccess } from '../../scripts/report-source-cache.mjs';
 import { buildLargeTableIndex } from '../../scripts/report-table-pages.mjs';
 import { buildResultDiagrams } from '../../scripts/dev-proxy-server.mjs';
 import { compileObjectFlowToSpec } from '../../scripts/assistant-object-flow.mjs';
@@ -519,11 +520,43 @@ test('class, domain and attribute permissions require positive boolean evidence;
     assert.deepEqual(await fixture({ domains: { At: domain } }).run(template), unknown);
   }
   const conflict = { permissions: denied };
-  assert.deepEqual(await fixture({ attrs: { Asset: [field('Code'), { name: 'Unprojected', active: true }] } }).run(spec()), unknown);
   assert.deepEqual(await fixture({ classes: [entry('Asset', conflict)] }).run(spec()),
     { ok: false, reason: 'access_denied', denied: true });
   assert.deepEqual(await fixture({ attrs: { Asset: [field('Code', conflict)] } }).run(spec()),
     { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+});
+
+test('unused unknown permissions neither grant source access nor mask denials in paged and composed plans', async () => {
+  const attrs = { Asset: [field('Unprojected', { _can_read: undefined }), field('Code'), field('Description', denied)] };
+  const { run } = fixture({ attrs });
+  const proof = await run(spec());
+  assert.equal(proof.ok, true);
+  const projection = reportSourceAccess(proof).classes.get('Asset');
+  assert.deepEqual(projection.project({ Code: 'ok', Unprojected: 'unknown', Description: 'denied', _description: 'denied' }),
+    { Code: 'ok' });
+
+  const columns = ['Code', 'Description'];
+  const paged = spec([select], { ...table, columns, presentation: { largeTable: { mode: 'all' } } });
+  const composed = spec([call, { ...select, from: call.as,
+    filters: [{ path: '_id', op: 'equals', valueColumn: '_id' }] }], { ...table, columns });
+  for (const template of [paged, composed]) {
+    assert.deepEqual(await run(template, {}, 'permissionOnly', false, true),
+      { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+    const limited = await run(template, {}, 'visibilityHash', false, true);
+    assert.deepEqual(limited.hiddenColumnsByTable, { items: ['Description'] });
+    assert.deepEqual(limited.executionSpec.result.tables[0].columns, ['Code']);
+  }
+});
+
+test('an unconfirmed dependency cannot mask a later denied class or structural field', async () => {
+  const unknown = { _can_read: undefined };
+  const attrs = { Asset: [field('Code', unknown), field('Description', denied)] };
+  const { run } = fixture({ attrs, classes: [entry('Asset', unknown), entry('Contact', denied)] });
+  const filtered = spec([{ ...select, filters: [{ path: 'Code', op: 'exists' }, { path: 'Description', op: 'exists' }] }]);
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    assert.deepEqual(await run(filtered, {}, mode), structuralDenied);
+    assert.deepEqual(await run(spec([select, other]), {}, mode), { ok: false, reason: 'access_denied', denied: true });
+  }
 });
 
 const page = (data, total, start) => ({ ok: true, statusCode: 200, json: { success: true, data, meta: { total, start } } });

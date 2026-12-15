@@ -578,15 +578,15 @@ test('a cold mixed Viewer loads independent results and fences rapid selections 
 
 test('report limit controls and remediation use deployment values in both locales', async () => {
   for (const [locale, source, action, clear] of [
-    ['ru', /Итоговые данные → Источник данных/, /Все строки, постранично/, /уменьшите значение или очистите поле/i],
-    ['en', /Final data → Data source/, /All rows, paginated/, /lower the value or clear it/i]
+    ['ru', /Итоговые данные → Источник данных/, /Максимум карточек на выборку/, /уменьшите значение или очистите поле/i],
+    ['en', /Final data → Data source/, /Maximum cards per selection/, /lower the value or clear the field/i]
   ]) {
     await withViewer({ kind: 'dynamic', locale, respond: () => shellPayload(null, [ordinary]) }, async (page) => {
       const summary = await page.evaluate(() => {
         const fixture = document.createElement('section');
         fixture.id = 'row-limit-fixture';
-        fixture.innerHTML = window.reportLimitTest.fields({ maxRowsMax: 1800, maxRowsDefault: 500,
-          maxRowsPreviewDefault: 25, maxRowsDataPreviewDefault: 100, maxPagedRows: 8000 }) +
+        fixture.innerHTML = window.reportLimitTest.fields({ maxRowsMax: 1800,
+          maxSelectionScanRowsDefault: 8000, maxPagedRows: 8000 }) +
           window.reportLimitTest.view({ sourceAlias: 'chosen' }, [], {});
         document.body.append(fixture);
         const ordinary = { reason: 'row_limit_configuration_conflict', phase: 'rows', sourceLabel: 'Source label',
@@ -607,19 +607,18 @@ test('report limit controls and remediation use deployment values in both locale
       assert.match(summary.ordinary, clear);
       assert.equal(summary.ordinary.split('Step label.').length, 2);
       assert.doesNotMatch(summary.ordinary, /internal_alias/);
-      assert.doesNotMatch(summary.paged, action);
+      assert.match(summary.paged, action);
       assert.match(summary.paged, /8001/);
-      assert.equal(await page.locator('[data-report-limit-controls] input').count(), Object.keys(REPORT_EXECUTION_CAPS).length);
-      assert.equal(await page.locator('#cmdp-report-page-size').inputValue(), '50');
-      assert.equal(await page.locator('#cmdp-report-page-size').getAttribute('max'), '100');
+      assert.equal(await page.locator('[data-report-limit-controls] input').count(), 3);
+      assert.equal(await page.locator('#cmdp-runtime-report-page-size').textContent(), '50');
       assert.equal(await page.locator('#cmdp-report-timeout').inputValue(), '5');
       assert.equal(await page.locator('#cmdp-report-timeout').isEditable(), true);
-      assert.equal(await page.locator('#cmdp-runtime-max-paged-rows').inputValue(), '8000');
+      assert.equal(await page.locator('#cmdp-runtime-max-paged-rows').textContent(), '8000');
       assert.equal(await page.locator('#cmdp-runtime-max-rows-max').inputValue(), '1800');
       assert.equal(await page.locator('#cmdp-runtime-max-rows-max').getAttribute('max'), String(REPORT_EXECUTION_CAPS.maxRowsMax));
-      assert.equal(await page.locator('#cmdp-runtime-max-paged-rows').getAttribute('max'), String(REPORT_EXECUTION_CAPS.maxPagedRows));
+      assert.equal(await page.locator('#cmdp-runtime-max-selection-scan-rows-default').inputValue(), '8000');
       const help = await page.locator('#cmdp-view-large-mode-help').textContent();
-      for (const value of ['1800', '8000', '2000', '10000']) assert.match(help, new RegExp(value));
+      for (const value of ['1800', '8000']) assert.match(help, new RegExp(value));
     });
   }
 });
@@ -1668,6 +1667,219 @@ test('Viewer presentation: hideGroupColumn keeps subtitles, row links, sorting a
     assert.equal(await groups.getByText('Site: East').isVisible(), false);
     await filter.fill('east');
     assert.deepEqual(await groups.getByRole('cell').allTextContents(), ['Charlie', '3']);
+  });
+});
+
+test('Auto paging: Viewer searches and sorts entire split tables without losing original links or hidden fields', async () => {
+  const rows = [
+    { site: 'West', value: 'Alpha', rank: 5 }, { site: 'East', value: 'Delta', rank: 2 },
+    { site: 'West', value: 'Bravo', rank: 4 }, { site: 'West', value: 'Charlie', rank: 3 },
+    { site: 'East', value: 'Echo', rank: 1 }
+  ];
+  const report = { ...ordinary, autoPageSize: 2, autoPageThreshold: 3, rows,
+    columns: ['site', 'value', 'rank'], columnLabels: { value: 'Value', rank: 'Rank' },
+    cellMeta: rows.map((row, index) => ({ value: { autoHref: '/cards/' + index }, rank: { sourceId: index, label: 6 - row.rank } })),
+    presentation: { splitSubtables: true, groupBy: 'site', hideGroupColumn: true, groupTitleTemplate: 'Site: ${site}',
+      columnLinks: { rank: { mode: 'link', urlTemplate: '/rank/${row.site}/${mysource.sourceId}', textTemplate: '${mysource.label}' } } } };
+  await withViewer({ kind: 'dynamic', locale: 'ru', viewport: { width: 390, height: 750 },
+    respond: () => ({ success: true, template: { code: 'Report' }, result: { tables: [report], trace: [{ type: 'callReport' }] } })
+  }, async (page, calls) => {
+    const grid = page.locator('[data-viewer-rows]');
+    const next = page.getByRole('button', { name: 'Следующая страница' });
+    const prev = page.getByRole('button', { name: 'Предыдущая страница' });
+    const notice = 'Найдено 5 строк. Включён постраничный вывод, поскольку количество строк превышает 3.';
+    await assertVisibleInWidth(page.getByText(notice, { exact: true }), 390);
+    await assertVisibleInWidth(next, 390);
+    assert.equal(await prev.isDisabled(), true);
+    const values = () => grid.locator('tbody tr td:first-child').allTextContents();
+    assert.deepEqual(await values(), ['Alpha', 'Bravo']);
+    assert.deepEqual(await grid.locator('th').allTextContents(), ['Value', 'Rank']);
+    await next.press('Enter');
+    assert.deepEqual(await values(), ['Charlie', 'Delta']);
+    assert.deepEqual(await grid.locator('.result-subtitle').allTextContents(), ['Site: West', 'Site: East']);
+    assert.equal(await grid.getByRole('link', { name: 'Charlie' }).getAttribute('href'), '/cards/3');
+    assert.equal(await grid.getByRole('link', { name: '4' }).getAttribute('href'), '/rank/East/1');
+    assert.equal(await next.evaluate((button) => button === document.activeElement), true);
+    await grid.getByRole('button', { name: 'Rank' }).first().click();
+    assert.deepEqual(await values(), ['Charlie', 'Bravo']);
+    assert.equal(await prev.isDisabled(), true);
+    await next.click();
+    assert.deepEqual(await values(), ['Alpha', 'Echo']);
+    await next.click();
+    assert.deepEqual(await values(), ['Delta']);
+    assert.equal(await next.isDisabled(), true);
+    assert.equal(await prev.evaluate((button) => button === document.activeElement), true);
+    const filter = page.locator('[data-result-filter]');
+    await filter.fill('EAST');
+    assert.deepEqual(await values(), ['Echo', 'Delta']);
+    await page.getByText('1–2 из 2', { exact: true }).waitFor();
+    await filter.fill('missing');
+    await grid.getByText('Строки не найдены.').waitFor();
+    assert.equal(await next.count(), 0);
+    await filter.fill('');
+    assert.deepEqual(await values(), ['Charlie', 'Bravo']);
+    await grid.getByRole('button', { name: 'Rank' }).click();
+    assert.deepEqual(await values(), ['Alpha', 'Bravo']);
+    assert.equal(await grid.getByRole('link', { name: 'Bravo' }).getAttribute('href'), '/cards/2');
+    assert.ok(calls.every((call) => !call.query));
+  });
+});
+
+test('Viewer sort parity: ordinary, automatic and server pages keep natural order and stable ties', async () => {
+  const rows = ['A10', 'a2', null, ['A2'], 'A3', 'A2'].map((value, id) => ({ value, id }));
+  const settings = { columns: ['value', 'id'], presentation: { sortColumn: 'value', sortDirection: 'asc' } };
+  const local = { ...ordinary, ...settings, rows };
+  const auto = { ...local, name: 'Auto', title: 'Auto', autoPageSize: 3 };
+  const remote = { ...all, ...settings, presentation: { ...settings.presentation, ...all.presentation } };
+  const index = buildLargeTableIndex({ ...remote, rows });
+  const ids = (root) => root.locator('tbody tr td:last-child').allTextContents();
+  const asc = ['1', '5', '4', '0', '3', '2'];
+  const desc = ['2', '3', '0', '4', '1', '5'];
+  for (const report of [local, auto, remote]) {
+    await withViewer({ kind: 'dynamic', respond: ({ query }) => query
+      ? { ...queryLargeTablePage(index, query), viewId: 'sort-view' }
+      : shellPayload(report === remote ? { kind: 'dynamic', viewId: 'sort-view', pageSize: 3 } : undefined, [report])
+    }, async (page) => {
+      const root = report === remote ? page.locator('[data-large-rows]') :
+        page.locator('[data-result-table]').filter({ has: page.getByRole('heading', { name: report.title, exact: true }) });
+      const header = root.getByRole('button', { name: /^Value/ });
+      const limit = report === local ? rows.length : 3;
+      await assertVisibleInWidth(header, 1280);
+      await root.locator('th[aria-sort="ascending"]').waitFor();
+      assert.deepEqual(await ids(root), asc.slice(0, limit));
+      await header.click();
+      await root.locator('th[aria-sort="descending"]').waitFor();
+      assert.deepEqual(await ids(root), desc.slice(0, limit));
+      if (report !== local) {
+        await action(report === remote ? page.locator('[data-large-pager]') : root, 'rows-next').click();
+        await root.getByRole('cell', { name: '4', exact: true }).waitFor();
+        assert.deepEqual(await ids(root), desc.slice(limit));
+      }
+      await header.click();
+      await root.locator('th[aria-sort="ascending"]').waitFor();
+      assert.deepEqual(await ids(root), asc.slice(0, limit));
+    });
+  }
+});
+
+test('Auto paging: merged rows restart on each page and keep grouping controls disabled', async () => {
+  const report = { ...ordinary, columns: ['site', 'rack', 'value'], autoPageSize: 2, autoPageThreshold: 2,
+    presentation: { rowGroupBy: ['site', 'rack'] },
+    rows: ['a', 'a', 'a', 'b'].map((rack, index) => ({ site: 'West', rack, value: index + 1 })) };
+  await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [report]) }, async (page) => {
+    const grid = page.locator('[data-viewer-rows]');
+    await grid.getByText('West').waitFor();
+    assert.equal(await page.locator('[data-result-filter], [data-result-sort]').count(), 0);
+    const spans = () => grid.locator('[rowspan]').evaluateAll((cells) => cells.map((cell) => [cell.textContent, cell.rowSpan]));
+    assert.deepEqual(await spans(), [['West', 2], ['a', 2]]);
+    await page.getByRole('button', { name: 'Next page' }).click();
+    assert.deepEqual(await spans(), [['West', 2], ['a', 1], ['b', 1]]);
+    assert.deepEqual(await grid.locator('tr td:last-child').allTextContents(), ['3', '4']);
+  });
+});
+
+test('Auto paging: keyValue keeps absolute record numbers and metadata on later pages', async () => {
+  const report = { ...ordinary, mode: 'keyValue', autoPageSize: 1, autoPageThreshold: 1,
+    rows: [{ value: 'First' }, { value: 'Last' }], cellMeta: { 1: { value: { autoHref: '/asset/2' } } } };
+  await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [report]) }, async (page) => {
+    await page.getByRole('button', { name: 'Next page' }).click();
+    const grid = page.locator('[data-viewer-rows]');
+    await assertVisibleInWidth(grid.getByRole('heading', { name: '#2' }), 1280);
+    assert.deepEqual(await grid.locator('td').allTextContents(), ['Last']);
+    assert.equal(await grid.getByRole('link', { name: 'Last' }).getAttribute('href'), '/asset/2');
+  });
+});
+
+test('Auto paging: Viewer accepts up to 100 rows per page only on ordinary marked responses', async () => {
+  const rows = Array.from({ length: 101 }, (_, index) => ({ value: index + 1 }));
+  const report = { ...ordinary, rows, autoPageSize: 100, autoPageThreshold: 100 };
+  await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [report]) }, async (page) => {
+    const next = page.getByRole('button', { name: 'Next page' });
+    await assertVisibleInWidth(next, 1280);
+    assert.equal(await page.locator('[data-result-row]').count(), 100);
+    await next.click();
+    assert.deepEqual(await page.locator('[data-result-row]').allTextContents(), ['101']);
+    const invalid = await page.evaluate((report) => {
+      const cases = [undefined, '1', 0, -1, 2.5, 101].map((autoPageSize) => ({ table: { ...report, autoPageSize } }));
+      cases.push({ table: { ...report, presentation: { largeTable: { mode: 'all' } } } });
+      // A sibling table can have a server view; that must not disable local pagination.
+      const mixed = document.createElement('template');
+      mixed.innerHTML = window.reportLimitTest.actionResult({ ok: true,
+        json: { tableView: { kind: 'dynamic' }, result: { tables: [report] } } });
+      if (!mixed.content.querySelector('[data-auto-pager]')) return -1;
+      return cases.filter(({ table, tableView }) => {
+        const fixture = document.createElement('template');
+        fixture.innerHTML = window.reportLimitTest.actionResult({ ok: true, json: { tableView, result: { tables: [table] } } });
+        return fixture.content.querySelector('[data-auto-pager]') || fixture.content.querySelectorAll('[data-result-row]').length !== 101;
+      }).length;
+    }, report);
+    assert.equal(invalid, 0);
+  });
+});
+
+test('Auto paging: Designer Run and Extraction page the full draft even with explicit largeTable', async () => {
+  const output = { name: 'assets', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } };
+  const template = { id: 1, code: 'Report', description: 'Report', active: true, spec: {
+    version: 1, steps: [{ type: 'selectCards', className: 'Asset', as: 'assets' }], result: { tables: [output] }
+  } };
+  const report = { ...output, presentation: { ...output.presentation, sortColumn: 'Code', sortDirection: 'asc' },
+    autoPageSize: 1, rows: ['A10', 'A3', 'A2'].map((Code) => ({ Code })) };
+  await withViewer({ mode: 'designer', respond: ({ path, params }) => {
+    if (path === api + '/templates') return { success: true, data: [template] };
+    if (path === api + '/session') return { success: true, session: { username: 'fixture', role: 'fixture' } };
+    if (path === api + '/draft/preview') return { success: true, result: {
+      tables: [params.extractionSource ? { ...report, autoPageThreshold: 2 } : report]
+    } };
+    return { success: true, data: [] };
+  } }, async (page, calls) => {
+    await page.locator('[data-action="select-template"][data-code="Report"]').click();
+    for (const [section, name, root] of [['run', 'visualize-editor', '#cmdp-result-section'], ['extraction', 'extract-template', '#cmdp-extraction-output']]) {
+      await page.locator('a[data-designer-section="' + section + '"]').click();
+      await page.locator('[data-action="' + name + '"]').click();
+      const result = page.locator(root);
+      const next = result.getByRole('button', { name: 'Next page' });
+      await assertVisibleInWidth(next, 1280);
+      if (section === 'extraction') {
+        await assertVisibleInWidth(result.getByText('Found 3 rows. Pagination is enabled because the row count exceeds 2.'), 1280);
+      } else {
+        assert.equal(await result.getByText(/Pagination is enabled/).count(), 0);
+      }
+      const cells = result.locator('table tbody td');
+      // Extraction shows the raw source order, Run applies presentation settings.
+      assert.deepEqual(await cells.allTextContents(), [section === 'extraction' ? 'A10' : 'A2']);
+      assert.equal(await result.locator('[data-viewer-rows]').count(), 0);
+      await next.click();
+      await next.click();
+      assert.deepEqual(await cells.allTextContents(), [section === 'extraction' ? 'A2' : 'A10']);
+      assert.equal(await next.isDisabled(), true);
+      await result.getByRole('button', { name: 'Previous page' }).click();
+      assert.deepEqual(await cells.allTextContents(), ['A3']);
+      if (section === 'run') {
+        await result.getByRole('button', { name: /^Code/ }).click();
+        assert.deepEqual(await cells.allTextContents(), ['A10']);
+      } else {
+        assert.equal(await result.locator('[data-result-sort]').count(), 0);
+      }
+    }
+    assert.deepEqual(calls.filter((call) => call.path.endsWith('/draft/preview')).map((call) => call.params.extractionSource), [undefined, 'assets']);
+    assert.ok(calls.every((call) => !call.query));
+  });
+});
+
+test('Auto paging: server Viewer reports page.total only above threshold and preserves incomplete status', async () => {
+  const report = { ...all, autoPageThreshold: 10 };
+  await withViewer({ kind: 'dynamic', locale: 'ru', respond: ({ query }) => query
+    ? rowPage(query, ['server row'], { total: query.search ? 10 : 555, incomplete: true })
+    : shellPayload({ kind: 'dynamic', pageSize: 1 }, [report])
+  }, async (page) => {
+    const status = page.locator('[data-large-status]');
+    const notice = 'Найдено 555 строк. Включён постраничный вывод, поскольку количество строк превышает 10.';
+    await assertVisibleInWidth(status.filter({ hasText: notice }), 1280);
+    assert.match(await status.innerText(), /Таблица неполная/);
+    await page.locator('[data-large-row-search]').fill('test');
+    await page.locator('[data-large-pager]').getByText('1–1 из 10').waitFor();
+    assert.doesNotMatch(await status.innerText(), /Включён постраничный/);
+    assert.equal(await page.locator('[data-auto-pager]').count(), 0);
   });
 });
 

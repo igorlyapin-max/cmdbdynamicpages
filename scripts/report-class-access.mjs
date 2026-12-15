@@ -86,16 +86,15 @@ function deniedMetadata(value) {
     value?.canRead === false || value?.permissions?.canRead === false;
 }
 
-function confirmMetadata(value, requireRead = true) {
-  if (deniedMetadata(value)) return;
+function confirmedMetadata(value, requireRead = true) {
   const flags = [value._can_read, value.permissions?._can_read];
-  if (typeof value.active !== 'boolean' || value.permissions !== undefined && !record(value.permissions) ||
-      flags.some((flag) => flag !== undefined && typeof flag !== 'boolean') ||
-      requireRead && value.active && !flags.includes(true)) fail('metadata_permission_unconfirmed');
+  return typeof value.active === 'boolean' && (value.permissions === undefined || record(value.permissions)) &&
+    flags.every((flag) => flag === undefined || typeof flag === 'boolean') &&
+    (!requireRead || !value.active || flags.includes(true));
 }
 
 function attributeShape(attribute) {
-  return [attribute.active === true, !deniedMetadata(attribute), attribute?.type ?? null,
+  return [attribute.active === true, !deniedMetadata(attribute) && confirmedMetadata(attribute), attribute?.type ?? null,
     attribute?.targetClass ?? attribute?.targetType ?? null, attribute?.lookupType ?? null,
     attribute?.multiple === true || attribute?.multiValued === true];
 }
@@ -152,7 +151,9 @@ function setPairs(on) {
  * schema only. The caller owns opt-in to the class-level permission model.
  * `request(path)` must return the CMDBuild request envelope for a GET.
  */
-export async function prepareReportClassAccess({ spec, params = {}, request, mode, verifiedD2 = false, allowReportCalls = false } = {}) {
+export async function prepareReportClassAccess({ spec, params = {}, request, mode, verifiedD2 = false, allowReportCalls = false,
+  maxClasses = 50000, maxDomains = 50000, assertDeadline } = {}) {
+  let deniedProjection = false;
   try {
     if (!['permissionOnly', 'visibilityHash'].includes(mode)) fail('unsupported_mode');
     const diagramSpecs = spec?.result?.diagrams ?? [];
@@ -174,19 +175,21 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     const evidence = [];
     let partial = false;
     let removedProjection = false;
+    let permissionUnconfirmed = false;
     let catalog;
     const read = async (path) => {
+      assertDeadline?.();
       const response = await request(REST + path);
+      assertDeadline?.();
       if ([401, 403].includes(response?.statusCode)) fail('access_denied', true);
       if (!response?.ok || response.json?.success === false) fail('metadata_unconfirmed');
       return response.json || {};
     };
     const detail = async (path, name) => {
       const { data } = await read(path);
-      if (deniedMetadata(data)) fail('access_denied', true);
+      if (deniedMetadata(data) || data?.active === false) fail('access_denied', true);
       if (!record(data) || data.name !== name) fail('metadata_unconfirmed');
-      confirmMetadata(data);
-      if (!data.active) fail('metadata_unconfirmed');
+      if (!confirmedMetadata(data)) permissionUnconfirmed = true;
       return data;
     };
     const readList = async (path, kind) => {
@@ -201,6 +204,8 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         const { data, meta } = await read(start ? path + '&start=' + start : path);
         const reported = pageNumber(meta?.total);
         if (!Array.isArray(data) || data.length > 1000 || start + data.length > reported ||
+            !attributes && reported > maxClasses ||
+            meta.count !== undefined && pageNumber(meta.count) > reported ||
             total !== undefined && reported !== total || !data.length && reported > start ||
             meta.start !== undefined && pageNumber(meta.start) !== start) fail('metadata_unconfirmed');
         total = reported;
@@ -208,8 +213,8 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           if (!record(item) || !check(item.name) || folded.has(item.name.toLowerCase())) fail('metadata_unconfirmed');
           folded.add(item.name.toLowerCase());
           items.set(item.name, item);
-          // A catalog entry only establishes topology. Class detail must independently grant read.
-          confirmMetadata(item, attributes);
+          // Catalogs establish topology. Check attribute permissions at their use sites.
+          if (!attributes && !deniedMetadata(item) && typeof item.active !== 'boolean') fail('metadata_permission_unconfirmed');
           if (!attributes && item.prototype !== undefined && typeof item.prototype !== 'boolean') fail('metadata_unconfirmed');
         }
       } while (items.size < total);
@@ -222,7 +227,10 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     const classInfo = async (name) => {
       if (!technicalName(name)) fail();
       if (classes.has(name)) return classes.get(name);
-      if (deniedMetadata(catalog?.get(name))) fail('access_denied', true);
+      if (classes.size >= maxClasses) fail('metadata_unconfirmed');
+      const entry = catalog?.get(name);
+      if (deniedMetadata(entry) || entry?.active === false) fail('access_denied', true);
+      if (entry && !confirmedMetadata(entry, false)) permissionUnconfirmed = true;
       await detail(`/classes/${encodeURIComponent(name)}?scope=service`, name);
       const fields = await readList(`/classes/${encodeURIComponent(name)}/attributes?scope=service&limit=1000`, 'attributes');
       classes.set(name, fields);
@@ -256,17 +264,22 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     const direct = async (name, field, structural) => {
       const fields = await classInfo(name);
       const attribute = fields.get(field);
-      const allowed = CARD_FIELDS.has(field) && !attribute || Boolean(attribute?.active === true && !deniedMetadata(attribute));
+      const denied = deniedMetadata(attribute) || attribute?.active === false;
+      // Continue tracing unknown reads so a later explicit denial always wins.
+      if (attribute && !denied && !confirmedMetadata(attribute)) permissionUnconfirmed = true;
+      const allowed = !denied && (Boolean(attribute) || CARD_FIELDS.has(field));
       const key = JSON.stringify([name, field]);
       usedFields.set(key, [name, field, allowed, structural || usedFields.get(key)?.[3] === true]);
       if (!allowed && (structural || mode === 'permissionOnly')) {
-        fail(structural ? 'structural_field_unconfirmed' : 'display_fields_unconfirmed', deniedMetadata(attribute));
+        fail(structural ? 'structural_field_unconfirmed' : 'display_fields_unconfirmed', denied);
       }
+      deniedProjection ||= denied;
       return { allowed, attribute };
     };
     const domainInfo = async (name) => {
       if (!technicalName(name)) fail();
       if (domains.has(name)) return domains.get(name);
+      if (domains.size >= maxDomains) fail('metadata_unconfirmed');
       const data = await detail(`/domains/${encodeURIComponent(name)}`, name);
       await readCatalog();
       const side = async (key, disabledKey) => {
@@ -888,6 +901,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (!bindings.length) fail('diagram_access_unconfirmed');
       evidence.push(['diagram', diagram.id, imported.sourceHash, bindings]);
     }
+    if (permissionUnconfirmed) fail(partial ? 'display_fields_unconfirmed' : 'metadata_permission_unconfirmed', deniedProjection);
     const dependencies = { classes: sorted(classes.keys()), domains: sorted(domains.keys()) };
     const hiddenColumnsByTable = Object.fromEntries(hidden);
     const domainShape = dependencies.domains.map((name) => [name, ...['source', 'destination'].map((key) => {
@@ -902,11 +916,17 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     const fields = sorted(usedFields.keys()).map((key) => usedFields.get(key));
     const shapeHash = createHash('sha256').update(JSON.stringify([2, dependencies, evidence, classShape, domainShape,
       fields, [...hidden]])).digest('hex');
+    assertDeadline?.();
     return { ok: true, shapeHash, dependencies, fields, fieldCount: fields.length, hiddenColumnsByTable, executionSpec, partial,
       sourceAccess: { classShape, domainShape } };
   } catch (error) {
     if (error?.reportLimits || ['report_execution_limit', 'table_result_incomplete', 'draft_preview_timeout',
       'execution_cancelled'].includes(error?.code)) throw error;
-    return error?.classProof || { ok: false, reason: 'metadata_unconfirmed', denied: false };
+    const failure = error?.classProof || { ok: false, reason: 'metadata_unconfirmed', denied: false };
+    // Session-only execution uses the original spec, not the reduced projection.
+    if (deniedProjection && failure.reason === 'unsupported_plan') {
+      return { ...failure, denied: true };
+    }
+    return failure;
   }
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createReportCellComparator } from '../../scripts/report-table-pages.mjs';
 
 function functionSource(source, name) {
   const start = source.indexOf('\nfunction ' + name + '(');
@@ -17,5 +18,6 @@ export function bindViewLargeExecutionHelpers(proxySource) {
     'optionalSelectionParamName', 'isOptionalSelectionParam', 'selectionSkipMissingParam',
     'renderViewLargeExecutionHelpers'
   ];
-  return Function(helpers.map((name) => functionSource(proxySource, name)).join('\n') + '\nreturn renderViewLargeExecutionHelpers;')();
+  return Function('createReportCellComparator', helpers.map((name) => functionSource(proxySource, name)).join('\n') +
+    '\nreturn renderViewLargeExecutionHelpers;')(createReportCellComparator);
 }

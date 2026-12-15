@@ -30,7 +30,7 @@ const names = [
   'viewLargeDeclaredColumns', 'viewLargeSourceFields', 'viewLargeMaterializedFields', 'viewLargeSourceFieldOptions', 'viewLargeSimpleFieldOptions',
   'viewLargeSelectionClassNames', 'viewLargeFieldMetadata', 'viewLargeSimpleFieldModel', 'renderViewLargeSimpleFieldOptions',
   'hydrateViewLargeSimpleFields', 'viewLargeSimpleFieldStatus', 'catalogAttributeLoadKey',
-  'viewLargeAdvancedResultFields', 'viewLargeResultFieldAvailable', 'boundedReportSetting', 'currentReportRowLimits', 'reportRowRecommendationHelp',
+  'viewLargeAdvancedResultFields', 'viewLargeResultFieldAvailable', 'boundedReportSetting', 'currentReportRowLimits',
   'executionLimitCap', 'reportRequestTimeoutMs', 'draftPreviewRequestTimeoutMs',
   'diagramImportUniqueStageCardSources',
   'diagramImportLabelAutocompleteQuery', 'diagramImportLabelAutocompleteHost', 'closeDiagramImportLabelAutocomplete',
@@ -58,7 +58,7 @@ const functions = names.map((name) => {
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }).join('\n');
 const viewLargeExecutionHelpers = bindViewLargeExecutionHelpers(source)();
-const translations = [...source.matchAll(/^      ((?:active|templateActivation|templateParameterLabel|diagramImportLabelAutocompleteEmpty|transfer|publication|viewComposer|viewLarge|multiSelect|fieldPicker|classPicker|fieldRequired|fieldHelpAria|ordinaryRowCeiling|pagedRowCeiling|reportRowRecommendations|sourceRead)\w*): ('[^\n]*'),$/gm)].map((match) => [match[1], Function('return ' + match[2])()]);
+const translations = [...source.matchAll(/^      ((?:active|templateActivation|templateParameterLabel|diagramImportLabelAutocompleteEmpty|transfer|publication|viewComposer|viewLarge|multiSelect|fieldPicker|classPicker|fieldRequired|fieldHelpAria|sourceRead)\w*): ('[^\n]*'),$/gm)].map((match) => [match[1], Function('return ' + match[2])()]);
 const split = translations.findIndex(([key], index) => index > 0 && key === translations[0][0]);
 const en = Object.fromEntries(translations.slice(0, split));
 const ru = Object.fromEntries(translations.slice(split));
@@ -738,7 +738,9 @@ test('Designer saves general settings without submitting an unchanged above-ceil
   const ceiling = JSON.parse(shell.match(/window\.CMDP_BOOT=(.*?);<\/script>/)[1]).reportExecutionCaps.maxRowsMax;
   for (const locale of ['ru', 'en']) {
     await withFullDesigner({ locale, section: 'general-settings',
-      runtimeConfig: { executionLimits: { maxRowsMax: ceiling + 200, maxPagedRows: ceiling + 500 }, runtimeCache: { refreshCooldownSec: 180 } } },
+      runtimeConfig: { executionLimits: { ...defaultRuntimeConfig().executionLimits,
+        maxRowsMax: ceiling + 200, maxSelectionScanRowsDefault: ceiling + 500, maxPagedRows: ceiling + 500 },
+        runtimeCache: { refreshCooldownSec: 180 } } },
     async (page, writes) => {
       const general = page.locator('#cmdp-general-settings');
       const warning = general.getByRole('status');
@@ -746,7 +748,7 @@ test('Designer saves general settings without submitting an unchanged above-ceil
       assert.ok((await warning.boundingBox()).height > 0);
       assert.match(await warning.innerText(), new RegExp(String(ceiling + 200)));
       assert.match(await warning.innerText(), new RegExp(String(ceiling)));
-      assert.match(await warning.innerText(), locale === 'ru' ? /Лимиты выполнения → Строк в обычном отчёте/ : /Execution limits → Rows in an ordinary report/);
+      assert.match(await warning.innerText(), locale === 'ru' ? /Лимиты выполнения → Переход на постраничный вывод/ : /Execution limits → Switch to pagination/);
       await general.locator('#cmdp-runtime-refresh-cooldown-sec').fill('240');
       await page.locator('[data-action="save-general-settings"]').click();
       await page.locator('.notice.ok').filter({ hasText: locale === 'ru' ? 'Настройки сохранены' : 'Config saved' }).waitFor();
@@ -767,7 +769,176 @@ test('Designer saves general settings without submitting an unchanged above-ceil
   }
 });
 
-test('Designer validates and saves all execution limits without overwriting sibling config', async () => {
+for (const locale of ['ru', 'en']) {
+  test(`Designer MCP settings preserve bytes and milliseconds on save in ${locale}`, async () => {
+    const ru = locale === 'ru';
+    const viewport = ru ? { width: 390, height: 844 } : { width: 1280, height: 900 };
+    const runtimeConfig = defaultRuntimeConfig();
+    const originalMcp = { enabled: true, allowedTools: ['cmdbuild_class_fields'], maxContextBytes: 65537, timeoutMs: 12501 };
+    runtimeConfig.assistant.mcp = { ...originalMcp, maxClasses: 12, maxDomains: 4, maxRelationDomains: 2, maxCandidateClasses: 1 };
+    let rejectNextSave = false;
+    await withFullDesigner({ locale, viewport, section: 'assistant-settings', root: 'Root_MCP', runtimeConfig,
+      configResponse() {
+        if (!rejectNextSave) return;
+        rejectNextSave = false;
+        return { status: 422, json: { success: false, code: 'runtime_config_invalid', errors: [
+          { path: '$.runtimeConfig.assistant.mcp.maxContextBytes', min: 1024, max: 64001 }
+        ] } };
+      }
+    }, async (page, writes) => {
+      const panel = page.locator('#cmdp-assistant-settings');
+      const context = panel.getByLabel(ru ? 'Максимальный размер контекста, КБ' : 'Maximum context size, KB', { exact: true });
+      const timeout = panel.getByLabel(ru ? 'Время ожидания MCP и LLM, с' : 'MCP and LLM timeout, s', { exact: true });
+      const enabled = panel.locator('#cmdp-assistant-mcp-enabled');
+      const tools = panel.locator('#cmdp-assistant-mcp-tools');
+      const save = page.locator('[data-action="save-assistant-settings"]');
+      const visible = async (locator) => {
+        await locator.scrollIntoViewIfNeeded();
+        const box = await locator.boundingBox();
+        assert.ok(await locator.isVisible() && box && box.width > 100 && box.height > 0 && box.x >= 0 && box.x + box.width <= viewport.width + 1);
+      };
+      await context.waitFor();
+      assert.deepEqual(await panel.locator('input[id^="cmdp-assistant-mcp-"]').evaluateAll((fields) => fields.map((field) => field.id)), [
+        'cmdp-assistant-mcp-enabled', 'cmdp-assistant-mcp-tools', 'cmdp-assistant-mcp-max-context-kb', 'cmdp-assistant-mcp-timeout-sec'
+      ]);
+      assert.equal(await enabled.isChecked(), true);
+      assert.equal(await tools.inputValue(), originalMcp.allowedTools[0]);
+      for (const [input, value, units] of [
+        [context, '65.537', ru ? '1 КБ = 1000 байт' : '1 KB = 1000 bytes'],
+        [timeout, '12.501', ru ? '1 с = 1000 мс' : '1 s = 1000 ms']
+      ]) {
+        await visible(input);
+        assert.equal(await input.inputValue(), value);
+        assert.equal(await input.getAttribute('inputmode'), 'decimal');
+        const help = input.locator('..').getByRole('button');
+        await help.focus();
+        const tooltip = panel.locator('#' + await input.getAttribute('aria-describedby'));
+        await tooltip.waitFor();
+        await visible(tooltip);
+        assert.ok((await tooltip.innerText()).includes(units));
+        await help.press('Escape');
+        await tooltip.waitFor({ state: 'hidden' });
+      }
+      const invalid = async (input, value, match) => {
+        await input.fill(value);
+        await save.click();
+        await page.getByRole('alert').filter({ hasText: match }).waitFor();
+        assert.equal(await input.inputValue(), value);
+        assert.equal(writes.length, 0);
+      };
+      await invalid(context, '1.023', ru ? /Максимальный размер контекста.*1\.024/ : /Maximum context size.*1\.024/);
+      await invalid(context, '1048.577', ru ? /до 1048\.576/ : /to 1048\.576/);
+      await invalid(context, '12.0001', ru ? /трёх знаков/ : /three decimal places/);
+      await context.fill('65.537');
+      await invalid(timeout, '0,999', ru ? /Время ожидания MCP и LLM.*от 1/ : /MCP and LLM timeout.*from 1/);
+      await invalid(timeout, '60.001', ru ? /до 60/ : /to 60/);
+      await invalid(timeout, '1e3', ru ? /трёх знаков/ : /three decimal places/);
+      await timeout.fill('12.501');
+      const submit = async (expected) => {
+        await Promise.all([page.waitForResponse((response) => response.request().method() === 'PUT' && response.ok()), save.click()]);
+        await page.locator('.notice.ok').getByText(ru ? 'Настройки сохранены.' : 'Config saved.', { exact: true }).waitFor();
+        assert.equal(writes.at(-1).scope, 'assistant');
+        assert.equal(writes.at(-1).root, 'Root_MCP');
+        assert.deepEqual(writes.at(-1).body.runtimeConfig.assistant.mcp, expected);
+      };
+      await submit(originalMcp);
+      rejectNextSave = true;
+      await context.fill('64,002');
+      await save.click();
+      await page.getByRole('alert').filter({ hasText: ru ? /Максимальный размер контекста.*64\.001/ : /Maximum context size.*64\.001/ }).waitFor();
+      assert.equal(await context.inputValue(), '64,002');
+      assert.equal(writes.at(-1).body.runtimeConfig.assistant.mcp.maxContextBytes, 64002);
+      await enabled.uncheck();
+      await tools.fill('cmdbuild_model_summary, cmdbuild_relation_hints');
+      await context.fill('1,025');
+      await timeout.fill('10.007');
+      await submit({ enabled: false, allowedTools: ['cmdbuild_model_summary', 'cmdbuild_relation_hints'], maxContextBytes: 1025, timeoutMs: 10007 });
+      assert.equal(writes.length, 3);
+      await page.reload();
+      await visible(context);
+      assert.equal(await context.inputValue(), '1.025');
+      assert.equal(await timeout.inputValue(), '10.007');
+      assert.equal(await enabled.isChecked(), false);
+      assert.equal(await tools.inputValue(), 'cmdbuild_model_summary, cmdbuild_relation_hints');
+    });
+  });
+}
+
+test('Designer MCP manual catalog sync requests fresh data and Assistant shows only current catalog counts', async () => {
+  const root = 'Root_MCP';
+  await withFullDesigner({ locale: 'en', section: 'templates', root, runtimeConfig: defaultRuntimeConfig() }, async (page, writes) => {
+    const api = '**/cmdbuild/custom-api/';
+    const catalogRequests = [];
+    await page.route(api + 'model/catalog?*', async (route) => {
+      catalogRequests.push(Object.fromEntries(new URL(route.request().url()).searchParams));
+      await route.fulfill({ json: { success: true, catalog: { classes: [], domains: [], limits: { includeAttributes: true } } } });
+    });
+    await page.locator('[data-action="new-template"]').waitFor();
+    await page.locator('[data-action="sync-catalog"]').click();
+    await page.getByText('catalog ready', { exact: true }).waitFor();
+    assert.deepEqual(catalogRequests, [{ includeAttributes: 'true', root, refreshCatalog: '1' }]);
+
+    const catalog = { classes: 721, domains: 86, matchedClasses: 45, selectedClasses: 13, selectedDomains: 0,
+      source: 'redis', elapsedMs: 37, contextBytes: 11009, maxContextBytes: 12001, unexpected: 'UNRENDERED' };
+    let outcome = 'ready';
+    await page.route(api + 'assistant/object-flow/semantic-plan?*', async (route) => {
+      const { stage, resumeId } = route.request().postDataJSON();
+      if (outcome === 'limit') return route.fulfill({ status: 422, json: {
+        success: false, code: 'assistant_semantic_plan_invalid', errors: [],
+        diagnostics: { mcp: { catalog: { ...catalog, source: 'cmdbuild', selectedDomains: 5 } } },
+        feedback: { code: 'semanticPlanContextIncomplete', params: {
+          reason: 'maxContextBytes', settingPath: 'assistant.mcp.maxContextBytes', blockName: 'Network',
+          classNames: ['Network'], requiredCount: 23, requiredBytes: 12002, effectiveLimit: 12001
+        } }
+      } });
+      if (stage === 'context') return route.fulfill({ status: 202, json: {
+        success: true, checkpoint: { resumeId, stage: 'mcpContextReady' },
+        diagnostics: outcome === 'ready' ? { mcp: { catalog } } : {}
+      } });
+      await route.fulfill({ json: { success: true, semanticPlan: { version: 1, blocks: [] } } });
+    });
+    await page.locator('[data-action="new-template"]').click();
+    await page.locator('[data-designer-section="assistant"]').click();
+    if (!await page.locator('[data-assistant-flow-block]').count()) await page.locator('[data-action="assistant-flow-block-add"]').click();
+    await page.locator('#assistant-flow-0-name').fill('Network');
+    await page.locator('#assistant-flow-0-description').fill('Network cards');
+    const prepare = page.locator('[data-action="assistant-flow-prepare"]');
+    const report = page.locator('[data-assistant-mcp-catalog]');
+    const plan = page.locator('[data-assistant-flow-semantic-plan]');
+    assert.equal(await report.count(), 0);
+    await prepare.click();
+    await plan.waitFor();
+    const box = await report.boundingBox();
+    assert.ok(await report.isVisible() && box && box.width > 100 && box.height > 20);
+    assert.match(await report.innerText(), /Classes: 721.*Domains: 86.*Matching classes: 45.*Selected classes: 13.*Selected domains: 0/);
+    assert.match(await report.innerText(), /Source: Redis.*37 ms.*11\.009 of 12\.001 KB/);
+    assert.doesNotMatch(await report.innerText(), /UNRENDERED/);
+    await page.locator('#assistant-flow-0-description').fill('Active Network cards');
+    assert.equal(await report.count(), 0, 'editing the request must clear old catalog counts immediately');
+    outcome = 'limit';
+    await prepare.click();
+    const rejected = page.locator('[data-assistant-flow-rejected]');
+    await rejected.waitFor();
+    assert.match(await rejected.innerText(), /Required: 12\.002 KB.*Limit: 12\.001 KB/);
+    assert.match(await rejected.innerText(), /Maximum context size, KB/);
+    await page.locator('#cmdp-language').selectOption('ru');
+    assert.match(await report.innerText(), /Выбрано доменов: 5/);
+    assert.match(await report.innerText(), /Источник: CMDBuild.*11\.009 из 12\.001 КБ/);
+    assert.match(await rejected.innerText(), /Требуется: 12\.002 КБ.*Лимит: 12\.001 КБ/);
+    assert.match(await rejected.innerText(), /Максимальный размер контекста, КБ/);
+    await page.locator('[data-designer-section="assistant-settings"]').click();
+    assert.ok(await report.isVisible());
+    assert.equal(await report.locator('input').count(), 0);
+    await page.locator('[data-designer-section="assistant"]').click();
+    outcome = 'no-catalog';
+    await prepare.click();
+    await plan.waitFor();
+    assert.equal(await report.count(), 0);
+    assert.deepEqual(writes, []);
+  });
+});
+
+test('Designer validates and saves only three execution limits without overwriting sibling config', async () => {
   const runtimeConfig = defaultRuntimeConfig();
   const previousLimits = structuredClone(runtimeConfig.executionLimits);
   let rejected = false;
@@ -778,7 +949,13 @@ test('Designer validates and saves all execution limits without overwriting sibl
         Object.assign(config.runtimeConfig.assistant, write.body.runtimeConfig.assistant);
         return { status: 200, json: { success: true, config } };
       }
-      if (write.scope !== 'execution' || rejected) return;
+      if (write.scope !== 'execution') return;
+      if (rejected) {
+        Object.assign(config.runtimeConfig.executionLimits, write.body.runtimeConfig.executionLimits,
+          { maxPagedRows: 50000, maxRowsDefault: 50000, maxRowsPreviewDefault: 50000, maxRowsDataPreviewDefault: 50000,
+            maxSelectionScanRowsMax: 100000 });
+        return { status: 200, json: { success: true, config } };
+      }
       rejected = true;
       return { status: 422, json: { success: false, code: 'runtime_config_invalid', errors: [
         { path: 'executionLimits.executionTimeoutMs', min: 1000, max: 36500 }
@@ -800,8 +977,29 @@ test('Designer validates and saves all execution limits without overwriting sibl
     assert.equal(await cooldown.count(), 0);
     assert.equal(await saveAssistant.count(), 0);
     assert.equal(await saveGeneral.count(), 0);
-    assert.equal(await form.locator('input:not([readonly])').count(), Object.keys(previousLimits).length);
-    assert.equal(await form.locator('section').count(), 3);
+    assert.equal(await form.locator('input').count(), 3);
+    assert.deepEqual(await form.locator('input').evaluateAll((inputs) => inputs.map((input) => input.value)), ['2000', '10000', '60']);
+    const diagnostics = form.locator('[data-report-limit-diagnostics]');
+    const resultCap = diagnostics.locator('#cmdp-runtime-max-paged-rows');
+    assert.equal(await resultCap.isVisible(), false);
+    const help = form.getByRole('button', { name: /Переход на постраничный вывод/ });
+    await help.focus();
+    const tooltip = form.locator('#cmdp-runtime-max-rows-max-help');
+    await tooltip.waitFor();
+    assert.match(await tooltip.innerText(), /2000.*3000.*не ограничивает выборку/);
+    const box = await tooltip.boundingBox();
+    assert.ok(box.width > 0 && box.height > 0 && box.x >= 0 && box.x + box.width <= 430);
+    await help.press('Escape');
+    await tooltip.waitFor({ state: 'hidden' });
+    await diagnostics.locator('summary').click();
+    assert.equal(await diagnostics.locator('input').count(), 0);
+    assert.deepEqual(await diagnostics.locator('output').evaluateAll((nodes) => nodes.map((node) => node.id)), [
+      'cmdp-runtime-max-paged-rows', 'cmdp-runtime-report-page-size', 'cmdp-runtime-max-rest-calls-default',
+      'cmdp-runtime-max-relations-per-card-default', 'cmdp-runtime-max-classes-max', 'cmdp-runtime-max-domains-max',
+      'cmdp-runtime-max-traversal-depth-default', 'cmdp-runtime-max-traversal-depth-max'
+    ]);
+    assert.ok((await resultCap.boundingBox()).height > 0);
+    assert.match(await resultCap.innerText(), /^10000\b/);
     assert.ok(await form.evaluate((el) => el.scrollWidth <= el.clientWidth), 'execution fields fit the narrow layout');
     assert.match(await page.locator('#cmdp-report-timeout-description').innerText(), /Текущее: .* с · Потолок: /);
     assert.equal(await page.locator('#cmdp-report-timeout').getAttribute('inputmode'), 'decimal');
@@ -815,10 +1013,9 @@ test('Designer validates and saves all execution limits without overwriting sibl
       await field.fill(original);
       assert.deepEqual(writes, []);
     };
-    await fail('cmdp-report-page-size', '101', /Строк на странице.*100/);
-    await fail('cmdp-runtime-max-rows-max', String(previousLimits.maxPagedRows), /Строк в обычном отчёте/);
-    await fail('cmdp-runtime-max-rows-preview-default', String(previousLimits.maxRowsMax + 1), /Строк предпросмотра.*Строк в обычном отчёте/);
-    await fail('cmdp-runtime-max-rest-calls-max', '1', /Запросов к CMDBuild.*Максимум REST-вызовов/);
+    await fail('cmdp-runtime-max-rows-max', '10001', /Переход на постраничный вывод.*10000/);
+    await fail('cmdp-runtime-max-selection-scan-rows-default', '1999', /Переход на постраничный вывод.*Максимум карточек на выборку.*1999/);
+    await fail('cmdp-runtime-max-selection-scan-rows-default', '100001', /Максимум карточек на выборку.*100000/);
     await fail('cmdp-report-timeout', '37,5011', /не более трёх знаков/);
 
     await open('assistant-settings', model);
@@ -833,19 +1030,23 @@ test('Designer validates and saves all execution limits without overwriting sibl
     await cooldown.fill('240');
     await open('settings', form);
     await page.locator('#cmdp-report-timeout').fill('37,501');
-    await page.locator('#cmdp-runtime-max-paged-rows').fill(String(previousLimits.maxPagedRows - 1));
-    await page.locator('#cmdp-runtime-max-rows-max').fill(String(previousLimits.maxRowsMax - 1));
+    await page.locator('#cmdp-runtime-max-rows-max').fill('10000');
     await save.click();
     await page.getByRole('alert').filter({ hasText: /Время выполнения.*36.5/ }).waitFor();
     assert.equal(await page.locator('#cmdp-report-timeout').inputValue(), '37,501');
-    assert.equal(writes[0].body.runtimeConfig.executionLimits.executionTimeoutMs, 37501);
+    assert.deepEqual(writes[0].body.runtimeConfig.executionLimits, {
+      maxRowsMax: 10000, maxSelectionScanRowsDefault: 10000, executionTimeoutMs: 37501
+    });
 
+    await page.locator('#cmdp-runtime-max-selection-scan-rows-default').fill('100000');
     await page.locator('#cmdp-report-timeout').fill('36,501');
     await save.click();
     await page.locator('.notice.ok').getByText('Настройки сохранены.', { exact: true }).waitFor();
     assert.deepEqual(writes[1], { scope: 'execution', root: 'Root_Limits', body: { runtimeConfig: { executionLimits: {
-      ...previousLimits, maxRowsMax: previousLimits.maxRowsMax - 1, maxPagedRows: previousLimits.maxPagedRows - 1, executionTimeoutMs: 36501
+      maxRowsMax: 10000, maxSelectionScanRowsDefault: 100000, executionTimeoutMs: 36501
     } } } });
+    await diagnostics.locator('summary').click();
+    assert.match(await resultCap.innerText(), /^50000\b/);
     assert.equal(await page.locator('#cmdp-report-timeout').inputValue(), '36.501');
     await page.locator('#cmdp-report-timeout').fill('80');
     await open('assistant-settings', model);
@@ -871,9 +1072,9 @@ test('Designer validates and saves all execution limits without overwriting sibl
   });
 });
 
-test('Designer draft preview uses persisted preview rows and execution timeout from its root', async () => {
+test('Designer draft preview delegates the row limit to the server and uses the timeout from its root', async () => {
   const runtimeConfig = defaultRuntimeConfig();
-  Object.assign(runtimeConfig.executionLimits, { maxRowsPreviewDefault: 43, maxRowsDataPreviewDefault: 73, executionTimeoutMs: 71250 });
+  Object.assign(runtimeConfig.executionLimits, { maxRowsMax: 43, executionTimeoutMs: 71250 });
   const spec = { version: 1, steps: [{ type: 'selectCards', as: 'items', className: 'Item' }],
     result: { tables: [{ name: 'items', columns: ['Code'] }] } };
   await withFullDesigner({ locale: 'en', section: 'templates', root: 'Root_Limits', runtimeConfig, spec,
@@ -887,12 +1088,99 @@ test('Designer draft preview uses persisted preview rows and execution timeout f
     ]);
     const query = new URL(preview.url()).searchParams;
     assert.equal(query.get('root'), 'Root_Limits');
-    assert.equal(query.get('maxRows'), '43');
+    assert.equal(query.has('maxRows'), false);
     const diagnostic = page.locator('[data-ui-diagnostic-report]').first();
     await diagnostic.waitFor({ state: 'attached' });
     const padding = await page.evaluate(() => window.CMDP_BOOT.draftPreviewUiGraceMs);
     assert.equal(JSON.parse(await diagnostic.textContent()).clientTimeoutMs, 71250 + padding);
   });
+});
+
+test('Designer publication errors distinguish the step limit from the result limit', async () => {
+  const spec = { version: 1, publish: { mode: 'staticSnapshot', warningAccepted: true },
+    steps: [{ type: 'selectCards', as: 'items', className: 'Item', limit: 5000 }],
+    result: { tables: [{ name: 'items', columns: ['Code'] }] } };
+  for (const locale of ['ru', 'en']) {
+    const ru = locale === 'ru';
+    await withFullDesigner({ locale, section: 'templates', runtimeConfig: defaultRuntimeConfig(), spec }, async (page) => {
+      const limit = { table: 'items', phase: 'rows', stepType: 'selectCards', stepIndex: 0, stepLabel: 'Items',
+        limitName: 'maxRows', reason: 'limit_exceeded', effectiveLimit: ru ? 5000 : 10000,
+        rowLimitCauses: [ru ? 'stepLimit' : 'runtimeMaximum'], rowLimitMode: 'ordinary', canUseLargeTable: true };
+      await page.route('**/templates/existing/publish?*', (route) => route.request().method() === 'GET'
+        ? route.fulfill({ json: { success: true, action: 'publish', savedSpecHash: 'c'.repeat(64),
+          snapshotRevision: null, publishBaseline: 'a'.repeat(64) } })
+        : route.fulfill({ status: 422, json: { success: false, code: 'table_result_incomplete', diagnostics: { limits: [limit] } } }));
+      await page.locator('[data-action="select-template"][data-code="existing"]').click();
+      await page.locator('a[data-designer-section="publication"]').click();
+      await page.locator('.designer-actionbar [data-action="publish-snapshot"]').click();
+      const alert = page.locator('#cmdp-designer-publication-notice').getByRole('alert');
+      await alert.waitFor();
+      assert.ok((await alert.boundingBox()).height > 0);
+      const message = await alert.innerText();
+      assert.match(message, ru ? /5000.*Ограничить количество карточек.*очистите поле/ : /10000.*Maximum cards per selection.*paging threshold/);
+      assert.doesNotMatch(message, /Всегда постранично|Always paginate|ordinary report|обычном отчёте/);
+    });
+  }
+});
+
+test('Designer keeps paging automatic and saves page size only on the template', async () => {
+  for (const locale of ['ru', 'en']) {
+    const runtimeConfig = defaultRuntimeConfig();
+    const ru = locale === 'ru';
+    if (ru) runtimeConfig.executionLimits.reportPageSize = 37;
+    else delete runtimeConfig.executionLimits.reportPageSize;
+    const spec = { version: 1, steps: [{ type: 'selectCards', as: 'items', className: 'Item', columns: ['Code'] }],
+      result: { tables: [{ name: 'items', columns: ['Code'] }] } };
+    await withFullDesigner({ locale, section: 'templates', runtimeConfig, spec,
+      viewport: { width: ru ? 390 : 1280, height: 900 } }, async (page, writes) => {
+      const open = (section) => page.locator('a[data-designer-section="' + section + '"]').click();
+      const save = page.locator('.designer-actionbar [data-action="save-template"]');
+      const submit = async () => {
+        const [request] = await Promise.all([
+          page.waitForRequest((req) => req.method() === 'PUT' && new URL(req.url()).pathname.endsWith('/templates/existing')),
+          save.click()
+        ]);
+        await page.locator('.notice.ok').getByText(ru ? 'Сохранено.' : 'Saved.', { exact: true }).waitFor();
+        return request.postDataJSON().spec.result;
+      };
+      await page.locator('[data-action="select-template"][data-code="existing"]').click();
+      await open('final-view');
+      const mode = page.locator('#cmdp-view-large-mode');
+      assert.equal(await mode.inputValue(), '');
+      assert.deepEqual(await mode.locator('option').allTextContents(), ru
+        ? ['Автоматически', 'Всегда постранично', 'По выбранному объекту']
+        : ['Automatic', 'Always paginate', 'By selected object']);
+      assert.match(await page.locator('#cmdp-view-large-mode-help').textContent(), /2000.*10000/);
+      await open('visualization');
+      const size = page.getByRole('spinbutton', { name: ru ? 'Строк на странице' : 'Rows per page' });
+      await size.waitFor();
+      const box = await size.boundingBox();
+      assert.ok(box.height > 0 && box.width > 0 && box.x + box.width <= page.viewportSize().width);
+      assert.equal(await size.inputValue(), ru ? '37' : '50');
+      const error = page.locator('#cmdp-manual-draft-error');
+      for (const invalid of ['0', '1.5', '101']) {
+        await size.fill(invalid);
+        await error.filter({ hasText: ru ? /Строк на странице.*100/ : /Rows per page.*100/ }).waitFor();
+        assert.equal(await save.isDisabled(), true);
+      }
+      assert.deepEqual(writes, []);
+      const value = ru ? 100 : 1;
+      await size.fill(String(value));
+      await error.waitFor({ state: 'hidden' });
+      await open('final-view');
+      await open('visualization');
+      assert.equal(await size.inputValue(), String(value));
+      const result = await submit();
+      assert.equal(result.presentation.reportPageSize, value);
+      assert.equal(result.tables[0].presentation?.largeTable, undefined);
+      assert.equal(result.tables[0].presentation?.reportPageSize, undefined);
+      await size.fill('');
+      await page.locator('[data-authoring-unsaved]').waitFor();
+      const cleared = await submit();
+      assert.equal(Object.hasOwn(cleared.presentation, 'reportPageSize'), false);
+      assert.equal(writes.length, 2);
+    });
+  }
 });
 
 test('Designer rejects bad numeric input and removes a selection limit only on deliberate clear', async () => {
@@ -904,9 +1192,12 @@ test('Designer rejects bad numeric input and removes a selection limit only on d
     const field = page.locator('#cmdp-object-row-limit-0');
     const save = page.locator('.designer-actionbar [data-action="save-template"]');
     const error = page.locator('#cmdp-manual-draft-error');
-    const invalid = error.filter({ hasText: 'должен быть положительным целым числом' });
+    const invalid = error.filter({ hasText: 'Количество карточек должно быть положительным целым числом' });
     await field.waitFor();
     assert.ok((await field.boundingBox()).width > 0);
+    assert.equal(await field.getAttribute('max'), '10000');
+    assert.equal(await field.getAttribute('placeholder'), 'До 10000 карточек');
+    assert.equal(await page.locator('label[for="cmdp-object-row-limit-0"]').innerText(), 'Ограничить количество карточек');
     assert.equal(await field.inputValue(), '100');
     await field.fill('');
     await field.press('-');
@@ -922,7 +1213,20 @@ test('Designer rejects bad numeric input and removes a selection limit only on d
       assert.equal(await field.inputValue(), value);
     }
     assert.deepEqual(writes, []);
+    await field.fill('10001');
+    await error.filter({ hasText: /10001.*10000.*очистите поле/ }).waitFor();
+    assert.equal(await save.isDisabled(), true);
+    await field.fill('5000');
+    await error.waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('[data-row-limit-conflict]').textContent(), '');
+    await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/templates/existing') && response.request().method() === 'PUT'),
+      save.click()
+    ]);
+    assert.equal(writes[0].body.spec.steps[0].limit, 5000);
+    await page.locator('.notice.ok').getByText('Сохранено.', { exact: true }).waitFor();
     await field.fill('');
+    await page.locator('[data-authoring-unsaved]').waitFor();
     await error.waitFor({ state: 'hidden' });
     assert.equal(await field.inputValue(), '');
     assert.equal(await save.isEnabled(), true);
@@ -930,8 +1234,8 @@ test('Designer rejects bad numeric input and removes a selection limit only on d
       page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/templates/existing') && response.request().method() === 'PUT'),
       save.click()
     ]);
-    assert.equal(writes.length, 1);
-    assert.equal(Object.hasOwn(writes[0].body.spec.steps[0], 'limit'), false);
+    assert.equal(writes.length, 2);
+    assert.equal(Object.hasOwn(writes[1].body.spec.steps[0], 'limit'), false);
   });
 });
 

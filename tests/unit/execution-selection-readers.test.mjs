@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { executeSelectCards } from '../../scripts/dev-proxy-server.mjs';
+import { executeSelectCards, materializeExtractionTableRows } from '../../scripts/dev-proxy-server.mjs';
 import { encodeLargeTableKey } from '../../scripts/report-table-pages.mjs';
 
 const classesPath = '/cmdbuild/services/rest/v3/classes';
@@ -29,6 +29,65 @@ function fixture(handler, limits = {}) {
   );
   return { run, requests, evidence };
 }
+
+function extraction(count, readPage, fields = ['SerialNumber']) {
+  const rows = cards(count).map((card) => ({ Class: 'Asset', ...card }));
+  const request = async (path) => {
+    const url = new URL(path, 'http://mock');
+    if (url.pathname === classesPath + '/Asset/attributes') return page(fields.map((name) => ({ name, type: 'string' })));
+    assert.equal(url.pathname, classesPath + '/Asset/cards');
+    return readPage(url.searchParams, path);
+  };
+  request.extractionCards = new Map(rows.map((card) => ['Asset:' + card._id, { card, fromList: true }]));
+  return { request, run: () => materializeExtractionTableRows(request, rows, ['Code'], { attributes: new Map() }) };
+}
+
+test('extraction keeps its deadline and never merges a batch interrupted on a later page', async () => {
+  const timeout = Object.assign(new Error('timeout'), { code: 'draft_preview_timeout' });
+  const starts = [];
+  const { request, run } = extraction(3, (query) => {
+    const start = Number(query.get('start'));
+    starts.push(start);
+    return page([{ _id: start + 1, SerialNumber: 'detail' }], { total: 3 });
+  });
+  request.assertDeadline = () => { if (starts.length === 2) throw timeout; };
+  await assert.rejects(run(), (error) => error === timeout);
+  assert.deepEqual(starts, [0, 1]);
+  for (const { card } of request.extractionCards.values()) assert.equal(Object.hasOwn(card, 'SerialNumber'), false);
+});
+
+test('extraction fails closed on an absent detail, duplicate ID or impossible page metadata', async () => {
+  const unexpected = () => assert.fail('unexpected retry');
+  const absent = extraction(1, unexpected);
+  absent.request.extractionCards.set('Asset:1', { card: null, statusCode: 404 });
+  await assert.rejects(absent.run(), { code: 'extraction_cards_incomplete' });
+  for (const response of [
+    page([cards(1)[0], { _id: '1' }]), page(cards(1), { total: 1 }),
+    page(cards(2), { total: 'invalid' }), page(cards(2), { count: 3 })
+  ]) {
+    const { run } = extraction(2, (query) => query.has('start') ? unexpected() : response);
+    await assert.rejects(run(), { code: 'extraction_cards_incomplete', statusCode: 422 });
+  }
+});
+
+test('extraction splits long Id filters before reading without dropping attributes or skipping a batch', async () => {
+  const fields = Array.from({ length: 80 }, (_, i) => 'ProjectedAttribute' + i);
+  const batches = [];
+  const { run } = extraction(23, (query, path) => {
+    assert.ok(Buffer.byteLength(path) <= 4096);
+    assert.equal(query.get('attributes'), fields.join(','));
+    const { attribute } = JSON.parse(query.get('filter'));
+    const ids = (attribute.or || [attribute]).map(({ simple }) => Number(simple.value[0]));
+    batches.push(ids);
+    return page(ids.map((_id) => ({ _id, [fields[0]]: 'SN-' + _id })), { total: ids.length });
+  }, fields);
+  const { rows } = await run();
+  assert.ok(batches[0].length < 20);
+  assert.deepEqual(batches.flat(), cards(23).map(({ _id }) => _id));
+  assert.equal(rows.at(-1)[fields[0]], 'SN-23');
+  await assert.rejects(extraction(1, () => assert.fail('unprojected read'), ['X'.repeat(4096)]).run(),
+    { code: 'extraction_cards_incomplete' });
+});
 
 test('strict selection uses exactly one lookahead with the same filter, even on ordinary tables', async () => {
   for (const probe of [[], cards(1, 2)]) {
@@ -89,11 +148,13 @@ test('strict selection does not probe without a REST slot, or accept a repeated 
 });
 
 test('non-snapshot selection keeps its existing single-read behavior for a full count-only page', async () => {
-  const f = fixture((path) => path === classesPath ? page([classItem('Asset')]) : page(cards(2), { count: 2 }));
+  const f = fixture((path) => path === classesPath ? page([classItem('Asset')], { total: 1 }) : page(cards(2), { count: 2 }));
   const result = await f.run({}, {}, false);
   assert.equal(result.rows.length, 2);
   assert.equal(result.selectionScan, null);
-  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.requests.map(({ path, start, limit }) => [path, start, limit]), [
+    [classesPath, 0, 500], [classesPath + '/Asset/cards', 0, 2]
+  ]);
   assert.deepEqual(f.evidence, []);
 });
 
@@ -184,7 +245,7 @@ test('strict selection class budget spans driver-resolved class names, and row e
     const result = await f.run({ className: '', from: 'driver', classColumn: 'Type' }, context);
     assert.equal(result.rowLimitReached, true);
     assert.deepEqual(f.evidence.map((item) => [item.limitName, item.source, item.configKey]), [
-      ['maxRows', largeTableExecution ? 'product' : 'runtime-settings', largeTableExecution ? undefined : 'maxRowsDefault']
+      ['maxRows', 'runtime-settings', 'maxSelectionScanRowsDefault']
     ]);
   }
 });

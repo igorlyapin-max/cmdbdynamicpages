@@ -27,7 +27,7 @@ test('local timeout feedback names its exact setting and retained checkpoint', (
   assert.equal(assistantSemanticPlanValidationFeedback({ code: 'litellm_error', statusCode: 504 }), null);
 });
 
-for (const reason of ['permission', 'timeout', 'incomplete', 'maxClasses', 'maxContextBytes', 'toolNotAllowed', 'descriptionUnverified', 'nameNotFound']) {
+for (const reason of ['permission', 'timeout', 'incomplete', 'maxContextBytes', 'toolNotAllowed', 'descriptionUnverified', 'nameNotFound']) {
   test(`class verification failure ${reason} does not blame the user description`, () => {
     const feedback = assistantSemanticPlanValidationFeedback({ details: [{
       kind: 'semanticPlanClassUnavailable', blockName: 'Networks', className: 'Network', reason,
@@ -44,20 +44,23 @@ for (const reason of ['permission', 'timeout', 'incomplete', 'maxClasses', 'maxC
   });
 }
 
-for (const reason of ['maxClasses', 'maxContextBytes', 'timeout', 'missingFields', 'missingMetadata']) {
+for (const reason of ['maxContextBytes', 'timeout', 'missingFields', 'missingMetadata']) {
   test(`incomplete context ${reason} carries exact localizable diagnostics`, () => {
     const issue = {
       kind: 'semanticPlanContextIncomplete', reason, blockName: 'Сети Network', blockId: 'block-1',
-      settingPath: reason === 'timeout' ? 'assistant.mcp.timeoutMs' : `assistant.mcp.${reason}`,
-      requiredCount: 23, effectiveLimit: 10, classNames: ['Network', 'Сеть']
+      settingPath: reason === 'timeout' ? 'assistant.mcp.timeoutMs' : reason === 'maxContextBytes' ? 'assistant.mcp.maxContextBytes' : '',
+      requiredCount: 23, requiredBytes: reason === 'maxContextBytes' ? 12002 : undefined,
+      effectiveLimit: 12001, classNames: ['Network', 'Сеть']
     };
     const feedback = assistantSemanticPlanValidationFeedback({ details: [issue] });
     assert.equal(feedback.code, issue.kind);
     assert.deepEqual(feedback.params, {
       reason, blockName: issue.blockName, blockId: issue.blockId, settingPath: issue.settingPath,
-      requiredCount: 23, effectiveLimit: 10, classNames: issue.classNames
+      requiredCount: 23, requiredBytes: issue.requiredBytes, effectiveLimit: 12001, classNames: issue.classNames
     });
-    assert.match(feedback.action, new RegExp(issue.settingPath.replaceAll('.', '\\.')));
+    if (reason === 'maxContextBytes') assert.match(feedback.action, /Максимальный размер контекста/);
+    else if (issue.settingPath) assert.ok(feedback.action.includes(issue.settingPath));
+    else assert.match(feedback.action, /метаданным/);
   });
 }
 
@@ -73,6 +76,8 @@ for (const language of ['ru', 'en']) {
   test(`client dictionaries localize timeout and preserve checkpoint in ${language}`, () => {
     const feedback = assistantSemanticPlanValidationFeedback({ code: 'assistant_timeout', timeoutMs: 12345, semanticPlanResume: {} });
     const rendered = localize(feedback, language);
+    assert.match(rendered.summary, language === 'en' ? /12\.345 s/ : /12\.345 с/);
+    assert.match(rendered.action, language === 'en' ? /MCP and LLM timeout, s/ : /Время ожидания MCP и LLM, с/);
     assert.match(rendered.causes[0].message, /assistant\.mcp\.timeoutMs = 12345/);
     assert.match(rendered.action, language === 'en' ? /MCP context was saved/ : /MCP-контекст сохранен/);
     if (language === 'en') assert.doesNotMatch(JSON.stringify([rendered.summary, rendered.action, rendered.causes]), /[А-Яа-яЁё]/);
@@ -80,11 +85,12 @@ for (const language of ['ru', 'en']) {
   });
 
   test(`client dictionaries localize all class and context reasons in ${language} without translating identifiers`, () => {
-    for (const reason of ['permission', 'timeout', 'maxClasses', 'maxContextBytes', 'missingFields', 'missingMetadata', 'toolNotAllowed', 'incomplete', 'descriptionUnverified', 'nameNotFound', 'absent']) {
+    for (const reason of ['permission', 'timeout', 'maxContextBytes', 'missingFields', 'missingMetadata', 'toolNotAllowed', 'incomplete', 'descriptionUnverified', 'nameNotFound', 'absent']) {
       for (const kind of ['semanticPlanClassUnavailable', 'semanticPlanContextIncomplete']) {
         const feedback = assistantSemanticPlanValidationFeedback({ details: [{
           kind, reason, blockName: 'Network result', className: 'Network', classNames: ['Network', 'CustomClass'],
-          settingPath: 'assistant.mcp.maxClasses', requiredCount: 23, effectiveLimit: 10
+          settingPath: reason === 'timeout' ? 'assistant.mcp.timeoutMs' : reason === 'maxContextBytes' ? 'assistant.mcp.maxContextBytes' : '',
+          requiredCount: 23, requiredBytes: reason === 'maxContextBytes' ? 12002 : undefined, effectiveLimit: 12001
         }] });
         const rendered = localize(feedback, language);
         const text = JSON.stringify([rendered.summary, rendered.causes, rendered.action]);
@@ -93,7 +99,16 @@ for (const language of ['ru', 'en']) {
         assert.doesNotMatch(text, /assistantFeedback|\{[a-zA-Z]+\}/);
         if (language === 'en') assert.doesNotMatch(text, /[А-Яа-яЁё]/);
         if (kind === 'semanticPlanContextIncomplete') {
-          for (const value of ['CustomClass', '23', '10', 'assistant.mcp.maxClasses']) assert.ok(text.includes(value), text);
+          assert.ok(text.includes('CustomClass'));
+          if (reason === 'maxContextBytes') {
+            assert.match(text, language === 'en' ? /12\.002 KB \(12002 bytes\).*12\.001 KB \(12001 bytes\)/ : /12\.002 КБ \(12002 байт\).*12\.001 КБ \(12001 байт\)/);
+            assert.match(rendered.action, language === 'en' ? /Maximum context size, KB/ : /Максимальный размер контекста, КБ/);
+            assert.match(rendered.action, /assistant\.mcp\.maxContextBytes/);
+            assert.doesNotMatch(text, /23/);
+          } else {
+            assert.ok(text.includes('23'));
+            if (reason === 'timeout') assert.match(text, /assistant\.mcp\.timeoutMs = 12001/);
+          }
         }
       }
     }

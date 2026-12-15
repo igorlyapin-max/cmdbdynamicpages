@@ -4,12 +4,28 @@ import http from 'node:http';
 import https from 'node:https';
 import test from 'node:test';
 import { compileObjectFlowToSpec } from '../../scripts/assistant-object-flow.mjs';
-import { reportRefreshServerEvidence, validateTemplateTransferTarget } from '../../scripts/dev-proxy-server.mjs';
 
-// Exercise the per-card probe independently of the default class-wide policy.
-const configuredPolicy = process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE;
-process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE = '0';
-const { executeTemplateRunWithCache } = await import('../../scripts/dev-proxy-server.mjs?per-card-probe');
+// Cache settings are captured at module load. Neither policy needs a Redis server.
+async function loadBackend(classAccess) {
+  const settings = {
+    CMDBDYNAMIC_REDIS_ENABLED: 'false',
+    CMDBDYNAMIC_REDIS_REQUIRED: 'false',
+    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: classAccess
+  };
+  const previous = Object.keys(settings).map((name) => [name, process.env[name]]);
+  try {
+    Object.assign(process.env, settings);
+    return await import('../../scripts/dev-proxy-server.mjs?class-access=' + classAccess);
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+const { reportRefreshServerEvidence, validateTemplateTransferTarget, executeTemplateRunWithCache } = await loadBackend('1');
+const { executeTemplateRunWithCache: runWithCardProbe } = await loadBackend('0');
 
 test('report capture records only cache counters and known states, not keys or dependencies', () => {
   for (const mode of ['Basic', 'Verbose']) {
@@ -25,8 +41,6 @@ test('report capture records only cache counters and known states, not keys or d
     assert.doesNotMatch(JSON.stringify(result), /private-/);
   }
 });
-if (configuredPolicy === undefined) delete process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE;
-else process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE = configuredPolicy;
 
 const rest = '/cmdbuild/services/rest/v3';
 const root = 'Cst_QueryTool';
@@ -42,13 +56,13 @@ function mockCmdbuild(t, respond) {
     assert.equal(options.method, 'GET');
     const url = new URL(options.path, 'http://mock.invalid');
     paths.push(url);
-    const { statusCode = 200, data } = respond(url);
+    const { statusCode = 200, data, meta } = respond(url);
     return Object.assign(new EventEmitter(), {
       setTimeout() {},
       end() {
         const response = Object.assign(new EventEmitter(), { statusCode });
         callback(response);
-        response.emit('data', Buffer.from(JSON.stringify({ data })));
+        response.emit('data', Buffer.from(JSON.stringify({ data, meta })));
         response.emit('end');
       }
     });
@@ -60,7 +74,7 @@ for (const statusCode of [401, 403]) {
   test(`cache permission probe preserves ${statusCode} without retrying cards or running the template`, async (t) => {
     const paths = mockCmdbuild(t, (url) => {
       switch (url.pathname) {
-        case `${rest}/classes`: return { data: [{ name: 'Asset' }] };
+        case `${rest}/classes`: return { data: [{ name: 'Asset', active: true }], meta: { total: 1 } };
         case `${assetPath}/attributes`: return { data: assetAttributes };
         case `${assetPath}/cards`: return url.searchParams.has('attributes')
           ? { statusCode } : { data: [{ _id: 1, Location: 9 }] };
@@ -73,12 +87,99 @@ for (const statusCode of [401, 403]) {
       steps: [{ type: 'selectCards', as: 'assets', className: 'Asset', columns: ['Location'] }],
       result: { tables: [{ name: 'assets', columns: ['Location'] }] }
     };
-    await assert.rejects(executeTemplateRunWithCache('mock', root, { code: 'Probe', spec }, {}, {}, { maxRows: 10 }),
+    await assert.rejects(runWithCardProbe('mock', root, { code: 'Probe', spec }, {}, {}, { maxRows: 10 }),
       { cmdbuildStatus: statusCode });
     assert.deepEqual(paths.map((url) => url.pathname), [`${rest}/classes`, `${assetPath}/attributes`, `${assetPath}/cards`]);
     assert.equal(paths.at(-1).searchParams.get('attributes'), 'Location');
   });
 }
+
+function mixedAccessFixture(t) {
+  const code = { name: 'Code', type: 'string', active: true, _can_read: true };
+  const description = { ...code, name: 'Description', _can_read: false };
+  const attributes = [{ name: 'Unused', type: 'string', active: true }, code, description];
+  const asset = { name: 'Asset', active: true, _can_read: true };
+  let reads = 0;
+  mockCmdbuild(t, ({ pathname }) => {
+    switch (pathname) {
+      case `${rest}/classes`: return { data: [asset], meta: { total: 1 } };
+      case assetPath: return { data: asset };
+      case `${assetPath}/attributes`: return { data: attributes, meta: { total: attributes.length } };
+      case `${assetPath}/cards`: return {
+        data: [{ _id: 1, Code: 'visible-' + ++reads, Description: 'denied-value' }], meta: { total: 1 }
+      };
+      default: assert.fail(pathname);
+    }
+  });
+  const runSpec = (spec) => executeTemplateRunWithCache('mock', root, { id: 1, code: 'Mixed', spec }, {},
+    { username: 'reader', tenant: t.name }, { maxRows: 10 });
+  const run = (scopeMode, columns = ['Code', 'Description'], filters = []) => runSpec({
+    version: 1, cache: { scopeMode },
+    steps: [{ type: 'selectCards', as: 'assets', className: 'Asset', filters }],
+    result: { tables: [{ name: 'assets', columns }] }
+  });
+  return { run, runSpec, code, asset, reads: () => reads };
+}
+
+for (const mode of ['permissionOnly', 'visibilityHash']) {
+  test(`${mode} enforces Description access despite an unrelated missing read flag`, async (t) => {
+    const { run, reads } = mixedAccessFixture(t);
+    if (mode === 'permissionOnly') {
+      await assert.rejects(run(mode), { cmdbuildStatus: 403 });
+      assert.equal(reads(), 0);
+    } else {
+      const { result } = await run(mode);
+      assert.deepEqual(result.reportAccess, { partial: true });
+      assert.deepEqual(result.tables[0].rows, [{ Code: 'visible-1' }]);
+      assert.doesNotMatch(JSON.stringify(result), /denied-value/);
+    }
+  });
+
+  test(`${mode} rejects denied structural fields and classes before reading cards`, async (t) => {
+    const { run, asset, reads } = mixedAccessFixture(t);
+    await assert.rejects(run(mode, ['Code'], [{ path: 'Description', op: 'exists' }]), { cmdbuildStatus: 403 });
+    asset._can_read = false;
+    await assert.rejects(run(mode, ['Code']), { cmdbuildStatus: 403 });
+    assert.equal(reads(), 0);
+  });
+
+  test(`${mode} runs personally without sharing if a required read flag is missing`, async (t) => {
+    const { run, code, reads } = mixedAccessFixture(t);
+    delete code._can_read;
+    await assert.rejects(run(mode), { cmdbuildStatus: 403 });
+    assert.equal(reads(), 0, 'the original spec would expose Description');
+    for (const value of ['visible-1', 'visible-2']) {
+      const { result, cache } = await run(mode, ['Code']);
+      assert.equal(cache.resultStatus, 'bypass');
+      assert.equal(cache.sourceStatus, 'bypass');
+      assert.deepEqual(result.tables[0].rows, [{ Code: value }]);
+      assert.doesNotMatch(JSON.stringify(result), /denied-value/);
+    }
+  });
+}
+
+test('an unsupported block cannot authorize a rejected sibling in the original visibilityHash plan', async (t) => {
+  const { runSpec, reads } = mixedAccessFixture(t);
+  const select = { type: 'selectCards', as: 'assets', className: 'Asset' };
+  const spec = {
+    version: 1, cache: { scopeMode: 'visibilityHash' },
+    steps: [select, { type: 'enrichRows', as: 'derived', from: 'assets', columns: [{ path: 'Code', as: 'Label' }] },
+      { ...select, as: 'restricted', filters: [{ path: 'Description', op: 'exists' }] }],
+    result: { tables: [{ name: 'derived', columns: ['Label'] }, { name: 'restricted', columns: ['Code'] }] }
+  };
+  await assert.rejects(runSpec(spec), { cmdbuildStatus: 403 });
+  delete spec.steps[2].filters;
+  spec.result.tables[1].columns = ['Description'];
+  await assert.rejects(runSpec(spec), { reason: 'report_class_access_unconfirmed', statusCode: 422 });
+  assert.equal(reads(), 0);
+});
+
+test('privateUser does not bypass an unconfirmed structural field', async (t) => {
+  const { run, reads } = mixedAccessFixture(t);
+  await assert.rejects(run('privateUser', ['Code'], [{ path: 'MissingField', op: 'exists' }]),
+    { reason: 'report_class_access_unconfirmed', statusCode: 422 });
+  assert.equal(reads(), 0);
+});
 
 function mockTransferCatalog(t) {
   return mockCmdbuild(t, (url) => {

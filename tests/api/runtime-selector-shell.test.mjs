@@ -187,7 +187,7 @@ function matchesFilter(rule, card) {
   return value.includes(String(card[attribute]));
 }
 
-async function startViewer(t, redis, upstream, classAccess = '0') {
+async function startViewer(t, redis, upstream, classAccess = '0', restCap = 10000) {
   const upstreamPort = upstream.listening ? upstream.address().port : await listen(upstream, t);
   const reservation = http.createServer();
   const port = await listen(reservation);
@@ -198,6 +198,7 @@ async function startViewer(t, redis, upstream, classAccess = '0') {
     CMDBDYNAMIC_REDIS_ENABLED: 'true', CMDBDYNAMIC_REDIS_URL: redis.url, CMDBDYNAMIC_REDIS_TIMEOUT_MS: '2500',
     CMDBDYNAMIC_REDIS_REQUIRED: 'false', CMDBDYNAMIC_HEALTH_REDIS_REQUIRED: 'false',
     CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: classAccess,
+    CMDP_REPORT_REST_CAP: String(restCap),
     CMDBDYNAMICPAGES_CSRF_SECRET: 'selector-test-csrf', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'silent'
   }, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
@@ -824,7 +825,7 @@ async function startReportCallFixture(t, { restLimit = 20, classAccess = '1', re
     } else if (pathname.endsWith('/Cst_QueryToolConfig/cards')) {
       data = [{ _id: 1, Code: root, RootCode: root, Active: true,
         RuntimeConfigJson: JSON.stringify({ executionLimits: {
-          maxRestCallsDefault: restLimit, maxDomainsDefault: 1, executionTimeoutMs
+          executionTimeoutMs
         } }) }];
     } else if (pathname.endsWith('/domains')) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -870,7 +871,7 @@ async function startReportCallFixture(t, { restLimit = 20, classAccess = '1', re
     if (delayMs) setTimeout(send, delayMs);
     else send();
   });
-  const call = await startViewer(t, redis, upstream, classAccess);
+  const call = await startViewer(t, redis, upstream, classAccess, restLimit);
   const run = (code, params = [], args) => call(`templates/${code}/run`, {
     args: { ...(params.length ? { snapshotParams: JSON.stringify(params) } : {}), ...args }, token: 'report-reader'
   });

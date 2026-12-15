@@ -87,17 +87,21 @@ import {
   ipv4ValueMatches,
   isSafeRuntimeLinkUrl,
   mcpToolDefinitions,
+  mergeAssistantConfigPatch,
+  mergeRuntimeConfigDefaults,
   normalizeAssistantDraftSpec,
   normalizeAssistantObjectFlowIntent,
   normalizeAssistantRuntimeConfig,
   normalizeAssistantPromptContract,
   normalizeApplicationVersion,
+  normalizeConfigPayload,
   normalizeTemplateAssistantPromptOverrides,
   normalizeRuntimeCacheConfig,
   normalizeDiagramImportIr,
   normalizeTemplateCacheConfig,
   normalizeTemplateSpecForStorage,
   parseAssistantJson,
+  readAssistantConfigPatch,
   renderCellTemplate,
   renderRuntimeParamTemplate,
   applyDiagramImportProposal,
@@ -7005,10 +7009,16 @@ test('result diagrams build graph mappings for groups hierarchy and object relat
 });
 
 test('assistant MCP config keeps known allowed tools and bounded defaults', () => {
-  const defaultConfig = normalizeAssistantRuntimeConfig(defaultRuntimeConfig());
+  const defaults = defaultRuntimeConfig();
+  const defaultConfig = normalizeAssistantRuntimeConfig(defaults);
   const allTools = mcpToolDefinitions(defaultConfig).map((tool) => tool.name);
 
+  assert.deepEqual(defaults.assistant.mcp, {
+    enabled: true, allowedTools: allTools, maxContextBytes: 12000, timeoutMs: 10000
+  });
   assert.deepEqual(defaultConfig.mcp.allowedTools, allTools);
+  assert.equal(defaultConfig.mcp.maxContextBytes, 12000);
+  assert.equal(defaultConfig.mcp.timeoutMs, 10000);
 
   const blankConfig = normalizeAssistantRuntimeConfig({
     assistant: {
@@ -7042,16 +7052,16 @@ test('assistant MCP config keeps known allowed tools and bounded defaults', () =
   assert.equal(assistantLiteLlmTimeoutMs({ assistant: { mcp: { timeoutMs: 1 } } }), 1000);
   assert.equal(assistantLiteLlmTimeoutMs({ assistant: { mcp: { timeoutMs: 60000 } } }), 60000);
   assert.equal(assistantLiteLlmTimeoutMs({ assistant: { mcp: { timeoutMs: 60001 } } }), 60000);
-  assert.equal(config.mcp.maxClasses, 375);
-  assert.equal(config.mcp.maxDomains, 225);
-  assert.equal(config.mcp.maxRelationDomains, 175);
-  assert.equal(config.mcp.maxCandidateClasses, 25);
-  assert.equal(Object.prototype.hasOwnProperty.call(config.mcp, 'maxClassFields'), false);
-  assert.equal(Object.prototype.hasOwnProperty.call(config.mcp.limitConfig, 'maxClassFields'), false);
-  assert.equal(
-    mcpToolDefinitions(config).find((tool) => tool.name === 'cmdbuild_model_summary').inputSchema.properties.maxClasses.maximum,
-    5000
-  );
+  for (const key of ['maxClasses', 'maxDomains', 'maxRelationDomains', 'maxCandidateClasses', 'maxClassFields']) {
+    assert.equal(Object.hasOwn(config.mcp, key), false, key);
+    assert.equal(Object.hasOwn(config.mcp.limitConfig, key), false, key);
+    assert.equal(config.mcp.limitClamps.some((item) => item.limitName === key), false, key);
+  }
+  const summaryArgs = mcpToolDefinitions(config).find((tool) => tool.name === 'cmdbuild_model_summary').inputSchema.properties;
+  assert.equal(summaryArgs.maxClasses.maximum, 5000);
+  assert.equal(summaryArgs.maxDomains.maximum, 5000);
+  const hintsArgs = mcpToolDefinitions(defaultConfig).find((tool) => tool.name === 'cmdbuild_relation_hints').inputSchema.properties;
+  assert.equal(hintsArgs.maxDomains.maximum, 5000);
   assert.deepEqual(
     mcpToolDefinitions(config).map((tool) => tool.name),
     ['cmdbuild_model_summary', 'cmdbuild_template_context']
@@ -7090,7 +7100,7 @@ test('bounded MCP payload remains valid JSON and exposes resumable truncation ev
   assert.equal(bounded.truncated, true);
 });
 
-test('assistant MCP limits fall back to runtime execution limits and surface warnings', () => {
+test('assistant MCP config ignores old catalog counts and execution defaults without adding clamps', () => {
   const config = normalizeAssistantRuntimeConfig({
     assistant: {
       mcp: {
@@ -7107,14 +7117,11 @@ test('assistant MCP limits fall back to runtime execution limits and surface war
     }
   });
 
-  assert.equal(config.mcp.maxClasses, 42);
-  assert.equal(config.mcp.maxDomains, 35);
-  assert.equal(config.mcp.maxRelationDomains, 35);
-  assert.equal(config.mcp.maxCandidateClasses, 42);
-  assert.equal(Object.prototype.hasOwnProperty.call(config.mcp, 'maxClassFields'), false);
-  assert.ok(config.mcp.limitClamps.some((item) => item.limitName === 'maxCandidateClasses' && item.rawConfigured === 50 && item.effectiveLimit === 42));
-  assert.equal(config.mcp.limitClamps.some((item) => item.limitName === 'maxClassFields'), false);
+  assert.deepEqual(config.mcp, normalizeAssistantRuntimeConfig({}).mcp);
+  assert.deepEqual(config.mcp.limitClamps, []);
+});
 
+test('MCP model summary output limits still surface warnings', () => {
   const warnings = assistantLimitWarningsFromDiagnostics([{
     source: 'mcp',
     tool: 'cmdbuild_model_summary',
@@ -7157,14 +7164,15 @@ test('template row limits are not reported as MCP context truncation', () => {
   assert.match(warnings[1], /buildAssistantMcpContext context limit reached/);
 });
 
-test('assistant explicit MCP limits are not silently clamped by runtime execution limits', () => {
+test('assistant MCP byte and timeout settings are independent of catalog counts', () => {
   const config = normalizeAssistantRuntimeConfig({
     assistant: {
       mcp: {
         enabled: true,
         maxDomains: 1000,
         maxRelationDomains: 1000,
-        maxContextBytes: 200000
+        maxContextBytes: 200000,
+        timeoutMs: 17234
       }
     },
     executionLimits: {
@@ -7173,10 +7181,32 @@ test('assistant explicit MCP limits are not silently clamped by runtime executio
     }
   });
 
-  assert.equal(config.mcp.maxDomains, 1000);
-  assert.equal(config.mcp.maxRelationDomains, 1000);
   assert.equal(config.mcp.maxContextBytes, 200000);
-  assert.equal(config.mcp.limitClamps.some((item) => ['maxDomains', 'maxRelationDomains', 'maxContextBytes'].includes(item.limitName)), false);
+  assert.equal(config.mcp.timeoutMs, 17234);
+  assert.deepEqual(config.mcp.limitClamps, []);
+});
+
+test('runtime settings read old MCP cards and strip only retired counts on full and scoped assistant saves', () => {
+  const oldCounts = { maxClasses: 5, maxDomains: 0, maxRelationDomains: null, maxCandidateClasses: 'old' };
+  const current = { enabled: false, allowedTools: ['cmdbuild_class_fields'], maxContextBytes: 15000, timeoutMs: 12345, extension: true };
+  const stored = { assistant: { mcp: { ...current, ...oldCounts }, diagnostics: { retentionSec: 3600 } } };
+  const RuntimeConfigJson = JSON.stringify(stored);
+  assert.deepEqual(mergeRuntimeConfigDefaults(stored).assistant.mcp, current);
+  const saved = normalizeConfigPayload({ RuntimeConfigJson }, 'Cst_QueryTool');
+  assert.deepEqual(JSON.parse(saved.RuntimeConfigJson).assistant.mcp, current);
+
+  const { patch, errors } = readAssistantConfigPatch({ mcp: { ...oldCounts, maxContextBytes: 24000 } });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(patch, { mcp: { maxContextBytes: 24000 } });
+  assert.deepEqual(mergeAssistantConfigPatch(stored.assistant, patch), {
+    ...stored.assistant, mcp: { ...current, maxContextBytes: 24000 }
+  });
+  assert.deepEqual(mergeAssistantConfigPatch(stored.assistant, { llm: { enabled: false } }).mcp, current);
+  assert.equal(JSON.stringify(stored), RuntimeConfigJson);
+  assert.equal(mergeAssistantConfigPatch({ mcp: 'invalid' }, patch), null);
+  assert.equal(readAssistantConfigPatch({ mcp: oldCounts }).errors.length, 1);
+  assert.deepEqual(readAssistantConfigPatch({ mcp: { ...oldCounts, timeoutMs: 0 } }).errors.map((e) => e.path),
+    ['$.runtimeConfig.assistant.mcp.timeoutMs']);
 });
 
 test('assistant limit warnings report requested and effective values when clamped', () => {

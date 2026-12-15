@@ -1112,7 +1112,7 @@ for (const [phase, responseOptions] of [
   assert.equal(response.json.diagnostics.limits[0].stage, 'semanticPlan');
   assert.equal(response.json.diagnostics.limits[0].timeout, true);
   assert.ok(response.json.diagnostics.limits[0].elapsedMs >= 850);
-  assert.match(response.json.feedback.action, /Тайм-аут MCP/);
+  assert.match(response.json.feedback.action, /Время ожидания MCP и LLM/);
   assert.match(backend.testOutput, /assistant\.litellm\.timeout/);
   assert.match(backend.testOutput, /"timeoutMs":1000/);
   assert.doesNotMatch(backend.testOutput, /unit-test-key|litellm-timeout-token/);
@@ -1120,7 +1120,7 @@ for (const [phase, responseOptions] of [
   assert.equal(backend.exitCode, null);
 });
 
-test('semantic plan addressed related classes share confirmed prompt and validator paths', async (t) => {
+async function planAssetNetwork(t, { classes, domains, catalogPageSize, responseOverride, expectedStatus = 200 }) {
   const intent = objectFlowIntentFromText('', { blocks: ['Asset', 'Network'].map((className, index) => ({
     id: `b${index}`, name: className, entities: `класс "${className}"`,
     algorithm: `Выбрать карточки класса "${className}".`, expectedResult: `Карточки класса "${className}".`,
@@ -1134,13 +1134,15 @@ test('semantic plan addressed related classes share confirmed prompt and validat
   })), warnings: [] };
   const llm = await startLiteLlmStub(t, { responses: [plan] });
   const mock = await startMockCmdbuild(t, {
-    classes: ['Other', 'Padding', 'Asset', 'Network'].map((name) => ({ name })),
-    domains: [{ name: 'AssetNetwork', source: 'Asset', destination: 'Network', active: true }],
-    attributesByClass: { Asset: [{ name: 'AssetValue', type: 'string' }], Network: [{ name: 'NetworkValue', type: 'string' }] },
+    classes, domains, catalogPageSize, responseOverride,
+    attributesByClass: {
+      Asset: [{ name: 'AssetValue', type: 'string' }],
+      Network: [{ name: 'NetworkValue', type: 'string' }, { name: 'PrivateValue', type: 'string', _can_read: false }]
+    },
     configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
       RuntimeConfigJson: JSON.stringify({ assistant: {
         llm: { enabled: true, baseUrl: llm.origin, model: 'unit-test-model' },
-        mcp: { maxClasses: 2, timeoutMs: 10000, maxContextBytes: 32768 }
+        mcp: { maxClasses: 1, maxCandidateClasses: 1, maxDomains: 1, maxRelationDomains: 1, timeoutMs: 10000, maxContextBytes: 32768 }
       } }) }]
   });
   const port = await freePort();
@@ -1151,9 +1153,33 @@ test('semantic plan addressed related classes share confirmed prompt and validat
   const response = await requestJson('POST', `${origin}/cmdbuild/custom-api/assistant/object-flow/semantic-plan`, {
     templateCode: '', baseSpecHash: '', currentSpec: { version: 1, steps: [], result: { tables: [] } }, intent
   }, { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token });
-  assert.equal(response.statusCode, 200, response.body);
+  assert.equal(response.statusCode, expectedStatus, response.body);
+  return { intent, llm, mock, response };
+}
+
+test('semantic plan stops before LiteLLM if the only domain for a required dependency cannot be read', async (t) => {
+  const { llm, response } = await planAssetNetwork(t, {
+    classes: [{ name: 'Asset' }, { name: 'Network' }],
+    domains: [{ name: 'AssetNetwork', source: 'Asset', destination: 'Network' }],
+    responseOverride: (url) => url.pathname.endsWith('/domains/AssetNetwork') ? { statusCode: 503, body: {} } : null,
+    expectedStatus: 422
+  });
+  assert.equal(llm.requests, 0);
+  assert.equal(response.json.feedback.code, 'semanticPlanContextIncomplete');
+  assert.deepEqual(response.json.feedback.params.domainNames, ['AssetNetwork']);
+  assert.equal(response.json.diagnostics.mcp.semanticContext.complete, false);
+  assert.equal(response.json.feedback.params.reason, 'missingDomain');
+});
+
+test('semantic plan addressed related classes share confirmed prompt and validator paths', async (t) => {
+  const { intent, llm, mock, response } = await planAssetNetwork(t, {
+    classes: ['Other', 'Padding', 'Asset', 'Network'].map((name) => ({ name })),
+    domains: [{ name: 'AssetNetwork', source: 'Asset', destination: 'Network', active: true }]
+  });
   assert.equal(response.json.semanticPlan.blocks[1].resultContract.dependencyPaths[0].domain, 'AssetNetwork');
-  assert.equal(response.json.diagnostics.mcp.classLookups.filter((item) => item.status === 'found').length, 2);
+  assert.deepEqual(response.json.diagnostics.mcp.requiredClassNames, ['Asset', 'Network']);
+  assert.equal(response.json.diagnostics.mcp.classCatalog.complete, true);
+  assert.equal(mock.requests.some(({ pathname }) => /\/classes\/(Asset|Network)$/.test(pathname)), false);
   const userMessages = llm.lastRequest.messages.filter((item) => item.role === 'user');
   assert.equal(userMessages.length, 2);
   const promptContext = JSON.parse(userMessages[0].content).mcpContext;
@@ -1169,6 +1195,65 @@ test('semantic plan addressed related classes share confirmed prompt and validat
   assert.deepEqual(payload.relationPaths, response.json.diagnostics.mcp.relationPaths);
   assert.equal(payload.relationHints.domains[0].name, 'AssetNetwork');
   assert.equal(llm.requests, 1);
+});
+
+test('semantic plan pages the complete catalog and resolves a late inherited domain without unrelated details', async (t) => {
+  const catalogPageSize = 150;
+  const classes = [
+    ...Array.from({ length: 351 }, (_, i) => ({ name: `Unrelated${i}` })),
+    { name: 'PrivateClass', _can_read: false },
+    { name: 'Asset' }, { name: 'Infrastructure', prototype: true }, { name: 'Network', parent: 'Infrastructure' }
+  ];
+  const domains = [
+    ...Array.from({ length: 601 }, (_, i) => ({ name: `Unused${i}`, source: 'Unrelated0', destination: 'Unrelated1' })),
+    { name: 'PrivateDomain', source: 'Asset', destination: 'Network', permissions: { _can_read: false } },
+    { name: 'SecondaryLink', source: 'Asset', destination: 'Network' },
+    { name: 'AssetNetwork', source: 'Asset', destination: 'Infrastructure' }
+  ];
+  const { llm, mock, response } = await planAssetNetwork(t, { classes, domains, catalogPageSize });
+  for (const [kind, rows] of Object.entries({ classes, domains })) {
+    const pages = mock.requests.filter(({ pathname }) => pathname === `/cmdbuild/services/rest/v3/${kind}`);
+    let start = 0;
+    for (const { search } of pages) {
+      assert.ok(start < rows.length, `unexpected extra ${kind} page`);
+      const params = new URLSearchParams(search);
+      assert.equal(params.get('detailed'), 'true', kind);
+      assert.equal(Number(params.get('start')), start, kind);
+      const limit = Number(params.get('limit'));
+      assert.ok(Number.isInteger(limit) && limit > 0, kind);
+      start += Math.min(limit, catalogPageSize, rows.length - start);
+    }
+    assert.equal(start, rows.length, kind);
+  }
+  const details = mock.requests.map(({ pathname }) => pathname.replace('/cmdbuild/services/rest/v3/', ''))
+    .filter((path) => /^(classes|domains)\/[^/]+(\/attributes)?$/.test(path));
+  assert.deepEqual(details.sort(), [
+    'classes/Asset/attributes', 'classes/Cst_QueryTemplate', 'classes/Network/attributes',
+    'domains/AssetNetwork', 'domains/SecondaryLink'
+  ]);
+
+  const mcp = response.json.diagnostics.mcp;
+  const { catalog } = mcp;
+  assert.equal(catalog.classes, classes.length - 1);
+  assert.equal(catalog.domains, domains.length - 1);
+  assert.equal(catalog.matchedClasses, 2);
+  assert.equal(catalog.selectedClasses, 2);
+  assert.equal(catalog.selectedDomains, 2);
+  assert.equal(catalog.source, 'cmdbuild');
+  assert.ok(Number.isFinite(catalog.elapsedMs) && catalog.elapsedMs >= 0);
+  assert.equal(catalog.maxContextBytes, 32768);
+  assert.ok(catalog.contextBytes > 0 && catalog.contextBytes <= catalog.maxContextBytes);
+  assert.equal(catalog.contextBytes, mcp.semanticContext.serializedBytes);
+  assert.deepEqual(response.json.semanticPlan.blocks[1].resultContract.dependencyPaths, [{
+    comparisonBlockId: 'b0', sourceClass: 'Asset', targetClass: 'Network', domain: 'AssetNetwork', direction: 'source'
+  }]);
+  assert.equal(llm.requests, 1);
+  const payload = JSON.parse(llm.lastRequest.messages.at(-2).content).mcpContext.data;
+  assert.deepEqual(payload.classes.map(({ name }) => name).sort(), ['Asset', 'Network']);
+  assert.deepEqual(payload.relationHints.domains.map(({ name }) => name).sort(), ['AssetNetwork', 'SecondaryLink']);
+  assert.ok(payload.relationPaths.some((path) => path.domain === 'AssetNetwork' && path.direction === 'source'
+    && path.sourceClass === 'Asset' && path.targetClass === 'Network' && path.targetRoot === 'Infrastructure'));
+  assert.doesNotMatch(JSON.stringify(payload), /Unrelated|Unused|PrivateClass|PrivateDomain|PrivateValue/);
 });
 
 test('semantic plan evicts dense optional graph but rejects genuine required byte overflow before LiteLLM', async (t) => {
@@ -1205,8 +1290,9 @@ test('semantic plan evicts dense optional graph but rejects genuine required byt
   const diagnostics = response.json.diagnostics.mcp;
   assert.equal(diagnostics.semanticContext.complete, true);
   assert.ok(diagnostics.semanticContext.serializedBytes <= 32768);
-  assert.ok(diagnostics.excludedOptionalClassNames.length > 0, JSON.stringify(diagnostics));
+  assert.ok(diagnostics.catalog.matchedClasses > diagnostics.catalog.selectedClasses);
   const selected = new Set(diagnostics.contextClassNames);
+  assert.equal(diagnostics.catalog.selectedClasses, selected.size);
   assert.ok(diagnostics.relationPaths.every((path) => selected.has(path.sourceClass) && selected.has(path.targetClass)));
   const reference = JSON.parse(llm.lastRequest.messages.at(-2).content).mcpContext;
   const payload = reference.data;
@@ -1220,24 +1306,38 @@ test('semantic plan evicts dense optional graph but rejects genuine required byt
   assert.equal(overflow.statusCode, 422, overflow.body);
   assert.equal(overflow.json.errors[0].reason, 'maxContextBytes');
   assert.equal(llm.requests, 1, 'genuine required overflow must stop before LiteLLM');
+  assert.ok(diagnostics.excludedOptionalClassNames.length > 0, JSON.stringify(diagnostics.catalog));
+  assert.equal(diagnostics.semanticContext.excludedOptionalCount, diagnostics.excludedOptionalClassNames.length);
+  assert.ok(diagnostics.excludedOptionalClassNames.every((name) => !selected.has(name)));
 });
 
-test('semantic plan directly resolves an explicit class beyond the bounded catalog and sends its fields to LiteLLM', async (t) => {
+test('semantic plan ignores obsolete MCP count limits but enforces the required context byte budget', async (t) => {
   const className = 'Technical_Network';
+  const bothIntent = objectFlowIntentFromText('', { blocks: ['OtherClass', className].map((name, index) => ({
+    id: `b${index}`, name, entities: `класс "${name}"`, algorithm: `Выбрать карточки класса "${name}".`,
+    expectedResult: `Карточки класса "${name}".`, uses: []
+  })) });
+  const bothPlan = semanticPlanForIntent(bothIntent, { outputClass: className });
+  bothPlan.blocks[0].resultContract.outputClass = 'OtherClass';
   const llm = await startLiteLlmStub(t, { responses: [{ version: 1, blocks: [{
     id: 'block-1', name: 'Networks', summary: 'Networks', dependencies: [],
     resultContract: { outputKind: 'sourceCards', outputClass: className }, warnings: []
-  }], warnings: [] }] });
+  }], warnings: [] }, bothPlan] });
   const mock = await startMockCmdbuild(t, {
     classes: [{ name: 'OtherClass', description: className, _description_translation: 'Other localized' }, { name: className, description: 'Networks' }, { name: 'Oversized_Asset', description: 'Large metadata' }],
+    responseOverride(url) {
+      if (url.pathname.endsWith('/classes/Denied_Network')) return { statusCode: 403, body: { success: false } };
+      if (url.pathname.endsWith('/classes/Failed_Network')) return { statusCode: 503, body: { success: false } };
+    },
     attributesByClass: {
+      OtherClass: [{ name: 'OtherValue', type: 'string', _can_read: true }],
       [className]: [{ name: 'NetworkValue', type: 'string', _can_read: true }],
       Oversized_Asset: [{ name: 'ImportantField', description: 'x'.repeat(40 * 1024), type: 'string', _can_read: true }]
     },
     configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
       RuntimeConfigJson: JSON.stringify({ assistant: {
         llm: { enabled: true, baseUrl: llm.origin, model: 'unit-test-model' },
-        mcp: { maxClasses: 1, timeoutMs: 10000, maxContextBytes: 32768 }
+        mcp: { maxClasses: 1, maxCandidateClasses: 1, maxDomains: 1, maxRelationDomains: 1, timeoutMs: 10000, maxContextBytes: 32768 }
       } }) }]
   });
   const backendPort = await freePort();
@@ -1253,24 +1353,23 @@ test('semantic plan directly resolves an explicit class beyond the bounded catal
   }, { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token });
   assert.equal(response.statusCode, 200, response.body);
   assert.equal(response.json.semanticPlan.blocks[0].resultContract.outputClass, className);
-  assert.ok(mock.requests.some((item) => item.pathname === `/cmdbuild/services/rest/v3/classes/${className}`));
+  assert.equal(mock.requests.some((item) => item.pathname === `/cmdbuild/services/rest/v3/classes/${className}`), false);
   assert.ok(mock.requests.some((item) => item.pathname === `/cmdbuild/services/rest/v3/classes/${className}/attributes`));
   assert.ok(llm.lastRequest.messages.some((item) => item.content.includes('NetworkValue')));
-  assert.equal(response.json.diagnostics.mcp.classLookups[0].status, 'found');
+  assert.deepEqual(response.json.diagnostics.mcp.requiredClassNames, [className]);
   assert.equal(response.json.diagnostics.mcp.semanticContext.complete, true);
-  const incomplete = await requestJson('POST', `${origin}/cmdbuild/custom-api/assistant/object-flow/semantic-plan`, {
-    templateCode: '', baseSpecHash: '', currentSpec: { version: 1, steps: [], result: { tables: [] } },
-    intent: objectFlowIntentFromText(`Выбрать карточки класса "OtherClass and ${className}".`, {
-      name: 'Both networks', entities: `класс "OtherClass and ${className}"`, expectedResult: 'Карточки обоих классов.'
-    })
+  const both = await requestJson('POST', `${origin}/cmdbuild/custom-api/assistant/object-flow/semantic-plan`, {
+    templateCode: '', baseSpecHash: '', currentSpec: { version: 1, steps: [], result: { tables: [] } }, intent: bothIntent
   }, { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token });
-  assert.equal(incomplete.statusCode, 422, incomplete.body);
-  assert.equal(incomplete.json.errors[0].kind, 'semanticPlanContextIncomplete');
-  assert.equal(incomplete.json.errors[0].reason, 'maxClasses');
-  assert.equal(incomplete.json.errors[0].requiredCount, 2);
-  assert.equal(incomplete.json.feedback.code, 'semanticPlanContextIncomplete');
-  assert.equal(incomplete.json.feedback.params.settingPath, 'assistant.mcp.maxClasses');
-  assert.equal(llm.requests, 1, 'required context overflow must stop before LiteLLM');
+  assert.equal(both.statusCode, 200, both.body);
+  assert.deepEqual(both.json.semanticPlan.blocks.map(({ resultContract }) => resultContract.outputClass), ['OtherClass', className]);
+  assert.equal(both.json.diagnostics.mcp.semanticContext.complete, true);
+  assert.equal(both.json.diagnostics.mcp.semanticContext.requiredCount, 2);
+  assert.deepEqual(both.json.diagnostics.mcp.requiredClassNames, ['OtherClass', className]);
+  const fields = JSON.parse(llm.lastRequest.messages.at(-2).content).mcpContext.data.classFields;
+  assert.deepEqual(fields.map(({ className, attributes }) => [className, attributes.map(({ name }) => name)]).sort(),
+    [['OtherClass', ['OtherValue']], [className, ['NetworkValue']]]);
+  assert.equal(llm.requests, 2);
   const tooLarge = await requestJson('POST', `${origin}/cmdbuild/custom-api/assistant/object-flow/semantic-plan`, {
     templateCode: '', baseSpecHash: '', currentSpec: { version: 1, steps: [], result: { tables: [] } },
     intent: objectFlowIntentFromText('Выбрать все карточки класса Oversized_Asset.', {
@@ -1278,23 +1377,35 @@ test('semantic plan directly resolves an explicit class beyond the bounded catal
     })
   }, { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token });
   assert.equal(tooLarge.statusCode, 422, tooLarge.body);
+  assert.equal(tooLarge.json.errors[0].kind, 'semanticPlanContextIncomplete');
   assert.equal(tooLarge.json.errors[0].reason, 'maxContextBytes');
+  assert.equal(tooLarge.json.errors[0].requiredCount, 1);
+  assert.equal(tooLarge.json.feedback.code, 'semanticPlanContextIncomplete');
   assert.equal(tooLarge.json.feedback.params.settingPath, 'assistant.mcp.maxContextBytes');
-  assert.equal(llm.requests, 1, 'required byte overflow must stop before LiteLLM');
-  const rejected = await requestJson('POST', `${origin}/cmdbuild/custom-api/assistant/object-flow/semantic-plan`, {
-    templateCode: '', baseSpecHash: '', currentSpec: { version: 1, steps: [], result: { tables: [] } },
-    intent: objectFlowIntentFromText('Выбрать все карточки класса Missing_Network.', {
-      name: 'Networks', entities: 'класс Missing_Network', expectedResult: 'Список карточек класса Missing_Network.'
-    })
-  }, { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token });
-  assert.equal(rejected.statusCode, 422, rejected.body);
-  assert.equal(rejected.json.errors[0].reason, 'descriptionUnverified');
-  assert.equal(rejected.json.errors[0].lookup.statusCode, 404);
-  assert.equal(rejected.json.errors[0].lookup.status, 'nameNotFound');
-  assert.ok(rejected.json.diagnostics.mcp.classCatalog);
-  assert.ok(rejected.json.diagnostics.mcp.limits.some((item) => item.limitName === 'maxClasses' && item.limitHit));
-  assert.doesNotMatch(rejected.json.feedback.causes[0].message, /class Code/);
-  assert.equal(llm.requests, 1, 'unverified class is rejected before invoking LiteLLM');
+  assert.equal(llm.requests, 2, 'required byte overflow must stop before LiteLLM');
+  for (const [name, statusCode, lookupStatus, reason] of [
+    ['Missing_Network', 404, 'nameNotFound', 'absent'],
+    ['Denied_Network', 403, 'permission', 'permission'],
+    ['Failed_Network', 503, 'incomplete', 'incomplete']
+  ]) {
+    const rejected = await requestJson('POST', `${origin}/cmdbuild/custom-api/assistant/object-flow/semantic-plan`, {
+      templateCode: '', baseSpecHash: '', currentSpec: { version: 1, steps: [], result: { tables: [] } },
+      intent: objectFlowIntentFromText(`Выбрать все карточки класса ${name}.`, {
+        name: 'Networks', entities: `класс ${name}`, expectedResult: `Список карточек класса ${name}.`
+      })
+    }, { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token });
+    assert.equal(rejected.statusCode, 422, rejected.body);
+    const [error] = rejected.json.errors;
+    assert.equal(error.kind, 'semanticPlanClassUnavailable');
+    assert.equal(error.reason, reason);
+    assert.equal(error.lookup.statusCode, statusCode);
+    assert.equal(error.lookup.status, lookupStatus);
+    assert.equal(rejected.json.diagnostics.mcp.classCatalog.complete, true);
+    assert.equal(rejected.json.diagnostics.mcp.classCatalog.total, 3);
+    assert.equal(rejected.json.diagnostics.mcp.limits.some((item) => item.limitName === 'maxClasses' && item.limitHit), false);
+    assert.doesNotMatch(rejected.json.feedback.causes[0].message, /class Code/);
+    assert.equal(llm.requests, 2, `${name} must be rejected before invoking LiteLLM`);
+  }
 });
 
 test('D2 mapping timeout identifies the deterministic mapping phase', async (t) => {
@@ -4324,8 +4435,240 @@ test('Extraction preview materializes all readable direct attributes for its sel
   assert.equal(table.cellMeta[0].PortalUrl.autoHref, 'https://portal.example/widgets/41');
   assert.equal(table.rows[0].UnsafeUrl, 'javascript:alert(1)');
   assert.equal(table.cellMeta[0].UnsafeUrl.autoHref, undefined);
-  assert.equal(mock.requests.some((item) => item.pathname.endsWith('/classes/Widget/cards/41')), true);
+  assert.equal(mock.requests.some((item) => item.pathname.endsWith('/classes/Widget/cards/41')), false);
   assert.equal(backend.exitCode, null);
+});
+
+async function extractionFixture(t, options, customSpec) {
+  const mock = await startMockCmdbuild(t, {
+    classes: [{ _id: 1, name: 'Widget', active: true }],
+    attributesByClass: { Widget: [
+      { name: 'Id', type: 'long', _can_read: true },
+      { name: 'Class', type: 'string', _can_read: true },
+      { name: 'Code', type: 'string', _can_read: true },
+      { name: 'SerialNumber', type: 'string', _can_read: true },
+      { name: 'PrivateField', type: 'string', _can_read: false }
+    ] },
+    ...options
+  });
+  const port = await freePort();
+  await startBackend(t, port, mock.origin);
+  const origin = `http://127.0.0.1:${port}`;
+  const cookie = testCmdbuildAuthorizationCookie('extraction-preview');
+  const csrf = await requestJson('GET', `${origin}/cmdbuild/custom-api/csrf`, undefined, { cookie });
+  const headers = { cookie, origin, 'x-cmdbdynamicpages-csrf': csrf.json.token };
+  const spec = customSpec || {
+    version: 1,
+    steps: [
+      { type: 'selectCards', as: 'widgets', className: 'Widget', columns: ['Code'] },
+      { type: 'filterRows', from: 'widgets', as: 'selected', filters: [{ column: 'Code', op: 'startsWith', value: 'W-' }] }
+    ],
+    result: { tables: [{ name: 'widgets', columns: ['Code'] }, { name: 'selected', columns: ['Code'] }] }
+  };
+  const path = `${origin}/cmdbuild/custom-api/draft/preview?maxRows=10000&includeDiagrams=false`;
+  return {
+    requests: mock.requests,
+    preview: (extract = true, maxRestCalls) => requestJson('POST',
+      (extract ? `${path}&extractionSource=selected` : path) + (maxRestCalls ? `&maxRestCalls=${maxRestCalls}` : ''),
+      { template: { code: 'ExtractionReads', spec }, params: {} }, headers, 15000)
+  };
+}
+
+test('Extraction preview reuses 4257 selected cards in fewer than 20 REST calls without widening other tables', async (t) => {
+  const cards = Array.from({ length: 4257 }, (_, i) => ({
+    _id: i + 1, Code: `W-${i + 1}`, SerialNumber: i ? `SN-${i + 1}` : null
+  }));
+  const { requests, preview } = await extractionFixture(t, { cardsByClass: { Widget: cards } });
+  const start = requests.length;
+  const response = await preview();
+  assert.equal(response.statusCode, 200, response.json?.message);
+  const { limits, tables: [source, selected] } = response.json.result;
+  assert.equal(selected.rows.length, 4257);
+  assert.equal(selected.truncated, false);
+  assert.deepEqual(selected.columns, ['Code', 'SerialNumber']);
+  assert.equal(selected.rows[0].SerialNumber, '');
+  assert.equal(selected.rows.at(-1).SerialNumber, 'SN-4257');
+  assert.deepEqual(source.columns, ['Code']);
+  assert.deepEqual(source.rows[0], { Code: 'W-1' });
+  const reads = requests.slice(start);
+  assert.equal(reads.filter(({ pathname }) => pathname.endsWith('/classes/Widget/cards')).length, 5);
+  assert.equal(reads.some(({ pathname }) => pathname.includes('/classes/Widget/cards/')), false);
+  assert.ok(limits.restCalls < 20, `execution REST: ${limits.restCalls}`);
+  assert.ok(reads.length < 20, `total REST: ${reads.length}`);
+  t.diagnostic(`4257 cards: ${limits.restCalls} execution REST, ${reads.length} total REST`);
+});
+
+test('Extraction preview batches only incomplete selected cards and respects attribute permissions', async (t) => {
+  const { preview, requests } = await extractionFixture(t, {
+    cardsByClass: { Widget: [
+      { _id: 11, Code: 'W-11' },
+      { _id: 12, Code: 'W-12', SerialNumber: 'SN-12' },
+      { _id: 13, Code: 'W-13' },
+      { _id: 14, Code: 'OTHER' }
+    ] },
+    responseOverride(url) {
+      if (!url.pathname.endsWith('/classes/Widget/cards') || !url.searchParams.has('filter')) return;
+      return { statusCode: 200, body: { data: [
+        { _id: 13, SerialNumber: 'SN-13', PrivateField: 'not-readable' },
+        { _id: 11, Code: 'changed-after-selection', SerialNumber: 'SN-11' },
+        { _id: 12, SerialNumber: 'outside-batch-id-12' }
+      ] } };
+    }
+  });
+  const ordinary = await preview(false);
+  assert.equal(ordinary.statusCode, 200, ordinary.body);
+  assert.deepEqual(ordinary.json.result.tables[1].columns, ['Code']);
+  assert.equal(requests.some(({ search }) => new URLSearchParams(search).has('filter')), false);
+  const response = await preview();
+  assert.equal(response.statusCode, 200, response.body);
+  const selected = response.json.result.tables[1];
+  assert.deepEqual(selected.columns, ['Code', 'SerialNumber']);
+  assert.deepEqual(selected.rows, [11, 12, 13].map((id) => ({ Code: `W-${id}`, SerialNumber: `SN-${id}` })));
+  assert.doesNotMatch(response.body, /not-readable|outside-batch-id-12/);
+  const batches = requests.filter(({ pathname, search }) => pathname.endsWith('/classes/Widget/cards') && new URLSearchParams(search).has('filter'));
+  assert.equal(batches.length, 1);
+  const query = new URLSearchParams(batches[0].search);
+  assert.deepEqual(JSON.parse(query.get('filter')), { attribute: { or: ['11', '13'].map((id) => ({
+    simple: { attribute: 'Id', operator: 'equal', value: [id] }
+  })) } });
+  assert.equal(query.get('limit'), '2');
+  assert.equal(query.get('attributes'), 'SerialNumber');
+  assert.equal(requests.some(({ pathname }) => pathname.includes('/classes/Widget/cards/')), false);
+});
+
+test('Extraction preview pages a short Id batch by actual rows with the same filter and REST budget', async (t) => {
+  const details = [
+    { _id: 14, SerialNumber: 'SN-14' }, { _id: '11', SerialNumber: null }, { _id: 13, SerialNumber: 'SN-13' }
+  ];
+  let withTotal = true;
+  const { preview, requests } = await extractionFixture(t, {
+    cardsByClass: { Widget: [
+      { _id: 11, Code: 'W-11' }, { _id: 12, Code: 'W-12', SerialNumber: null },
+      { _id: 13, Code: 'W-13' }, { _id: 14, Code: 'W-14' }
+    ] },
+    responseOverride(url) {
+      if (!url.pathname.endsWith('/classes/Widget/cards') || !url.searchParams.has('filter')) return;
+      const start = Number(url.searchParams.get('start'));
+      return { statusCode: 200, body: { data: paginate(url, details, 2),
+        meta: { start, ...(withTotal && !start ? { total: '3' } : {}) } } };
+    }
+  });
+  let restCalls;
+  for (withTotal of [true, false]) {
+    const before = requests.length;
+    const response = await preview();
+    assert.equal(response.statusCode, 200, response.body);
+    const { tables, limits } = response.json.result;
+    restCalls = limits.restCalls;
+    assert.deepEqual(tables[1].rows.map(({ Code, SerialNumber }) => [Code, SerialNumber]), [
+      ['W-11', ''], ['W-12', ''], ['W-13', 'SN-13'], ['W-14', 'SN-14']
+    ]);
+    const reads = requests.slice(before).filter(({ pathname }) => pathname.includes('/classes/Widget/cards'));
+    assert.equal(reads.length, 3);
+    const pages = reads.slice(1).map(({ search }) => new URLSearchParams(search));
+    assert.deepEqual(pages.map((query) => [Number(query.get('start')), query.get('limit'), query.get('attributes')]),
+      [[0, '3', 'SerialNumber'], [2, '1', 'SerialNumber']]);
+    assert.deepEqual(JSON.parse(pages[0].get('filter')).attribute.or.map(({ simple }) => simple.value[0]), ['11', '13', '14']);
+    assert.equal(pages[1].get('filter'), pages[0].get('filter'));
+  }
+  const before = requests.length;
+  const limited = await preview(true, restCalls - 1);
+  assert.equal(limited.statusCode, 422, limited.body);
+  assert.equal(limited.json.diagnostics.limits[0].limitName, 'maxRestCalls');
+  assert.equal(limited.json.result.tables, undefined);
+  assert.equal(requests.slice(before).filter(({ pathname }) => pathname.includes('/classes/Widget/cards')).length, 2);
+});
+
+test('Extraction preview rejects incomplete or inconsistent Id pages without partial rows or wider reads', async (t) => {
+  const first = { _id: 11, SerialNumber: 'private-first' };
+  const last = { _id: 12, SerialNumber: 'private-last' };
+  let next;
+  const { preview, requests } = await extractionFixture(t, {
+    cardsByClass: { Widget: [{ _id: 11, Code: 'W-11' }, { _id: 12, Code: 'W-12' }] },
+    responseOverride(url) {
+      if (!url.pathname.endsWith('/classes/Widget/cards') || !url.searchParams.has('filter')) return;
+      return { statusCode: 200, body: url.searchParams.has('start') ? next : { data: [first], meta: { total: 2 } } };
+    }
+  });
+  for (next of [
+    { data: [] }, { data: [{ ...first, _id: '11' }] }, { data: [{ ...last, _id: 99 }] },
+    { data: [{ ...last, _type: 'Wrong' }] }, { data: [{ SerialNumber: 'private-invalid' }] },
+    { data: [last], meta: { total: 3 } }, { data: [last], meta: { start: 0 } },
+    { data: [last], success: false }
+  ]) {
+    const before = requests.length;
+    const response = await preview();
+    assert.equal(response.statusCode, 422, response.body);
+    assert.equal(response.json.code, 'extraction_cards_incomplete');
+    assert.match(response.json.message, /extraction/i);
+    assert.equal(response.json.diagnostics.limits[0].reason, 'completeness_unconfirmed');
+    assert.equal(response.json.result.tables, undefined);
+    assert.doesNotMatch(response.body, /private-/);
+    const reads = requests.slice(before).filter(({ pathname }) => pathname.includes('/classes/Widget/cards'));
+    assert.equal(reads.length, 3);
+    const filter = new URLSearchParams(reads[1].search).get('filter');
+    assert.ok(filter);
+    assert.equal(new URLSearchParams(reads[2].search).get('filter'), filter);
+  }
+});
+
+test('Extraction preview does not retry denied batch reads or return partial data', async (t) => {
+  const { preview, requests } = await extractionFixture(t, {
+    cardsByClass: { Widget: [{ _id: 11, Code: 'W-11' }, { _id: 12, Code: 'W-12' }] },
+    responseOverride(url) {
+      if (url.pathname.endsWith('/classes/Widget/cards') && url.searchParams.has('filter')) {
+        return { statusCode: 403, body: { message: 'denied' } };
+      }
+    }
+  });
+  const response = await preview();
+  assert.equal(response.statusCode, 403, response.body);
+  assert.equal(response.json.result.tables, undefined);
+  assert.equal(requests.filter(({ pathname }) => pathname.endsWith('/classes/Widget/cards')).length, 2);
+  assert.equal(requests.some(({ pathname }) => pathname.includes('/classes/Widget/cards/')), false);
+});
+
+test('Extraction preview rejects unreadable source cards without a second read', async (t) => {
+  const { preview, requests } = await extractionFixture(t, {
+    cardsByClass: { Widget: [{ _id: 11, Code: 'W-11', SerialNumber: 'restricted-card', _can_read: false }] }
+  });
+  const response = await preview();
+  assert.equal(response.statusCode, 403, response.body);
+  assert.doesNotMatch(response.body, /restricted-card/);
+  assert.equal(requests.filter(({ pathname }) => pathname.includes('/classes/Widget/cards')).length, 1);
+});
+
+test('Extraction preview batches relation endpoints by class and preserves repeated rows and source columns', async (t) => {
+  const { preview, requests } = await extractionFixture(t, {
+    classes: [{ name: 'Widget', active: true }, { name: 'Part', active: true }],
+    attributesByClass: { Part: [{ name: 'Label', type: 'string', _can_read: true }] },
+    cardsByClass: {
+      Widget: [{ _id: 11, Code: 'W-11', SerialNumber: 'SN-11' }],
+      Part: [{ _id: 11, Code: 'P-11', Label: 'first' }, { _id: 12, Code: 'P-12', Label: 'second' }]
+    },
+    relationsByCard: {
+      'Widget:11': [12, 11, 12].map((id, index) => ({
+        _id: index + 1, domain: 'HasPart', _direction: 'direct',
+        _sourceType: 'Widget', _sourceId: 11, _destinationType: 'Part', _destinationId: id
+      }))
+    }
+  }, {
+    version: 1,
+    steps: [
+      { type: 'selectCards', as: 'widgets', className: 'Widget', columns: ['Code'] },
+      { type: 'expandRelations', as: 'selected', from: 'widgets', domain: 'HasPart', targetClass: 'Part', fetchRelated: false }
+    ],
+    result: { tables: [{ name: 'selected', columns: ['RelationId', 'Source_SerialNumber'] }] }
+  });
+  const response = await preview();
+  assert.equal(response.statusCode, 200, response.body);
+  const table = response.json.result.tables[0];
+  assert.deepEqual(table.rows.map((row) => [row.RelationId, row.Source_SerialNumber, row.Code, row.Label]), [
+    [1, 'SN-11', 'P-12', 'second'], [2, 'SN-11', 'P-11', 'first'], [3, 'SN-11', 'P-12', 'second']
+  ]);
+  const parts = requests.filter(({ pathname }) => pathname.includes('/classes/Part/cards'));
+  assert.equal(parts.length, 1);
+  assert.equal(new URLSearchParams(parts[0].search).get('limit'), '2');
 });
 
 test('relation result tables normalize typed fields by related card class and reuse attribute metadata', async (t) => {
@@ -4450,17 +4793,10 @@ test('all relation execution paths use the shared runtime per-card limit', async
           _direction: 'direct'
         }
       ]
-    },
-    configCards: [{
-      _id: 1,
-      Code: 'Cst_QueryTool',
-      RootCode: 'Cst_QueryTool',
-      Active: true,
-      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRelationsPerCardDefault: 1, maxRelationsPerCardMax: 4 } })
-    }]
+    }
   });
   const backendPort = await freePort();
-  const backend = await startBackend(t, backendPort, mock.origin);
+  const backend = await startBackend(t, backendPort, mock.origin, { CMDP_REPORT_RELATIONS_CAP: '1' });
   const backendOrigin = `http://127.0.0.1:${backendPort}`;
   const cookie = 'CMDBuild-Authorization=relation-limit-token';
   const csrf = await requestJson('GET', `${backendOrigin}/cmdbuild/custom-api/csrf`, undefined, { cookie });
@@ -4486,10 +4822,11 @@ test('all relation execution paths use the shared runtime per-card limit', async
   assert.deepEqual(targets.rows.map((row) => row.Value), ['one']);
   assert.equal(targets.truncated, true);
   const relationTrace = preview.json.result.trace.find((item) => item.as === 'targets');
-  assert.ok(relationTrace.limitDiagnostics.some((item) => item.limitName === 'maxRelationsPerCard'));
+  assert.ok(relationTrace.limitDiagnostics.some((item) => item.limitName === 'maxRelationsPerCard' &&
+    item.configuredLimit === 1 && item.returned === 1 && item.limitHit && item.truncated));
   const relationRead = mock.requests.find((item) => item.pathname === '/cmdbuild/services/rest/v3/classes/Source/cards/11/relations');
   assert.ok(relationRead, JSON.stringify(mock.requests));
-  assert.equal(new URLSearchParams(relationRead.search).get('limit'), '2');
+  assert.equal(new URLSearchParams(relationRead.search).get('limit'), '1');
   assert.equal(backend.exitCode, null);
 });
 
@@ -7499,7 +7836,7 @@ test('runtime permissionOnly cache bypasses unconfirmed probes and never returns
   const templatePath = '/cmdbuild/services/rest/v3/classes/Cst_QueryTemplate/cards';
   const mock = await startMockCmdbuild(t, {
     templates: [templateCard(code, spec)],
-    armCards: [{ _id: 501, Code: 'PERMITTED-ARM' }],
+    confirmArmTotal: true, armCards: [{ _id: 501, Code: 'PERMITTED-ARM' }],
     responseOverride(url, req) {
       const token = req.headers['cmdbuild-authorization'];
       if (url.pathname === '/cmdbuild/services/rest/v3/sessions/current') {
@@ -8303,7 +8640,7 @@ test('large-table publication accepts exactly 10000 projected rows and retains t
   }, headers);
   const limits = assertSnapshotLimitError(refresh, 'table_result_incomplete', {
     table: 'view', phase: 'rows', stepAlias: 'cards', stepType: 'selectCards',
-    limitName: 'maxSelectionScanRows', source: 'runtime-settings', configKey: 'maxPagedRows', rowLimitMode: 'paged', canUseLargeTable: false,
+    limitName: 'maxSelectionScanRows', source: 'runtime-settings', configKey: 'maxSelectionScanRowsDefault', rowLimitMode: 'paged', canUseLargeTable: false,
     unit: 'cards', effectiveLimit: 10000, observed: 10000, total: 10001, reason: 'limit_exceeded'
   });
   assert.deepEqual(limits.find((entry) => entry.limitName === 'maxSelectionScanRows').rowLimitCauses, ['pagedCeiling']);
@@ -8335,8 +8672,6 @@ test('large-table publication distinguishes relation totals, unconfirmed ends an
     templateCodeFilter: true,
     templates: [templateCard('ClampedRelationPage', relationSpec), templateCard('LargeTableMembershipBudget', budgetSpec)],
     armCards: [asset],
-    configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
-      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRelationsPerCardDefault: 1, maxRelationsPerCardMax: 1 } }) }],
     responseOverride(url) {
       if (url.pathname.endsWith('/classes/IS/cards')) {
         return { statusCode: 200, body: { data: [{ _id: 1, Code: 'IS-One' }], meta: { total: 1 } } };
@@ -8351,7 +8686,7 @@ test('large-table publication distinguishes relation totals, unconfirmed ends an
     }
   });
   const port = await freePort();
-  await startBackend(t, port, mock.origin);
+  await startBackend(t, port, mock.origin, { CMDP_REPORT_RELATIONS_CAP: '1' });
   const origin = `http://127.0.0.1:${port}`;
   const api = origin + '/cmdbuild/custom-api';
   const headers = { cookie: testCmdbuildAuthorizationCookie('editor'), origin };
@@ -8388,7 +8723,7 @@ test('large-table publication distinguishes relation totals, unconfirmed ends an
 
 test('publication row ceilings respect the independent scan maximum without an explicit scanLimit', async (t) => {
   for (const large of [true, false]) {
-    await t.test(large ? '11000 rows within the paged budget of 12000' : '3000 rows cannot override a scan maximum of 2000', async (t) => {
+    await t.test(large ? '11000 rows within the result cap of 12000' : 'a budget of 3000 cards cannot override a scan cap of 2000', async (t) => {
       const code = large ? 'RaisedPagedBudget' : 'OrdinaryScanMaximum';
       const total = large ? 11000 : 2500;
       const spec = publishSpec({
@@ -8401,8 +8736,8 @@ test('publication row ceilings respect the independent scan maximum without an e
       const { templateUrl, headers } = await startTemplateRace(t, code, {
         templates: [templateCard(code, spec)],
         configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
-          RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRowsMax: 3000,
-            maxSelectionScanRowsDefault: 10000, maxSelectionScanRowsMax: large ? 50000 : 2000 } }) }],
+          RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRowsMax: 1000,
+            maxSelectionScanRowsDefault: large ? 15000 : 3000 } }) }],
         responseOverride(url) {
           if (!url.pathname.endsWith('/classes/ARM/cards')) return;
           const offset = Number(url.searchParams.get('start') || 0);
@@ -8411,15 +8746,24 @@ test('publication row ceilings respect the independent scan maximum without an e
           fetched += data.length;
           return { statusCode: 200, body: { data, meta: { total } } };
         }
-      }, { CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '3000', CMDP_LARGE_TABLE_MAX_ROWS: '12000' });
+      }, { CMDP_REPORT_RESULT_CAP: '12000', CMDP_REPORT_SCAN_CAP: large ? '50000' : '2000' });
+      const config = await requestJson('GET', headers.origin + '/cmdbuild/custom-api/config?root=Cst_QueryTool', undefined, headers);
+      assert.equal(config.statusCode, 200, config.body);
+      const limits = config.json.config.runtimeConfig.executionLimits;
+      assert.equal(limits.maxRowsMax, 1000);
+      assert.equal(limits.maxSelectionScanRowsDefault, large ? 15000 : 2000);
+      assert.equal(limits.maxSelectionScanRowsMax, limits.maxSelectionScanRowsDefault);
+      assert.equal(limits.maxPagedRows, large ? 12000 : 2000);
+      assert.equal(limits.maxRowsDefault, limits.maxPagedRows);
       const response = await publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
       if (large) {
         assert.equal(response.statusCode, 200, response.body.slice(0, 1800));
         assert.equal(fetched, 11000);
       } else {
         assertSnapshotLimitError(response, 'table_result_incomplete', {
-          table: 'assets', stepAlias: 'assets', limitName: 'maxSelectionScanRows', source: 'runtime-settings',
-          configKey: 'maxSelectionScanRowsMax', effectiveLimit: 2000, observed: 2000, total: 2500
+          table: 'assets', phase: 'rows', stepAlias: 'assets', limitName: 'maxSelectionScanRows', source: 'runtime-settings',
+          configKey: 'maxSelectionScanRowsDefault', effectiveLimit: 2000, observed: 2000, total: 2500,
+          unit: 'cards', reason: 'limit_exceeded', limitHit: true, truncated: true
         });
         assert.equal(fetched, 2000);
       }
@@ -8487,7 +8831,7 @@ test('large-table publication and personal refresh distinguish selector scan and
   const { templateUrl, snapshotUrl, headers } = await startTemplateRace(t, code, {
     templates: [templateCard(code, spec)],
     configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
-      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxSelectionScanRowsDefault: 1 } }) }],
+      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRowsMax: 1, maxSelectionScanRowsDefault: 2 } }) }],
     responseOverride(url) {
       if (url.pathname.endsWith('/classes/routerG/cards')) return {
         statusCode: 200, body: { data: [{ _id: 1, Code: 'A', Description: 'Option A' }], meta: { total: selectorTotal } }
@@ -8532,10 +8876,8 @@ test('large-table publication reports only CMDBuild REST calls sent before the b
     result: { tables: [{ name: 'assets', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } }] }
   });
   const { mock, templateUrl, headers } = await startTemplateRace(t, code, {
-    templates: [templateCard(code, spec)],
-    configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
-      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault: 1 } }) }]
-  });
+    templates: [templateCard(code, spec)]
+  }, { CMDP_REPORT_REST_CAP: '1' });
   const start = mock.requests.length;
   const response = await publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
   const executionCalls = mock.requests.slice(start).filter(({ pathname }) =>
@@ -8592,15 +8934,13 @@ test('snapshot lookahead blocked by the REST budget identifies the budget and ke
   let incomplete = false;
   const { mock, templateUrl, snapshotUrl, headers } = await startTemplateRace(t, code, {
     templates: [templateCard(code, spec)],
-    configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
-      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault: 2 } }) }],
     responseOverride(url) {
       if (url.pathname.endsWith('/classes/ARM/cards')) return { statusCode: 200, body: {
         data: [{ _id: 501, Code: incomplete ? 'unconfirmed' : 'published' }],
         meta: incomplete ? { count: 1 } : { total: 1 }
       } };
     }
-  });
+  }, { CMDP_REPORT_REST_CAP: '2' });
   const publish = () => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
   const published = await publish();
   assert.equal(published.statusCode, 200, published.body);
@@ -8970,6 +9310,21 @@ for (const mode of ['shared', 'personal']) {
   });
 }
 
+// Deployment caps are fixed at startup. Read and attempt replacement against the same published revision.
+async function startLimitedSnapshotBackend(t, initial, redis, caps) {
+  const port = await freePort();
+  await startBackend(t, port, initial.mock.origin, { CMDBDYNAMICPAGES_ROOT: 'Cst_QueryTool', ...redis.env, ...caps });
+  const origin = `http://127.0.0.1:${port}`;
+  const cookie = initial.headers.cookie;
+  const csrf = await requestJson('GET', origin + '/cmdbuild/custom-api/csrf', undefined, { cookie });
+  assert.equal(csrf.statusCode, 200, csrf.body);
+  return {
+    headers: { origin, cookie, 'x-cmdbdynamicpages-csrf': csrf.json.token },
+    templateUrl: initial.templateUrl.replace(initial.headers.origin, origin),
+    snapshotUrl: initial.snapshotUrl.replace(initial.headers.origin, origin)
+  };
+}
+
 for (const mode of ['shared', 'personal']) {
   test(`snapshot selector and rows share the REST budget during Publish and ${mode} refresh`, async (t) => {
     const code = `SnapshotCombinedRestBudget_${mode}`;
@@ -8980,29 +9335,30 @@ for (const mode of ['shared', 'personal']) {
       } } }] },
       publish: { ...publishSpec().publish, refreshMode: mode, sharedRefreshAccepted: mode === 'shared' }
     });
-    const configCard = { _id: 1, Code: 'Cst_QueryTool', Active: true,
-      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault: 4 } }) };
-    const { mock, templateUrl, snapshotUrl, headers } = await startTemplateRace(t, code, {
+    const redis = await startSnapshotRedisFixture(t);
+    const original = await startTemplateRace(t, code, {
       templates: [templateCard(code, spec)],
-      configCards: [configCard],
       responseOverride(url) {
         if (!/\/classes\/(IS|ARM)\/cards$/.test(url.pathname)) return;
         return { statusCode: 200, body: { data: [{ _id: 51, Code: 'item', Description: 'Option' }], meta: { total: 1 } } };
       }
-    });
-    const publish = () => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
+    }, { ...redis.env, CMDP_REPORT_REST_CAP: '4' });
+    const { mock } = original;
+    const publish = ({ templateUrl, headers }) => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
     const readPhases = (start) => mock.requests.slice(start).flatMap(({ pathname }) =>
       /\/rest\/v3\/(classes(?:\/(?:IS|ARM)\/cards)?)\/?$/.exec(pathname)?.[1] || []);
-    const initial = await publish();
+    const initial = await publish(original);
     assert.equal(initial.statusCode, 200, initial.body);
     assert.deepEqual(readPhases(0), ['classes', 'classes/IS/cards', 'classes', 'classes/ARM/cards'], 'each phase fits in two requests');
-    const before = await requestJson('GET', snapshotUrl);
+    const before = await requestJson('GET', original.snapshotUrl);
+    assert.equal(before.statusCode, 200, before.body);
     const revision = before.json.cache.snapshotRevision;
-    configCard.RuntimeConfigJson = JSON.stringify({ executionLimits: { maxRestCallsDefault: 2 } });
-    const refresh = () => requestJson('POST', templateUrl + '/refresh-snapshot?cmdpTableShell=1', {
+    const limited = await startLimitedSnapshotBackend(t, original, redis, { CMDP_REPORT_REST_CAP: '2' });
+    assert.deepEqual((await requestJson('GET', limited.snapshotUrl)).json, before.json);
+    const refresh = () => requestJson('POST', limited.templateUrl + '/refresh-snapshot?cmdpTableShell=1', {
       expectedMode: mode, expectedSnapshotRevision: revision
-    }, headers);
-    for (const execute of [publish, refresh]) {
+    }, limited.headers);
+    for (const execute of [() => publish(limited), refresh]) {
       const start = mock.requests.length;
       const result = await execute();
       assert.equal(result.statusCode, 422, result.body);
@@ -9011,7 +9367,7 @@ for (const mode of ['shared', 'personal']) {
       const { table, phase, effectiveLimit, observed } = result.json.diagnostics.limits.find((item) => item.limitName === 'maxRestCalls');
       assert.deepEqual({ table, phase, effectiveLimit, observed }, { table: 'items', phase: 'rows', effectiveLimit: 2, observed: 2 });
       assert.deepEqual(readPhases(start), ['classes', 'classes/IS/cards'], 'rows may not start another CMDBuild request');
-      assert.deepEqual((await requestJson('GET', snapshotUrl)).json, before.json);
+      assert.deepEqual((await requestJson('GET', limited.snapshotUrl)).json, before.json);
     }
   });
 }
@@ -9028,11 +9384,9 @@ test('snapshot traversal keeps the reverse row visible when a smaller depth cap 
     publish: publishSpec().publish
   };
   const domains = [{ name: 'AssetLocation', source: 'ARM', destination: 'Location' }];
-  const configCard = { _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
-    RuntimeConfigJson: JSON.stringify({ executionLimits: { maxTraversalDepthMax: 2 } }) };
-  const { templateUrl, snapshotUrl, headers } = await startTemplateRace(t, code, {
+  const redis = await startSnapshotRedisFixture(t);
+  const original = await startTemplateRace(t, code, {
     templates: [templateCard(code, spec)],
-    configCards: [configCard],
     responseOverride(url) {
       if (url.pathname.endsWith('/rest/v3/domains')) {
         return { statusCode: 200, body: { data: domains, meta: { total: domains.length } } };
@@ -9040,20 +9394,22 @@ test('snapshot traversal keeps the reverse row visible when a smaller depth cap 
       const domain = domains.find(({ name }) => url.pathname.endsWith('/domains/' + name));
       if (domain) return { statusCode: 200, body: { data: domain } };
     }
-  });
-  const publish = () => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
-  const terminal = await publish();
+  }, { ...redis.env, CMDP_REPORT_TRAVERSAL_CAP: '2' });
+  const publish = ({ templateUrl, headers }) => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
+  const terminal = await publish(original);
   assert.equal(terminal.statusCode, 200, terminal.body);
-  const before = await requestJson('GET', snapshotUrl);
+  const before = await requestJson('GET', original.snapshotUrl);
+  assert.equal(before.statusCode, 200, before.body);
   const query = encodeURIComponent(JSON.stringify({ table: 'domains', op: 'rows', snapshotRevision: before.json.cache.snapshotRevision }));
-  const pageUrl = snapshotUrl.replace('/run?json=true', '/table-page?cmdpTable=' + query);
-  const page = await requestJson('GET', pageUrl);
+  const pageUrl = ({ snapshotUrl }) => snapshotUrl.replace('/run?json=true', '/table-page?cmdpTable=' + query);
+  const page = await requestJson('GET', pageUrl(original));
   assert.equal(page.statusCode, 200, page.body);
   assert.deepEqual(page.json.table.rows.map(({ Depth, Class, Domain, Direction }) => [Number(Depth), Class, Domain, Direction]), [
     [1, 'ARM', 'AssetLocation', 'source'], [2, 'Location', 'AssetLocation', 'destination']
   ]);
-  configCard.RuntimeConfigJson = JSON.stringify({ executionLimits: { maxTraversalDepthMax: 1 } });
-  const incomplete = await publish();
+  const limited = await startLimitedSnapshotBackend(t, original, redis, { CMDP_REPORT_TRAVERSAL_CAP: '1' });
+  assert.deepEqual((await requestJson('GET', limited.snapshotUrl)).json, before.json);
+  const incomplete = await publish(limited);
   assert.equal(incomplete.statusCode, 422, incomplete.body);
   assert.equal(incomplete.json.reason, 'table_result_incomplete', incomplete.body);
   const evidence = incomplete.json.diagnostics?.limits?.find((item) => item.limitName === 'maxTraversalDepth');
@@ -9062,8 +9418,8 @@ test('snapshot traversal keeps the reverse row visible when a smaller depth cap 
     source: 'runtime-settings', configKey: 'maxTraversalDepthMax', limitName: 'maxTraversalDepth', reason: 'limit_exceeded',
     unit: 'hops', requested: 2, effectiveLimit: 1, observed: 2, limitHit: true, truncated: true, timeout: false
   }, incomplete.body);
-  assert.deepEqual((await requestJson('GET', snapshotUrl)).json, before.json);
-  assert.deepEqual((await requestJson('GET', pageUrl)).json, page.json);
+  assert.deepEqual((await requestJson('GET', limited.snapshotUrl)).json, before.json);
+  assert.deepEqual((await requestJson('GET', pageUrl(limited))).json, page.json);
 });
 
 test('snapshot reader resolves relation targets past a partial catalog without swallowing denied detail reads', async (t) => {
@@ -9091,15 +9447,13 @@ test('snapshot reader resolves relation targets past a partial catalog without s
   const { mock, templateUrl, headers } = await startTemplateRace(t, code, {
     templates: [templateCard(code, spec)], classes: catalog,
     armCards: [{ _id: 501, Code: 'Source' }],
-    configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
-      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRelationsPerCardDefault: 2, maxRelationsPerCardMax: 3 } }) }],
     responseOverride(url) {
       if (url.pathname.endsWith('/classes/Target')) return { statusCode: detailStatus, body: { success: false } };
       if (url.pathname.endsWith('/ARM/cards/501/relations')) return {
         statusCode: 200, body: { data: relations, meta: { count: relations.length, total: relationTotal } }
       };
     }
-  });
+  }, { CMDP_REPORT_RELATIONS_CAP: '2' });
   const publish = () => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
   const complete = await publish();
   assert.equal(complete.statusCode, 200, complete.body);
@@ -9113,7 +9467,7 @@ test('snapshot reader resolves relation targets past a partial catalog without s
     limitName: 'maxRelationsPerCard', reason: 'completeness_unconfirmed', effectiveLimit: 2, observed: 2, unit: 'relations'
   });
   const relationRequests = mock.requests.filter(({ pathname }) => pathname.endsWith('/ARM/cards/501/relations'));
-  assert.deepEqual(relationRequests.map(({ search }) => new URLSearchParams(search).get('limit')), ['3', '3']);
+  assert.deepEqual(relationRequests.map(({ search }) => new URLSearchParams(search).get('limit')), ['2', '2']);
 
   detailStatus = 403;
   const start = mock.requests.length;
@@ -10726,11 +11080,11 @@ function transferReplacementSaveBody(prepared) {
 }
 
 test('general config save preserves execution limits and deployment defaults do not override Runtime settings', async (t) => {
+  const originalLimits = { maxRowsMax: 2000, maxSelectionScanRowsDefault: 30000, executionTimeoutMs: 45000 };
   const configCard = {
     _id: 42, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Description: 'Existing settings', Active: false,
     RuntimeConfigJson: JSON.stringify({
-      executionLimits: { maxRowsMax: 2000, maxRowsDefault: 600, maxClassesDefault: 17, maxRelationsPerCardMax: 321,
-        maxSelectionScanRowsDefault: 30000, maxSelectionScanRowsMax: 50000, maxRestCallsDefault: 110, maxRestCallsMax: 110 },
+      executionLimits: originalLimits,
       runtimeCache: { refreshCooldownSec: 180 },
       assistant: { llm: { maxTokens: 4096 } }
     })
@@ -10747,7 +11101,11 @@ test('general config save preserves execution limits and deployment defaults do 
       Object.assign(configCard, await readRequestJson(request));
       return { statusCode: 200, body: { data: configCard } };
     }
-  }, { CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '1800', CMDP_EXECUTION_MAX_SELECTION_SCAN_ROWS_ABSOLUTE: '30000' });
+  }, {
+    CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '1800', CMDP_LARGE_TABLE_MAX_ROWS: '12000',
+    CMDP_REPORT_SCAN_CAP: '50000', CMDP_REPORT_RESULT_CAP: '35000',
+    CMDP_REPORT_REST_CAP: '110', CMDP_REPORT_RELATIONS_CAP: '321', CMDP_REPORT_TRAVERSAL_CAP: '3'
+  });
   const configUrl = origin + '/cmdbuild/custom-api/config?root=Cst_QueryTool';
   const update = await requestJson('PUT', configUrl + '&scope=general', {
     active: true, runtimeConfig: { runtimeCache: { refreshCooldownSec: 240 }, executionLimits: { maxRowsMax: 1500 } }
@@ -10756,48 +11114,56 @@ test('general config save preserves execution limits and deployment defaults do 
   const { runtimeConfig, active, description } = update.json.config;
   assert.equal(active, false);
   assert.equal(description, 'Existing settings');
-  assert.equal(runtimeConfig.executionLimits.maxRowsMax, 2000);
-  assert.equal(runtimeConfig.executionLimits.maxRowsDefault, 600);
   assert.equal(runtimeConfig.assistant.llm.maxTokens, 4096);
   assert.equal(runtimeConfig.runtimeCache.refreshCooldownSec, 240);
-  assert.equal(JSON.parse(configCard.RuntimeConfigJson).executionLimits.maxRowsMax, 2000);
+  assert.deepEqual(JSON.parse(configCard.RuntimeConfigJson).executionLimits, originalLimits);
   const { reportExecutionCaps } = update.json;
-  const invalid = await requestJson('PUT', configUrl + '&scope=execution', {
-    runtimeConfig: { executionLimits: { maxRowsMax: reportExecutionCaps.maxRowsMax + 1 } }
-  }, headers);
-  assert.equal(invalid.statusCode, 422, invalid.body);
-  assert.equal(invalid.json.errors[0].path, 'executionLimits.maxRowsMax');
-  assert.equal(writes, 1);
-  runtimeConfig.executionLimits.maxRowsMax = 2200;
-  runtimeConfig.executionLimits.reportPageSize = 101;
-  const invalidPage = await requestJson('PUT', configUrl, { runtimeConfig }, headers);
-  assert.equal(invalidPage.statusCode, 422, invalidPage.body);
-  assert.equal(invalidPage.json.errors[0].path, 'executionLimits.reportPageSize');
-  assert.equal(writes, 1);
-  runtimeConfig.executionLimits.reportPageSize = 37;
-  for (const [key, cap] of [['maxSelectionScanRowsDefault', 50000], ['maxRestCallsDefault', 110]]) {
+  const calculated = (settings, rows) => ({
+    ...settings, maxSelectionScanRowsMax: settings.maxSelectionScanRowsDefault,
+    maxRowsDefault: rows, maxRowsPreviewDefault: rows, maxRowsDataPreviewDefault: rows, maxPagedRows: rows,
+    maxRestCallsDefault: 110, maxRestCallsMax: 110, maxRelationsPerCardDefault: 321, maxRelationsPerCardMax: 321,
+    maxTraversalDepthDefault: 1, maxTraversalDepthMax: 3, reportPageSize: 50,
+    maxClassesDefault: reportExecutionCaps.maxClassesMax, maxClassesMax: reportExecutionCaps.maxClassesMax,
+    maxDomainsDefault: reportExecutionCaps.maxDomainsMax, maxDomainsMax: reportExecutionCaps.maxDomainsMax
+  });
+  assert.deepEqual(runtimeConfig.executionLimits, calculated(originalLimits, 30000));
+  const putLimits = (executionLimits) => requestJson('PUT', configUrl + '&scope=execution', { runtimeConfig: { executionLimits } }, headers);
+  const rejectLimits = async (patch, scope = 'execution') => {
+    const rejected = scope === 'execution' ? await putLimits(patch) : await requestJson('PUT', configUrl, {
+      runtimeConfig: { ...runtimeConfig, executionLimits: { ...runtimeConfig.executionLimits, ...patch } }
+    }, headers);
+    assert.equal(rejected.statusCode, 422, rejected.body);
+    assert.equal(rejected.json.code, 'runtime_config_invalid');
+    assert.equal(writes, 1, 'invalid config must not write a card');
+    return rejected.json.errors;
+  };
+  for (const [key, cap] of [['maxRowsMax', reportExecutionCaps.maxRowsMax], ['maxSelectionScanRowsDefault', 50000],
+    ['executionTimeoutMs', reportExecutionCaps.executionTimeoutMs], ['maxRestCallsDefault', 110], ['reportPageSize', 100]]) {
     for (const invalidValue of [0, 1.5, '10', cap + 1]) {
-      runtimeConfig.executionLimits[key] = invalidValue;
-      const rejected = await requestJson('PUT', configUrl, { runtimeConfig }, headers);
-      assert.equal(rejected.statusCode, 422, rejected.body);
-      assert.equal(rejected.json.code, 'runtime_config_invalid');
-      const { path, max } = rejected.json.errors[0];
-      assert.deepEqual({ path, max }, { path: `executionLimits.${key}`, max: cap });
-      assert.equal(writes, 1, 'out-of-range config must not write a card');
+      for (const scope of ['execution', 'full']) {
+        const errors = await rejectLimits({ [key]: invalidValue }, scope);
+        const bounds = errors.filter((error) => error.path === `executionLimits.${key}` && error.max !== undefined);
+        assert.deepEqual(bounds.map(({ max }) => max), [cap], JSON.stringify(errors));
+      }
     }
-    runtimeConfig.executionLimits[key] = cap;
   }
-  const valid = await requestJson('PUT', configUrl, { runtimeConfig }, headers);
+  const conflict = await rejectLimits({ maxRowsMax: 2200, maxSelectionScanRowsDefault: 2199 });
+  assert.equal(conflict[0].path, 'executionLimits.maxRowsMax');
+  assert.equal(conflict[0].max, 2199);
+  const readOnly = Object.keys(runtimeConfig.executionLimits).filter((key) => !Object.hasOwn(originalLimits, key));
+  const errors = await rejectLimits(runtimeConfig.executionLimits);
+  assert.deepEqual(errors.map(({ path }) => path).sort(), readOnly.map((key) => 'executionLimits.' + key).sort());
+  const settings = { maxRowsMax: 2200, maxSelectionScanRowsDefault: 50000, executionTimeoutMs: 90000 };
+  const valid = await putLimits(settings);
   assert.equal(valid.statusCode, 200, valid.body);
-  const savedLimits = JSON.parse(configCard.RuntimeConfigJson).executionLimits;
-  assert.equal(savedLimits.maxRowsMax, 2200);
-  assert.equal(savedLimits.reportPageSize, 37);
-  assert.equal(savedLimits.maxClassesDefault, 17);
-  assert.equal(savedLimits.maxRelationsPerCardMax, 321);
-  assert.equal(savedLimits.maxSelectionScanRowsMax, 50000);
-  assert.equal(savedLimits.maxSelectionScanRowsDefault, 50000);
-  assert.equal(savedLimits.maxRestCallsDefault, 110);
+  assert.deepEqual(JSON.parse(configCard.RuntimeConfigJson).executionLimits, settings);
   assert.equal(writes, 2);
+  const loaded = await requestJson('GET', configUrl, undefined, headers);
+  assert.equal(loaded.statusCode, 200, loaded.body);
+  assert.deepEqual(loaded.json.config.runtimeConfig.executionLimits, calculated(settings, 35000));
+  assert.equal(loaded.json.config.runtimeConfig.runtimeCache.refreshCooldownSec, 240);
+  assert.equal(loaded.json.config.runtimeConfig.assistant.llm.maxTokens, 4096);
+  assert.equal(loaded.json.config.active, false);
 });
 
 function assertTransferReadOnly(mock) {
@@ -11919,14 +12285,13 @@ test('template transfer raw managed DSL validates relation metadata, exists-rela
 });
 
 test('template transfer catalog limits cannot turn partially checked raw dependencies ready', async (t) => {
-  for (const executionLimits of [{ maxRestCallsDefault: 1 }, { maxClassesDefault: 1 }, { maxTraversalDepthMax: 1 }]) {
+  for (const [kind, env] of [['Rest', 'CMDP_REPORT_REST_CAP'], ['Classes', 'CMDP_REPORT_CATALOG_CAP'], ['Depth', 'CMDP_REPORT_TRAVERSAL_CAP']]) {
     const fixture = await transferApiFixture(t, transferReferenceCatalog({
-      attributesByClass: { Location: [{ name: 'Parent', type: 'reference', targetClass: 'Location', active: true, _can_read: true }] },
-      configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true, RuntimeConfigJson: JSON.stringify({ executionLimits }) }]
-    }));
+      attributesByClass: { Location: [{ name: 'Parent', type: 'reference', targetClass: 'Location', active: true, _can_read: true }] }
+    }), { [env]: '1' });
     const spec = transferRawSpec();
     spec.steps[0].columns = ['Location.Parent.Parent.Code'];
-    const prepared = await prepareRawTransfer(fixture, spec, `Budget${Object.keys(executionLimits)[0]}`);
+    const prepared = await prepareRawTransfer(fixture, spec, `Budget${kind}`);
     assert.equal(prepared.statusCode, 200, prepared.body);
     assert.equal(prepared.json.checks.executionReady, false, prepared.body);
     assert.equal(prepared.json.checks.status, 'needsAttention');
@@ -12041,10 +12406,11 @@ async function startMockCmdbuild(t, options = {}) {
       });
       return;
     }
-    if (requestUrl.pathname === '/cmdbuild/services/rest/v3/classes') {
+    if (requestUrl.pathname === '/cmdbuild/services/rest/v3/classes' || requestUrl.pathname === '/cmdbuild/services/rest/v3/domains') {
+      const rows = requestUrl.pathname.endsWith('/classes') ? classFixtures : domains;
       sendJson(res, 200, {
-        data: paginate(requestUrl, classFixtures),
-        meta: { total: classFixtures.length }
+        data: paginate(requestUrl, rows, options.catalogPageSize),
+        meta: { total: rows.length }
       });
       return;
     }
@@ -12123,10 +12489,6 @@ async function startMockCmdbuild(t, options = {}) {
       const created = { active: true, ...payload };
       attributesByClass[className].push(created);
       sendJson(res, 200, { data: created });
-      return;
-    }
-    if (requestUrl.pathname === '/cmdbuild/services/rest/v3/domains') {
-      sendJson(res, 200, { data: domains });
       return;
     }
     const domainMatch = requestUrl.pathname.match(/^\/cmdbuild\/services\/rest\/v3\/domains\/([^/]+)$/);
@@ -12215,7 +12577,8 @@ async function startMockCmdbuild(t, options = {}) {
       return;
     }
     if (requestUrl.pathname === '/cmdbuild/services/rest/v3/classes/ARM/cards') {
-      sendJson(res, 200, { data: paginate(requestUrl, armCards) });
+      sendJson(res, 200, { data: paginate(requestUrl, armCards),
+        ...(options.confirmArmTotal ? { meta: { total: armCards.length } } : {}) });
       return;
     }
 
@@ -12585,8 +12948,8 @@ test('schema bootstrap rejects invalid local input before CMDBuild schema mutati
   assert.equal(backend.exitCode, null);
 });
 
-function paginate(requestUrl, rows) {
-  const limit = Number(requestUrl.searchParams.get('limit') || rows.length);
+function paginate(requestUrl, rows, pageSize = rows.length) {
+  const limit = Math.min(Number(requestUrl.searchParams.get('limit') || rows.length), pageSize);
   const start = Number(requestUrl.searchParams.get('start') || 0);
   return rows.slice(start, start + limit);
 }
@@ -13197,7 +13560,7 @@ test('runtime cache probe preserves projected cards 403 despite successful unpro
   };
   const fixture = await transferApiFixture(t, {
     templates: [templateCard(code, spec)],
-    armCards: [{ _id: 501, model: 'warm-model' }],
+    confirmArmTotal: true, armCards: [{ _id: 501, model: 'warm-model' }],
     responseOverride(url, req) {
       if (url.pathname !== cardsPath || req.headers['cmdbuild-authorization'] !== restricted) return;
       return url.searchParams.has('attributes')
@@ -13245,7 +13608,7 @@ test('runtime relation cache isolates users and access contexts and expires desp
   };
   const fixture = await transferApiFixture(t, {
     templates: [templateCard(code, spec)],
-    armCards: [{ _id: 501, Code: 'ASSET' }],
+    confirmArmTotal: true, armCards: [{ _id: 501, Code: 'ASSET' }],
     responseOverride(url, req) {
       const token = req.headers['cmdbuild-authorization'];
       if (url.pathname.endsWith('/sessions/current')) {
@@ -13317,7 +13680,7 @@ test('runtime relation path cache rejects eligible refresh on related card denia
     templates: [templateCard(code, spec)],
     configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
       RuntimeConfigJson: JSON.stringify({ runtimeCache: { refreshCooldownSec: 1 } }) }],
-    armCards: [{ _id: 501, Code: 'ASSET-1' }, { _id: 502, Code: 'ASSET-2' }],
+    confirmArmTotal: true, armCards: [{ _id: 501, Code: 'ASSET-1' }, { _id: 502, Code: 'ASSET-2' }],
     relationsByCard: Object.fromEntries([501, 502].map((id) => [`ARM:${id}`, [{
       domain: 'AssetLocation', _sourceType: 'ARM', _sourceId: id,
       _destinationType: 'Location', _destinationId: id, _destinationCode: 'Fallback'
@@ -13359,7 +13722,7 @@ test('runtime relation traversal rejects denied domain details instead of using 
   };
   const fixture = await transferApiFixture(t, {
     templates: [templateCard(code, spec)],
-    armCards: [{ _id: 501, Code: 'ASSET' }],
+    confirmArmTotal: true, armCards: [{ _id: 501, Code: 'ASSET' }],
     domains: [{ name: 'AssetLocation', source: 'ARM', destination: 'Location' }],
     responseOverride(url, req) {
       const token = req.headers['cmdbuild-authorization'];
