@@ -13,6 +13,7 @@ import {
   createReportCellComparator,
   encodeLargeTableKey,
   resolveLargeTableKey,
+  queryLargeTableExport,
   queryLargeTablePage
 } from '../../scripts/report-table-pages.mjs';
 
@@ -166,6 +167,70 @@ test('header sorts use resolved link labels before slicing while configured sort
   const page = queryLargeTablePage(index, { sort: 'Value', direction: 'asc', offset: 1, limit: 1 });
   assert.deepEqual(page.table.rows, [{ Value: 3 }]);
   assert.equal(page.table.cellLinks[0].Value.text, 'A3');
+  assert.deepEqual(queryLargeTableExport(index, { op: 'exportCsv', sort: 'Value', direction: 'asc' }), {
+    columns: ['Value'], columnLabels: {}, rows: [{ Value: 2 }, { Value: 3 }, { Value: 1 }]
+  });
+});
+
+test('exports all 15,000 projected rows in configured order without page search, offset or limit', () => {
+  const rows = Array.from({ length: 15_000 }, (_, Id) => ({
+    Id, Title: { label: `Item ${Id}`, private: 'not projected' }, Hidden: 'private'
+  }));
+  const source = table(allConfig, ['Id', 'Title'], rows);
+  source.columnLabels = { Title: 'Name', Hidden: 'Private' };
+  source.presentation.sortColumn = 'Id';
+  source.presentation.sortDirection = 'desc';
+  const index = buildLargeTableIndex(source, [], { maxRows: rows.length });
+  const query = new URLSearchParams('op=exportCsv&search=missing&offset=100&limit=10');
+  assert.deepEqual(queryLargeTableExport(index, query), {
+    columns: ['Id', 'Title'], columnLabels: { Title: 'Name' },
+    rows: rows.map(({ Id }) => ({ Id, Title: `Item ${Id}` })).reverse()
+  });
+  assert.equal(index.rows[0].visible.Id, 0);
+});
+
+test('exports the selected key across all 327 rows or 109 summaries in Viewer order', () => {
+  const rows = Array.from({ length: 327 }, (_, Value) => ({ Group: Value % 109, Value, Parent: [0, 0] }));
+  rows.push({ Group: 0, Value: 999, Parent: 1 });
+  const options = [{ identity: 0 }, { identity: 1 }];
+  const config = { ...keyConfig, groupKeys: ['Group'], reductions: [{ column: 'Value', kind: 'count' }] };
+  const index = buildLargeTableIndex(table(config, ['Group', 'Value'], rows), options);
+  const query = { op: 'exportCsv', key: encodeLargeTableKey(0), sort: 'Group', direction: 'desc' };
+  const summary = queryLargeTableExport(index, query);
+  assert.deepEqual(summary.rows, Array.from({ length: 109 }, (_, i) => ({ Group: 108 - i, Value: 3 })));
+  assert.deepEqual(queryLargeTableExport(index, { ...query, view: 'summary' }), summary);
+  const raw = { ...query, view: 'rows', sort: 'Value' };
+  const exported = queryLargeTableExport(index, raw);
+  assert.deepEqual(exported.rows, Array.from({ length: 327 }, (_, i) => ({ Group: (326 - i) % 109, Value: 326 - i })));
+  for (const [selection, result] of [[query, summary], [raw, exported]]) {
+    const page = queryLargeTablePage(index, { ...selection, op: 'rows', offset: 100 });
+    assert.deepEqual(result.rows.slice(page.offset, page.offset + page.limit), page.table.rows);
+  }
+});
+
+test('export requires a known key but accepts a selected option with no matches', () => {
+  const source = table(keyConfig, ['Name'], [{ Name: 'one', Parent: 1 }]);
+  const index = buildLargeTableIndex(source, [{ identity: 1 }, { identity: 2 }]);
+  for (const key of [undefined, '', 'invalid', encodeLargeTableKey(3)]) {
+    assert.throws(() => queryLargeTableExport(index, { op: 'exportCsv', key }), { code: 'invalid_large_table_query' });
+  }
+  assert.deepEqual(queryLargeTableExport(index, { op: 'exportCsv', key: encodeLargeTableKey(2) }), {
+    columns: ['Name'], columnLabels: {}, rows: []
+  });
+});
+
+test('export rejects incomplete results, other operations, invalid views and hidden sort fields', () => {
+  const source = table(allConfig, ['Name'], [{ Name: 'one', Hidden: 1 }]);
+  const index = buildLargeTableIndex(source);
+  const query = { op: 'exportCsv' };
+  assert.throws(() => queryLargeTablePage(index, query), { code: 'invalid_large_table_query' });
+  for (const invalid of [
+    {}, { op: 'rows' }, { op: 'details' }, { op: 'options' }, { ...query, view: 'raw' },
+    { ...query, view: 'rows' }, { ...query, sort: 'Hidden' }, { ...query, direction: 'up' },
+    new URLSearchParams('op=exportCsv&op=rows')
+  ]) assert.throws(() => queryLargeTableExport(index, invalid), { code: 'invalid_large_table_query' });
+  const incomplete = buildLargeTableIndex({ ...source, truncated: true });
+  assert.throws(() => queryLargeTableExport(incomplete, query), { code: 'table_result_incomplete', statusCode: 422 });
 });
 
 test('prebuilds scoped groups, keeps tuple associations and paginates original details', () => {

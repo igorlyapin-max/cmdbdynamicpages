@@ -8,6 +8,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import { spawn } from 'node:child_process';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { pipeline } from 'node:stream/promises';
 import { URL, pathToFileURL } from 'node:url';
 import { assistantCardSources, assistantSelectedCardSource, assistantMergeBindingIntent } from './assistant-card-source.mjs';
 import {
@@ -43,7 +44,8 @@ import { compileAssistantPlacementIntent, assistantPlacementHasStageAncestor } f
 import { createAssistantBindingHandles } from './assistant-binding-handles.mjs';
 import { assertInputCollections, normalizeInputCollectionLimits } from './input-collection-limits.mjs';
 import { aggregateDiagramEdges, normalizeEdgeAggregation, validateEdgeAggregation } from './diagram-edge-aggregation.mjs';
-import { buildLargeTableIndex, createReportCellComparator, encodeLargeTableKey, LARGE_TABLE_ROW_BUDGET as REPORT_TABLE_ROW_BUDGET,
+import { reportCsvChunks, reportCsvFilename } from './report-csv.mjs';
+import { buildLargeTableIndex, createReportCellComparator, encodeLargeTableKey, queryLargeTableExport, LARGE_TABLE_ROW_BUDGET as REPORT_TABLE_ROW_BUDGET,
   LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE,
   normalizeLargeTablePresentation as normalizeLargeTable, queryLargeTablePage as readLargeTablePage,
   validateLargeTablePresentation as validateLargeTable } from './report-table-pages.mjs';
@@ -10065,7 +10067,7 @@ function extractDesignerSection(pathname, requestUrl) {
 
 function renderViewLargeExecutionHelpers() {
   return [
-    createReportCellComparator,
+    createReportCellComparator, reportCsvChunks, reportCsvFilename,
     readStepOrParam, normalizeStringList, normalizePathColumnSpecs, normalizeComposeColumns, composeRightAlias,
     buildMatchRowsColumnMapping, buildRightColumnMapping, normalizeRowOperationKeys, reportClosedOutputFields,
     operationInputAliases, executionScopeFromAliases, isRawObjectGroupTableNameServer, visibleRuntimeResultTables,
@@ -10238,6 +10240,7 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     .settings-grid.subtable-settings{align-items:start;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))}
     .subtable-settings .checkbox input{width:auto;flex:none;margin:2px 2px 0 0}
     .subtable-settings .field-label-row{justify-content:flex-start}
+    #cmdp-visual-csv-export-field{justify-content:flex-start}#cmdp-visual-csv-export-field[hidden]{display:none}#cmdp-visual-csv-export-field label{align-self:stretch}
     .subtable-settings .checkbox-list{min-width:0}
     @media(max-width:600px){.subtable-settings .checkbox{min-height:44px;align-items:center!important}.subtable-settings .checkbox-list{gap:0}}
     #cmdp-extraction-params,[data-extraction-conditions]{min-width:0;margin:8px 0;overflow-wrap:anywhere}
@@ -11442,6 +11445,8 @@ function dynamicPagesClientScript() {
       visualizationMessages: 'Messages',
       visualizationBaseStyle: 'Base style',
       visualizationRuntimeBehavior: 'Runtime behavior',
+      visualizationCsvExport: 'Allow CSV download',
+      visualizationCsvExportHelp: 'Downloads all pages of the table for the current object, mode and sort order. The search filter is not applied.',
       visualizationTableHeader: 'Table header',
       visualizationSorting: 'Sorting',
       visualizationSubtables: 'Subtables',
@@ -12043,6 +12048,12 @@ function dynamicPagesClientScript() {
       largeTableSummaryView: 'Summary',
       largeTableRowsView: 'Rows',
       largeTableIncomplete: 'The table is incomplete. Execution limits were reached.',
+      downloadCsv: 'Download CSV',
+      downloadCsvHint: 'Download all pages as CSV in the current order, ignoring row search.',
+      downloadCsvFailed: 'Could not download CSV.',
+      downloadCsvBusy: 'Preparing CSV…',
+      downloadCsvCancelled: 'CSV download cancelled.',
+      downloadCsvDisabled: 'CSV download has been disabled for this report.',
       largeTableError: 'Could not load the table data.',
       largeTableTimeout: 'The browser timed out after {seconds} s. Check the time limit in Execution settings.',
       largeTableHttpError: 'Server response: HTTP {status}.',
@@ -13290,6 +13301,8 @@ function dynamicPagesClientScript() {
       visualizationMessages: 'Сообщения',
       visualizationBaseStyle: 'Базовый стиль',
       visualizationRuntimeBehavior: 'Поведение при выполнении',
+      visualizationCsvExport: 'Разрешить скачивание CSV',
+      visualizationCsvExportHelp: 'В CSV выгружаются все страницы таблицы с учётом текущего объекта, режима и сортировки. Поиск не учитывается.',
       visualizationTableHeader: 'Заголовок таблицы',
       visualizationSorting: 'Сортировка',
       visualizationSubtables: 'Подтаблицы',
@@ -13891,6 +13904,12 @@ function dynamicPagesClientScript() {
       largeTableSummaryView: 'Сводка',
       largeTableRowsView: 'Строки',
       largeTableIncomplete: 'Таблица неполная: достигнуты лимиты выполнения.',
+      downloadCsv: 'Скачать CSV',
+      downloadCsvHint: 'Скачать CSV со всех страниц в текущем порядке, без учёта поиска по строкам.',
+      downloadCsvFailed: 'Не удалось скачать CSV.',
+      downloadCsvBusy: 'Подготовка CSV…',
+      downloadCsvCancelled: 'Скачивание CSV отменено.',
+      downloadCsvDisabled: 'Скачивание CSV для этого отчёта отключено.',
       largeTableError: 'Не удалось загрузить данные таблицы.',
       largeTableTimeout: 'Превышено время ожидания ответа браузером: {seconds} с. Проверьте лимит времени в разделе «Настройки выполнения».',
       largeTableHttpError: 'Ответ сервера: HTTP {status}.',
@@ -14824,6 +14843,11 @@ function dynamicPagesClientScript() {
   }
 
   function parseResponse(response, requestContext) {
+    if (requestContext?.action === 'exportCsv' && response.ok && response.headers.get('Content-Type')?.split(';')[0] === 'text/csv') {
+      return response.blob().then(function (blob) {
+        return Object.assign(responseResult(response, requestContext, ''), { blob: blob });
+      });
+    }
     return response.text().then(function (body) {
       return responseResult(response, requestContext, body);
     });
@@ -15059,7 +15083,7 @@ function dynamicPagesClientScript() {
       method: method,
       signal: options.signal,
       credentials: 'include',
-      headers: { Accept: 'application/json', 'X-Request-ID': requestContext.requestId }
+      headers: { Accept: options.action === 'exportCsv' ? 'text/csv, application/json' : 'application/json', 'X-Request-ID': requestContext.requestId }
     };
     if (options.refreshId) fetchOptions.headers['X-CMDP-Refresh-ID'] = options.refreshId;
     if (options.tablePage) fetchOptions.headers['X-CMDP-Page-Timeout-Ms'] = String(timeoutMs);
@@ -24030,6 +24054,7 @@ function dynamicPagesClientScript() {
       permissionDeniedText: result.permissionDeniedText || presentation.permissionDeniedText || DEFAULT_PERMISSION_DENIED_TEXT,
       outputMode: normalizeOutputMode(presentation.outputMode || result.outputMode || 'both'),
       reportPageSize: presentation.reportPageSize,
+      csvExport: result.presentation?.csvExport === true,
       fontSize: presentation.fontSize || 'normal',
       density: presentation.density || 'normal',
       zebra: presentation.zebra !== false,
@@ -24725,6 +24750,8 @@ function dynamicPagesClientScript() {
     state.lastDraftPreviewOk = false;
     var tables = document.getElementById('cmdp-visualization-tables');
     if (tables) tables.hidden = mode === 'diagrams';
+    var csvExport = document.getElementById('cmdp-visual-csv-export-field');
+    if (csvExport) csvExport.hidden = mode === 'diagrams';
   }
 
   function firstDiagramSpec(spec) {
@@ -29941,6 +29968,10 @@ function dynamicPagesClientScript() {
       '<div class="checkbox-list">',
       '<label class="checkbox checkbox-stacked"><input id="cmdp-visual-filters" type="checkbox" ' + (presentation.filters ? 'checked' : '') + '> <span><strong>' + t('visualizationRuntimeFilters') + '</strong><span class="muted">' + escapeHtml(t('visualizationRuntimeFiltersHelp')) + '</span></span></label>',
       '<label class="checkbox checkbox-stacked"><input id="cmdp-visual-sortable" type="checkbox" ' + (presentation.sortable ? 'checked' : '') + '> <span><strong>' + t('visualizationSortable') + '</strong></span></label>',
+      tables.length ? '<div class="field-label-row" id="cmdp-visual-csv-export-field"' + (outputMode === 'diagrams' ? ' hidden' : '') + '>' +
+        '<label class="checkbox"><input id="cmdp-visual-csv-export" type="checkbox" aria-describedby="cmdp-visual-csv-export-help"' +
+        (presentation.csvExport ? ' checked' : '') + '><strong>' + t('visualizationCsvExport') + '</strong></label>' +
+        renderFieldHelp('cmdp-visual-csv-export', t('visualizationCsvExport'), t('visualizationCsvExportHelp'), true) + '</div>' : '',
       '</div></div>',
       '<div class="settings-block" id="cmdp-visualization-tables"' + (outputMode === 'diagrams' ? ' hidden' : '') + '><h3>' + t('visualizationTables') + '</h3>' + (tables.length ? '<div class="visual-table-list" id="cmdp-visualization-rows">' + rows + '</div>' : '<div class="notice">' + t('visualizationNoTables') + '</div>') + '</div>',
       renderDiagramImportPreviewWorkspace(spec),
@@ -30498,10 +30529,14 @@ function dynamicPagesClientScript() {
     var templateCode = String(state.selectedTemplate && state.selectedTemplate.code || 'template');
     var diagramName = String(diagram.name || diagram.title || 'diagram');
     var fileBase = (templateCode + '-' + diagramName).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'diagram';
-    var url = URL.createObjectURL(new Blob([source], { type: 'text/vnd.d2;charset=utf-8' }));
+    downloadViewerFile(new Blob([source], { type: 'text/vnd.d2;charset=utf-8' }), fileBase + '.d2');
+  }
+
+  function downloadViewerFile(blob, filename) {
+    var url = URL.createObjectURL(blob);
     var link = document.createElement('a');
     link.href = url;
-    link.download = fileBase + '.d2';
+    link.download = filename;
     link.hidden = true;
     document.body.appendChild(link);
     link.click();
@@ -30980,7 +31015,7 @@ function dynamicPagesClientScript() {
   }
 
   var autoPageSequence = 0;
-  function renderAutoPagedRows(table, rows, renderPage, viewerAttributes) {
+  function renderAutoPagedRows(table, rows, renderPage, viewerAttributes, onSorted) {
     var id = 'cmdp-auto-page-' + (++autoPageSequence);
     var page = { offset: 0, limit: table.autoPageSize, total: rows.length };
     var notice = autoPageNotice(rows.length, table.autoPageThreshold);
@@ -31027,6 +31062,7 @@ function dynamicPagesClientScript() {
         rows = groupRowsForPresentation(rows, table.presentation || {}).flatMap(function (group) {
           return sortRowsForPresentation(group.rows, { sortColumn: sortColumn, sortDirection: direction }, table);
         });
+        if (onSorted) onSorted(rows);
         search();
         grid.querySelector('[data-result-sort][data-column-index="' + button.getAttribute('data-column-index') + '"]')?.focus();
       });
@@ -31057,6 +31093,7 @@ function dynamicPagesClientScript() {
     var viewerAttributes = viewer && table.rows?.length
       ? ' data-viewer-rows tabindex="0" role="region" aria-label="' + escapeHtml(title || t('visualizationSource')) + '"' : '';
     if (mode === 'keyValue') {
+      if (viewer) bindLocalCsv(table, allColumns, function () { return table.rows; });
       var renderValues = function (rows, offset) { return renderKeyValueTable(table, compact, rows, offset); };
       return wrapper + resultTableHeader(title, presentation, cacheControlHtml, table.truncated) +
         (autoPaged ? renderAutoPagedRows(table, table.rows, renderValues, viewerAttributes) : renderValues(table.rows || [], 0)) + '</div>';
@@ -31109,15 +31146,21 @@ function dynamicPagesClientScript() {
     function renderGroup(group) {
       var groupTitleColumnLabel = presentation.groupTitleColumnLabel || columnLabels[presentation.groupBy] || presentation.groupBy;
       var subtitle = presentation.splitSubtables && presentation.groupBy ? '<div class="result-subtitle">' + escapeHtml(renderGroupTitle(presentation.groupTitleTemplate, presentation.groupBy, group.key, groupTitleColumnLabel)) + '</div>' : '';
-      var sortBinding = sortable && !autoPaged ? bindRenderedTableSort(group.rows, table) : '';
+      var sortBinding = sortable && !autoPaged ? bindRenderedTableSort(group, table) : '';
       return '<div data-result-group>' + subtitle + '<table class="' + tableClass + '"><thead><tr>' + head + '</tr></thead><tbody' + sortBinding + '>' + renderRows(group.rows) + '</tbody></table></div>';
     }
     var tableHtml;
+    var orderedRows;
+    function currentRows() {
+      return orderedRows || groups.flatMap(function (group) { return group.rows; });
+    }
+    if (viewer) bindLocalCsv(table, columns, currentRows);
     if (autoPaged) {
       // Page the presentation order, then repeat subtitles and recompute rowspans at page boundaries.
-      tableHtml = renderAutoPagedRows(table, groups.flatMap(function (group) { return group.rows; }), function (pageRows) {
+      orderedRows = currentRows();
+      tableHtml = renderAutoPagedRows(table, orderedRows, function (pageRows) {
         return groupRowsForPresentation(pageRows, presentation).map(renderGroup).join('');
-      }, viewerAttributes);
+      }, viewerAttributes, function (sorted) { orderedRows = sorted; });
     } else {
       tableHtml = rows.length ? groups.map(renderGroup).join('') : '<table class="' + tableClass + '"><tbody><tr><td>' + escapeHtml(table.emptyText || DEFAULT_EMPTY_RESULT_TEXT) + '</td></tr></tbody></table>';
       if (viewerAttributes) tableHtml = '<div' + viewerAttributes + '>' + tableHtml + '</div>';
@@ -31903,6 +31946,7 @@ function dynamicPagesClientScript() {
       outputMode: currentPresentation.outputMode,
       reportPageSize: pageSize && pageSize.value !== '' && (pageSize.value !== pageSize.defaultValue || currentPresentation.reportPageSize != null)
         ? pageSize.valueAsNumber : undefined,
+      csvExport: hasField('cmdp-visual-csv-export') ? readChecked('cmdp-visual-csv-export') : currentPresentation.csvExport,
       fontSize: hasField('cmdp-visual-font-size') ? (String(readValue('cmdp-visual-font-size') || 'normal').trim() || 'normal') : currentPresentation.fontSize,
       density: hasField('cmdp-visual-density') ? (String(readValue('cmdp-visual-density') || 'normal').trim() || 'normal') : currentPresentation.density,
       zebra: hasField('cmdp-visual-zebra') ? readChecked('cmdp-visual-zebra') : Boolean(currentPresentation.zebra),
@@ -32061,6 +32105,7 @@ function dynamicPagesClientScript() {
       permissionDeniedText: settings.permissionDeniedText || DEFAULT_PERMISSION_DENIED_TEXT,
       outputMode: normalizeOutputMode(settings.outputMode),
       ...(settings.reportPageSize !== undefined ? { reportPageSize: settings.reportPageSize } : {}),
+      ...(settings.csvExport || spec.result.presentation?.csvExport !== undefined ? { csvExport: settings.csvExport } : {}),
       fontSize: ['small', 'normal', 'large'].indexOf(settings.fontSize) === -1 ? 'normal' : settings.fontSize,
       density: settings.density === 'compact' ? 'compact' : 'normal',
       zebra: Boolean(settings.zebra),
@@ -39121,6 +39166,11 @@ function dynamicPagesClientScript() {
       }));
     });
     blocks.forEach(function (block) {
+      var button = !block.diagram && viewerCsvButton(block.data);
+      if (button) {
+        button.disabled = true;
+        button.onclick = null;
+      }
       block.node.innerHTML = runtimeViewerBlockNotice(block.diagram ? block.data.title || block.data.name : resultTableTitle(block.data), t('largeTableLoading'));
     });
     paged.forEach(function (other) {
@@ -39190,13 +39240,112 @@ function dynamicPagesClientScript() {
       item.view.kind === 'dynamic' && op !== 'options' ? item.viewId : undefined;
     var selections = item.view.kind === 'dynamic' && op !== 'options' ? activeRuntimeSelections(item.table.viewerSelectors || [], item, tables) : [];
     query.set('cmdpTable', JSON.stringify(Object.assign({
-      table: item.table.name, op: op, limit: item.view.pageSize || boot.reportPaging?.defaultSize || 50,
+      table: item.table.name, op: op, limit: op === 'exportCsv' ? undefined : item.view.pageSize || boot.reportPaging?.defaultSize || 50,
       key: op !== 'options' && item.selection ? item.selection.key : undefined,
       viewId: viewId || undefined, snapshotRevision: item.view.snapshotRevision || undefined,
       selections: selections.length ? selections : undefined
     }, options)));
     var collection = item.view.kind === 'public' ? '/public-snapshots/' : '/templates/';
     return apiPrefix + collection + encodeURIComponent(boot.templateCode) + '/table-page?' + query.toString();
+  }
+
+  function renderViewerCsv(body) {
+    if (body?.presentation?.csvExport !== true || body.kind === 'html') return '';
+    var table = publishedReportTables(body)[0];
+    if (!table) return '';
+    return '<button type="button" class="runtime-cache-button" data-viewer-csv="' + escapeHtml(table.name) +
+      '" title="' + escapeHtml(t('downloadCsvHint')) + '" aria-label="' + escapeHtml(t('downloadCsv')) +
+      '" disabled><span aria-hidden="true">&#10515;</span></button>';
+  }
+
+  function viewerCsvButton(table) {
+    var button = app.querySelector('[data-viewer-header] [data-viewer-csv]');
+    return button?.getAttribute('data-viewer-csv') === table.name ? button : null;
+  }
+
+  function viewerCsvFilename() {
+    return reportCsvFilename(app.querySelector('[data-viewer-header] h1')?.textContent || boot.templateCode);
+  }
+
+  function bindLocalCsv(table, columns, readRows) {
+    // Bind after the Viewer has inserted the new header and table together.
+    queueMicrotask(function () {
+      var button = viewerCsvButton(table);
+      if (!button || !columns.length || !Array.isArray(table.rows)) return;
+      button.disabled = Boolean(table.truncated);
+      button.title = t(button.disabled ? 'largeTableIncomplete' : 'downloadCsvHint');
+      button.onclick = button.disabled ? null : function () {
+        var chunks = reportCsvChunks({ columns: columns, columnLabels: table.columnLabels, rows: readRows() });
+        downloadViewerFile(new Blob(Array.from(chunks), { type: 'text/csv;charset=utf-8' }), viewerCsvFilename());
+      };
+    });
+  }
+
+  function syncPagedCsv(item) {
+    var button = item.csvButton;
+    if (!button) return;
+    var waiting = item.keyed && !item.selection;
+    var incomplete = item.page?.incomplete;
+    button.disabled = Boolean(incomplete || state.runtimeRefreshInProgress || runtimeTableReopen ||
+      waiting || item.awaitingSelection || !item.page ||
+      item.pending.rows || item.pending.exportCsv || largeTableViewDisabled(item));
+    button.title = t(incomplete ? 'largeTableIncomplete' : waiting ? 'largeTableChoose' : 'downloadCsvHint');
+  }
+
+  function cancelPagedCsv(item) {
+    if (!item.pending.exportCsv) return false;
+    largeTableStop(item, 'exportCsv');
+    app.querySelector('[data-viewer-csv-status]').textContent = t('downloadCsvCancelled');
+    return true;
+  }
+
+  function syncViewerCsvRefresh() {
+    runtimeLargeTables.forEach(function (item) {
+      if (!item.csvButton) return;
+      item.csvCancelledByRefresh = (state.runtimeRefreshInProgress || runtimeTableReopen) && cancelPagedCsv(item);
+      syncPagedCsv(item);
+    });
+  }
+
+  async function downloadPagedCsv(item) {
+    var button = item.csvButton;
+    if (!button || button.disabled) return;
+    var params = largeTableOrderParams(item, item.rowView);
+    var controller = new AbortController();
+    item.pending.exportCsv = controller;
+    syncPagedCsv(item);
+    var status = app.querySelector('[data-viewer-csv-status]');
+    status.textContent = t('downloadCsvBusy');
+    function active() { return button.isConnected && item.pending.exportCsv === controller; }
+    try {
+      var response = await request(largeTablePagePath(item, 'exportCsv', params),
+        Object.assign(tablePageRequestOptions(item, controller.signal), { action: 'exportCsv' }));
+      if (!active()) return;
+      status.textContent = '';
+      if (response.ok && response.blob?.size) {
+        downloadViewerFile(response.blob, viewerCsvFilename());
+      } else if (response.status === 403 && response.json?.reason === 'csv_export_disabled') {
+        delete item.pending.exportCsv;
+        item.csvButton = null;
+        button.remove();
+        status.textContent = t('downloadCsvDisabled');
+      } else if (item.view.kind !== 'public' && runtimeViewerAccessInvalidated(response)) {
+        clearDeniedRuntimeViewer(response, undefined, item.view.kind === 'personal');
+      } else if (response.status === 409 || response.status === 410 || response.status === 404) {
+        delete item.pending.exportCsv;
+        showLargeTableRecovery(item, t(item.view.kind === 'public' ? 'largeTableSnapshotExpired' : 'largeTableViewExpired'), true);
+      } else {
+        status.textContent = t(response.json?.reason === 'table_result_incomplete' ? 'largeTableIncomplete' : 'downloadCsvFailed') +
+          viewerFailureDetail(response, null, response.requestId);
+      }
+    } catch (error) {
+      if (active()) status.textContent = t('downloadCsvFailed') + viewerFailureDetail(null, error, error.diagnostic?.clientRequestId);
+    } finally {
+      if (active()) {
+        delete item.pending.exportCsv;
+        syncPagedCsv(item);
+      }
+    }
   }
 
   function largeTableButton(action, label, text, disabled) {
@@ -39297,11 +39446,15 @@ function dynamicPagesClientScript() {
     delete item.pending[channel];
   }
 
-  function largeTableRowParams(item, offset, view) {
-    var params = { offset: offset, search: item.search };
+  function largeTableOrderParams(item, view) {
+    var params = {};
     if (view === 'rows') params.view = 'rows';
     if (item.sort) { params.sort = item.sort; params.direction = item.direction; }
     return params;
+  }
+
+  function largeTableRowParams(item, offset, view) {
+    return Object.assign(largeTableOrderParams(item, view), { offset: offset, search: item.search });
   }
 
   function validLargeTablePage(response, picker) {
@@ -39328,6 +39481,7 @@ function dynamicPagesClientScript() {
     }
     syncLargeTableViewControl(item);
     item.page = page;
+    syncPagedCsv(item);
     updatePagedRuntimeCacheTiming(Date.now());
     showLargeTableReportAccess(item, page.reportAccess);
     var message = page.incomplete ? t('largeTableIncomplete') : !page.table.rows.length ? t('largeTableNoRows') : '';
@@ -39401,7 +39555,7 @@ function dynamicPagesClientScript() {
     return ' ' + detail + (id ? ' ' + t('runtimeRequestId') + ': ' + id + '.' : '');
   }
 
-  function largeTableRequest(item, op, offset) {
+  function largeTableRequest(item, op, offset, order) {
     if (item.awaitingSelection && op !== 'options') return;
     largeTableStop(item, op);
     var picker = op === 'options';
@@ -39413,9 +39567,10 @@ function dynamicPagesClientScript() {
     var restoreFocus = focused && destination.contains(focused) &&
       (focusedAction === 'sort' || focusedAction && focusedAction.indexOf(op + '-') === 0);
     var params = picker ? { offset: offset, search: item.optionSearch, limit: 10 }
-      : largeTableRowParams(item, offset, item.rowView);
+      : Object.assign(largeTableRowParams(item, offset, item.rowView), order);
     var controller = new AbortController();
     item.pending[op] = controller;
+    if (!picker) syncPagedCsv(item);
     var statusNode = destination.querySelector(status);
     statusNode.textContent = t('largeTableLoading');
     statusNode.setAttribute('role', 'status');
@@ -39446,13 +39601,15 @@ function dynamicPagesClientScript() {
       message += message === t('largeTableError') ? viewerFailureDetail(result, error, id) :
         id ? ' ' + t('runtimeRequestId') + ': ' + id + '.' : '';
       if ((!picker && conflict) || (picker && item.restoringSelection)) {
+        // Recovery clears the old grid; reopening should retry the requested sort.
+        if (order) Object.assign(item, order);
         showLargeTableRecovery(item, message, recoverViewFocus);
         return;
       }
       statusNode.setAttribute('role', 'alert');
       statusNode.textContent = message;
       var target = picker ? item.node.querySelector('[data-large-option-pager]') : destination.querySelector('[data-large-message-action]');
-      item.retry[op] = offset;
+      item.retry[op] = { offset: offset, order: order };
       var action = conflict ? (item.view.kind === 'public' ? 'reload' : 'reopen') : op + '-retry';
       var label = conflict ? (item.view.kind === 'public' ? 'snapshotReload' : 'largeTableReopen') : 'largeTableRetry';
       target.innerHTML = largeTableButton(action, label, escapeHtml(t(label)));
@@ -39478,7 +39635,11 @@ function dynamicPagesClientScript() {
         }).join('');
         item.node.querySelector('[data-large-option-pager]').innerHTML = largeTablePager(page, 'options');
         statusNode.textContent = page.incomplete ? t('largeTableIncomplete') : !page.items.length ? t('largeTableNoOptions') : '';
-      } else renderLargeTableRows(item, page);
+      } else {
+        // The grid and CSV share only the last successfully loaded order.
+        if (order) Object.assign(item, order);
+        renderLargeTableRows(item, page);
+      }
       return true;
     }).catch(function (error) {
       if (active() && !controller.signal.aborted) failed(null, error);
@@ -39486,6 +39647,7 @@ function dynamicPagesClientScript() {
       if (!active()) return;
       delete item.pending[op];
       if (picker) positionLargeTablePicker(item);
+      else syncPagedCsv(item);
       if (op === 'rows') item.node.querySelector('[data-large-rows]').removeAttribute('aria-busy');
       if (restoreFocus && document.activeElement === document.body) {
         var candidates = Array.from(destination.querySelectorAll('[data-large-action]'));
@@ -39548,9 +39710,15 @@ function dynamicPagesClientScript() {
     if (focus) trigger.focus({ preventScroll: true });
   }
 
-  function resetLargeTableRows(item) {
+  function resetLargeTableRows(item, keepCsv) {
     largeTableStop(item, 'rows');
     item.page = null;
+    if (item.csvButton) {
+      if (!keepCsv && !item.csvCancelledByRefresh && !cancelPagedCsv(item)) {
+        app.querySelector('[data-viewer-csv-status]').textContent = '';
+      }
+      syncPagedCsv(item);
+    }
     updatePagedRuntimeCacheTiming(Date.now());
     showLargeTableReportAccess(item);
     var rows = item.node.querySelector('[data-large-rows]');
@@ -39584,6 +39752,7 @@ function dynamicPagesClientScript() {
     if (runtimeTableReopen || runtimeDynamicRefresh) return;
     var controller = new AbortController();
     runtimeTableReopen = controller;
+    syncViewerCsvRefresh();
     var hadFocus = document.activeElement === button;
     function ownsFocus() {
       return document.activeElement === button || (hadFocus && document.activeElement === document.body);
@@ -39618,12 +39787,20 @@ function dynamicPagesClientScript() {
     }).catch(function () {
       if (active()) showLargeTableRecovery(item, t('largeTableError'), ownsFocus());
     }).finally(function () {
-      if (runtimeTableReopen === controller) runtimeTableReopen = null;
+      if (runtimeTableReopen === controller) {
+        runtimeTableReopen = null;
+        syncViewerCsvRefresh();
+      }
     });
   }
 
   function mountLargeTable(item, node) {
     item.node = node;
+    item.csvButton = viewerCsvButton(item.table);
+    if (item.csvButton) {
+      item.csvButton.onclick = function () { downloadPagedCsv(item); };
+      syncPagedCsv(item);
+    }
     if (item.grouped) {
       var controlHost = item.viewInSnapshotToolbar ? app.querySelector('.snapshot-toolbar') : node;
       item.viewControl = controlHost.querySelector('[data-large-view-control]');
@@ -39665,9 +39842,9 @@ function dynamicPagesClientScript() {
       } else if (action === 'sort') {
         var column = item.page && item.page.table.columns[index];
         if (!column) return;
-        item.direction = largeTableSortDirection(item, item.page.table, column) === 'asc' ? 'desc' : 'asc';
-        item.sort = column;
-        largeTableRequest(item, 'rows', 0);
+        largeTableRequest(item, 'rows', 0, {
+          sort: column, direction: largeTableSortDirection(item, item.page.table, column) === 'asc' ? 'desc' : 'asc'
+        });
       } else if (action === 'reload') {
         refreshOpenSnapshot(true);
       } else if (action === 'choose') {
@@ -39684,7 +39861,7 @@ function dynamicPagesClientScript() {
         if (op !== 'rows' && op !== 'options') return;
         var current = op === 'rows' ? item.page : item.options;
         if (item.pending[op]) return;
-        if (parts[1] === 'retry' && item.retry[op] !== undefined) largeTableRequest(item, op, item.retry[op]);
+        if (parts[1] === 'retry' && item.retry[op]) largeTableRequest(item, op, item.retry[op].offset, item.retry[op].order);
         else if (current && (parts[1] === 'prev' || parts[1] === 'next')) {
           largeTableRequest(item, op, Math.max(0, current.offset + (parts[1] === 'next' ? current.limit : -current.limit)));
         }
@@ -39703,7 +39880,7 @@ function dynamicPagesClientScript() {
       } else {
         item.search = event.target.value;
         if (item.viewExpired || item.restoringSelection || item.awaitingSelection) return;
-        resetLargeTableRows(item);
+        resetLargeTableRows(item, true);
       }
       node.querySelector(options ? '[data-large-option-status]' : '[data-large-status]').textContent = t('largeTableLoading');
       item[op + 'Timer'] = window.setTimeout(function () { largeTableRequest(item, op, 0); }, 180);
@@ -39778,7 +39955,7 @@ function dynamicPagesClientScript() {
       runtimeTableReopen = null;
     }
     runtimeLargeTables.forEach(function (item) {
-      ['options', 'rows'].forEach(function (op) { largeTableStop(item, op); });
+      ['options', 'rows', 'exportCsv'].forEach(function (op) { largeTableStop(item, op); });
     });
   }
 
@@ -39955,6 +40132,7 @@ function dynamicPagesClientScript() {
   }
 
   function renderRuntimeIntoApp(result, restoringDynamic, preparedTables) {
+    var cancelledCsv = runtimeLargeTables.some(function (item) { return item.csvCancelledByRefresh; });
     stopRuntimeLargeTables();
     var cache = result.json && result.json.cache;
     var snapshot = result.ok && (cache && cache.scope === 'staticSnapshot' || result.downloadMode === 'personal');
@@ -39968,18 +40146,21 @@ function dynamicPagesClientScript() {
       soleTable.viewInSnapshotToolbar = visibleResultTables(result.json.result.tables).every(function (table) { return table === soleTable.table; });
     }
     var viewerHeader = boot.mode === 'runtime' && result.ok && Boolean(result.json?.result);
+    var csv = viewerHeader ? renderViewerCsv(result.json.result) : '';
     var accessNotice = renderViewerReportAccess(result.ok && result.json?.result?.reportAccess);
     var snapshotStatus = '<span data-snapshot-status role="status"></span>';
     var snapshotActions = snapshot ? '<div class="snapshot-toolbar"' + (result.downloadMode === 'personal' ? ' data-personal-snapshot' : '') + '>' +
       '<button type="button" class="runtime-cache-button" data-action="snapshot-reload" title="' + escapeHtml(t('snapshotReload')) +
       '" aria-label="' + escapeHtml(t('snapshotReload')) + '">&#8635;</button>' +
-      '<button type="button" data-action="snapshot-refresh" hidden></button>' +
+      '<button type="button" data-action="snapshot-refresh" hidden></button>' + csv +
       (soleTable && soleTable.viewInSnapshotToolbar ? renderLargeTableViewControl(soleTable, 0) : '') +
       (viewerHeader ? '' : snapshotStatus) + '</div>' : '';
     var title = result.json?.template?.description || result.json?.template?.code || boot.templateCode;
     var notStored = viewerHeader && !snapshot && (cache?.resultStatus || cache?.status) === 'bypass';
     app.innerHTML = (viewerHeader ? '<div class="runtime-viewer-header" data-viewer-header><h1>' + escapeHtml(title) + '</h1>' +
-      snapshotActions + renderRuntimeCacheControl(result) + '</div>' : snapshotActions) +
+      snapshotActions + renderRuntimeCacheControl(result) + (snapshot ? '' : csv) + '</div>' : snapshotActions) +
+      (csv || cancelledCsv ? '<div role="status" data-viewer-csv-status>' +
+        (cancelledCsv ? escapeHtml(t('downloadCsvCancelled')) : '') + '</div>' : '') +
       (notStored ? '<div class="notice" role="status" data-runtime-cache-notice>' + escapeHtml(t('runtimeResultNotStored')) + '</div>' : '') +
       accessNotice + (result.ok && result.json?.tableView?.kind === 'dynamic' ? '<div data-viewer-dependent-access></div>' : '') +
       (snapshot ? (viewerHeader ? '<div data-snapshot-status role="status"></div>' : '') +
@@ -40277,6 +40458,7 @@ function dynamicPagesClientScript() {
     var shared = !reload && mode === 'shared';
     if (shared && !window.confirm(t('snapshotRefreshConfirm'))) return;
     state.runtimeRefreshInProgress = true;
+    syncViewerCsvRefresh();
     updateSnapshotActions();
     snapshotStatus(t('runtimeRefreshing'));
     var target = { code: boot.templateCode, query: Object.assign({}, state.runParams), mode: mode, root: runtimeRoot(),
@@ -40356,6 +40538,7 @@ function dynamicPagesClientScript() {
     }).finally(function () {
       if (!accessIsCurrent()) return;
       state.runtimeRefreshInProgress = false;
+      syncViewerCsvRefresh();
       updateSnapshotActions();
     });
   }
@@ -40372,10 +40555,12 @@ function dynamicPagesClientScript() {
       if (state.runtimeCountdownTimer) window.clearInterval(state.runtimeCountdownTimer);
       app.innerHTML = '<div class="notice">' + escapeHtml(t('runningTemplate')) + '</div>';
     } else {
+      syncViewerCsvRefresh();
       app.querySelector('[data-runtime-refresh-notice]')?.remove();
       refreshRuntimeCountdown();
     }
     function keepDisplayedResult(message, failed, id) {
+      syncViewerCsvRefresh();
       showViewerRefreshNotice(message, failed, id);
       refreshRuntimeCountdown();
     }
@@ -40505,15 +40690,16 @@ function dynamicPagesClientScript() {
 
   var renderedTableSorts = new WeakMap();
   var renderedSortSequence = 0;
-  function bindRenderedTableSort(rows, table) {
+  function bindRenderedTableSort(group, table) {
     // Bind typed values to this DOM instance without serializing row data into HTML.
     var id = 'cmdp-sort-' + (++renderedSortSequence);
     queueMicrotask(function () {
       var body = document.getElementById(id);
       if (!body) return;
-      var nodes = new Map(rows.map(function (row, index) { return [row, body.children[index]]; }));
+      var nodes = new Map(group.rows.map(function (row, index) { return [row, body.children[index]]; }));
       renderedTableSorts.set(body, function (presentation) {
-        sortRowsForPresentation(rows, presentation, table).forEach(function (row) { body.appendChild(nodes.get(row)); });
+        group.rows = sortRowsForPresentation(group.rows, presentation, table);
+        group.rows.forEach(function (row) { body.appendChild(nodes.get(row)); });
       });
     });
     return ' id="' + id + '"';
@@ -42544,14 +42730,16 @@ const CATALOG_CACHE_TTL_SEC = !REDIS_ENABLED || process.env.CMDP_CATALOG_CACHE_T
   ? 0 : toPositiveInt(process.env.CMDP_CATALOG_CACHE_TTL_SEC, 900, 86400);
 
 function readableCatalogMetadata(item) {
-  return assistantClassMetadataReadable(item) && item.active !== false && item.permissions?.canRead !== false;
+  return Boolean(item && isCmdbuildIdentifierText(item.name) && item.active !== false
+    && item._can_read !== false && item.canRead !== false
+    && item.permissions?._can_read !== false && item.permissions?.canRead !== false);
 }
 
 function modelCatalogCache(authToken, root, current, deadlineAt) {
   const identity = sanitizeSession(current);
   if (!CATALOG_CACHE_TTL_SEC || !authToken || !(identity?.userId || identity?.username)) return null;
   // Bind all grant, role, tenant and locale fields without persisting the session.
-  const namespace = 'model-catalog:v2';
+  const namespace = 'model-catalog:v3';
   const scope = hashJson([CMDBUILD_ORIGIN, root || DEFAULT_TECHNICAL_ROOT, sha256Hex(authToken), current, reportCatalogCap]);
   const key = cacheKey(namespace, `{${scope}}`);
   const publishedKey = key + ':published';
@@ -45299,7 +45487,7 @@ const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 2;
 const REPORT_CLASS_ACCESS_CACHE = (process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE ?? '1') === '1';
 const REPORT_CLASS_ACCESS_POLICY = 5;
-const REPORT_RUNTIME_RESULT_VERSION = 6;
+const REPORT_RUNTIME_RESULT_VERSION = 7;
 
 function reportCacheTenantConfirmed(sessionData) {
   const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
@@ -46257,14 +46445,14 @@ async function runtimeRelationCacheCommand(operation, script, keys, args = []) {
   }
 }
 
-async function beginRuntimeRelationCacheBuild(key, ttlMs) {
+async function beginRuntimeRelationCacheBuild(key, ttlMs, refresh) {
   const token = crypto.randomUUID();
   if (REDIS_ENABLED) {
     return runtimeRelationCacheCommand('begin',
-      "local generation = redis.call('GET', KEYS[1]); if not generation then generation = ARGV[1] end; redis.call('SET', KEYS[1], generation, 'PX', ARGV[2]); redis.call('DEL', KEYS[2]); return generation",
-      [cacheKey('runtime-relation-generation', key), cacheKey('runtime', key)], [token, ttlMs]);
+      "local generation = redis.call('GET', KEYS[1]); if ARGV[3] == '1' or not generation then generation = ARGV[1] end; redis.call('SET', KEYS[1], generation, 'PX', ARGV[2]); redis.call('DEL', KEYS[2]); return generation",
+      [cacheKey('runtime-relation-generation', key), cacheKey('runtime', key)], [token, ttlMs, refresh ? 1 : 0]);
   }
-  const generation = memoryGet(runtimeRelationCacheGenerations, key) || token;
+  const generation = (!refresh && memoryGet(runtimeRelationCacheGenerations, key)) || token;
   memorySet(runtimeRelationCacheGenerations, key, generation, ttlMs);
   runtimeResultCache.delete(key);
   return generation;
@@ -46284,11 +46472,16 @@ async function storeRuntimeRelationCache(root, templateCode, key, generation, en
   if (REDIS_ENABLED) {
     const indexKey = cacheKey('runtime-index', runtimeTemplateIndexId(root, templateCode));
     return await runtimeRelationCacheCommand('write',
-      "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end; redis.call('SADD', KEYS[3], ARGV[4]); redis.call('EXPIRE', KEYS[3], ARGV[5]); redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3]); return 1",
+      "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end; " +
+      "if redis.call('PTTL', KEYS[1]) < tonumber(ARGV[3]) then redis.call('PEXPIRE', KEYS[1], ARGV[3]) end; " +
+      "redis.call('SADD', KEYS[3], ARGV[4]); redis.call('EXPIRE', KEYS[3], ARGV[5]); redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3]); return 1",
       [cacheKey('runtime-relation-generation', key), cacheKey('runtime', key), indexKey],
       [generation, JSON.stringify(entry), ttlMs, key, Math.ceil(ttlMs / 1000) + 60]) === 1;
   }
   if (memoryGet(runtimeRelationCacheGenerations, key) !== generation) return false;
+  if (runtimeRelationCacheGenerations.get(key).expiresAt < Date.now() + ttlMs) {
+    memorySet(runtimeRelationCacheGenerations, key, generation, ttlMs);
+  }
   memorySet(runtimeResultCache, key, entry, ttlMs);
   await registerRuntimeTemplateCacheKey(root, templateCode, key, ttlMs);
   return true;
@@ -46871,12 +47064,24 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   if (!configuredCache.enabled || restricted || sharedRelationRebuild) {
     const ack = await acknowledgeRuntimeSourceRefresh(reportSourceCache, refresh);
     if (ack?.status === 'refresh-wait') return waitResult(ack);
+    // Source refresh owns the cooldown. Even without a result entry, a prepared
+    // index must keep the generation from before the first data read.
+    let resultFence;
+    if (configuredCache.enabled) {
+      const fenceKey = pagedViewerFenceKey({ root, template, params, session: sessionData,
+        cacheConfig: relationSensitive ? { shareMode: 'user' } : configuredCache });
+      const generation = await runtimeResultGeneration(runtimeTemplateIndexId(root, template.code), fenceKey,
+        Math.max(configuredCache.ttlSeconds * 1000, 5 * 60_000), refresh);
+      resultFence = { fenceKey, generation };
+      assertDeadline();
+    }
     const result = await executeTemplateSpec(authToken, template.spec, params, {
       ...executionOptions, reportSourceCache, selectionPlan
     });
     await assertCurrentEpoch();
     return {
       result,
+      ...(resultFence ? { viewEvidence: { templateEpoch, resultFence } } : {}),
       cache: {
         enabled: configuredCache.enabled,
         scope: 'disabled',
@@ -46954,13 +47159,16 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     } : {}) });
   const indexId = runtimeTemplateIndexId(root, template.code);
   const generationTtlMs = Math.max(resultTtlMs, 5 * 60_000);
+  // A refresh can change the visible rows. Keep the visibility proof in the
+  // storage address, but rotate one generation across versions of those rows.
+  const generationKey = keyParts.visibilityHash ? hashJson({ ...keyParts.keyPayload, visibilityHash: '' }) : keyParts.key;
   const sourceOwnsCooldown = Boolean(reportSourceCache && REDIS_ENABLED);
   const ordinarySourceRefresh = !relationSensitive && sourceOwnsCooldown && refresh;
   let ack = ordinarySourceRefresh ? await acknowledgeRuntimeSourceRefresh(reportSourceCache, true) : null;
   assertDeadline();
   if (ack?.status === 'refresh-wait') return waitResult(ack, resultScopeMeta());
   let resultGeneration = relationSensitive || ordinarySourceRefresh ? null
-    : await runtimeResultGeneration(indexId, keyParts.key, generationTtlMs);
+    : await runtimeResultGeneration(indexId, generationKey, generationTtlMs);
   let storageKey = relationSensitive ? keyParts.key : resultGeneration && hashJson([keyParts.key, resultGeneration]);
   const cached = storageKey ? await cacheGetJson('runtime', storageKey, runtimeResultCache).catch((error) => {
     if (relationSensitive && error.redisRequired) throw runtimeRelationCacheUnavailable();
@@ -46983,14 +47191,20 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       ...(sourceOwnsCooldown ? { nextRefreshAllowedAt: next || null, refreshAllowed: !(Date.parse(next) > at) } : {})
     });
   };
-  const entryViewEvidence = () => ({ templateEpoch, expiresAt: entry.expiresAt, sharedSourceRefs: entry.sharedSourceRefs });
+  // A relation hit uses a stable storage key. Pin the generation that produced
+  // the cached rows, never the generation observed after reading them.
+  const entryViewEvidence = () => ({
+    templateEpoch, expiresAt: entry.expiresAt, sharedSourceRefs: entry.sharedSourceRefs,
+    resultFence: { fenceKey: generationKey, relationSensitive,
+      generation: relationSensitive ? entry.relationGeneration : resultGeneration }
+  });
   const serveHit = async () => {
     // Updating the last-read cooldown is unnecessary when the source owns it.
     // A private relation hit must never restore a concurrent refresh's old entry.
     if (!relationSensitive && !sourceOwnsCooldown && resultGeneration) {
       entry.lastServedAt = now;
       const remainingTtlMs = Math.max(1, entry.expiresAt - Date.now());
-      await storeRuntimeResultGeneration(indexId, keyParts.key, resultGeneration, storageKey, entry, remainingTtlMs, true);
+      await storeRuntimeResultGeneration(indexId, generationKey, resultGeneration, storageKey, entry, remainingTtlMs, true);
     }
     await assertCurrentEpoch();
   };
@@ -47043,7 +47257,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   if (ack?.status === 'refresh-wait') return waitResult(ack, resultScopeMeta());
   if (!relationSensitive && refresh) {
     // Only an accepted refresh switches the result address, before reading report data.
-    resultGeneration = await runtimeResultGeneration(indexId, keyParts.key, generationTtlMs, true);
+    resultGeneration = await runtimeResultGeneration(indexId, generationKey, generationTtlMs, true);
     storageKey = hashJson([keyParts.key, resultGeneration]);
     assertDeadline();
   }
@@ -47051,7 +47265,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     // A relation rebuild uses this request's session, never another session's
     // in-flight build. Do not keep serving the former result after a denial.
     const generation = relationSensitive
-      ? await beginRuntimeRelationCacheBuild(keyParts.key, generationTtlMs) : null;
+      ? await beginRuntimeRelationCacheBuild(keyParts.key, generationTtlMs, refresh) : null;
     const buildStartedAt = Date.now();
     let result;
     try {
@@ -47070,6 +47284,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const expiresAt = Math.min(createdAt + resultTtlMs, reportSourceCache?.expiresAt ?? Infinity);
     const newEntry = {
       key: keyParts.key,
+      ...(relationSensitive ? { relationGeneration: generation } : {}),
       keyShort: keyParts.keyShort,
       root: String(root || ''),
       templateCode: String(template.code || ''),
@@ -47115,7 +47330,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
       }
     } else if (resultGeneration) {
       newEntry.cacheBackend = REDIS_ENABLED ? 'redis' : 'memory';
-      await storeRuntimeResultGeneration(indexId, keyParts.key, resultGeneration, storageKey, newEntry, storageTtlMs);
+      await storeRuntimeResultGeneration(indexId, generationKey, resultGeneration, storageKey, newEntry, storageTtlMs);
     } else {
       newEntry.cacheBackend = cached.backend;
     }
@@ -48483,7 +48698,7 @@ function responseDataArray(response) {
   return Array.isArray(response && response.json && response.json.data) ? response.json.data : [];
 }
 
-function responseTotalCount(response) {
+function responseTotalCount(response, onConflict) {
   const json = response && response.json && typeof response.json === 'object' && !Array.isArray(response.json) ? response.json : {};
   const meta = json.meta && typeof json.meta === 'object' && !Array.isArray(json.meta) ? json.meta : {};
   const values = [
@@ -48494,9 +48709,12 @@ function responseTotalCount(response) {
     meta.totalCount,
     meta.total_count
   ];
-  const found = values.find((value) => (typeof value === 'number' || typeof value === 'string' && value.trim() !== '')
-    && Number.isSafeInteger(Number(value)) && Number(value) >= 0);
-  return found === undefined ? null : Number(found);
+  const totals = new Set(values.filter((value) => value != null).map(executionPageCount));
+  if (totals.has(null) || totals.size > 1) {
+    onConflict?.();
+    return null;
+  }
+  return totals.values().next().value ?? null;
 }
 
 function assistantLimitDiagnostic(input = {}) {
@@ -48878,29 +49096,31 @@ async function mcpReadClassFields(authToken, args, requestOptions) {
 async function mcpReadRelationHints(authToken, args, config, options = {}) {
   const sourceClass = args && args.sourceClass ? validateCmdbuildIdentifier(args.sourceClass, 'sourceClass') : '';
   const targetClass = args && args.targetClass ? validateCmdbuildIdentifier(args.targetClass, 'targetClass') : '';
-  const requestedDomainNames = uniqueStrings(Array.isArray(args && args.domainNames) ? args.domainNames : [])
-    .filter((name) => isCmdbuildIdentifierText(name));
+  const names = new Set((Array.isArray(args?.domainNames) ? args.domainNames : []).map((name) => String(name || '').trim()));
   const timeoutMs = mcpTimeoutMs(config);
   const deadlineAt = options.deadlineAt || Date.now() + timeoutMs;
   const summary = options.summary || await mcpReadModelSummary(authToken, {}, config, {
     root: options.root, deadlineAt, internal: true,
     includeClasses: !config?.mcp?.allowedTools || config.mcp.allowedTools.includes('cmdbuild_model_summary')
   });
-  const names = new Set(requestedDomainNames);
   const helpers = assistantRelationClassHelpers({ result: summary });
-  const matches = (domain) => {
-    const allows = (side, name) => !name || helpers.endpointAllows(domain, side, name);
+  const matches = (domain, listed = false) => {
+    const allows = (side, name) => !name || helpers.endpointAllows(domain, side, name)
+      || listed && !assistantRelationEndpointClasses(domain, side).some(isCmdbuildIdentifierText);
     return allows('source', sourceClass) && allows('destination', targetClass)
       || allows('destination', sourceClass) && allows('source', targetClass);
   };
   const candidates = summary.domains.filter((domain) =>
-    (!names.size || names.has(domain.name)) && matches(domain));
-  const cap = ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE;
+    (!names.size || names.has(domain.name)) && matches(domain, true));
+  const cap = Math.floor(ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE);
   const limit = options.internal ? candidates.length : toPositiveInt(args.maxDomains, Math.min(100, cap), cap);
-  let complete = summary.complete !== false && candidates.length <= limit;
+  let complete = summary.complete !== false;
   const unavailable = [];
-  const detailed = await mapLimit(candidates.slice(0, limit), 5, async (item) => {
+  const assertDeadline = () => {
     if (Date.now() >= deadlineAt) throw Object.assign(new Error('MCP deadline reached'), { code: 'mcp_tool_timeout' });
+  };
+  const readDetail = async (item) => {
+    assertDeadline();
     const failed = (reason) => {
       complete = false;
       unavailable.push({ name: item.name, reason });
@@ -48914,15 +49134,29 @@ async function mcpReadRelationHints(authToken, args, config, options = {}) {
       if (!options.internal || Date.now() >= deadlineAt) throw error;
       return failed(/timeout/i.test(String(error.code)) ? 'timeout' : 'missingDomain');
     }
-    if (!response.ok || !response.json?.data || typeof response.json.data !== 'object' || Array.isArray(response.json.data)) {
+    assertDeadline();
+    const data = response.json?.data;
+    if (!response.ok || response.json?.success === false || data?.name !== item.name) {
       return failed([401, 403].includes(response.statusCode) ? 'permission' : 'missingDomain');
     }
-    const domain = { ...item, ...response.json.data };
-    if (domain.name !== item.name) return failed('missingDomain');
-    if (!assistantClassMetadataReadable(domain)) return failed('permission');
+    if (!readableCatalogMetadata(data)) return failed('permission');
+    const domain = { ...item, ...data };
+    if (!['source', 'destination'].every((side) => assistantRelationEndpointClasses(domain, side).some(isCmdbuildIdentifierText))) {
+      return failed('missingDomain');
+    }
     return matches(domain) ? domain : null;
-  });
-  const filtered = detailed.filter(Boolean);
+  };
+  // A sparse list entry is only a candidate. Charge the output limit to confirmed matches.
+  const filtered = [];
+  let offset = 0;
+  while (offset < candidates.length && filtered.length < limit) {
+    const batch = candidates.slice(offset, offset + limit - filtered.length);
+    const detailed = await mapLimit(batch, 5, readDetail);
+    for (const domain of detailed) if (domain) filtered.push(domain);
+    offset += batch.length;
+  }
+  const truncated = offset < candidates.length;
+  if (truncated) complete = false;
   const endpointClasses = assistantRelationEndpointClasses;
   return {
     sourceClass, targetClass, complete,
@@ -48930,10 +49164,10 @@ async function mcpReadRelationHints(authToken, args, config, options = {}) {
     limits: [
       ...(summary.limits || []),
       ...(!options.internal || !complete ? [assistantLimitDiagnostic({
-        source: 'mcp', tool: 'cmdbuild_relation_hints', limitName: complete || candidates.length > limit ? 'maxDomains' : 'domainDetails',
-        limit, absoluteCap: options.internal ? undefined : cap, returned: filtered.length, total: candidates.length,
-        complete, limitHit: !complete, truncated: candidates.length > limit,
-        reason: complete ? '' : candidates.length > limit ? 'output' : 'incomplete'
+        source: 'mcp', tool: 'cmdbuild_relation_hints', limitName: complete || truncated ? 'maxDomains' : 'domainDetails',
+        limit, absoluteCap: options.internal ? undefined : cap, returned: filtered.length, total: complete ? filtered.length : candidates.length,
+        complete, limitHit: !complete, truncated,
+        reason: complete ? '' : truncated ? 'output' : 'incomplete'
       })] : [])
     ],
     domains: filtered.map((item) => ({
@@ -49122,13 +49356,23 @@ function assistantRelationDomainNamesForClasses(modelSummary, classNames, budget
   const classes = uniqueStrings(classNames || []);
   if (classes.length < 2 || !modelSummary?.domains?.length) return [];
   const matches = new Set();
+  const matchedSides = new Set();
   assistantRelationMemberships(modelSummary, modelSummary.domains, classes, budget, (state, side, name) => {
     if (matches.has(state.domain)) return;
+    if (budget.includeIncomplete) matchedSides.add(state.domain);
     const opposite = state[side === 'source' ? 'destination' : 'source'][0];
     if (opposite && opposite !== name) matches.add(state.domain);
     if (!state[side].length) state[side].push(name);
   });
-  return modelSummary.domains.filter((item) => matches.has(item)).map((item) => item.name);
+  // Sparse entries are candidates for discovery, never proof of a dependency.
+  return modelSummary.domains.filter((domain) => {
+    if (matches.has(domain)) return true;
+    if (!budget.includeIncomplete || budget.timedOut) return false;
+    if (budget.deadlineAt && Date.now() >= budget.deadlineAt) { budget.timedOut = true; return false; }
+    const source = assistantRelationEndpointClasses(domain, 'source').some(isCmdbuildIdentifierText);
+    const destination = assistantRelationEndpointClasses(domain, 'destination').some(isCmdbuildIdentifierText);
+    return !source && !destination || source !== destination && matchedSides.has(domain);
+  }).map((item) => item.name);
 }
 
 function assistantMcpResult(results, tool) {
@@ -49502,15 +49746,15 @@ async function buildAssistantMcpContext(authToken, body, runtimeConfig, root) {
   diagnostics.contextClassNames = classNames.slice();
   if (objectFlowScope) {
     const byName = new Map((modelSummary?.domains || []).map(({ name }) => [name.toLowerCase(), name]));
-    for (const match of intentText.matchAll(/(?:^|[\s(])(?:домен(?:а|у|ом|е)?|domain)\s*[:=]?\s+["'«`]?([a-z_][a-z0-9_]*)/giu)) {
-      const name = byName.get(match[1].toLowerCase());
-      if (name && !requestedContextDomainNames.includes(name)) requestedContextDomainNames.push(name);
+    for (const match of intentText.matchAll(/(?:^|[\s(])(?:домен(?:а|у|ом|е)?|domain)(?:\s*[:=]\s*|\s+)["'«`]?([a-z_][a-z0-9_]*)/giu)) {
+      const name = byName.get(match[1].toLowerCase()) || match[1];
+      if (!requestedContextDomainNames.includes(name)) requestedContextDomainNames.push(name);
     }
   }
   if (!contextDeadlineReached && toolSet.has('cmdbuild_relation_hints')) {
     handledTools.add('cmdbuild_relation_hints');
-    const budget = { deadlineAt: contextDeadlineAt };
-    const domainNames = uniqueStrings(requestedContextDomainNames.concat(assistantRelationDomainNamesForClasses(modelSummary, classNames, budget)));
+    const budget = { deadlineAt: contextDeadlineAt, includeIncomplete: true };
+    const domainNames = [...new Set(requestedContextDomainNames.concat(assistantRelationDomainNamesForClasses(modelSummary, classNames, budget)))];
     if (budget.timedOut) markContextDeadline('cmdbuild_relation_hints');
     else if (domainNames.length) {
       const hints = await runTool('cmdbuild_relation_hints', { domainNames });
@@ -49810,8 +50054,7 @@ function assistantExactDescriptionFiltersFromText(value) {
 }
 
 function assistantClassMetadataReadable(item) {
-  return Boolean(item && isCmdbuildIdentifierText(item.name) && item._can_read !== false
-    && item.canRead !== false && item.permissions?._can_read !== false);
+  return readableCatalogMetadata(item);
 }
 
 function assistantClassMetadataSummary(item) {
@@ -62305,6 +62548,10 @@ function reportClosedOutputFields(spec, alias) {
 
 function validateReportTables(spec, { checkReportProjection = true } = {}) {
   const errors = [];
+  const csvExport = spec?.result?.presentation?.csvExport;
+  if (csvExport !== undefined && typeof csvExport !== 'boolean') {
+    errors.push({ path: '$.result.presentation.csvExport', message: 'CSV export must be a boolean.' });
+  }
   const tables = Array.isArray(spec?.result?.tables) ? spec.result.tables : [];
   const steps = Array.isArray(spec?.steps) ? spec.steps : [];
   tables.forEach((table, index) => {
@@ -62355,6 +62602,22 @@ function publicLargeTableSettings(settings) {
   return { mode: config.mode, groupKeys: config.groupKeys };
 }
 
+function incompleteTableLimits(result, spec, table) {
+  const scope = new Set(executionScopeFromAliases(spec, [table.name]).includedAliases);
+  const limits = [];
+  for (const stage of result.trace || []) {
+    if (!stage.truncated || !scope.has(stage.as)) continue;
+    for (const item of stage.limitDiagnostics || []) {
+      if (!item.truncated) continue;
+      limits.push({ table: table.name, phase: 'rows', stepAlias: stage.as, stepType: stage.type, stepIndex: stage.index,
+        ...reportLimitEvidence(item.limitName, item.configuredLimit, item.returned,
+          item.unit || (item.limitName === 'maxRelationsPerCard' ? 'relations' : 'rows'), item) });
+      if (limits.length >= REPORT_LIMIT_DIAGNOSTICS_MAX) return limits;
+    }
+  }
+  return limits;
+}
+
 // Decide after projection and aggregation. Never run a second, potentially different
 // selection just because the finished table needs a paging index.
 function prepareReportDisplay(result, spec, limits, params, indexes = null) {
@@ -62364,7 +62627,7 @@ function prepareReportDisplay(result, spec, limits, params, indexes = null) {
   const tables = result.tables.map((table) => {
     const presentation = table.presentation || {};
     const forced = presentation.largeTable;
-    if (!Array.isArray(table.rows) || table.truncated || !table.rows.length ||
+    if (!Array.isArray(table.rows) || !table.rows.length ||
         (forced ? indexes || table.rows.length <= pageSize : table.rows.length <= threshold)) return table;
     const display = { ...table, ...(forced ? {} : { autoPageThreshold: threshold }) };
     if (!indexes || hasReportCalls(spec) || presentation.splitSubtables || presentation.groupBy ||
@@ -62378,6 +62641,7 @@ function prepareReportDisplay(result, spec, limits, params, indexes = null) {
     }
     display.presentation = { ...presentation, largeTable: { mode: 'all' } };
     indexes[table.name] = buildLargeTableIndex(display, [], { maxRows: limits.maxPagedRows,
+      incompleteLimits: table.truncated ? incompleteTableLimits(result, spec, table) : undefined,
       resolveCellLinks: hasExplicitResultLinks(display)
         ? (row, index, columns) => runtimeJsonCellLinks(row, index, columns, display, params, true) : undefined });
     return display;
@@ -62549,6 +62813,8 @@ async function assertPagedViewerGeneration(evidence, options) {
 
 function canExecuteWithoutProof(proof, cache) {
   if (!proof || proof.ok || proof.denied || proof.partial) return false;
+  // An unsupported plan has not even enumerated the fields to hide.
+  if (cache.scopeMode === 'visibilityHash' && proof.reason === 'unsupported_plan') return false;
   return ['unsupported_plan', 'metadata_permission_unconfirmed'].includes(proof.reason) ||
     (cache.scopeMode === 'privateUser' && proof.reason === 'metadata_unconfirmed');
 }
@@ -62835,12 +63101,12 @@ function reportTableOwner(authToken, session, root, template, params) {
   return hashJson(parts);
 }
 
-function putReportTableView(owner, indexes, { key = '', expiresAt, sharedSourceRefs, classAccess, optionEvidence, templateEpoch, tableCache, pageEvidence }) {
+function putReportTableView(owner, indexes, { key = '', expiresAt, sharedSourceRefs, classAccess, optionEvidence, templateEpoch, tableCache, pageEvidence, resultFence }) {
   const id = crypto.randomUUID();
   const fence = ({ fenceKey, generation } = {}) => generation ? { fenceKey, generation } : undefined;
   const selectors = optionEvidence.map(({ owner, expiresAt, classAccess }) => ({ owner, expiresAt, fence: fence(classAccess) }));
   const verifiedRefs = [...(classAccess?.verifiedRefs || []), ...optionEvidence.flatMap((entry) => entry.classAccess?.verifiedRefs || [])];
-  storeReportTableView(id, { owner, indexes, key, sharedSourceRefs, templateEpoch, tableCache, pageEvidence, verifiedRefs,
+  storeReportTableView(id, { owner, indexes, key, sharedSourceRefs, templateEpoch, tableCache, pageEvidence, verifiedRefs, resultFence,
     partial: classAccess?.partial === true, fence: fence(classAccess), selectors }, undefined, expiresAt, true);
   return id;
 }
@@ -62858,6 +63124,25 @@ async function assertReportTableEpoch(root, templateCode, epoch, deadlineAt, tim
   }
 }
 
+async function assertTableViewFence({ fenceKey, generation, relationSensitive }, deadlineAt, timeoutMs) {
+  if (!generation) throw runtimeRelationCacheUnavailable();
+  let current;
+  try {
+    // A missing generation invalidates the index. Never recreate it during a page read.
+    if (REDIS_ENABLED) {
+      const namespace = relationSensitive ? 'runtime-relation-generation' : 'runtime-result-generation';
+      current = await redisCommand(['GET', cacheKey(namespace, fenceKey)], { isolatedReportSource: true, deadlineAt });
+    } else {
+      current = relationSensitive ? memoryGet(runtimeRelationCacheGenerations, fenceKey)
+        : memoryGet(runtimeResultCacheGenerations, fenceKey)?.generation;
+    }
+  } catch {
+    assertExecutionDeadline(deadlineAt, timeoutMs);
+    throw runtimeRelationCacheUnavailable();
+  }
+  if (current !== generation) throw snapshotStoreError('table_view_expired', 'The report changed. Run the report again.', 409);
+}
+
 async function assertPreparedTableViewCurrent(view, root, templateCode, deadlineAt, timeoutMs) {
   if (view.verifiedRefs?.length && !await verifiedSourceRefsCurrent(view.verifiedRefs, deadlineAt)) {
     throw snapshotStoreError('table_view_expired', 'The source changed. Run the report again.', 409);
@@ -62867,22 +63152,12 @@ async function assertPreparedTableViewCurrent(view, root, templateCode, deadline
   if (fences.some(({ fenceKey, generation }) => unique.get(fenceKey) !== generation)) {
     throw snapshotStoreError('table_view_expired', 'The report changed. Run the report again.', 409);
   }
-  for (const [key, expected] of unique) {
-    let current;
-    try {
-      current = REDIS_ENABLED
-        ? await redisCommand(['GET', cacheKey('runtime-result-generation', key)], { isolatedReportSource: true, deadlineAt })
-        : memoryGet(runtimeResultCacheGenerations, key)?.generation;
-    } catch {
-      assertExecutionDeadline(deadlineAt, timeoutMs);
-      throw runtimeRelationCacheUnavailable();
-    }
-    if (current !== expected) throw snapshotStoreError('table_view_expired', 'The report changed. Run the report again.', 409);
-  }
+  for (const [fenceKey, generation] of unique) await assertTableViewFence({ fenceKey, generation }, deadlineAt, timeoutMs);
   const expired = view.selectors?.find(({ expiresAt }) => expiresAt <= Date.now());
   if (expired) throw createSelectorKeyExpiredError(expired.owner);
   await assertPinnedReportSources(view.sharedSourceRefs, deadlineAt, timeoutMs, view.expiresAt);
   if (view.templateEpoch !== undefined) await assertReportTableEpoch(root, templateCode, view.templateEpoch, deadlineAt, timeoutMs);
+  if (view.resultFence) await assertTableViewFence(view.resultFence, deadlineAt, timeoutMs);
   if (view.expiresAt <= Date.now()) throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
 }
 
@@ -62918,8 +63193,8 @@ function parseReportTableQuery(requestUrl) {
     if (payloads.length !== 1 || payloads[0].length > 8192) throw new Error();
     const query = JSON.parse(payloads[0]);
     if (!query || typeof query.table !== 'string' || !query.table || query.table.length > 256 ||
-      !['options', 'rows', 'details'].includes(query.op)) throw new Error();
-    if (query.view !== undefined && (query.op !== 'rows' || (query.view !== 'summary' && query.view !== 'rows'))) throw new Error();
+      !['options', 'rows', 'details', 'exportCsv'].includes(query.op)) throw new Error();
+    if (query.view !== undefined && (!['rows', 'exportCsv'].includes(query.op) || (query.view !== 'summary' && query.view !== 'rows'))) throw new Error();
     for (const field of ['key', 'group', 'search', 'sort', 'direction', 'viewId', 'snapshotRevision']) {
       if (query[field] !== undefined && (typeof query[field] !== 'string' || query[field].length > 2048)) throw new Error();
     }
@@ -63400,6 +63675,8 @@ async function buildReportTableIndex(authToken, spec, table, params, options, av
   try {
     const effectiveParams = applyTemplateParamDefaults(spec, scopedParams);
     const index = buildLargeTableIndex(rendered, available.rows, { matchValues, maxRows: options.maxPagedRows,
+      incompleteLimits: rendered.truncated ? [...(available.evidence?.limits || []), ...evidence.limits]
+        .slice(0, REPORT_LIMIT_DIAGNOSTICS_MAX) : undefined,
       metrics: options.pageMetrics,
       resolveCellLinks: hasExplicitResultLinks(rendered)
         ? (row, index, columns) => runtimeJsonCellLinks(row, index, columns, rendered, effectiveParams, true)
@@ -63542,6 +63819,23 @@ function tablePageExecutionEvidence(metrics) {
   };
 }
 
+async function sendReportCsv(res, index, query, title) {
+  const table = queryLargeTableExport(index, query);
+  const filename = encodeURIComponent(reportCsvFilename(title)).replace(/'/g, '%27');
+  res.writeHead(200, securityHeaders({
+    'content-type': 'text/csv; charset=utf-8',
+    'content-disposition': `attachment; filename="report.csv"; filename*=UTF-8''${filename}`,
+    'cache-control': 'no-store'
+  }));
+  await pipeline(reportCsvChunks(table), res);
+}
+
+function assertCsvExportAllowed(result, table) {
+  if (result?.presentation?.csvExport !== true || publishedReportTables(result)[0]?.name !== table) {
+    throw snapshotStoreError('csv_export_disabled', 'CSV download is not enabled for this report table.', 403);
+  }
+}
+
 async function handleReportTablePage(req, res, requestUrl, root, templateCode, authToken, publicRead = false) {
   if (!methodAllowed(req, res, 'GET')) return;
   const action = 'table-page';
@@ -63569,6 +63863,11 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       if (query.snapshotRevision !== staticSnapshotViewRevision(snapshot)) {
         throw snapshotStoreError('table_snapshot_changed', 'The published report has changed. Reload it before paging.', 409);
       }
+      if (query.op === 'exportCsv') {
+        assertCsvExportAllowed(snapshot.result, query.table);
+        await sendReportCsv(res, snapshot.tableIndexes[query.table], query, snapshot.description || templateCode);
+        return;
+      }
       sendJson(res, 200, { ...tablePageResult(snapshot.tableIndexes[query.table], query, snapshot.params || {}),
         pageCache: { status: 'snapshot', sourceStatus: 'not_read' } });
       return;
@@ -63583,6 +63882,10 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       throw snapshotStoreError('table_template_unavailable', 'The saved report could not be read.', 502);
     }
     const template = sanitizeTemplateCard(found.card);
+    if (query.op === 'exportCsv' && template?.active) {
+      assertCsvExportAllowed(template.spec.result, query.table);
+      if (!query.viewId) throw snapshotStoreError('table_view_expired', 'A current table view is required.', 409);
+    }
     // Automatic pagination leaves no largeTable marker in the authored spec.
     // Only an existing, owned view may serve an ordinary table through this route.
     const table = template?.active && (reportPagedTables(template.spec).find((entry) => entry.name === query.table) ||
@@ -63610,6 +63913,10 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       const timeoutMs = REPORT_EXECUTION_CAPS.executionTimeoutMs;
       deadlineAt = Date.now() + timeoutMs;
       await assertPreparedTableViewCurrent(view, root, templateCode, deadlineAt, timeoutMs);
+      if (query.op === 'exportCsv') {
+        await sendReportCsv(res, view.indexes[query.table], query, template.description || templateCode);
+        return;
+      }
       sendJson(res, 200, { ...tablePageResult(view.indexes[query.table], query), viewId: query.viewId,
         pageCache: { ...view.pageEvidence, status: 'view', sourceStatus: 'not_read' },
         ...(view.tableCache ? { tableCache: view.tableCache } : {}),
@@ -63727,7 +64034,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     logInfo('report.table_prepared', { ...context, table: table.name, incomplete: prepared.rendered.truncated,
       sourceReads: prepared.evidence.sourceReads });
   } catch (error) {
-    const denied = errorLooksPermissionDenied(error);
+    const denied = error.reason !== 'csv_export_disabled' && errorLooksPermissionDenied(error);
     const status = denied ? 403 : error.statusCode || 400;
     const queryInvalid = error.code === 'invalid_large_table_query';
     ensureSnapshotDeadlineEvidence(error, deadlineAt, 'rows', limits?.executionTimeoutMs);
@@ -69236,8 +69543,8 @@ function executionPageCount(value) {
   return Number.isSafeInteger(count) && count >= 0 ? count : null;
 }
 
-function executionPageTotal(response, includeCount = false) {
-  return executionPageCount(response.json?.meta?.total ?? (includeCount ? response.json?.meta?.count : undefined));
+function executionPageTotal(response) {
+  return executionPageCount(response.json?.meta?.total);
 }
 
 function selectionPageEvidence(response, start, limit, knownTotal) {
@@ -69288,10 +69595,13 @@ async function readExecutionCatalog(request, kind, { service = false, pageSize =
       throw Object.assign(new Error(`CMDBuild ${kind} request failed with status ${response.statusCode}.`),
         { cmdbuildStatus: response.statusCode });
     }
-    const page = selectionPageEvidence(response, start, limit, total);
+    // Catalog totals may use any of the REST aliases. count alone describes a page.
+    const reportedTotal = responseTotalCount(response, () => failExecutionCatalog(request, kind, start));
+    const page = selectionPageEvidence(response, start, limit, total ?? reportedTotal);
     const meta = response.json?.meta;
     const observed = start + page.rows.length;
     if (page.conflict || page.rows.length > limit || requireTotal && page.total === null ||
+        reportedTotal !== null && reportedTotal !== page.total ||
         meta?.start !== undefined && executionPageCount(meta.start) !== start ||
         meta?.count !== undefined && (executionPageCount(meta.count) === null || Number(meta.count) > (page.total ?? observed)) ||
         !page.rows.length && page.total > start) {
@@ -69843,16 +70153,19 @@ function selectionScanPolicy(step, filters, limits, resultLimit) {
   };
 }
 
-async function requestCompleteCardsForSelectionScan(request, className, limit, fields, filter, budget, maxRestCalls, canProbe) {
+// All selection modes need the same evidence: meta.count may only count this page.
+async function requestCardsForSelectionScan(request, className, limit, fields, filter, budget, maxRestCalls, canProbe) {
   const rows = [];
   const ids = new Set();
   let total = null;
   let confirmedPages = true;
   const finish = (reason, evidence) => {
-    if (reason) request.recordReportLimit?.(evidence || reportLimitEvidence('maxSelectionScanRows', limit, rows.length, 'cards', {
-      ...budget, total, reason
-    }));
+    if (reason) {
+      evidence ||= reportLimitEvidence('maxSelectionScanRows', limit, rows.length, 'cards', { ...budget, total, reason });
+      request.recordReportLimit?.(evidence);
+    }
     return { ok: true, statusCode: 200, json: { data: rows.slice(0, limit) }, truncated: Boolean(reason), total,
+      ...(evidence ? { evidence } : {}),
       sourceComplete: !reason && confirmedPages && total === rows.length && ids.size === rows.length };
   };
   while (rows.length < limit) {
@@ -69897,46 +70210,6 @@ async function requestCompleteCardsForSelectionScan(request, className, limit, f
   return finish(page.rows.length || total > limit ? 'limit_exceeded' : undefined);
 }
 
-async function requestCardsForSelectionScan(cmdbuildExecRequest, className, scanLimit, fields, requireComplete, filter, budget, maxRestCalls, canProbe) {
-  const limit = Math.max(1, Number(scanLimit) || 1);
-  if (requireComplete) {
-    return requestCompleteCardsForSelectionScan(cmdbuildExecRequest, className, limit, fields, filter, budget, maxRestCalls, canProbe);
-  }
-  const pageSize = Math.min(limit, 1000);
-  const rows = [];
-  let start = 0;
-  let knownTotal = null;
-  let confirmedTotal = null;
-  let confirmedPages = true;
-  while (rows.length < limit) {
-    const pageLimit = Math.min(pageSize, limit - rows.length);
-    const response = await requestCardsForSelection(cmdbuildExecRequest, className, pageLimit, fields, start, filter);
-    if (!response.ok) return response;
-    const pageRows = Array.isArray(response.json && response.json.data) ? response.json.data : [];
-    const evidence = selectionPageEvidence(response, start, pageLimit, confirmedTotal);
-    confirmedPages &&= !evidence.conflict && executionPageTotal(response) !== null && pageRows.length <= pageLimit;
-    confirmedTotal = evidence.total;
-    const metaTotal = executionPageTotal(response, true);
-    if (metaTotal !== null) knownTotal = metaTotal >= rows.length + pageRows.length ? metaTotal : null;
-    rows.push.apply(rows, pageRows);
-    if (pageRows.length < pageLimit || confirmedPages && confirmedTotal === rows.length) break;
-    start += pageRows.length;
-  }
-  const exceeded = rows.length > limit || knownTotal !== null && knownTotal > limit;
-  const truncated = exceeded || rows.length >= limit && knownTotal === null;
-  if (truncated) cmdbuildExecRequest.recordReportLimit?.(reportLimitEvidence('maxSelectionScanRows', limit, rows.length, 'cards', {
-    ...budget, total: knownTotal, reason: exceeded ? 'limit_exceeded' : 'completeness_unconfirmed'
-  }));
-  return {
-    ok: true,
-    statusCode: 200,
-    json: { data: rows.slice(0, limit) },
-    truncated,
-    total: knownTotal,
-    sourceComplete: !truncated && confirmedPages && confirmedTotal === rows.length && new Set(rows.map((row) => sourceFilterId(row?._id)).filter(Boolean)).size === rows.length
-  };
-}
-
 async function verifyReportSourcePages(request, pages, maxRestCalls) {
   if (!request.getRestCalls || request.getRestCalls() + pages.length > maxRestCalls) {
     return 'source_verification_unavailable';
@@ -69961,10 +70234,10 @@ async function verifyReportSourcePages(request, pages, maxRestCalls) {
   return '';
 }
 
-async function readReportSelectionSource(request, sourceCache, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe, projection) {
+async function readReportSelectionSource(request, sourceCache, className, limit, fields, filter, budget, maxRestCalls, canProbe, projection) {
   const shareableClass = sourceCache?.shared && SHARED_REPORT_SOURCE_CLASSES.has(className.toLowerCase());
   const fetchSource = async (reader = request) => {
-    const cards = await requestCardsForSelectionScan(reader, className, limit, fields, requireComplete, filter, budget, maxRestCalls, canProbe);
+    const cards = await requestCardsForSelectionScan(reader, className, limit, fields, filter, budget, maxRestCalls, canProbe);
     if (shareableClass && cards.json?.data?.some?.((card) => card?._can_read === false)) throw sharedReportProjectionDenied();
     return cards;
   };
@@ -70183,6 +70456,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   }
   const selectedClasses = new Set();
   let scanTruncated = false;
+  let scanEvidence;
   let scannedCards = 0;
   let upstreamCards = 0;
   let classScopeTruncated = false;
@@ -70236,16 +70510,17 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
 
   const selectionScan = () => scanTruncated ? {
     scanLimit,
+    evidence: scanEvidence,
     scannedRows: Array.from(cardsByClass.values()).reduce((total, item) => total + (item.rows || []).length, 0),
     availableTotal: Array.from(cardsByClass.values()).every((item) => item.availableTotal !== null)
       ? Array.from(cardsByClass.values()).reduce((total, item) => total + item.availableTotal, 0) : null,
     classes: uniqueStrings(Array.from(cardsByClass.values()).filter((item) => item.truncated).map((item) => item.className))
   } : null;
-  const cappedResult = () => ({
+  const cappedResult = (rowLimitReached = true) => ({
     columns,
     rows,
     truncated: true,
-    rowLimitReached: true,
+    rowLimitReached,
     rowLimit: maxRows,
     scannedCards,
     sourceRead: { ...sourceRead, upstreamCount: upstreamCards, localCount: rows.length },
@@ -70312,10 +70587,11 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         const remainingScan = Math.min(scanLimit, aggregateScanLimit - scannedCards);
         if (remainingScan <= 0) {
           scanTruncated = true;
-          cmdbuildExecRequest.recordReportLimit?.(reportLimitEvidence('maxSelectionScanRows', aggregateScanLimit, scannedCards, 'cards', {
+          scanEvidence ||= reportLimitEvidence('maxSelectionScanRows', aggregateScanLimit, scannedCards, 'cards', {
             ...(usesResultLimit ? { source: 'runtime-settings', configKey: 'maxSelectionScanRowsMax' } : selectionBudget),
             reason: 'completeness_unconfirmed'
-          }));
+          });
+          cmdbuildExecRequest.recordReportLimit?.(scanEvidence);
           continue;
         }
         const atScanMaximum = scannedCards + remainingScan >= scanMaximum;
@@ -70326,7 +70602,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         let cachedSource;
         try {
           ({ cards, cache: cachedSource } = await readReportSelectionSource(cmdbuildExecRequest, sourcePolicy.cache,
-            className, remainingScan, readFields, requireComplete, sourceFilter, cardBudget, limits.maxRestCalls, !atScanMaximum,
+            className, remainingScan, readFields, sourceFilter, cardBudget, limits.maxRestCalls, !atScanMaximum,
             [...requestedColumns.map(({ path }) => path), ...filters.map((item) => item.path || item.attribute || item.column || item.field)]));
         } catch (error) {
           if (!sourceFilter || ![200, 400, 422].includes(error.cmdbuildStatus)) throw error;
@@ -70340,6 +70616,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
           }
           throw new Error(`CMDBuild cards request for ${className} failed with status ${cards.statusCode}.`);
         }
+        scanEvidence ||= cards.evidence;
         scannedCards += cards.json?.data?.length || 0;
         if (cachedSource?.status !== 'hit') upstreamCards += cards.json?.data?.length || 0;
         if (cachedSource) {
@@ -70392,7 +70669,9 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         }
         rows.push(resultRow);
         // Reaching the exact budget is not overflow when CMDBuild confirmed the end.
-        if (!requireComplete && scanTruncated && rows.length >= maxRows) return cappedResult();
+        if (!requireComplete && scanTruncated && rows.length >= maxRows) {
+          return cappedResult(scanEvidence?.reason === 'limit_exceeded' && scanEvidence.limitName === 'maxSelectionScanRows');
+        }
       }
     }
   }
@@ -72862,6 +73141,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         .map((alias) => context[String(alias || '').trim()])
         .filter((value) => value && typeof value === 'object');
       const inheritedTruncation = sourceResults.some((value) => value.truncated === true);
+      if (inheritedTruncation) output.truncated = true;
       const outputRows = Array.isArray(output.rows) ? output.rows.length : 0;
       const relationOperation = step.type === 'expandRelations' || step.type === 'existsRelatedRows';
       const rowLimit = Number(output.rowLimit || (relationOperation ? limits.maxRows : step.limit || limits.maxRows));
@@ -72892,15 +73172,12 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         cmdbuildExecRequest.recordReportLimit?.({ reason: 'completeness_unconfirmed', limitHit: false, truncated: true });
       }
       if (selectionScan) {
+        const evidence = selectionScan.evidence;
         limitDiagnostics.push({
-          source: 'template-execution',
-          limitHit: true,
-          limitName: 'maxSelectionScanRows',
-          configuredLimit: selectionScan.scanLimit,
-          returned: selectionScan.scannedRows,
-          total: selectionScan.availableTotal,
-          truncated: true,
-          reason: 'selection-scan-limit'
+          ...(evidence || reportLimitEvidence('maxSelectionScanRows', selectionScan.scanLimit, selectionScan.scannedRows,
+            'cards', { reason: 'completeness_unconfirmed' })),
+          configuredLimit: evidence?.effectiveLimit ?? selectionScan.scanLimit,
+          returned: evidence?.observed ?? selectionScan.scannedRows
         });
       }
       if (output.relationLimitReached === true) {
@@ -78008,6 +78285,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             }
             await assertPagedViewerGeneration(viewEvidence?.classAccess, executionOptions);
             await assertPinnedReportSources(viewEvidence?.sharedSourceRefs, executionDeadlineAt, executionDeadlineTimeoutMs, viewEvidence?.expiresAt);
+            if (viewEvidence?.resultFence) await assertTableViewFence(viewEvidence.resultFence, executionDeadlineAt, executionDeadlineTimeoutMs);
             automaticViewId = putReportTableView(owner, indexes, { ...viewEvidence, templateEpoch: epoch, optionEvidence: [] });
           }
         }

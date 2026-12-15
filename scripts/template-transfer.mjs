@@ -111,6 +111,8 @@ function portableSpec(spec) {
   if (spec.version !== 1) fail('Unsupported template DSL version.');
   if (spec.protected !== undefined && typeof spec.protected !== 'boolean') fail('Invalid protected template flag.');
   if (spec.protected === true) fail('Protected templates are not portable.');
+  const csvExport = spec.result?.presentation?.csvExport;
+  if (csvExport !== undefined && typeof csvExport !== 'boolean') fail('Invalid CSV export flag.');
   const reportIssue = validateReportFunctions(spec)[0];
   if (reportIssue) fail(`${reportIssue.path}: ${reportIssue.message}`);
   if (spec.execution !== undefined) {

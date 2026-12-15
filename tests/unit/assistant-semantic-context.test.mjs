@@ -12,7 +12,7 @@ const names = [
   'mapLimit', 'mcpReadRelationHints',
   'assistantObjectFlowSemanticMessages', 'assistantObjectFlowSemanticReferenceContext', 'assistantIntentText', 'assistantSearchTermsFromText',
   'assistantClassMentionsFromText', 'assistantTrimClassMentionText', 'assistantExactDescriptionFiltersFromText',
-  'normalizedAssistantLookupText', 'assistantClassMetadataReadable', 'isCmdbuildIdentifierText',
+  'normalizedAssistantLookupText', 'readableCatalogMetadata', 'assistantClassMetadataReadable', 'isCmdbuildIdentifierText',
   'assistantClassExactScore', 'assistantExactClassMatches', 'assistantClassTextScore',
   'assistantCandidateClassesFromSummary', 'assistantExactClassCandidatesFromSummary',
   'assistantClassMentionAlternatives', 'boundedMcpText', 'mcpResultEnvelope', 'compactMcpValue',
@@ -107,6 +107,31 @@ test('required domain failures block fresh and checkpoint context, optional fail
     const plan = { blocks: [{ resultContract: { dependencyPaths: [{ domain: 'LocatedAt', sourceClass: 'Asset', targetClass: 'Site' }] } }] };
     assert.throws(() => h.assistantObjectFlowMcpContextForSemanticPlan(optional, plan, settings), fails);
   }
+});
+
+test('an explicit domain absent from the readable catalog remains required without widening the lookup', async () => {
+  const classes = [{ name: 'Asset' }, { name: 'Site' }];
+  const reads = [];
+  const settings = config();
+  settings.mcp.allowedTools.push('cmdbuild_relation_hints');
+  const { globals: h } = harness(classes, {}, {
+    ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE: 10000,
+    mcpReadModelSummary: async () => ({ classes, domains: [{ name: 'Unrelated', source: 'Other', destination: 'Extra' }],
+      classCatalog: { complete: true } }),
+    cmdbuildRequest: async (path) => { reads.push(path); return { ok: false, statusCode: 403 }; }
+  });
+  const original = h.callMcpTool;
+  h.callMcpTool = (auth, name, ...args) => name === 'cmdbuild_relation_hints'
+    ? h.mcpReadRelationHints(auth, ...args) : original(auth, name, ...args);
+  for (const text of ['домен LocatedAt', 'domain: "LocatedAt"', 'домен=LocatedAt']) {
+    await assert.rejects(h.buildAssistantMcpContext('s', body('класс "Asset"; класс "Site"; ' + text), settings), (error) => {
+      assert.equal(error.statusCode, 422);
+      assert.equal(error.details[0].reason, 'missingDomain');
+      assert.deepEqual(plain(error.details[0].domainNames), ['LocatedAt']);
+      return true;
+    });
+  }
+  assert.deepEqual(reads, []);
 });
 
 test('semantic messages send structured reference data before the complete final task', () => {

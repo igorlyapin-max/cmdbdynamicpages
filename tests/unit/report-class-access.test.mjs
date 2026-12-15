@@ -74,6 +74,27 @@ test('composed proof treats the export as opaque and proves the anchored selecti
   assert.equal((await blocked.run(template, {}, 'permissionOnly', false, true)).denied, true);
 });
 
+test('CSV download is a global presentation setting, not an access or column override', async () => {
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const { run } = fixture();
+    const baseline = await run(spec(), {}, mode);
+    assert.equal(baseline.ok, true);
+    for (const csvExport of [true, false]) {
+      const template = spec();
+      template.result.presentation = { csvExport, reportPageSize: 80 };
+      const proof = await run(template, {}, mode);
+      assert.equal(proof.ok, true);
+      assert.deepEqual(proof.fields, baseline.fields);
+      assert.deepEqual(proof.dependencies, baseline.dependencies);
+    }
+    assert.equal((await run(spec([select], { ...table, presentation: { csvExport: true } }), {}, mode)).ok, false);
+    assert.equal((await run(spec([select], { ...table, presentation: { reportPageSize: 80 } }), {}, mode)).ok, false);
+    const unknown = spec();
+    unknown.result.presentation = { unknownSetting: true };
+    assert.equal((await run(unknown, {}, mode)).reason, 'display_fields_unconfirmed');
+  }
+});
+
 test('a selection anchored on earlier rows requires both the driving and target fields', async () => {
   const step = { ...select, className: 'Contact', as: 'linked', from: 'items',
     filters: [{ path: 'Code', op: 'equals', valueExpression: '${previous.Code}' }] };

@@ -21,7 +21,7 @@ function harness(overrides = {}) {
     'assistantReferencePathHintsFromBlock', 'assistantReferencePathSegments',
     'assistantMcpPreferredFieldMatches', 'assistantReferenceTargetClass', 'normalizedAssistantLookupText',
     'cmdbuildClassAttributesPath', 'responseDataArray', 'sanitizeVisibleClassAttributes', 'sanitizeAttribute',
-    'assistantClassMetadataReadable', 'assistantClassMetadataSummary',
+    'readableCatalogMetadata', 'assistantClassMetadataReadable', 'assistantClassMetadataSummary',
     'assistantMcpRelationPathHints', 'assistantRelationClassHelpers', 'assistantRelationMemberships',
     'assistantRequireMcpDomains', 'assistantRelationDomainNamesForClasses',
     'assistantRelationEndpointClasses', 'assistantRelationPathCandidates'

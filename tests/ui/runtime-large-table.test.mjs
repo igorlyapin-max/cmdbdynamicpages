@@ -131,6 +131,7 @@ async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresen
       if (call.path.endsWith('/csrf')) return route.fulfill({ json: { success: true, token: 'fixture' } });
       if (call.path === refreshReceiptPath) return route.fulfill({ status: 202, json: { success: true } });
       const answer = await respond(call);
+      if (answer.csv) return route.fulfill({ contentType: 'text/csv; charset=utf-8', body: answer.csv });
       if (answer.delayMs) await page.clock.fastForward(answer.delayMs);
       if (answer.abort) return route.abort('failed');
       await route.fulfill({ status: answer.status || 200, json: answer.body || answer, headers: answer.headers }).catch((error) => {
@@ -160,6 +161,270 @@ async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresen
     await browser.close();
   }
 }
+
+async function readCsvDownload(page, button) {
+  const ready = page.waitForEvent('download');
+  await button.click();
+  const download = await ready;
+  assert.match(download.suggestedFilename(), /^Report-\d{4}-\d{2}-\d{2}\.csv$/);
+  return readFileSync(await download.path(), 'utf8');
+}
+
+for (const paged of [false, true]) {
+  test('Viewer CSV retains ordinary sort and hidden group projection before search; autoPage=' + paged, async () => {
+    const report = { ...ordinary, presentation: { splitSubtables: true, groupBy: 'source', hideGroupColumn: true },
+      columns: ['source', 'value'], rows: ['Alpha', 'Beta', '=Formula'].map((value) => ({ source: 'Group', value, secret: 'hidden' })),
+      ...(paged ? { autoPageSize: 1 } : {}) };
+    await withViewer({ kind: 'dynamic', locale: 'ru', viewport: { width: 390, height: 840 },
+      respond: () => shellPayload(undefined, [], { result: { presentation: { csvExport: true }, tables: [report] } })
+    }, async (page, calls) => {
+      const button = page.getByRole('button', { name: 'Скачать CSV', exact: true });
+      await assertVisibleInWidth(button, 390);
+      await page.locator('[data-result-sort]').first().click();
+      await page.locator('[data-result-filter]').fill('Alpha');
+      await page.getByRole('cell', { name: 'Alpha' }).waitFor();
+      const csv = await readCsvDownload(page, button);
+      assert.equal(csv, '\ufeff"Value"\r\n"Beta"\r\n"Alpha"\r\n"\'=Formula"\r\n');
+      assert.equal(calls.filter(({ query }) => query).length, 0);
+    });
+  });
+}
+
+test('Viewer CSV downloads all selected rows in current order and refuses to recreate an expired index', async () => {
+  const key = 'k_' + 'A'.repeat(43);
+  const csv = '\ufeff"Value"\r\n"A"\r\n"B"\r\n';
+  let expired = false;
+  await withViewer({ kind: 'dynamic', respond: ({ query }) => {
+    if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [], {
+      result: { presentation: { csvExport: true }, tables: [grouped(keyed)] }
+    });
+    if (query.op === 'options') return { items: [{ key, label: 'Object A' }], offset: 0, limit: 10, total: 1 };
+    if (query.op === 'exportCsv') return expired
+      ? { status: 409, body: { reason: 'table_view_expired', recoverable: true } } : { csv };
+    return rowPage(query, [query.search ? 'filtered' : query.sort ? 'sorted' : query.view || 'summary'], { viewId: 'current' });
+  } }, async (page, calls) => {
+    const button = page.getByRole('button', { name: 'Download CSV', exact: true });
+    assert.ok(await button.isDisabled());
+    await action(page, 'picker').click();
+    await action(page, 'option').click();
+    await page.getByRole('cell', { name: 'summary' }).waitFor();
+    await viewButton(viewGroup(page), 'rows', 'Rows').click();
+    await page.getByRole('cell', { name: 'rows' }).waitFor();
+    await action(page, 'sort').click();
+    await page.getByRole('cell', { name: 'sorted' }).waitFor();
+    await page.locator('[data-large-row-search]').fill('A');
+    await page.getByRole('cell', { name: 'filtered' }).waitFor();
+    assert.equal(await readCsvDownload(page, button), csv);
+    const exported = calls.find(({ query }) => query?.op === 'exportCsv');
+    assert.equal(exported.params.region, 'url-value');
+    assert.deepEqual(exported.query, { table: keyed.name, key, op: 'exportCsv', viewId: 'current',
+      view: 'rows', sort: 'value', direction: 'asc' });
+    expired = true;
+    const count = calls.length;
+    await button.click();
+    await action(page, 'reopen').waitFor();
+    assert.equal(calls.length, count + 1);
+    assert.ok(await button.isDisabled());
+  });
+});
+
+test('Viewer CSV keeps the displayed sort after a failed sort and commits the retry', async () => {
+  let fail = true;
+  await withViewer({ kind: 'dynamic', respond: ({ query }) => {
+    if (!query) return shellPayload({ kind: 'dynamic', viewId: 'current' }, [], {
+      result: { presentation: { csvExport: true }, tables: [all] }
+    });
+    const values = query.direction === 'asc' ? ['A', 'Z'] : ['Z', 'A'];
+    if (query.op === 'exportCsv') return { csv: values.join(';') };
+    if (query.direction === 'desc' && fail) {
+      fail = false;
+      return { status: 502, body: { success: false } };
+    }
+    return rowPage(query, values);
+  } }, async (page) => {
+    const csv = page.locator('[data-viewer-csv]');
+    const sort = action(page, 'sort');
+    await sort.click();
+    await page.locator('th[aria-sort="ascending"]').waitFor();
+    await sort.click();
+    const retry = action(page, 'rows-retry');
+    await assertVisibleInWidth(retry, 1280);
+    assert.deepEqual(await page.getByRole('cell').allTextContents(), ['A', 'Z']);
+    assert.equal(await readCsvDownload(page, csv), 'A;Z');
+    await retry.click();
+    await page.locator('th[aria-sort="descending"]').waitFor();
+    assert.deepEqual(await page.getByRole('cell').allTextContents(), ['Z', 'A']);
+    assert.equal(await readCsvDownload(page, csv), 'Z;A');
+  });
+});
+
+test('Viewer CSV continues through row search and stays unavailable on incomplete pages', async () => {
+  const pending = deferred();
+  await withViewer({ kind: 'dynamic', respond: async ({ query }) => {
+    if (!query) return shellPayload({ kind: 'dynamic', viewId: 'current' }, [], {
+      result: { presentation: { csvExport: true }, tables: [all] }
+    });
+    if (query.op === 'exportCsv') {
+      await pending.promise;
+      return { csv: 'Alpha\r\nBeta\r\n' };
+    }
+    return rowPage(query, query.search ? [query.search] : ['Alpha', 'Beta'], { incomplete: query.search === 'Beta' });
+  } }, async (page, calls) => {
+    const csv = page.locator('[data-viewer-csv]');
+    const search = page.locator('[data-large-row-search]');
+    const status = page.locator('[data-viewer-csv-status]');
+    await Promise.all([page.waitForRequest((request) => tableQuery(request)?.op === 'exportCsv'), csv.click()]);
+    await search.fill('Alpha');
+    await page.getByRole('cell', { name: 'Beta' }).waitFor({ state: 'detached' });
+    await page.getByRole('cell', { name: 'Alpha' }).waitFor();
+    await assertVisibleInWidth(status, 1280);
+    assert.match(await status.innerText(), /Preparing CSV/);
+    assert.ok(await csv.isDisabled());
+    const download = page.waitForEvent('download');
+    pending.resolve();
+    assert.equal(readFileSync(await (await download).path(), 'utf8'), 'Alpha\r\nBeta\r\n');
+    assert.equal(calls.filter(({ query }) => query?.op === 'exportCsv').length, 1);
+    await search.fill('Beta');
+    await page.getByRole('cell', { name: 'Beta' }).waitFor();
+    assert.ok(await csv.isDisabled());
+    assert.match(await csv.getAttribute('title'), /incomplete/);
+  }).finally(() => pending.resolve());
+});
+
+for (const reason of ['csv_export_disabled', 'data_access_denied']) {
+  test('Viewer CSV handles HTTP 403 for ' + reason, async () => {
+    await withViewer({ kind: 'dynamic', locale: 'ru', viewport: { width: 390, height: 840 }, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', viewId: 'current' }, [], {
+        result: { presentation: { csvExport: true }, tables: [all] }
+      });
+      if (query.op === 'exportCsv') return { status: 403, body: { success: false, reason } };
+      return rowPage(query, [query.offset ? 'Next row' : 'Visible row'], { total: 51 });
+    } }, async (page) => {
+      const csv = page.getByRole('button', { name: 'Скачать CSV' });
+      const row = page.getByRole('cell', { name: 'Visible row' });
+      await csv.click();
+      if (reason === 'data_access_denied') {
+        await assertVisibleInWidth(page.getByRole('alert'), 390);
+        assert.equal(await row.count(), 0);
+        return;
+      }
+      await assertVisibleInWidth(page.locator('[data-viewer-csv-status]').filter({ hasText: /CSV.*отключено/ }), 390);
+      await assertVisibleInWidth(row, 390);
+      assert.ok(await page.locator('[data-viewer-csv]').isHidden());
+      await action(page, 'rows-next').click();
+      await page.getByRole('cell', { name: 'Next row' }).waitFor();
+      assert.ok(await page.locator('[data-viewer-csv]').isHidden());
+    });
+  });
+}
+
+for (const kind of ['dynamic', 'public']) {
+  test('Viewer CSV cancels with notice on mode, object and refresh changes: ' + kind, async () => {
+    const pending = deferred();
+    const refreshing = deferred();
+    const items = ['A', 'B'].map((label) => ({ label, key: 'k_' + label.repeat(43) }));
+    const isPublic = kind === 'public';
+    let revision = 0;
+    await withViewer({ kind, respond: async ({ query }) => {
+      if (!query) {
+        revision++;
+        if (revision > 1) await refreshing.promise;
+        const snapshotRevision = 'revision-' + revision;
+        return shellPayload(isPublic ? { kind, snapshotRevision } : { kind }, [], {
+          snapshotFound: isPublic,
+          cache: isPublic ? { scope: 'staticSnapshot', snapshotRevision } :
+            { enabled: true, status: revision > 1 ? 'refresh' : 'ready' },
+          result: { presentation: { csvExport: true }, tables: [grouped(keyed)] }
+        });
+      }
+      if (query.op === 'options') return { items, offset: 0, limit: 10, total: items.length };
+      if (query.op === 'exportCsv') {
+        if (revision > 1) return { csv: 'New report' };
+        await pending.promise;
+        return { status: 409, body: { reason: 'table_view_expired' } };
+      }
+      return rowPage(query, [[query.key.at(-1), query.view || 'summary', revision].join(' ')],
+        isPublic ? {} : { viewId: 'view-' + revision });
+    } }, async (page) => {
+      const csv = page.locator('[data-viewer-csv]');
+      const notice = page.locator('[data-viewer-csv-status]').filter({ hasText: 'CSV download cancelled' });
+      const choose = async (label) => {
+        await action(page, 'picker').click();
+        await page.getByRole('button', { name: label, exact: true }).click();
+      };
+      const cancel = async (change) => {
+        const [request] = await Promise.all([
+          page.waitForRequest((request) => tableQuery(request)?.op === 'exportCsv'), csv.click()
+        ]);
+        const [failed] = await Promise.all([
+          page.waitForEvent('requestfailed', (event) => event === request), change()
+        ]);
+        assert.match(failed.failure().errorText, /abort/i);
+        await assertVisibleInWidth(notice, 1280);
+      };
+      await choose('A');
+      await page.getByRole('cell', { name: 'A summary 1' }).waitFor();
+      await cancel(() => viewButton(viewGroup(page), 'rows', 'Rows').click());
+      await page.getByRole('cell', { name: 'A rows 1' }).waitFor();
+      await cancel(() => choose('B'));
+      await page.getByRole('cell', { name: /^B .* 1$/ }).waitFor();
+      await cancel(() => page.locator(isPublic ? '[data-action="snapshot-reload"]' : '[data-action="runtime-refresh"]').click());
+      assert.ok(await csv.isDisabled());
+      refreshing.resolve();
+      await page.getByRole('cell', { name: /^B .* 2$/ }).waitFor();
+      await assertVisibleInWidth(notice, 1280);
+      assert.equal(await readCsvDownload(page, csv), 'New report');
+      assert.equal(await notice.count(), 0);
+    }).finally(() => {
+      pending.resolve();
+      refreshing.resolve();
+    });
+  });
+}
+
+test('mobile public CSV uses the opened snapshot revision and selected key for all summary pages', async () => {
+  const key = 'k_' + 'B'.repeat(43);
+  const snapshotRevision = 'csv-public';
+  const csv = '\ufeff"Value"\r\n"first"\r\n"second"\r\n';
+  await withViewer({ kind: 'public', viewport: { width: 360, height: 760 }, respond: ({ query }) => {
+    if (!query) return shellPayload({ kind: 'public', snapshotRevision, pageSize: 1 }, [], {
+      snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision },
+      result: { presentation: { csvExport: true }, tables: [grouped(keyed)] }
+    });
+    if (query.op === 'options') return { items: [{ key, label: 'Object B' }], offset: 0, limit: 10, total: 1 };
+    if (query.op === 'exportCsv') return { csv };
+    return rowPage(query, [query.offset ? 'second' : 'first'], { total: 2 });
+  } }, async (page, calls) => {
+    const toolbar = page.locator('.snapshot-toolbar');
+    const button = toolbar.getByRole('button', { name: 'Download CSV' });
+    await assertVisibleInWidth(button, 360);
+    await assertVisibleInWidth(viewButton(viewGroup(toolbar), 'summary', 'Summary'), 360);
+    await assertVisibleInWidth(viewButton(viewGroup(toolbar), 'rows', 'Rows'), 360);
+    assert.ok(await button.isDisabled());
+    await action(page, 'picker').click();
+    await action(page, 'option').click();
+    await action(page, 'rows-next').click();
+    await page.getByRole('cell', { name: 'second' }).waitFor();
+    assert.equal(await readCsvDownload(page, button), csv);
+    const exported = calls.find(({ query }) => query?.op === 'exportCsv');
+    assert.equal(exported.path, api + '/public-snapshots/Report/table-page');
+    assert.deepEqual(exported.query, { table: keyed.name, key, op: 'exportCsv', snapshotRevision });
+    assert.equal(exported.params.snapshotParams, typed);
+  });
+});
+
+test('Viewer CSV is opt-in, and unavailable for diagram-only or truncated output', async () => {
+  for (const presentation of [{}, { csvExport: true, outputMode: 'diagrams' }, { csvExport: true }]) {
+    await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [], {
+      result: { presentation, tables: [{ ...ordinary, truncated: true }], diagrams: [diagram] }
+    }) }, async (page) => {
+      await page.locator('[data-viewer-header]').waitFor();
+      const button = page.locator('[data-viewer-csv]');
+      if (!presentation.csvExport || presentation.outputMode === 'diagrams') assert.equal(await button.count(), 0);
+      else assert.ok(await button.isDisabled());
+    });
+  }
+});
 
 for (const { name, paged, embedded } of [
   { name: 'mobile paged snapshot', paged: true },
@@ -532,6 +797,7 @@ test('a cold mixed Viewer loads independent results and fences rapid selections 
   const dependentDiagram = { ...diagram, name: 'Dependent diagram', ...metadata('diagram-1') };
   const independentDiagram = { ...diagram, name: 'Independent diagram', nodes: [{ id: 'independent', label: 'Independent node' }] };
   const first = shellPayload({ kind: 'dynamic' }, [keyed, { ...dependent, awaitingSelection: true }]);
+  first.result.presentation = { csvExport: true };
   first.result.diagrams = [independentDiagram, { ...dependentDiagram, nodes: [], awaitingSelection: true }];
   try {
     await withViewer({ kind: 'dynamic', respond: async ({ query: q }) => {
@@ -559,11 +825,15 @@ test('a cold mixed Viewer loads independent results and fences rapid selections 
         await picker.click();
         await region.getByRole('button', { name, exact: true }).and(action(region, 'option')).click();
       };
+      const csv = page.getByRole('button', { name: 'Download CSV' });
+      assert.ok(await csv.isDisabled());
       await Promise.all([page.waitForRequest((req) => tableQuery(req)?.op === 'dependents'), select('Object A')]);
+      assert.ok(await csv.isDisabled());
       await select('Object B');
       await assertVisibleInWidth(page.getByRole('cell', { name: 'Keyed B' }), width);
       await assertVisibleInWidth(page.getByRole('cell', { name: 'Table B' }), width);
       await assertVisibleInWidth(page.getByText('Diagram B', { exact: true }), width);
+      assert.equal(await readCsvDownload(page, csv), '\ufeff"Value"\r\n"Table B"\r\n');
       late.resolve();
       assert.equal(await independent.getAttribute('data-preserved'), 'yes');
       const updates = calls.filter(({ query }) => query?.op === 'dependents');

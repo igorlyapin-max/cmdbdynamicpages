@@ -127,7 +127,13 @@ async function backend(t, upstreamOrigin, redisOrigin, env = {}) {
     }
     const url = origin + (path.startsWith('/cmdbuild/') ? '' : '/cmdbuild/custom-api') + path;
     const response = await fetch(url, { method, headers, body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000) });
-    return { status: response.status, ...(response.headers.get('content-type')?.includes('application/json')
+    const contentType = response.headers.get('content-type');
+    if (contentType?.startsWith('text/csv')) {
+      // Response.text() strips the UTF-8 BOM required by the download contract.
+      return { status: response.status, contentType, disposition: response.headers.get('content-disposition'),
+        csv: Buffer.from(await response.arrayBuffer()).toString('utf8') };
+    }
+    return { status: response.status, ...(contentType?.includes('application/json')
       ? { json: await response.json() } : { html: await response.text() }) };
   }
   request.logs = (event) => stdout.split('\n').flatMap((line) => {
@@ -332,7 +338,8 @@ async function redisFixture(t) {
         if (state.includes(':runtime-relation-generation:')) {
           if (key.includes('local generation')) {
             assert.match(key, /SET.*PX.*DEL/);
-            const generation = values.get(state) || argv[0];
+            assert.match(key, /ARGV\[3\] == '1' or not generation/);
+            const generation = argv[2] === '1' ? argv[0] : values.get(state) || argv[0];
             values.set(state, generation);
             values.delete(value);
             events.push('begin');
@@ -1198,6 +1205,100 @@ test('snapshot publication applies configured row ceilings and diagnoses explici
   });
 });
 
+test('automatic views follow accepted refreshes in every cache mode without class access caching', async (t) => {
+  for (const storage of ['memory', 'redis']) await t.test(storage, async (t) => {
+    const redis = storage === 'redis' ? await redisFixture(t) : null;
+    const templates = {
+      Private: { version: 1, cache: { scopeMode: 'privateUser' }, steps: [SELECT], result: { tables: [TABLE] } },
+      Permission: { version: 1, cache: { scopeMode: 'permissionOnly' }, steps: [SELECT], result: { tables: [TABLE] } },
+      Visibility: { version: 1, cache: { scopeMode: 'visibilityHash' }, steps: [SELECT], result: { tables: [TABLE] } },
+      Related: { version: 1, steps: [SELECT, { type: 'expandRelations', as: 'related', from: 'items',
+        domain: 'AssetTarget', targetClass: 'Target', targetColumns: ['Code'] }],
+        result: { tables: [{ ...TABLE, name: 'related' }] } }
+    };
+    templates.Restricted = { ...templates.Related, cache: { scopeMode: 'privateUser' }, execution: { requireSourceRestriction: true },
+      steps: [{ ...SELECT, filters: [{ path: '_id', op: 'in', value: [1, 2, 3] }] }, templates.Related.steps[1]] };
+    let marker;
+    const origin = await upstream(t, templates, ({ pathname }) => {
+      if (pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{ Code: ROOT,
+        RuntimeConfigJson: JSON.stringify({ runtimeCache: { refreshCooldownSec: 60 } }) }] };
+      if (pathname.endsWith('/Asset/cards')) return { data: [1, 2, 3].map((_id) => ({ _id, Code: marker + _id })) };
+      if (pathname.endsWith('/domains/AssetTarget')) return { data: { name: 'AssetTarget', source: 'Asset', destination: 'Target' } };
+      const id = Number(/\/cards\/(\d+)/.exec(pathname)?.[1]);
+      if (pathname.endsWith('/relations')) return { data: [{ domain: 'AssetTarget', _sourceType: 'Asset', _sourceId: id,
+        _destinationType: 'Target', _destinationId: id, _destinationCode: marker + id }] };
+      if (pathname.includes('/Target/cards/')) return { data: { _id: id, Code: marker + id } };
+    });
+    const env = { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0', CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '2' };
+    const a = await backend(t, origin, redis?.origin, env);
+    const b = redis ? await backend(t, origin, redis.origin, env) : a;
+    for (const [code, spec] of Object.entries(templates)) await t.test(code, async () => {
+      const table = spec.result.tables[0].name;
+      const bypass = code === 'Restricted';
+      const shared = code === 'Permission' || code === 'Visibility';
+      const path = '/templates/' + code + '/run?cmdpTableShell=1';
+      const run = async (request, expected, body, token = 'editor') => {
+        const response = await request(path, { token, ...(body ? { method: 'POST', body } : {}) });
+        assert.equal(response.status, 200, JSON.stringify(response.json));
+        assert.equal(response.json.cache.status, expected);
+        if (expected !== 'refresh-wait') {
+          assert.ok(response.json.tableView?.viewId);
+          if (shared) assert.equal(response.json.cache.scopeMode, spec.cache.scopeMode);
+        }
+        return response.json.tableView?.viewId;
+      };
+      const page = (request, viewId, token = 'editor') =>
+        togglePage(request, 'templates', code, { table, viewId, offset: 2, limit: 1 }, { token });
+      marker = 'old';
+      const first = await run(a, bypass ? 'bypass' : 'miss');
+      const hit = await run(a, bypass ? 'bypass' : 'hit');
+      const other = !shared && await run(a, bypass ? 'bypass' : 'miss', undefined, 'other');
+      assert.equal((await page(a, hit)).json.table.rows[0].Code, 'old3');
+      // A value change also changes the visibilityHash result key.
+      marker = 'new';
+      const fresh = await run(b, 'force-refresh', { forceRefresh: true });
+      for (const viewId of [first, hit]) {
+        const stale = await page(a, viewId);
+        assert.equal(stale.status, 409, JSON.stringify(stale.json));
+        assert.equal(stale.json.reason, 'table_view_expired');
+      }
+      if (other) assert.equal((await page(a, other, 'other')).json.table.rows[0].Code, 'old3');
+      if (!bypass || redis) await run(b, 'refresh-wait', { refresh: true });
+      assert.equal((await page(b, fresh)).json.table.rows[0].Code, 'new3');
+      if (shared) {
+        await run(a, 'force-refresh', { forceRefresh: true });
+        assert.equal((await page(b, fresh)).status, 409, 'refresh without a value change must expire the view too');
+      }
+    });
+  });
+});
+
+test('automatic views reject a private build overtaken by an accepted refresh', async (t) => {
+  const entered = deferredSignal();
+  const release = deferredSignal();
+  const spec = { version: 1, cache: { scopeMode: 'privateUser' }, steps: [SELECT], result: { tables: [TABLE] } };
+  let first = true;
+  const origin = await upstream(t, { Racing: spec }, async ({ pathname }) => {
+    if (!pathname.endsWith('/Asset/cards')) return;
+    const marker = first ? 'old' : 'new';
+    if (first) { first = false; entered.resolve(); await release.promise; }
+    return { data: [1, 2, 3].map((_id) => ({ _id, Code: marker + _id })) };
+  });
+  const request = await backend(t, origin, null, { CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '2' });
+  const path = '/templates/Racing/run?cmdpTableShell=1';
+  const pending = request(path, { token: 'editor' });
+  try {
+    await Promise.race([entered.promise, pending.then((response) => assert.fail(JSON.stringify(response)))]);
+    const refreshed = await request(path, { token: 'editor', method: 'POST', body: { forceRefresh: true } });
+    assert.equal(refreshed.status, 200, JSON.stringify(refreshed.json));
+    assert.ok(refreshed.json.tableView.viewId);
+  } finally { release.resolve(); }
+  const stale = await pending;
+  assert.equal(stale.status, 409, JSON.stringify(stale.json));
+  assert.equal(stale.json.reason, 'table_view_expired');
+  assert.equal(stale.json.tableView, undefined);
+});
+
 test('automatic paging never publishes intermediate tables and expires unshared views on refresh', async (t) => {
   const redis = await redisFixture(t);
   const spec = { version: 1, steps: [{ ...SELECT, as: 'objects' }, SELECT],
@@ -1227,11 +1328,64 @@ test('automatic paging never publishes intermediate tables and expires unshared 
   assert.equal((await page(refreshed.json.tableView.viewId)).json.table.rows[0].Code, 'new3');
 });
 
+test('reportPageSize preserves class checks, cache hits, hidden CSV fields and composed execution', async (t) => {
+  const redis = await redisFixture(t);
+  const presentation = { reportPageSize: 80, csvExport: true };
+  const result = { tables: [TABLE], presentation };
+  const output = { fields: [{ name: 'Code', type: 'string' }], keys: ['Code'] };
+  const spec = { version: 1, steps: [SELECT], result };
+  const fields = { ...spec, cache: { scopeMode: 'visibilityHash' },
+    result: { presentation, tables: [{ ...TABLE, columns: ['Code', 'Description'] }] } };
+  const templates = {
+    Ordinary: spec, Fields: fields,
+    Unconfirmed: { ...fields, result: { ...fields.result, presentation: { ...presentation, unknownSetting: true } } },
+    Child: { version: 1, steps: [SELECT], reportExports: [{ ...output, name: 'codes', source: 'items' }] },
+    Parent: { ...spec, steps: [{ type: 'callReport', as: 'items', reportCode: 'Child', exportName: 'codes', output, bindings: {} }] }
+  };
+  let reads = 0;
+  const mock = await upstream(t, templates, ({ pathname }) => {
+    if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true, prototype: false } };
+    if (pathname.endsWith('/Asset/attributes')) return { data: [
+      { name: 'Code', type: 'string', active: true, _can_read: true },
+      { name: 'Description', type: 'string', active: true, _can_read: false }
+    ] };
+    if (pathname.endsWith('/Asset/cards')) {
+      reads++;
+      return { data: [1, 2, 3].map((_id) => ({ _id, Code: 'row' + _id, Description: 'hidden-field-value' })) };
+    }
+  });
+  const request = await backend(t, mock, redis.origin, {
+    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1', CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: '2'
+  });
+  const run = (code, query = 'cmdpTableShell=1') => request('/templates/' + code + '/run?' + query, { token: 'editor' });
+  for (const code of ['Ordinary', 'Fields']) {
+    const first = await run(code);
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    const before = reads;
+    const cached = await run(code);
+    assert.equal(cached.json.cache.status, 'hit', JSON.stringify(cached.json.cache));
+    assert.equal(cached.json.tableView.pageSize, 80);
+    const page = (op) => togglePage(request, 'templates', code, { op, viewId: cached.json.tableView.viewId }, { token: 'editor' });
+    assert.deepEqual((await page('rows')).json.table.columns, ['Code']);
+    assertCsv(await page('exportCsv'), ['"Code"', '"row1"', '"row2"', '"row3"']);
+    assert.equal(reads, before);
+  }
+  const json = await run('Fields', 'json=1');
+  assert.equal(json.status, 200);
+  assert.doesNotMatch(JSON.stringify(json.json), /hidden-field-value/);
+  const unconfirmed = await run('Unconfirmed');
+  assert.equal(unconfirmed.json.reason, 'report_class_access_unconfirmed');
+  assert.equal(unconfirmed.status, 422);
+  const parent = await run('Parent');
+  assert.equal(parent.status, 200, JSON.stringify(parent.json));
+  assert.equal(parent.json.result.tables[0].rows.length, 3);
+});
+
 test('automatic paging reuses one complete dynamic result and preserves the per-template page size', async (t) => {
   const redis = await redisFixture(t);
   const sizes = [100, 2000, 2001, 4257, 10000, 15000];
   const templates = Object.fromEntries(sizes.map((size) => ['Auto' + size, {
-    version: 1, steps: [SELECT], result: { tables: [TABLE], presentation: { reportPageSize: 80 } }
+    version: 1, steps: [SELECT], result: { tables: [TABLE], presentation: { reportPageSize: 80, csvExport: true } }
   }]));
   let total = 0;
   let reads = 0;
@@ -1269,6 +1423,10 @@ test('automatic paging reuses one complete dynamic result and preserves the per-
     assert.equal(last.status, 200, last.json.message);
     assert.equal(last.json.total, total);
     assert.deepEqual(last.json.table.rows, [{ Code: 'asset-' + total }]);
+    if (total === 15000) {
+      const download = await togglePage(request, 'templates', code, { ...query, op: 'exportCsv' }, { token: 'editor' });
+      assertCsv(download, ['"Code"', ...Array.from({ length: total }, (_, i) => '"asset-' + (i + 1) + '"')]);
+    }
     assert.notEqual((await togglePage(request, 'templates', code, query, { token: 'reader' })).status, 200);
     assert.equal(reads, before);
   }
@@ -2639,6 +2797,231 @@ function togglePage(request, collection, code, query, options) {
     table: 'items', op: 'rows', ...query
   })), options);
 }
+
+function assertCsv(response, lines) {
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  assert.equal(response.contentType, 'text/csv; charset=utf-8');
+  assert.match(response.disposition, /^attachment;.*\.csv/iu);
+  assert.equal(response.csv, '\uFEFF' + lines.join('\r\n') + '\r\n');
+}
+
+test('exportCsv reads every sorted row for one public snapshot key without applying search', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = toggleSpec('key');
+  spec.result.presentation = { csvExport: true };
+  const cards = Array.from({ length: 101 }, (_, i) => ({
+    _id: i + 1, Code: 'asset-' + (i + 1), Description: 'Зал; "А"', Private: 'not projected'
+  }));
+  cards.push({ _id: 102, Code: 'outside-key', Description: 'west' });
+  const calls = [];
+  const origin = await upstream(t, { CsvSnapshot: spec }, ({ pathname }) => {
+    calls.push(pathname);
+    if (pathname.endsWith('/Asset/cards')) return { data: cards };
+  });
+  const request = await backend(t, origin, redis.origin);
+  const published = await publish(request, 'CsvSnapshot', spec);
+  assert.equal(published.status, 200, JSON.stringify(published.json));
+  const before = calls.length;
+  const shell = await request('/public-snapshots/CsvSnapshot/run?cmdpTableShell=1');
+  assert.equal(shell.status, 200, JSON.stringify(shell.json));
+  const { snapshotRevision } = shell.json.tableView;
+  assert.ok(snapshotRevision);
+  const page = (query) => togglePage(request, 'public-snapshots', 'CsvSnapshot', { snapshotRevision, ...query });
+  const options = await page({ op: 'options' });
+  assert.equal(options.status, 200, JSON.stringify(options.json));
+  const key = options.json.items.find(({ label }) => label === 'Зал; "А"').key;
+  const query = { key, view: 'rows', sort: 'Code', direction: 'desc', search: 'asset-101' };
+  const filtered = await page({ ...query, limit: 1 });
+  assert.equal(filtered.status, 200, JSON.stringify(filtered.json));
+  assert.equal(filtered.json.total, 1);
+  assert.deepEqual(filtered.json.table.rows, [{ Description: 'Зал; "А"', Code: 'asset-101' }]);
+  const download = (extra) => page({ ...query, op: 'exportCsv', ...extra });
+  assertCsv(await download(), ['"Description";"Code"',
+    ...Array.from({ length: 101 }, (_, i) => '"Зал; ""А""";"asset-' + (101 - i) + '"')]);
+  const missing = await download({ key: undefined, search: undefined });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.json.reason, 'table_page_invalid');
+  assert.equal((await download({ snapshotRevision: undefined })).status, 409);
+  assert.equal(calls.length, before, 'public CSV must not contact CMDBuild');
+
+  cards[0].Code = 'republished';
+  const replacement = await publish(request, 'CsvSnapshot', spec);
+  assert.equal(replacement.status, 200, JSON.stringify(replacement.json));
+  assert.notEqual(replacement.json.cache.snapshotRevision, snapshotRevision);
+  const after = calls.length;
+  const stale = await download();
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.reason, 'table_snapshot_changed');
+  assert.equal(calls.length, after, 'stale CSV must not contact CMDBuild');
+});
+
+test('exportCsv reuses only the current session view for dynamic summaries and rows', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = toggleSpec('all', { mode: 'dynamic' });
+  spec.result.presentation = { csvExport: true, reportPageSize: 1 };
+  spec.result.tables[0].columnLabels = { Description: 'Зона' };
+  let reads = 0;
+  const origin = await upstream(t, { CsvDynamic: spec }, ({ pathname }) => {
+    if (pathname.endsWith('/Asset/cards')) {
+      reads++;
+      return { data: toggleCards };
+    }
+  });
+  const request = await backend(t, origin, redis.origin);
+  const page = (query, token = 'reader') => togglePage(request, 'templates', 'CsvDynamic', query, { token });
+  const summary = { view: 'summary', sort: 'Code', direction: 'asc' };
+  const prepared = await page({ ...summary, limit: 1 });
+  assert.equal(prepared.status, 200, JSON.stringify(prepared.json));
+  assert.equal(prepared.json.total, 2);
+  assert.deepEqual(prepared.json.table.rows, [{ Description: 'west', Code: 1 }]);
+  const { viewId } = prepared.json;
+  assert.ok(viewId);
+  assert.ok(reads > 0);
+  const before = reads;
+  const query = { ...summary, op: 'exportCsv', viewId, search: 'east' };
+  assertCsv(await page(query), ['"Зона";"Code"', '"west";"1"', '"east";"3"']);
+  assertCsv(await page({ ...query, view: 'rows', direction: 'desc' }), [
+    '"Зона";"Code"', '"east";"skip"', '"west";"needle-3"', '"east";"needle-2"', '"east";"needle-1"'
+  ]);
+  assert.equal((await page({ ...query, viewId: undefined })).status, 409);
+  assert.equal((await page(query, 'different-reader')).status, 409);
+  const cleared = await request('/templates/CsvDynamic/cache/clear', { method: 'POST', token: 'editor',
+    body: { expectedSpecHash: specHash(spec) } });
+  assert.equal(cleared.status, 200, JSON.stringify(cleared.json));
+  const stale = await page(query);
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.reason, 'table_view_expired');
+  assert.equal(reads, before, 'CSV must never rebuild the view from source cards');
+});
+
+test('exportCsv keeps a personal refresh separate from the public snapshot and other sessions', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = toggleSpec('all');
+  spec.result.presentation = { csvExport: true };
+  const origin = await upstream(t, { PersonalCsv: spec }, ({ pathname }, token) => {
+    if (pathname.endsWith('/Asset/cards')) return { data: [
+      { _id: 1, Description: 'Zone', Code: token === 'reader' ? 'personal' : 'public' }
+    ] };
+  });
+  const request = await backend(t, origin, redis.origin);
+  assert.equal((await publish(request, 'PersonalCsv', spec)).status, 200);
+  const shell = await request('/public-snapshots/PersonalCsv/run?cmdpTableShell=1');
+  const { snapshotRevision } = shell.json.tableView;
+  const personal = await request('/templates/PersonalCsv/refresh-snapshot?cmdpTableShell=1', {
+    method: 'POST', token: 'reader', body: { expectedMode: 'personal', expectedSnapshotRevision: snapshotRevision }
+  });
+  assert.equal(personal.status, 200);
+  const download = { op: 'exportCsv', view: 'rows' };
+  const own = { ...download, viewId: personal.json.tableView.viewId };
+  assertCsv(await togglePage(request, 'templates', 'PersonalCsv', own, { token: 'reader' }),
+    ['"Description";"Code"', '"Zone";"personal"']);
+  assert.equal((await togglePage(request, 'templates', 'PersonalCsv', own, { token: 'other' })).status, 409);
+  assertCsv(await togglePage(request, 'public-snapshots', 'PersonalCsv', { ...download, snapshotRevision }),
+    ['"Description";"Code"', '"Zone";"public"']);
+});
+
+test('exportCsv is forbidden by default and when disabled for both snapshots and dynamic views', async (t) => {
+  const redis = await redisFixture(t);
+  const specs = {
+    PublicDefault: toggleSpec('all'), PublicDisabled: toggleSpec('all'),
+    DynamicDefault: toggleSpec('all', { mode: 'dynamic' }), DynamicDisabled: toggleSpec('all', { mode: 'dynamic' })
+  };
+  specs.PublicDisabled.result.presentation = { csvExport: false };
+  specs.DynamicDisabled.result.presentation = { csvExport: false };
+  let reads = 0;
+  const origin = await upstream(t, specs, ({ pathname }) => {
+    if (pathname.endsWith('/Asset/cards')) {
+      reads++;
+      return { data: toggleCards };
+    }
+  });
+  const request = await backend(t, origin, redis.origin);
+  for (const [code, spec] of Object.entries(specs)) {
+    const snapshot = spec.publish.mode === 'staticSnapshot';
+    const page = (query) => snapshot ? togglePage(request, 'public-snapshots', code, query)
+      : togglePage(request, 'templates', code, query, { token: 'reader' });
+    const prepared = snapshot ? await publish(request, code, spec) : await page({});
+    assert.equal(prepared.status, 200, JSON.stringify(prepared.json));
+    const scope = snapshot ? { snapshotRevision: prepared.json.cache.snapshotRevision } : { viewId: prepared.json.viewId };
+    assert.ok(scope.snapshotRevision || scope.viewId, code);
+    const allowed = await page(scope);
+    assert.equal(allowed.status, 200, code);
+    assert.equal(allowed.json.total, 2, code);
+    const before = reads;
+    const denied = await page({ op: 'exportCsv', ...scope });
+    assert.equal(denied.status, 403, code);
+    assert.equal(denied.json.reason, 'csv_export_disabled', code);
+    assert.equal(denied.json.success, false, code);
+    assert.equal(denied.json.table, undefined, code);
+    assert.equal(reads, before, code);
+  }
+});
+
+async function runCsvWithLimitedSource(t, code, threshold) {
+  const limited = { ...SELECT, limit: 1 };
+  const presentation = { csvExport: true };
+  const origin = await upstream(t, {
+    CsvDependent: {
+      version: 1, steps: [limited, { type: 'expandRelations', as: 'related', from: 'items', domain: 'Owns', fetchRelated: false }],
+      result: { presentation, tables: [{ name: 'related', columns: ['RelatedId'] }] }
+    },
+    CsvIndependent: {
+      version: 1, steps: [limited, { ...SELECT, as: 'targets', className: 'Target' }],
+      result: { presentation, tables: [TABLE, { name: 'targets', columns: ['Code'], published: true }] }
+    }
+  }, ({ pathname }) => {
+    if (pathname.endsWith('/Asset/cards')) return { data: [{ _id: 1, Code: 'first' }], total: 2 };
+    if (pathname.endsWith('/Asset/cards/1/relations')) return { data: [41, 42].map((id) => ({
+      _id: id, _domain: 'Owns', _sourceType: 'Asset', _sourceId: 1, _destinationType: 'Target', _destinationId: id
+    })) };
+    if (pathname.endsWith('/Target/cards')) return { data: [41, 42].map((_id) => ({ _id, Code: 'target-' + _id })) };
+  });
+  const request = await backend(t, origin, null, { CMDP_EXECUTION_MAX_ROWS_ABSOLUTE: String(threshold) });
+  const reader = { token: 'reader' };
+  const run = await request('/templates/' + code + '/run?cmdpTableShell=1', reader);
+  assert.equal(run.status, 200, JSON.stringify(run.json));
+  const { result, tableView } = run.json;
+  assert.equal(result.trace.find(({ as }) => as === 'items')?.truncated, true);
+  const [table] = result.tables;
+  const page = (op) => togglePage(request, 'templates', code, { table: table.name, viewId: tableView?.viewId, op }, reader);
+  return { table, tableView, page };
+}
+
+test('exportCsv rejects an automatic index when expandRelations depends on a truncated selection', async (t) => {
+  const { table, tableView, page } = await runCsvWithLimitedSource(t, 'CsvDependent', 1);
+  assert.equal(table.name, 'related');
+  assert.equal(table.autoPageThreshold, 1);
+  assert.ok(tableView.viewId);
+  assert.equal(table.truncated, true);
+  const rows = await page('rows');
+  assert.equal(rows.status, 200, JSON.stringify(rows.json));
+  assert.equal(rows.json.total, 2);
+  assert.equal(rows.json.incomplete, true);
+  const download = await page('exportCsv');
+  assert.equal(download.status, 422);
+  assert.equal(download.json.reason, 'table_result_incomplete');
+  assert.ok(download.json.diagnostics.limits.some(({ stepAlias, limitName }) =>
+    stepAlias === 'items' && ['maxRows', 'maxSelectionScanRows'].includes(limitName)));
+});
+
+test('exportCsv marks an ordinary table incomplete when its relation source was truncated', async (t) => {
+  const { table, tableView } = await runCsvWithLimitedSource(t, 'CsvDependent', 2);
+  assert.equal(tableView, undefined);
+  assert.equal(table.name, 'related');
+  assert.equal(table.rows.length, 2);
+  assert.equal(table.truncated, true);
+});
+
+test('exportCsv keeps a complete dynamic table available despite an unrelated truncated block', async (t) => {
+  const { table, tableView, page } = await runCsvWithLimitedSource(t, 'CsvIndependent', 1);
+  assert.equal(table.name, 'targets');
+  assert.ok(tableView.viewId);
+  assert.equal(table.truncated, false);
+  const rows = await page('rows');
+  assert.equal(rows.status, 200, JSON.stringify(rows.json));
+  assert.equal(rows.json.incomplete, false);
+  assertCsv(await page('exportCsv'), ['"Code"', '"target-41"', '"target-42"']);
+});
 
 test('keyed 4200-row snapshot survives a Redis read timeout and recovers the same page', async (t) => {
   const redis = await redisFixture(t);

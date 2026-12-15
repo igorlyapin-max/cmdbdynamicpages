@@ -10,7 +10,7 @@ const MAX_AGGREGATE_TEXT_BYTES = 16 * 1024 * 1024;
 const MODES = ['all', 'key'];
 const SOURCES = ['class', 'result'];
 const REDUCTIONS = ['unique', 'count', 'tuples'];
-const OPERATIONS = ['options', 'rows', 'details'];
+const PAGE_OPERATIONS = ['options', 'rows', 'details'];
 const RESERVED_FIELDS = new Set(['__proto__', 'prototype', 'constructor', '__cmdpRowIndex']);
 const TABLE_TEXT_FIELDS = ['name', 'title', 'titleParam', 'label', 'mode', 'view', 'emptyText'];
 const PRESENTATION_FIELDS = [
@@ -249,7 +249,7 @@ function contractError(code, message, indexBudget) {
 
 // matchValues and groupValues are private, row-aligned values from before projection.
 export function buildLargeTableIndex(table, optionRows = [], {
-  matchValues, groupValues, resolveCellLinks, maxRows = LARGE_TABLE_ROW_BUDGET, metrics
+  matchValues, groupValues, resolveCellLinks, maxRows = LARGE_TABLE_ROW_BUDGET, metrics, incompleteLimits
 } = {}) {
   const rawConfig = table?.presentation?.largeTable;
   if (rawConfig == null) return null;
@@ -344,6 +344,7 @@ export function buildLargeTableIndex(table, optionRows = [], {
 
   return freezeTree({
     version: 1,
+    ...(table.truncated && incompleteLimits?.length ? { incompleteLimits: structuredClone(incompleteLimits) } : {}),
     ...(resolveCellLinks ? { cellLinksResolved: true } : {}),
     ...(resolveCellLinks && config.groupKeys.length ? { summaryCellLinksResolved: true } : {}),
     table: tableHeader(table, columns, config),
@@ -471,7 +472,7 @@ function buildGroups(rows, indexes, columns, config, accountReduction, resolveCe
   return { summaries, membersByGroup };
 }
 
-function readPageQuery(query) {
+function readTableQuery(query, operations) {
   const invalid = (field) => { throw contractError('invalid_large_table_query', `Invalid large table query: ${field}.`); };
   const pick = (field) => {
     if (!(query instanceof URLSearchParams)) return own(query, field);
@@ -497,13 +498,15 @@ function readPageQuery(query) {
   const direction = string('direction', 4);
   const key = string('key', 45);
   const group = string('group', 45);
-  if (!OPERATIONS.includes(op)) invalid('op');
-  if (view !== undefined && (op !== 'rows' || (view !== 'summary' && view !== 'rows'))) invalid('view');
+  if (!operations.includes(op)) invalid('op');
+  if (view !== undefined && (!['rows', 'exportCsv'].includes(op) || (view !== 'summary' && view !== 'rows'))) invalid('view');
   if (direction && direction !== 'asc' && direction !== 'desc') invalid('direction');
   if (key && !/^k_[A-Za-z0-9_-]{43}$/u.test(key)) invalid('key');
   if (group && !/^g_[A-Za-z0-9_-]{43}$/u.test(group)) invalid('group');
+  const selection = { op, view: view ?? 'summary', key, group, direction, sort: string('sort', 512) };
+  if (op === 'exportCsv') return selection;
   return {
-    op, view: view ?? 'summary', key, group, direction, search: searchText(string('search', 256).trim()), sort: string('sort', 512),
+    ...selection, search: searchText(string('search', 256).trim()),
     offset: integer('offset', 0, 0),
     limit: Math.min(integer('limit', LARGE_TABLE_DEFAULT_PAGE_SIZE, 1), LARGE_TABLE_MAX_PAGE_SIZE)
   };
@@ -513,14 +516,7 @@ function searchText(value) {
   return value.normalize('NFKC').toLowerCase();
 }
 
-export function queryLargeTablePage(index, query = {}) {
-  if (index == null) return null;
-  const { op, view, key, group, search, sort, direction, offset, limit } = readPageQuery(query);
-  const incomplete = Boolean(index.table.truncated);
-  if (op === 'options') {
-    const items = search ? index.options.filter(({ label }) => searchText(label).includes(search)) : index.options;
-    return { items: items.slice(offset, offset + limit).map(({ key: itemKey, label }) => ({ key: itemKey, label })), total: items.length, offset, limit, incomplete };
-  }
+function selectTableRows(index, { op, view, key, group, search, sort, direction }) {
   const { columns, presentation } = index.table;
   const config = presentation.largeTable;
   const grouped = config.groupKeys.length > 0;
@@ -529,7 +525,7 @@ export function queryLargeTablePage(index, query = {}) {
   }
   if (sort && !columns.includes(sort)) throw contractError('invalid_large_table_query', 'Sort column is not visible.');
   const scopeGroups = own(index.groupsByScope, config.mode === 'all' ? 'all' : key);
-  const summary = op === 'rows' && view === 'summary' && grouped;
+  const summary = op !== 'details' && view === 'summary' && grouped;
   let rows;
   if (summary) rows = scopeGroups?.summaries ?? [];
   else if (op === 'details') rows = (own(scopeGroups?.membersByGroup, group) ?? []).map((rowIndex) => index.rows[rowIndex]);
@@ -542,6 +538,35 @@ export function queryLargeTablePage(index, query = {}) {
     const value = (row) => useLabel ? row.links?.[order]?.text ?? String(row.visible[order] ?? '') : row.visible[order];
     rows = rows.slice().sort((a, b) => sign * compare(value(a), value(b)));
   }
+  return { rows, summary };
+}
+
+export function queryLargeTableExport(index, query) {
+  if (index == null) return null;
+  const selection = readTableQuery(query, ['exportCsv']);
+  const { columns, columnLabels, presentation, truncated } = index.table;
+  if (truncated) {
+    throw Object.assign(contractError('table_result_incomplete', 'Cannot export an incomplete table.'), {
+      reason: 'table_result_incomplete', statusCode: 422, reportLimits: index.incompleteLimits
+    });
+  }
+  if (presentation.largeTable.mode === 'key' && (!selection.key || !Object.hasOwn(index.byKey, selection.key))) {
+    throw contractError('invalid_large_table_query', 'Export requires a known table key.');
+  }
+  const { rows } = selectTableRows(index, selection);
+  return { columns, columnLabels, rows: rows.map(({ visible }) => visible) };
+}
+
+export function queryLargeTablePage(index, query = {}) {
+  if (index == null) return null;
+  const selection = readTableQuery(query, PAGE_OPERATIONS);
+  const { op, search, offset, limit } = selection;
+  const incomplete = Boolean(index.table.truncated);
+  if (op === 'options') {
+    const items = search ? index.options.filter(({ label }) => searchText(label).includes(search)) : index.options;
+    return { items: items.slice(offset, offset + limit).map(({ key: itemKey, label }) => ({ key: itemKey, label })), total: items.length, offset, limit, incomplete };
+  }
+  const { rows, summary } = selectTableRows(index, selection);
   const selected = rows.slice(offset, offset + limit);
   // Metadata indexes are relative to the returned page, never to the source rows.
   const cellMeta = Object.fromEntries(selected.flatMap(({ meta }, position) => meta ? [[position, meta]] : []));

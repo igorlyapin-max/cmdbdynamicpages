@@ -54,8 +54,8 @@ async function fixture(t, options = {}) {
         const read = (key) => { const entry = strings.get(key); return entry && entry.until > Date.now() ? entry.value : null; };
         if (op === 'PING') result = 'PONG';
         else if (op === 'GET') result = read(args[0]);
-        else if (op === 'MGET' && args.every((key) => key.includes(':model-catalog:v2:'))) result = args.map(read);
-        else if (op === 'INCR' && args[0].includes(':model-catalog:v2:')) {
+        else if (op === 'MGET' && args.every((key) => key.includes(':model-catalog:v3:'))) result = args.map(read);
+        else if (op === 'INCR' && args[0].includes(':model-catalog:v3:')) {
           result = Number(read(args[0]) || 0) + 1;
           strings.set(args[0], { value: String(result), until: Infinity });
         }
@@ -70,7 +70,7 @@ async function fixture(t, options = {}) {
           const n = Number(args[1]);
           const keys = args.slice(2, 2 + n);
           const argv = args.slice(2 + n);
-          if (keys[0].includes(':model-catalog:v2:')) {
+          if (keys[0].includes(':model-catalog:v3:')) {
             const [mode, generation, value, ttl, fenceTtl] = argv;
             const published = read(keys[1]) || '0';
             const commit = mode === 'refresh' ? Number(generation) > Number(published) : generation === published && !read(keys[0]);

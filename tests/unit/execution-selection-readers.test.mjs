@@ -147,15 +147,25 @@ test('strict selection does not probe without a REST slot, or accept a repeated 
   }
 });
 
-test('non-snapshot selection keeps its existing single-read behavior for a full count-only page', async () => {
-  const f = fixture((path) => path === classesPath ? page([classItem('Asset')], { total: 1 }) : page(cards(2), { count: 2 }));
-  const result = await f.run({}, {}, false);
-  assert.equal(result.rows.length, 2);
-  assert.equal(result.selectionScan, null);
-  assert.deepEqual(f.requests.map(({ path, start, limit }) => [path, start, limit]), [
-    [classesPath, 0, 500], [classesPath + '/Asset/cards', 0, 2]
-  ]);
-  assert.deepEqual(f.evidence, []);
+test('ordinary selection probes a full count-only page within budget and never returns the extra card', async () => {
+  for (const count of [1, 2, 3]) for (const confirmed of [false, true]) {
+    const f = fixture((path, start, limit) => {
+      if (path === classesPath) return page([classItem('Asset')], { total: 1 });
+      const data = cards(count).slice(start, start + limit);
+      return page(data, { count: data.length, ...(confirmed ? { total: count } : {}) });
+    });
+    const result = await f.run({}, {}, false);
+    assert.equal(result.rows.length, Math.min(2, count));
+    assert.equal(result.truncated, count > 2);
+    assert.deepEqual(f.requests.slice(1).map(({ start, limit }) => [start, limit]),
+      confirmed || count < 2 ? [[0, 2]] : [[0, 2], [2, 1]]);
+    assert.deepEqual(f.evidence.map(({ reason }) => reason), count > 2 ? ['limit_exceeded'] : []);
+  }
+  const capped = fixture((path) => path === classesPath ? page([classItem('Asset')], { total: 1 })
+    : page(cards(2), { count: 2 }), { maxSelectionScanRowsMax: 2 });
+  assert.equal((await capped.run({}, {}, false)).truncated, true);
+  assert.equal(capped.requests.length, 2);
+  assert.equal(capped.evidence[0].reason, 'completeness_unconfirmed');
 });
 
 function pagedCatalog(items, detail, { repeat = false, denyCards = false } = {}) {

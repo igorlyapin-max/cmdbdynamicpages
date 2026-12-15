@@ -127,7 +127,7 @@ test('complete paginated metadata is permission-filtered before caching; stats s
   assert.ok(f.calls.every((call) => call.token === token && !call.path.includes('cards')));
   assert.deepEqual(f.commands.map(([op]) => op), ['MGET', 'EVAL']);
   const [, key, publishedKey] = f.commands[0];
-  assert.match(key, /:model-catalog:v2:/);
+  assert.match(key, /:model-catalog:v3:/);
   assert.equal(publishedKey, key + ':published');
   assert.deepEqual(f.commands[1].slice(2, 7), ['2', key, publishedKey, 'fill', '0']);
   assert.match(f.commands[1][1], /'EX', ARGV\[4\], 'NX'/);
@@ -195,6 +195,23 @@ test('missing, conflicting, repeated and over-cap pages fail with diagnostics an
   f.override = (path) => path === 'classes' ? { data: f.classes } : null;
   await assert.rejects(read(token), { code: 'report_catalog_incomplete' });
   assert.ok(f.commands.every(([op]) => op === 'MGET'));
+});
+
+test('alternate catalog totals prevent publishing a short class or domain read to Redis', async (t) => {
+  const { readAssistantCatalog: read } = await loadServer();
+  const f = fixture(t);
+  for (const kind of ['classes', 'domains']) {
+    for (const total of [{ total: 2 }, { totalCount: '2' }, { total_count: 2 },
+      { meta: { totalCount: 2 } }, { meta: { total_count: '2' } }, { total: 2, meta: { total: 1 } }]) {
+      f.override = (path, start) => path !== kind ? null : start ? { data: [] } : { data: f[kind], ...total };
+      await assert.rejects(read(token, { root }), { code: 'report_catalog_incomplete' });
+    }
+  }
+  assert.equal(f.values.size, 0);
+  assert.ok(f.commands.every(([op]) => op === 'MGET'));
+  f.override = null;
+  assert.equal((await read(token, { root })).source, 'cmdbuild');
+  assert.equal((await read(token, { root })).source, 'redis');
 });
 
 test('a denied second page stops before domain reads and never caches the first page', async (t) => {

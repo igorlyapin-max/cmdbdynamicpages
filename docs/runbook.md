@@ -317,6 +317,14 @@ In Result Data, use Automatic, Always paginate, or By selected object. **By sele
 
 In a published snapshot, opening the filter shows its first 10 choices without typing. Search covers the whole snapshot index, returns choices 10 at a time, and does not query CMDBuild. Report rows are loaded after a choice is made.
 
+**CSV download.** In Designer, enable **Visualization → Runtime behavior → Allow CSV download** and save the template. Republish static snapshots. This option is off by default. All readers of an enabled report, including public snapshot readers, see **Download CSV** next to refresh. Diagram-only reports have no download button for CSV.
+
+The file includes the final table's visible columns and headers across all pages. Input parameters, sort order and **Summary / Rows** are preserved; row search is ignored. In **By selected object** mode, select an object first. Only that object's rows are exported. For example, searching 327 rows down to three matches still exports 327 data rows.
+
+Downloading does not rerun the report. Reopen expired views or reload changed snapshots. Incomplete results cannot be downloaded. CSV uses UTF-8 with BOM, semicolon delimiters and double-quoted fields. An apostrophe prefixes formula-like text.
+
+Exports use the last successfully displayed sort order. Typing in the row search does not interrupt a download. If downloads are disabled while the report is open, `403 csv_export_disabled` applies only to the download. For `422 table_result_incomplete`, inspect the step and limit in `diagnostics.limits`: the check covers all dependencies of the output table, including selections before matching.
+
 Use **Summary / Rows** on a grouped large table to see group totals or the original visible rows of the same result. Switching keeps the object, search, sort and page size and opens the first page. It uses the existing index and does not recalculate the report, change the snapshot or expose hidden columns. In a dynamic report the switch is available after the selected table has loaded. If the view expires, reopen the table explicitly.
 
 Links configured in **Visualization → Link** for a large table are resolved when the result is built. If an older static snapshot lacks the source card data for `${mysource.sourceId}` or `${mysource.sourceClass}`, republish it or run an authorized shared snapshot refresh. No template change is required. Reloading a page does not recalculate links.
@@ -368,6 +376,10 @@ node --test --test-name-pattern='source read' tests/api/report-publication-revie
 **Dynamic report cache.** The default is `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=1`. Check explicitly pinned environment settings on upgrade. Use this policy only if class read grants access to every card and domain plus endpoint read grants access to every relation. With per-row or per-relation restrictions set it to `0` before startup and leave shared source classes empty. Test with representative accounts.
 
 The server checks CMDBuild metadata before serving a shared result. Scope includes endpoint, root, tenant, locale, classes, domains and fields. `permissionOnly` requires all used fields. `visibilityHash` separates results by field visibility and can omit optional columns, but still requires filter, matching and grouping fields. `privateUser` isolates data. Mandatory access denial stops delivery; unsupported plans do not get shared results.
+
+Page size and CSV settings never disable these checks. Unknown presentation settings and unsupported operations in `visibilityHash` mode cannot fall back to the original projection. Missing permission flags without a denial may allow session-only execution.
+
+Upgrade all backend instances together. Versioned catalog and result keys start cold; no Redis flush is required. Existing static snapshots are unchanged. Check previously published reports with custom page sizes and restricted columns individually; revoke and republish affected snapshots as needed.
 
 1. **Sources (L1, Redis 7.4+).** Compatible templates can reuse complete card lists, references and relations with matching upstream filters or anchors, projection and access. Local predicates alone do not split sources. The `requireSourceRestriction` policy applies before lookup. Multi-page list verification compares two passes against the execution budget. It is not a transactional snapshot. Inconsistent or incomplete reads are not stored.
 2. **Results (L2).** Ordinary results, shell, options, large-table index including aggregates and raw rows, and eligible D2 outputs are cached separately. Page number, search and sort do not split the index. Composed reports check child exports rather than caching the whole parent. Concurrent requests for a key wait for one build. Only complete results are published; entries above 32 MiB use 1 MiB parts up to 64 MiB.

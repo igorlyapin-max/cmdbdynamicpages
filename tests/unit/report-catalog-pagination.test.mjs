@@ -169,6 +169,26 @@ test('malformed, repeated, empty or inconsistent pages cannot yield a partial re
   }
 });
 
+test('catalog paging reconciles total aliases across pages without treating count as total', async (t) => {
+  let first = { total_count: '2', meta: { count: 1, total: null } };
+  let next = { meta: { totalCount: 2, count: 1 } };
+  const calls = upstream(t, (path, start) => path !== '/domains' ? domainDetail(path)
+    : { data: [domains[start]], ...(start ? next : first) });
+  const result = await run([list], ['Domain']);
+  assert.deepEqual(result.tables[0].rows.map((row) => row.Domain), ['Link0', 'Link1']);
+  assert.deepEqual(calls.filter(({ path }) => path === '/domains').map(({ start }) => start), [0, 1]);
+  for (next of [{ total: 3 }, { totalCount: false }, { total_count: -2 }, { meta: { total_count: 2.5 } },
+    { total: 2, meta: { totalCount: '3' } }]) {
+    calls.length = 0;
+    await assert.rejects(run([list], ['Domain']), { code: 'report_catalog_incomplete' });
+    assert.deepEqual(calls.map(({ start }) => start), [0, 1]);
+  }
+  first = { totalCount: '1201' };
+  calls.length = 0;
+  await assert.rejects(run([list], ['Domain']), (error) => error.reportLimits[0].reason === 'limit_exceeded');
+  assert.equal(calls.length, 1);
+});
+
 test('a rejected second class page never falls back to reading the requested class', async (t) => {
   const calls = upstream(t, (path, start) => start ? { statusCode: 403 } : page(classes, start));
   await assert.rejects(run([select], ['Code']), { cmdbuildStatus: 403 });

@@ -1120,10 +1120,10 @@ for (const [phase, responseOptions] of [
   assert.equal(backend.exitCode, null);
 });
 
-async function planAssetNetwork(t, { classes, domains, catalogPageSize, responseOverride, expectedStatus = 200 }) {
+async function planAssetNetwork(t, { classes, domains, catalogPageSize, responseOverride, expectedStatus = 200, domainHint = '' }) {
   const intent = objectFlowIntentFromText('', { blocks: ['Asset', 'Network'].map((className, index) => ({
     id: `b${index}`, name: className, entities: `класс "${className}"`,
-    algorithm: `Выбрать карточки класса "${className}".`, expectedResult: `Карточки класса "${className}".`,
+    algorithm: `Выбрать карточки класса "${className}".` + (index ? domainHint : ''), expectedResult: `Карточки класса "${className}".`,
     uses: index ? ['b0'] : []
   })) });
   const plan = { version: 1, blocks: intent.blocks.map((block, index) => ({
@@ -1169,6 +1169,48 @@ test('semantic plan stops before LiteLLM if the only domain for a required depen
   assert.deepEqual(response.json.feedback.params.domainNames, ['AssetNetwork']);
   assert.equal(response.json.diagnostics.mcp.semanticContext.complete, false);
   assert.equal(response.json.feedback.params.reason, 'missingDomain');
+});
+
+test('semantic plan hydrates a missing domain endpoint once before deriving the required inherited path', async (t) => {
+  const { llm, mock, response } = await planAssetNetwork(t, {
+    classes: [{ name: 'Asset' }, { name: 'Infrastructure' }, { name: 'Network', parent: 'Infrastructure' }],
+    domains: [{ name: 'Irrelevant', source: 'Other', destination: 'Elsewhere' }, { name: 'AssetNetwork' }],
+    responseOverride: (url) => url.pathname.endsWith('/domains/AssetNetwork')
+      ? { statusCode: 200, body: { data: { name: 'AssetNetwork', source: 'Asset', destination: 'Infrastructure' } } } : null
+  });
+  assert.deepEqual(mock.requests.filter(({ pathname }) => pathname.includes('/domains/'))
+    .map(({ pathname }) => pathname.split('/').at(-1)), ['AssetNetwork']);
+  assert.equal(llm.requests, 1);
+  const payload = JSON.parse(llm.lastRequest.messages.at(-2).content).mcpContext.data;
+  assert.ok(payload.relationPaths.some((path) => path.domain === 'AssetNetwork' && path.targetClass === 'Network'));
+  assert.deepEqual(payload.relationPaths, response.json.diagnostics.mcp.relationPaths);
+});
+
+test('semantic plan rejects an explicit domain filtered from the catalog before calling LiteLLM', async (t) => {
+  const { llm, mock, response } = await planAssetNetwork(t, {
+    classes: [{ name: 'Asset' }, { name: 'Network' }],
+    domains: [{ name: 'AssetNetwork', source: 'Asset', destination: 'Network', permissions: { canRead: false } }],
+    domainHint: ' Через домен AssetNetwork.', expectedStatus: 422
+  });
+  assert.equal(llm.requests, 0);
+  assert.equal(mock.requests.some(({ pathname }) => pathname.endsWith('/domains/AssetNetwork')), false);
+  assert.equal(response.json.feedback.code, 'semanticPlanContextIncomplete');
+  assert.equal(response.json.feedback.params.reason, 'missingDomain');
+  assert.deepEqual(response.json.feedback.params.domainNames, ['AssetNetwork']);
+});
+
+test('semantic plan denies a required domain when fresh metadata revokes nested canRead', async (t) => {
+  const { llm, response } = await planAssetNetwork(t, {
+    classes: [{ name: 'Asset' }, { name: 'Network' }],
+    domains: [{ name: 'AssetNetwork', description: 'private-list-description', source: 'Asset', destination: 'Network' }],
+    responseOverride: (url) => url.pathname.endsWith('/domains/AssetNetwork')
+      ? { statusCode: 200, body: { data: { name: 'AssetNetwork', permissions: { canRead: false } } } } : null,
+    expectedStatus: 422
+  });
+  assert.equal(llm.requests, 0);
+  assert.equal(response.json.feedback.params.reason, 'permission');
+  assert.deepEqual(response.json.feedback.params.domainNames, ['AssetNetwork']);
+  assert.doesNotMatch(response.body, /private-list-description/);
 });
 
 test('semantic plan addressed related classes share confirmed prompt and validator paths', async (t) => {
@@ -7851,7 +7893,7 @@ test('runtime permissionOnly cache bypasses unconfirmed probes and never returns
         return { statusCode: 403, body: { message: 'Mock access denied' } };
       }
       if (url.pathname === cardsPath && ['probe-forbidden', 'probe-missing'].includes(token)) {
-        return { statusCode: 200, body: { data: [{ _id: 502, Code: 'CALLER-ARM' }] } };
+        return { statusCode: 200, body: { data: [{ _id: 502, Code: 'CALLER-ARM' }], meta: { total: 1 } } };
       }
     }
   });

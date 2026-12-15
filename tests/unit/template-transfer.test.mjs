@@ -28,6 +28,23 @@ test('transfer preserves only the template source restriction policy under execu
   }
 });
 
+test('transfer preserves the optional report CSV flag and rejects non-booleans in both directions', () => {
+  const input = fixture();
+  for (const presentation of [{}, { csvExport: true }, { csvExport: false }]) {
+    input.spec.result.presentation = presentation;
+    const pkg = createTemplateTransferPackage(input, options);
+    assert.deepEqual(readTemplateTransferPackage(pkg).spec.result.presentation, presentation);
+  }
+  const pkg = createTemplateTransferPackage(input, options);
+  for (const value of ['false', 1, null, {}]) {
+    input.spec.result.presentation.csvExport = value;
+    assert.throws(() => createTemplateTransferPackage(input, options), invalid);
+    const changed = structuredClone(pkg);
+    changed.template.spec.result.presentation.csvExport = value;
+    assert.throws(() => readTemplateTransferPackage(resign(changed)), invalid);
+  }
+});
+
 test('portable dependencies include selector classes and resolve projected selector fields', () => {
   const input = fixture();
   const table = (name, selector) => ({ name, presentation: { largeTable: { mode: 'key', selector } } });

@@ -1489,6 +1489,11 @@ paths:
         ключ из options] селекторов, от которых зависит таблица. При открытии
         выбранного результата сервер также возвращает актуальный selectedOption.
         Личный пересчёт статического отчёта также возвращает приватный viewId.
+        Для op=exportCsv нужны result.presentation.csvExport=true и действующий
+        viewId опубликованной таблицы. Выгрузка не создаёт новое представление.
+        Если скачивание отключено, возвращается 403 csv_export_disabled;
+        чтение отчёта остаётся доступным. При усечении зависимой выборки
+        возвращается 422 table_result_incomplete с diagnostics.limits.
       security:
         - cmdbuildCookie: []
       responses:
@@ -1534,12 +1539,16 @@ paths:
         Доступна только автоматически выбранная или
         явно назначенная итоговая таблица. Ревизия открытого снимка
         проверяется для строк, вариантов селектора и раскрываемых деталей.
+        Для op=exportCsv разрешение result.presentation.csvExport и строки берутся
+        из одной и той же ревизии опубликованного снимка.
       responses:
         "200":
           $ref: "#/components/responses/RuntimeTablePage"
         "400": { description: Некорректные параметры запроса }
+        "403": { description: Скачивание CSV не разрешено в этом снимке (csv_export_disabled) }
         "404": { description: Таблица или снимок не опубликованы }
         "409": { description: Снимок изменился, требуется перечитать отчёт }
+        "422": { description: Нельзя выгрузить неполный результат }
         "503":
           $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
   /cmdbuild/custom-api/public-snapshots/{code}/run:
@@ -2825,11 +2834,16 @@ components:
                     type: string
                     not: { enum: [table_key_unavailable] }
     RuntimeTablePage:
-      description: Ограниченная страница вариантов, итоговых строк или деталей группы
+      description: Страница вариантов, итоговых строк, деталей группы или CSV всех страниц результата
       headers:
         X-Request-ID:
           $ref: "#/components/headers/RequestId"
       content:
+        text/csv:
+          schema:
+            type: string
+            format: binary
+            description: Только для op=exportCsv. UTF-8 с BOM, разделитель — точка с запятой.
         application/json:
           schema:
             type: object
@@ -3199,6 +3213,7 @@ components:
         или при чтении бизнес-данных (data_access_denied), без частичных
         результатов. POST также может быть отклонён проверкой same-origin/CSRF,
         а публикация — из-за отсутствия права обновления шаблона.
+        Для op=exportCsv отдельный отказ csv_export_disabled не означает запрета чтения отчёта.
       headers:
         X-Request-ID:
           $ref: "#/components/headers/RequestId"
@@ -3250,7 +3265,7 @@ components:
             required: [table, op]
             oneOf:
               - properties:
-                  op: { type: string, enum: [rows] }
+                  op: { type: string, enum: [rows, exportCsv] }
                   view:
                     type: string
                     enum: [summary, rows]
@@ -3268,7 +3283,19 @@ components:
                   required: [view]
             properties:
               table: { type: string }
-              op: { type: string, enum: [options, rows, details] }
+              op:
+                type: string
+                enum: [options, rows, details, exportCsv]
+                description: >
+                  exportCsv сохраняет key (обязателен в режиме выбранного объекта),
+                  selections, view, sort и direction. search, offset и limit не применяются.
+              selections:
+                type: array
+                items:
+                  type: array
+                  minItems: 2
+                  maxItems: 2
+                  items: { type: string }
               key: { type: string, description: Ключ из ответа options }
               group: { type: string, description: Идентификатор из groupIds }
               search: { type: string }
@@ -4210,6 +4237,13 @@ components:
           properties:
             reportAccess:
               $ref: "#/components/schemas/RuntimePartialFieldAccess"
+            presentation:
+              type: object
+              properties:
+                csvExport:
+                  type: boolean
+                  default: false
+                  description: Разрешить скачивание CSV итоговой таблицы читателям отчёта.
           additionalProperties: true
         tableView:
           type: object
@@ -4844,7 +4878,7 @@ components:
         success: { type: boolean, enum: [false] }
         reason:
           type: string
-          enum: [technical_schema_access_denied, data_access_denied, template_update_forbidden]
+          enum: [technical_schema_access_denied, data_access_denied, template_update_forbidden, csv_export_disabled]
         permissionDenied: { type: boolean, enum: [true] }
         cmdbuildStatus: { type: integer }
         root: { type: string }

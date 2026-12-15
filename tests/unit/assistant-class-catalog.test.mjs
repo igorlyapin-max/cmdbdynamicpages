@@ -8,7 +8,7 @@ const functionNames = [
   'responseDataArray', 'responseTotalCount', 'assistantLimitDiagnostic', 'mcpReadModelSummary',
   'executionPageCount', 'executionPageTotal', 'selectionPageEvidence', 'readExecutionCatalog',
   'mcpReadRelationHints', 'mapLimit',
-  'assistantClassMetadataReadable', 'assistantClassMetadataSummary', 'assistantClassExactScore',
+  'readableCatalogMetadata', 'assistantClassMetadataReadable', 'assistantClassMetadataSummary', 'assistantClassExactScore',
   'assistantExactClassMatches', 'assistantClassTextScore', 'assistantCandidateClassesFromSummary',
   'assistantExactClassCandidatesFromSummary', 'normalizedAssistantLookupText', 'isCmdbuildIdentifierText',
   'assistantClassMentionsFromText', 'assistantTrimClassMentionText', 'assistantExpectedResultClassMentions',
@@ -206,6 +206,76 @@ test('relation hints filter before output limits and detail only the relevant do
   assert.equal(all.complete, true);
   assert.deepEqual(details, ['D995', 'D996', 'D997', 'D998', 'D999']);
   assert.equal(h.mcpTimeoutMs({ mcp: { timeoutMs: 90000 } }), 90000);
+});
+
+test('relation hints resolve missing endpoints before counting matches against the public output limit', async () => {
+  const classes = [{ name: 'Root' }, { name: 'Child', parent: 'Root' }, { name: 'Site' }];
+  const domains = [{ name: 'Unrelated', source: 'Other', destination: 'Excluded' },
+    { name: 'Unknown' }, { name: 'Link', destination: 'Site' }, { name: 'Later', source: 'Root', destination: 'Site' }];
+  const reads = [];
+  const h = harness({
+    readAssistantCatalog: async () => ({ classes, domains }),
+    cmdbuildRequest: async (path, token, options) => {
+      assert.equal(token, 's');
+      assert.ok(options.deadlineAt > Date.now());
+      const name = path.split('/').at(-1);
+      reads.push(name);
+      return response({ name, source: name === 'Unknown' ? 'Other' : 'Root', destination: 'Site' });
+    }
+  });
+  const result = await h.mcpReadRelationHints('s', { sourceClass: 'Site', targetClass: 'Child', maxDomains: 1 }, config());
+  assert.deepEqual(reads, ['Unknown', 'Link']);
+  assert.equal(result.domains.length, 1);
+  assert.equal(result.domains[0].name, 'Link');
+  assert.equal(result.complete, false);
+});
+
+test('sparse relation details use five workers at most and one deadline across all batches', async () => {
+  const domains = Array.from({ length: 12 }, (_, index) => ({ name: 'Link' + index }));
+  const calls = [];
+  let now = 100, active = 0, peak = 0, expire = false;
+  const h = harness({
+    Date: { now: () => now },
+    readAssistantCatalog: async () => ({ classes: [], domains }),
+    cmdbuildRequest: async (path, token, options) => {
+      const name = path.split('/').at(-1);
+      calls.push(name);
+      assert.equal(options.deadlineAt, 200);
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setImmediate(resolve));
+      active -= 1;
+      if (expire) now = 200;
+      return response({ name, source: name === 'Link0' ? 'Other' : 'Asset', destination: 'Site' });
+    }
+  });
+  const read = () => h.mcpReadRelationHints('s', { sourceClass: 'Asset', targetClass: 'Site', maxDomains: 8 },
+    config(), { deadlineAt: 200 });
+  const result = await read();
+  assert.equal(peak, 5);
+  assert.deepEqual(calls, domains.slice(0, 9).map(({ name }) => name));
+  assert.equal(result.domains.length, 8);
+  calls.length = 0;
+  expire = true;
+  await assert.rejects(read(), { code: 'mcp_tool_timeout' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, domains.slice(0, 5).map(({ name }) => name));
+  assert.equal(active, 0);
+});
+
+test('a domain detail denial or invalid identity cannot reuse cached relation metadata', async () => {
+  const listed = { name: 'Link', description: 'cached-description', source: 'Asset', destination: 'Site' };
+  for (const detail of [
+    response({ name: 'Link', permissions: { canRead: false } }), response({ name: 'Link', active: false }),
+    response({ name: 'Link', permissions: { _can_read: false } }), response({ name: 'Link' }, { success: false }),
+    response({}), response({ name: 'Other' }), { ok: false, statusCode: 403 }
+  ]) {
+    const h = harness({ readAssistantCatalog: async () => ({ classes: [], domains: [listed], source: 'redis' }),
+      cmdbuildRequest: async () => detail });
+    const result = await h.mcpReadRelationHints('s', { sourceClass: 'Asset', targetClass: 'Site' }, config());
+    assert.equal(result.domains.length, 0);
+    assert.equal(result.complete, false);
+    assert.doesNotMatch(JSON.stringify(result), /cached-description/);
+  }
 });
 
 test('empty catalog distinguishes absence, permission, request failure and deadline', async () => {

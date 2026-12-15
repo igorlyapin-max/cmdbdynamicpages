@@ -56,8 +56,8 @@ function fail(reason = 'unsupported_plan', denied = false) {
   throw Object.assign(new Error(reason), { classProof: { ok: false, reason, denied } });
 }
 
-function only(value, keys) {
-  if (!record(value) || Object.keys(value).some((key) => !keys.includes(key))) fail();
+function only(value, keys, reason) {
+  if (!record(value) || Object.keys(value).some((key) => !keys.includes(key))) fail(reason);
 }
 
 function fieldName(value) {
@@ -162,7 +162,10 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         !Array.isArray(tableSpecs) || !Array.isArray(diagramSpecs) || !tableSpecs.length && !diagramSpecs.length ||
         spec.result.specialRenderer || spec.specialRenderer || spec.kind === 'cmdbBuildView') fail();
     only(spec.result, ['tables', 'diagrams', 'presentation', 'emptyText', 'permissionDeniedText', 'title']);
-    if (spec.result.presentation) only(spec.result.presentation, [...LOOKS, 'outputMode', 'tables', 'emptyText', 'permissionDeniedText']);
+    // Unknown presentation settings must not trigger session-only execution of the original projection.
+    if (spec.result.presentation) only(spec.result.presentation,
+      [...LOOKS, 'outputMode', 'tables', 'emptyText', 'permissionDeniedText', 'csvExport', 'reportPageSize'],
+      'display_fields_unconfirmed');
     if (diagramSpecs.length && verifiedD2 !== true) fail('diagram_access_unconfirmed');
     if (!diagramSpecs.length && spec.result.presentation?.outputMode === 'diagrams') fail();
     const values = resolveTemplateParameters(spec, params).values;
@@ -708,7 +711,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (!Array.isArray(table.columns)) fail();
       await provePresentation(table, source);
       if (table.presentation) {
-        only(table.presentation, [...TABLE_PRESENTATION, 'largeTable']);
+        only(table.presentation, [...TABLE_PRESENTATION, 'largeTable'], 'display_fields_unconfirmed');
         if (Object.hasOwn(table.presentation, 'largeTable')) {
           const paged = table.presentation.largeTable;
           only(paged, ['mode', 'groupKeys', 'reductions', 'selector']);
@@ -924,7 +927,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       'execution_cancelled'].includes(error?.code)) throw error;
     const failure = error?.classProof || { ok: false, reason: 'metadata_unconfirmed', denied: false };
     // Session-only execution uses the original spec, not the reduced projection.
-    if (deniedProjection && failure.reason === 'unsupported_plan') {
+    if (deniedProjection && ['unsupported_plan', 'metadata_unconfirmed'].includes(failure.reason)) {
       return { ...failure, denied: true };
     }
     return failure;

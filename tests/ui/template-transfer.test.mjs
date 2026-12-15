@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chromium } from 'playwright';
 import { buildLargeTableIndex, queryLargeTablePage } from '../../scripts/report-table-pages.mjs';
-import { defaultRuntimeConfig, executeEnrichRows, renderDynamicPagesShell, validateTemplateSpecForStorage } from '../../scripts/dev-proxy-server.mjs';
+import { defaultRuntimeConfig, executeEnrichRows, renderDynamicPagesShell, validateTemplateSpec, validateTemplateSpecForStorage } from '../../scripts/dev-proxy-server.mjs';
 import { resolveTemplateParameters } from '../../scripts/template-parameters.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
 
@@ -1172,6 +1172,7 @@ test('Designer keeps paging automatic and saves page size only on the template',
       assert.equal(await size.inputValue(), String(value));
       const result = await submit();
       assert.equal(result.presentation.reportPageSize, value);
+      assert.equal(Object.hasOwn(result.presentation, 'csvExport'), false);
       assert.equal(result.tables[0].presentation?.largeTable, undefined);
       assert.equal(result.tables[0].presentation?.reportPageSize, undefined);
       await size.fill('');
@@ -1180,6 +1181,75 @@ test('Designer keeps paging automatic and saves page size only on the template',
       assert.equal(Object.hasOwn(cleared.presentation, 'reportPageSize'), false);
       assert.equal(writes.length, 2);
     });
+  }
+});
+
+test('Designer saves CSV download permission on the report and restores it after editing', async () => {
+  for (const locale of ['ru', 'en']) {
+    const ru = locale === 'ru';
+    const spec = { version: 1, steps: [{ type: 'selectCards', as: 'items', className: 'Item', columns: ['Code'] }],
+      result: { tables: [{ name: 'items', columns: ['Code'] }] } };
+    await withFullDesigner({ locale, section: 'templates', runtimeConfig: defaultRuntimeConfig(), spec,
+      viewport: { width: ru ? 390 : 1280, height: 900 } }, async (page, writes) => {
+      const templatesUrl = page.url();
+      const open = (section) => page.locator(`a[data-designer-section="${section}"]`).click();
+      const edit = async () => {
+        await page.locator('[data-action="select-template"][data-code="existing"]').click();
+        await open('visualization');
+      };
+      const save = async () => {
+        await page.locator('.designer-actionbar [data-action="save-template"]').click();
+        await page.locator('.notice.ok').getByText(ru ? 'Сохранено.' : 'Saved.', { exact: true }).waitFor();
+        return writes.at(-1).body.spec.result;
+      };
+      await edit();
+      const group = page.getByRole('heading', { name: ru ? 'Поведение при выполнении' : 'Runtime behavior' }).locator('..');
+      const name = ru ? 'Разрешить скачивание CSV' : 'Allow CSV download';
+      const csv = group.getByRole('checkbox', { name, exact: true });
+      const help = group.getByRole('button', { name: new RegExp(name) });
+      await csv.scrollIntoViewIfNeeded();
+      assert.equal(await csv.isChecked(), false);
+      await help.click();
+      const tooltip = group.locator('#' + await csv.getAttribute('aria-describedby'));
+      await tooltip.waitFor();
+      assert.match(await tooltip.innerText(), ru ? /все страницы.*текущего объекта, режима и сортировки.*Поиск не учитывается/ :
+        /all pages.*current object, mode and sort order.*search filter is not applied/);
+      for (const element of [csv, help, tooltip]) {
+        const box = await element.boundingBox();
+        assert.ok(box && box.width > 0 && box.height > 0 && box.x >= 0 && box.x + box.width <= page.viewportSize().width);
+      }
+      await help.press('Escape');
+      await tooltip.waitFor({ state: 'hidden' });
+      await csv.check();
+      await page.locator('label:has(input[name="cmdp-output-mode"][value="diagrams"])').click();
+      assert.equal(await csv.isVisible(), false);
+      await page.locator('label:has(input[name="cmdp-output-mode"][value="tables"])').click();
+      assert.equal(await csv.isChecked(), true);
+      assert.equal(writes.length, 0);
+      const enabled = await save();
+      assert.equal(enabled.presentation.csvExport, true);
+      assert.equal(enabled.presentation.tables[0].csvExport, undefined);
+      assert.equal(enabled.tables[0].presentation?.csvExport, undefined);
+      await page.goto(templatesUrl);
+      await edit();
+      assert.equal(await csv.isChecked(), true);
+      await page.locator('#cmdp-visual-report-page-size').fill('23');
+      await open('final-view');
+      await open('visualization');
+      assert.equal((await save()).presentation.csvExport, true);
+      await csv.uncheck();
+      assert.equal((await save()).presentation.csvExport, false);
+      assert.equal(writes.length, 3);
+    });
+  }
+});
+
+test('CSV download permission must be a boolean for both storage and execution', () => {
+  for (const csvExport of ['true', 0, null, {}]) {
+    const spec = { version: 1, steps: [], result: { presentation: { csvExport } } };
+    for (const validate of [validateTemplateSpecForStorage, validateTemplateSpec]) {
+      assert.ok(validate(spec).some(({ path }) => path === '$.result.presentation.csvExport'));
+    }
   }
 });
 
