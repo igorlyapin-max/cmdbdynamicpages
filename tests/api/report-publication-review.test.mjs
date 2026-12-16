@@ -469,6 +469,40 @@ async function publish(request, name, spec, token = 'editor', params = {}) {
 const storageUnavailable = 'snapshot_storage_unavailable';
 const privateRedisDetails = /fixture-private-(?:detail|session)|publication-test:|rediss?:\/\/|127\.0\.0\.1/i;
 
+test('callReport preserves the direct domain diagnostic, but not metadata on access denial', async (t) => {
+  const output = { fields: [{ name: 'Code', type: 'string' }], keys: ['Code'] };
+  const cache = { scopeMode: 'permissionOnly' };
+  const child = { version: 1, cache, steps: [{ ...SELECT, as: 'origin' },
+    { type: 'expandRelations', as: 'items', from: 'origin', domain: 'Related', direction: 'direct', targetClass: 'Target' }],
+    reportExports: [{ ...output, name: 'codes', source: 'items' }], result: { tables: [TABLE] } };
+  const parent = { version: 1, cache, steps: [{ type: 'callReport', as: 'items', reportCode: 'Child',
+    exportName: 'codes', output, bindings: {} }], result: { tables: [TABLE] } };
+  let deny = false;
+  const mock = await upstream(t, { Child: child, Parent: parent }, ({ pathname }) => {
+    if (pathname.endsWith('/domains/Related')) return { data: { name: 'Related', active: true, _can_read: !deny,
+      source: 'Asset', destination: 'Target', disabledDestinationDescendants: ['Target'] } };
+    if (/classes\/(Asset|Target)$/.test(pathname)) return { data: { name: pathname.split('/').pop(), active: true, _can_read: true } };
+  });
+  const request = await backend(t, mock, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = (code) => request('/templates/' + code + '/run?json=1', { token: 'reader' });
+  const direct = await run('Child');
+  const called = await run('Parent');
+  assert.equal(direct.status, 422);
+  assert.equal(called.status, 422);
+  assert.equal(called.json.diagnostics.reportCall.report, 'Child');
+  assert.deepEqual(called.json.diagnostics.classAccess, direct.json.diagnostics.classAccess);
+  const issue = called.json.diagnostics.classAccess.accessIssue;
+  assert.equal(issue.issue, 'domain_endpoint_disabled');
+  assert.equal(issue.domain, 'Related');
+  assert.equal(issue.stepAlias, 'items');
+  assert.equal(issue.side, 'destination');
+  deny = true;
+  const denied = await run('Parent');
+  assert.equal(denied.status, 403);
+  assert.equal(denied.json.diagnostics?.classAccess, undefined);
+  assert.doesNotMatch(JSON.stringify(denied.json), /Related|domain_endpoint_disabled/);
+});
+
 test('callReport rejects public snapshot writes without replacing a previous snapshot', async (t) => {
   const output = { fields: [{ name: 'Code', type: 'string' }], keys: ['Code'] };
   const original = { version: 1, steps: [SELECT], result: { tables: [TABLE] }, publish: SHARED };
@@ -3041,6 +3075,7 @@ test('lookupDisplay resolves each related lookupArray in table rows and CSV', as
   }], result: { presentation: { csvExport: true }, tables: [{ ...PAGED, columns: ['Models'],
     presentation: { ...PAGED.presentation, lookupDisplay: { Models: 'fullPath' } } }] } };
   const origin = await upstream(t, { RelatedModels: spec }, ({ pathname }) => {
+    if (pathname.endsWith('/domains/Owns')) return { data: { name: 'Owns', source: 'Asset', destination: 'Target' } };
     if (pathname.endsWith('/Asset/cards')) return { data: rows('owner') };
     if (pathname.endsWith('/Asset/cards/1')) return { data: rows('owner')[0] };
     if (pathname.endsWith('/Asset/cards/1/relations')) return { data: [41, 42].map((id) => ({
@@ -3610,6 +3645,7 @@ async function runCsvWithLimitedSource(t, code, threshold) {
       result: { presentation, tables: [TABLE, { name: 'targets', columns: ['Code'], published: true }] }
     }
   }, ({ pathname }) => {
+    if (pathname.endsWith('/domains/Owns')) return { data: { name: 'Owns', source: 'Asset', destination: 'Target' } };
     if (pathname.endsWith('/Asset/cards')) return { data: [{ _id: 1, Code: 'first' }], total: 2 };
     if (pathname.endsWith('/Asset/cards/1/relations')) return { data: [41, 42].map((id) => ({
       _id: id, _domain: 'Owns', _sourceType: 'Asset', _sourceId: 1, _destinationType: 'Target', _destinationId: id
@@ -4598,7 +4634,7 @@ test('permissionOnly caches two expandRelations branches on one domain and reche
   assert.equal(reads.length, coldReads, 'the disabled branch must fail before reading any report data');
 });
 
-async function relationProjectionFixture(t, scopeMode, { classes, domain, relations, steps }) {
+async function relationProjectionFixture(t, scopeMode, { classes, domain, relations, steps, drivers = { Asset: 501 } }) {
   const catalog = classes.map((entry) => ({ active: true, _can_read: true, prototype: false, ...entry }));
   const templates = Object.fromEntries(Object.entries(steps).map(([code, step]) => [code, {
     version: 1, cache: scopeMode === 'disabled' ? { enabled: false } : { scopeMode },
@@ -4612,27 +4648,30 @@ async function relationProjectionFixture(t, scopeMode, { classes, domain, relati
     const entry = catalog.find(({ name }) => pathname.endsWith('/classes/' + name));
     if (entry) return { data: entry };
     if (pathname.endsWith('/domains/' + domain.name)) return { data: { active: true, _can_read: true, ...domain } };
-    if (pathname.endsWith('/Asset/cards')) return { data: [{ _id: 501, Code: 'source' }] };
-    if (pathname.endsWith('/Asset/cards/501/relations')) {
-      relationReads++;
-      return { data: relations };
+    for (const [name, id] of Object.entries(drivers)) {
+      if (pathname.endsWith('/' + name + '/cards')) return { data: [{ _id: id, Code: 'source', _type: name }] };
+      if (pathname.endsWith('/' + name + '/cards/' + id + '/relations')) {
+        relationReads++;
+        return { data: relations.filter((row) => row._sourceId === id || row._destinationId === id) };
+      }
     }
   });
   const redis = await redisFixture(t);
   const request = await backend(t, origin, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
   const page = (code) => togglePage(request, 'templates', code, { table: 'related' }, { token: 'reader' });
   const checkRows = async (code, expected) => {
-    const check = async (status) => {
-      const result = await page(code);
-      assert.equal(result.status, 200, JSON.stringify(result.json));
-      assert.deepEqual(result.json.table.rows, expected);
-      assert.equal(result.json.total, expected.length);
-      assert.equal(result.json.pageCache.status, status, JSON.stringify(result.json.pageCache));
-    };
-    await check(scopeMode === 'disabled' ? 'bypass' : 'built');
+    const beforeFirst = relationReads;
+    const first = await page(code);
     const beforeRepeat = relationReads;
-    await check(scopeMode === 'disabled' ? 'bypass' : 'hit');
-    assert.equal(relationReads, beforeRepeat + (scopeMode === 'disabled' ? 1 : 0));
+    const repeat = await page(code);
+    const disabled = scopeMode === 'disabled';
+    const statuses = disabled ? ['bypass', 'bypass'] : ['built', 'hit'];
+    assert.deepEqual([first, repeat].map(({ status, json }) => ({
+      status, cache: json.pageCache?.status, total: json.total, rows: json.table?.rows
+    })), statuses.map((cache) => ({ status: 200, cache, total: expected.length, rows: expected })));
+    const coldReads = beforeRepeat - beforeFirst;
+    if (disabled) assert.ok(coldReads > 0 && coldReads <= Object.keys(drivers).length);
+    assert.equal(relationReads - beforeRepeat, disabled ? coldReads : 0);
   };
   return { page, checkRows };
 }
@@ -4693,6 +4732,145 @@ test('expandRelations rejects only unreadable links selected by the domain and d
     });
     await checkRows('Outgoing', expected);
   });
+});
+
+test('relation execution: polymorphic sources agree with and without a verified cache', async (t) => {
+  const classes = [{ name: 'Asset', prototype: true }, { name: 'Printer', parent: 'Asset' },
+    { name: 'Laptop', parent: 'Asset' }, { name: 'Site' }];
+  const domain = { name: 'At', source: 'Asset', destination: 'Site', sources: ['Printer', 'Laptop'] };
+  const printer = { _id: 1, _domain: 'At', _sourceType: 'Printer', _sourceId: 501,
+    _destinationType: 'Site', _destinationId: 41, _destinationCode: 'north' };
+  const laptop = { ...printer, _id: 2, _sourceType: 'Laptop', _sourceId: 502,
+    _destinationId: 42, _destinationCode: 'south', _direction: 'direct' };
+  const cases = [
+    ...[true, false].map((readable) => ({
+      name: 'excluded source with a ' + (readable ? 'readable' : 'denied') + ' link and a root target',
+      domain: { ...domain, disabledSourceDescendants: ['Printer'] },
+      relations: [{ ...printer, _direction: 'direct', _can_read: readable }, laptop], code: 'south'
+    })),
+    {
+      name: 'both infers inverse from ancestry without a direction flag',
+      domain: { name: 'At', source: 'Site', destination: 'Asset', destinations: ['Printer', 'Laptop'] },
+      direction: 'both', relations: [printer], code: 'north'
+    },
+    {
+      name: 'a parent endpoint with the same card ID anchors the concrete source',
+      relations: [{ ...printer, _sourceType: 'Asset', _direction: 'direct' }], code: 'north'
+    },
+    {
+      name: 'unambiguous domain and class names resolve to their catalog spelling',
+      relations: [{ ...printer, _domain: 'at', _sourceType: 'printer', _destinationType: 'site', _direction: 'direct' }],
+      code: 'north'
+    }
+  ];
+  for (const scenario of cases) await t.test(scenario.name, async (t) => {
+    for (const mode of ['disabled', 'permissionOnly']) await t.test(mode, async (t) => {
+      const { checkRows } = await relationProjectionFixture(t, mode, {
+        classes, drivers: { Printer: 501, Laptop: 502 }, domain: scenario.domain || domain,
+        relations: scenario.relations,
+        steps: { Sites: { targetClass: 'Site', direction: scenario.direction || 'direct' } }
+      });
+      await checkRows('Sites', [{ RelatedClass: 'Site', Code: scenario.code }]);
+    });
+  });
+});
+
+test('relation execution: a concrete target with all descendants disabled is not an empty selection', async (t) => {
+  for (const mode of ['disabled', 'permissionOnly']) await t.test(mode, async (t) => {
+    const domain = { name: 'At', source: 'Asset', destination: 'Site', destinations: ['Host', 'Net'],
+      disabledDestinationDescendants: [] };
+    const { page, checkRows } = await relationProjectionFixture(t, mode, {
+      classes: [{ name: 'Asset' }, { name: 'Site', prototype: false },
+        { name: 'Host', parent: 'Site' }, { name: 'Net', parent: 'Site' }],
+      domain, steps: { Sites: { targetClass: 'Site' } }, relations: []
+    });
+    await checkRows('Sites', []);
+    domain.disabledDestinationDescendants.push('Host', 'Net');
+    const denied = await page('Sites');
+    assert.equal(denied.status, 422, JSON.stringify(denied.json));
+    assert.equal(denied.json.reason, 'report_class_access_unconfirmed');
+    assert.equal(denied.json.diagnostics?.classAccess?.accessIssue?.issue, 'domain_endpoint_disabled');
+    assert.equal(denied.json.table, undefined);
+    assert.equal(denied.json.viewId, undefined);
+  });
+});
+
+test('relation execution: an ambiguous self-domain is never cached as an empty result', async (t) => {
+  for (const mode of ['disabled', 'permissionOnly']) await t.test(mode, async (t) => {
+    const row = { _id: 41, _sourceType: 'Asset', _sourceId: 501, _domain: 'Links',
+      _destinationType: 'Asset', _destinationId: 502, _destinationCode: 'second' };
+    const { page, checkRows } = await relationProjectionFixture(t, mode, {
+      classes: [{ name: 'Asset' }], domain: { name: 'Links', source: 'Asset', destination: 'Asset' },
+      steps: { Both: { targetClass: 'Asset', direction: 'both' } }, relations: [row]
+    });
+    const failed = await page('Both');
+    assert.equal(failed.status, 422, JSON.stringify(failed.json));
+    assert.equal(failed.json.diagnostics.classAccess.accessIssue.issue, 'domain_direction_ambiguous');
+    row._is_direct = false;
+    await checkRows('Both', [{ RelatedClass: 'Asset', Code: 'second' }]);
+  });
+});
+
+test('relation execution: a disabled direction on a self-domain does not hide permitted inverse rows', async (t) => {
+  for (const mode of ['disabled', 'permissionOnly']) await t.test(mode, async (t) => {
+    const relation = { _sourceType: 'Printer', _sourceId: 501, _domain: 'Links', _destinationType: 'Laptop' };
+    const { checkRows } = await relationProjectionFixture(t, mode, {
+      classes: [{ name: 'Asset', prototype: true }, { name: 'Printer', parent: 'Asset' }, { name: 'Laptop', parent: 'Asset' }],
+      domain: { name: 'Links', source: 'Asset', destination: 'Asset', disabledSourceDescendants: ['Printer'] },
+      drivers: { Printer: 501 }, steps: { Both: { targetClass: 'Laptop', direction: 'both' } },
+      relations: [
+        { ...relation, _id: 1, _direction: 'direct', _destinationId: 41, _destinationCode: 'excluded' },
+        { ...relation, _id: 2, _direction: 'inverse', _destinationId: 42, _destinationCode: 'allowed' }
+      ]
+    });
+    await checkRows('Both', [{ RelatedClass: 'Laptop', Code: 'allowed' }]);
+  });
+});
+
+test('relation execution: two domain paths share one cold card relations GET', async (t) => {
+  const columns = ['{Owns:Target}.Code', '{Uses:Target}.Code'];
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' }, steps: [{ ...SELECT, columns }],
+    result: { tables: [{ ...PAGED, columns }] } };
+  const relation = { _sourceType: 'Asset', _sourceId: 501, _destinationType: 'Target', _direction: 'direct' };
+  let relationReads = 0;
+  const disabledDestinationDescendants = [];
+  const { request } = await sourceReadFixture(t, {
+    templates: { TwoDomains: spec, NoCache: { ...spec, cache: { enabled: false } } },
+    redis: await redisFixture(t), env: { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' },
+    cards: () => [{ _id: 501, Code: 'owner' }],
+    readExtra({ pathname }) {
+      const name = pathname.split('/').at(-1);
+      if (['Asset', 'Target'].includes(name)) return { data: { name, active: true, _can_read: true } };
+      if (['Owns', 'Uses'].includes(name)) {
+        return { data: { name, active: true, _can_read: true, source: 'Asset', destination: 'Target', disabledDestinationDescendants } };
+      }
+      if (pathname.endsWith('/Asset/cards/501/relations')) {
+        relationReads++;
+        return { data: [
+          { ...relation, _id: 1, _domain: 'Owns', _destinationId: 41 },
+          { ...relation, _id: 2, _domain: 'Uses', _destinationId: 42 }
+        ] };
+      }
+      if (pathname.endsWith('/Target/cards/41')) return { data: { _id: 41, Code: 'owned' } };
+      if (pathname.endsWith('/Target/cards/42')) return { data: { _id: 42, Code: 'used' } };
+    }
+  });
+  const counts = [];
+  for (const status of ['built', 'hit']) {
+    const result = await togglePage(request, 'templates', 'TwoDomains', {}, { token: 'reader' });
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    assert.deepEqual(result.json.table.rows, [{ '{Owns:Target}.Code': 'owned', '{Uses:Target}.Code': 'used' }]);
+    assert.equal(result.json.pageCache.status, status, JSON.stringify(result.json.pageCache));
+    counts.push(relationReads);
+  }
+  assert.deepEqual(counts, [1, 1], 'cumulative card relations GETs after cold and warm reads');
+  disabledDestinationDescendants.push('Target');
+  for (const template of ['TwoDomains', 'NoCache']) {
+    const result = await togglePage(request, 'templates', template, {}, { token: 'reader' });
+    assert.equal(result.status, 422, JSON.stringify(result.json));
+    assert.equal(result.json.diagnostics?.classAccess?.accessIssue?.issue, 'domain_endpoint_disabled');
+  }
+  assert.equal(relationReads, 1);
 });
 
 test('visibilityHash shares only a complete visibility proof and isolates an identical partial first page', async (t) => {
@@ -4771,6 +4949,8 @@ async function sourceReadFixture(t, { templates = {}, cards, rejectFilter = () =
   const origin = await upstream(t, templates, (url, token) => {
     const extra = readExtra(url, token);
     if (extra) return extra;
+    const domain = /\/domains\/(Owns|AssetTarget)$/.exec(url.pathname);
+    if (domain) return { data: { name: domain[1], source: 'Asset', destination: 'Target' } };
     const attrs = /\/classes\/(Asset|Target)\/attributes$/.exec(url.pathname);
     if (attrs) return { data: [
       { name: 'Code', type: 'string', active: true, _can_read: true },

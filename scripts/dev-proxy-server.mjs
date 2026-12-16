@@ -60,6 +60,8 @@ import { createTemplateTransferPackage, readTemplateTransferPackage, templateTra
   templateTransferTableSelectorBindings } from './template-transfer.mjs';
 import { coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs } from './template-parameters.mjs';
 import { prepareReportClassAccess, validLookupDisplay } from './report-class-access.mjs';
+import { domainAncestors, domainBranches, domainCatalog, domainClass, domainDirection,
+  domainMembership, domainRule, domainTransitionIssue } from './report-domain.mjs';
 import { storePageEntry, loadPageEntry, withCacheFlight } from './report-page-storage.mjs';
 import { runtimeRowIdentity, runtimeRowValue, runtimeSemanticKey, setRuntimeRowSemantics, setRuntimeRowValue,
   runtimeFieldDisplay, setRuntimeFieldDisplay,
@@ -10230,7 +10232,11 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     .runtime-large-view button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}
     .runtime-large-view button:focus-visible{z-index:1;outline:2px solid var(--accent);outline-offset:2px}
     .runtime-large-table{min-width:0}.runtime-large-table [hidden]{display:none!important}.runtime-large-controls,.runtime-large-pager{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.runtime-large-controls{margin-bottom:8px}.runtime-large-controls input,.runtime-large-picker input{width:100%;min-width:0}.runtime-large-filter{flex:1 1 180px;max-width:320px}.runtime-large-selection{position:relative;flex:0 1 280px;min-width:0}.runtime-large-selection>button{width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left}.runtime-large-picker{position:absolute;z-index:5;inset:100% 0 auto;background:#fff;border:1px solid var(--line);border-radius:6px;padding:8px;box-shadow:0 4px 12px #11182722}.runtime-large-options{list-style:none;padding:0;margin:4px 0;max-height:220px;overflow:auto}.runtime-large-options button{display:block;width:100%;text-align:left;overflow-wrap:anywhere}.runtime-large-options button[aria-pressed="true"]{font-weight:700;border-color:var(--accent)}.runtime-large-scroll{max-width:100%;overflow:auto}.runtime-large-scroll table{margin:0}.runtime-large-scroll td,.runtime-large-scroll th{overflow-wrap:anywhere}.runtime-large-pager{margin:6px 0}.runtime-large-pager [role="status"]{overflow-wrap:anywhere;min-width:8ch}.runtime-large-message{min-height:1.4em;overflow-wrap:anywhere}.runtime-large-table :focus-visible{outline:2px solid var(--accent);outline-offset:1px}
-    .runtime-large-picker{position:fixed;inset:auto;display:flex;flex-direction:column;box-sizing:border-box}.runtime-large-picker>:not(.runtime-large-options){flex-shrink:0}.runtime-large-picker .runtime-large-options{min-height:0;overscroll-behavior:contain}.runtime-large-picker .runtime-large-pager{min-height:32px}
+    .runtime-large-picker{position:fixed;inset:auto;display:flex;flex-direction:column;box-sizing:border-box;z-index:25}
+    .runtime-large-picker>input,.runtime-large-picker .runtime-large-pager{flex-shrink:0}
+    .runtime-large-picker .runtime-large-options{min-height:0;overscroll-behavior:contain}
+    .runtime-large-picker .runtime-large-message{overflow:auto;overscroll-behavior:contain}
+    .runtime-large-picker .runtime-large-pager{min-height:32px}
     @media(max-width:768px){.runtime-large-table button,.runtime-large-table input{min-height:44px}.runtime-large-pager button{min-width:44px}.runtime-large-picker .runtime-large-pager{min-height:44px}.runtime-large-filter,.runtime-large-selection{flex:1 1 100%;max-width:none}}
     @media(max-width:768px){.snapshot-toolbar button{min-width:44px;min-height:44px}}
     [data-cmdp-model-view] [hidden]{display:none!important}.cmdp-build-view,.cmdp-build-section,.cmdp-build-panel{min-width:0}.cmdp-build-summary a{color:var(--accent)}.cmdp-build-toolbar label:has([data-cmdp-model-inherited-toggle]){display:flex;align-items:center;gap:6px;min-height:32px}.cmdp-build-toolbar input[type=checkbox]{width:auto;margin:0}.cmdp-build-panel>summary::before{content:'';display:inline-block;flex:0 0 6px;height:6px;border-right:1px solid currentColor;border-bottom:1px solid currentColor;transform:rotate(-45deg);margin-inline-end:2px}.cmdp-build-panel[open]>summary::before{transform:rotate(45deg)}[data-cmdp-model-children]{margin-inline-start:10px;margin-block:4px;padding-inline-start:5px;border-inline-start:1px solid var(--line)}[data-cmdp-model-help]{max-inline-size:min(48ch,55vw);overflow-x:auto;overflow-wrap:anywhere}[data-cmdp-model-help] table{inline-size:max-content;min-inline-size:100%}[data-cmdp-model-help] th,[data-cmdp-model-help] td{border:1px solid var(--line);max-inline-size:35ch}[data-cmdp-model-view] :focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
@@ -10265,6 +10271,7 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     .runtime-viewer-header .snapshot-toolbar{min-height:0;margin:0}
     .runtime-viewer-header[data-collapsed]{transform:translateY(calc(-100% - 8px));pointer-events:none}
     .runtime-viewer-header[data-collapsed][data-rows-collapse]{margin-block-end:calc(-1 * var(--viewer-header-height,0px))}
+    .runtime-page .runtime-notice-shell .notice,.runtime-page [data-runtime-refresh-notice]{overflow-wrap:anywhere}
     .runtime-page [data-snapshot-status]{overflow-wrap:anywhere}.runtime-page [data-snapshot-status].snapshot-error{color:var(--danger)}
     [data-viewer-rows]{max-width:100%;max-height:68vh;max-height:68dvh;overflow:auto;scroll-padding-block-start:var(--viewer-rows-inset,0px)}
     [data-viewer-rows] th,[data-viewer-rows] td{overflow-wrap:break-word}
@@ -12105,6 +12112,7 @@ function dynamicPagesClientScript() {
       runtimeCacheIssue_domain_inheritance_unconfirmed: 'Could not verify class inheritance for this domain',
       runtimeCacheIssue_domain_endpoint_disabled: 'The class is disabled for this domain',
       runtimeCacheIssue_domain_direction_mismatch: 'The relationship direction does not match the selected classes',
+      runtimeCacheIssue_domain_direction_ambiguous: 'Could not determine the relationship direction unambiguously',
       runtimeCacheIssue_domain_metadata_invalid: 'CMDBuild returned invalid metadata for this domain',
       runtimeCachePaged: 'Pages use the prepared table without reading the cards again. When the report opens, the table may be loaded from the cache.',
       pageCacheRows: 'Table',
@@ -13977,6 +13985,7 @@ function dynamicPagesClientScript() {
       runtimeCacheIssue_domain_inheritance_unconfirmed: 'Не удалось подтвердить наследование классов для этого домена',
       runtimeCacheIssue_domain_endpoint_disabled: 'Класс отключён для этого домена',
       runtimeCacheIssue_domain_direction_mismatch: 'Направление связи не соответствует выбранным классам',
+      runtimeCacheIssue_domain_direction_ambiguous: 'Не удалось однозначно определить направление связи',
       runtimeCacheIssue_domain_metadata_invalid: 'CMDBuild передал некорректные метаданные домена',
       runtimeCachePaged: 'Страницы берутся из подготовленной таблицы без повторного чтения карточек. При открытии отчёта таблица может быть загружена из кэша.',
       pageCacheRows: 'Таблица',
@@ -30274,8 +30283,9 @@ function dynamicPagesClientScript() {
   }
 
   function runtimeCacheAccessIssueText(issue, configuredMode) {
-    var mode = runtimeCacheModeLabel(issue?.mode);
-    if (!mode || !['class', 'attribute', 'domain'].includes(issue.kind) || typeof issue.issue !== 'string') return '';
+    if (!['class', 'attribute', 'domain'].includes(issue?.kind) || typeof issue.issue !== 'string') return '';
+    var mode = runtimeCacheModeLabel(issue.mode);
+    if (!mode && (issue.kind !== 'domain' || Object.hasOwn(issue, 'mode'))) return '';
     var key = 'runtimeCacheIssue_' + issue.issue;
     if (!Object.hasOwn(I18N.en, key)) return '';
     function identifier(value, field) {
@@ -30302,7 +30312,7 @@ function dynamicPagesClientScript() {
       if (destination) details.push(t('relationTargetClass') + ': ' + destination);
       if (step) details.push(t('traceStep') + ': ' + step);
     }
-    return (issue.mode === configuredMode ? '' : t('cacheScopeMode') + ': ' + mode + '. ') + details.join('. ');
+    return (!mode || issue.mode === configuredMode ? '' : t('cacheScopeMode') + ': ' + mode + '. ') + details.join('. ');
   }
 
   function runtimeDomainIssueText(info, configuredMode) {
@@ -30338,16 +30348,23 @@ function dynamicPagesClientScript() {
     var container = document.querySelector('[data-runtime-table-cache-timing]');
     if (!container) return;
     var tables = runtimeLargeTables || [];
+    // A failed page can leave the previous grid visible. Its cache evidence
+    // does not describe the failed request or an in-flight retry.
+    function currentPage(item) {
+      if (item.awaitingSelection || item.retry[item.page ? 'rows' : 'options']) return null;
+      return item.page || item.options;
+    }
     var statuses = tables.flatMap(function (item) {
-      if (item.view.kind !== 'dynamic' || item.awaitingSelection) return [];
-      var page = item.page || item.options;
-      if (item.keyed && !item.selection && !page && !item.domainFailure) return [];
+      if (item.view.kind !== 'dynamic') return [];
+      var page = currentPage(item);
       var info = page?.pageCache;
       var title = tables.length > 1 ? item.table.title || item.table.name : t('pageCacheRows');
       var optionsTitle = t('pageCacheOptions') + (tables.length > 1 ? ' (' + title + ')' : '');
       var prefix = item.page ? title : optionsTitle;
-      var failure = item.domainFailure;
-      var lines = failure ? [(failure.op === 'options' ? optionsTitle : title) + ': ' + failure.text] : [];
+      var lines = [];
+      if (item.retry.rows) lines.push(title + ': ' + item.retry.rows.text);
+      if (item.retry.options) lines.push(optionsTitle + ': ' + item.retry.options.text);
+      if (!page && (item.awaitingSelection || item.keyed && !item.selection)) return lines;
       if (!info) return page?.tableCache || lines.length ? lines : [title + ': ' + t('pageCache_unknown')];
       var details = [cacheEvidenceText(info.status), runtimeCacheResultReason(info), runtimeCacheScopeLabel(info.scope), runtimeCacheVolume(info)];
       lines.push(prefix + ': ' + details.filter(Boolean).join('. '));
@@ -30359,7 +30376,7 @@ function dynamicPagesClientScript() {
     updateCacheLines(document.querySelector('[data-runtime-table-cache-status]'), statuses);
     var lines = tables.flatMap(function (item) {
       if (item.view.kind !== 'dynamic' || item.awaitingSelection) return [];
-      var page = item.page || item.options;
+      var page = currentPage(item);
       var createdMs = Date.parse(page?.tableCache?.createdAt || page?.pageCache?.createdAt || '');
       var expiresMs = Date.parse(page?.tableCache?.expiresAt || page?.pageCache?.expiresAt || '');
       if (!Number.isFinite(expiresMs) || expiresMs <= createdMs) return [];
@@ -39784,10 +39801,6 @@ function dynamicPagesClientScript() {
   function largeTableRequest(item, op, offset, order) {
     if (item.awaitingSelection && op !== 'options') return;
     largeTableStop(item, op);
-    if (item.domainFailure?.op === op) {
-      item.domainFailure = null;
-      updatePagedRuntimeCacheTiming(Date.now());
-    }
     var picker = op === 'options';
     var destination = item.node;
     var status = picker ? '[data-large-option-status]' : '[data-large-status]';
@@ -39843,15 +39856,12 @@ function dynamicPagesClientScript() {
         statusNode.setAttribute('role', 'alert');
         statusNode.textContent = message;
         var target = picker ? item.node.querySelector('[data-large-option-pager]') : destination.querySelector('[data-large-message-action]');
-        item.retry[op] = { offset: offset, order: order };
         var action = conflict ? (item.view.kind === 'public' ? 'reload' : 'reopen') : op + '-retry';
         var label = conflict ? (item.view.kind === 'public' ? 'snapshotReload' : 'largeTableReopen') : 'largeTableRetry';
         target.innerHTML = largeTableButton(action, label, escapeHtml(t(label)));
       }
-      if (domainFailure) {
-        item.domainFailure = { op: op, text: domainFailure };
-        updatePagedRuntimeCacheTiming(Date.now());
-      }
+      item.retry[op] = { offset: offset, order: order, text: domainFailure || message };
+      updatePagedRuntimeCacheTiming(Date.now());
     }
     return requestViewerTablePage(item, op, params, function (query) {
       if (!active()) throw viewerRefreshCancelled();
@@ -39865,6 +39875,7 @@ function dynamicPagesClientScript() {
         failed(response);
         return;
       }
+      delete item.retry[op];
       if (picker) {
         item.options = page;
         updatePagedRuntimeCacheTiming(Date.now());
@@ -39924,6 +39935,9 @@ function dynamicPagesClientScript() {
     var overlaysTrigger = space < chrome + 44;
     panel.style.maxHeight = (overlaysTrigger ? bottom - top : space) + 'px';
     panel.style.top = (overlaysTrigger ? top : opensUp ? trigger.top - 4 - panel.offsetHeight : trigger.bottom + 4) + 'px';
+    var status = panel.querySelector('[data-large-option-status]');
+    if (status.scrollHeight > status.clientHeight) status.tabIndex = 0;
+    else status.removeAttribute('tabindex');
   }
 
   function openLargeTablePicker(item) {
@@ -39951,7 +39965,6 @@ function dynamicPagesClientScript() {
 
   function resetLargeTableRows(item, keepCsv) {
     largeTableStop(item, 'rows');
-    item.domainFailure = null;
     item.page = null;
     if (item.csvButton) {
       if (!keepCsv && !item.csvCancelledByRefresh && !cancelPagedCsv(item)) {
@@ -39969,6 +39982,7 @@ function dynamicPagesClientScript() {
   }
 
   function resetDynamicTableView(item) {
+    item.retry = {};
     item.viewId = '';
     item.viewExpired = false;
     item.rowView = 'summary';
@@ -45749,7 +45763,7 @@ const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 2;
 const REPORT_CLASS_ACCESS_CACHE = (process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE ?? '1') === '1';
 const REPORT_CLASS_ACCESS_POLICY = 6;
-const REPORT_RUNTIME_RESULT_VERSION = 10;
+const REPORT_RUNTIME_RESULT_VERSION = 11;
 
 function reportCacheTenantConfirmed(sessionData) {
   const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
@@ -46105,11 +46119,14 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept) 
         return readOwn('redis_unavailable', error);
       }
     }
-    const startedAt = Date.now();
+    let startedAt = Date.now();
     if (!state.verified && startedAt < shared.refreshAfter) {
       throw changedSharedReportSource();
     }
-    const { value, savedRestCalls, reason } = await load();
+    const { value, savedRestCalls, reason, readStamp } = await load(true, { startedAt, readOrder });
+    // A second domain projection of the same raw GET must not appear newer
+    // than a concurrent refresh, nor restart the freshness interval.
+    if (readStamp) ({ startedAt, readOrder } = readStamp);
     if (reason || !accept(value)) return bypass(value, reason || 'incomplete_source');
     if (state.verified && startedAt + state.ttlMs <= Date.now()) return bypass(value, 'expired');
     if (bypassed()) return bypass(value, 'shared_source_bypassed');
@@ -47037,14 +47054,7 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
       failure.accessIssue = { mode: config.scopeMode, kind: 'domain', issue: 'domain_access_denied' };
     } else if (!result.denied && ['metadata_permission_unconfirmed', 'domain_endpoints_unconfirmed'].includes(result.reason) &&
         diagnostics.accessIssue) {
-      const { kind, issue } = diagnostics.accessIssue;
-      failure.accessIssue = { mode: config.scopeMode, kind, issue };
-      for (const key of ['className', 'domain', 'field', 'sourceClass', 'targetClass', 'stepAlias', 'direction', 'side']) {
-        const name = diagnostics.accessIssue[key];
-        if (typeof name === 'string' && /^[\p{L}_][\p{L}\p{N}_]{0,127}$/u.test(name) &&
-            !name.startsWith('__') && name !== 'prototype' && !Object.hasOwn(Object.prototype, name) &&
-            safeReportDiagnosticLabel(name, authToken) === name) failure.accessIssue[key] = name;
-      }
+      failure.accessIssue = safeReportAccessIssue({ ...diagnostics.accessIssue, mode: config.scopeMode }, authToken);
     }
     return failure;
   };
@@ -47059,7 +47069,7 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
       const steps = new Map();
       const allowedDiagrams = [];
       const hashes = [];
-      const dependencies = { classes: new Map(), domains: new Map(), fields: new Map() };
+      const dependencies = { classes: new Map(), domains: new Map(), fields: new Map(), domainRules: new Map() };
       let compatible = true;
       let partial = false;
       for (const [kind, blocks] of [['tables', tables], ['diagrams', diagrams]]) {
@@ -47090,6 +47100,7 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
           for (const [name, ...shape] of candidate.sourceAccess.classShape) dependencies.classes.set(name, [name, ...shape]);
           for (const entry of candidate.sourceAccess.domainShape) {
             const [name] = entry;
+            dependencies.domainRules.set(name, candidate.sourceAccess.domainRules.get(name));
             const previous = dependencies.domains.get(name);
             if (!previous) dependencies.domains.set(name, entry);
             else for (const side of [1, 2]) {
@@ -47115,7 +47126,8 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
             .map(({ name }) => namedPresentations.get(name)).filter(Boolean) };
         }
         proof = { ok: true, shapeHash: hashJson(hashes), partial,
-          sourceAccess: { classShape: [...dependencies.classes.values()], domainShape: [...dependencies.domains.values()] },
+          sourceAccess: { classShape: [...dependencies.classes.values()], domainShape: [...dependencies.domains.values()],
+            domainRules: dependencies.domainRules },
           dependencies: { classes: [...dependencies.classes.keys()], domains: [...dependencies.domains.keys()] },
           fields: [...dependencies.fields.values()], fieldCount: dependencies.fields.size,
           unavailableBlocks: tables.length + diagrams.length - hashes.length, allowedDiagrams,
@@ -63783,10 +63795,23 @@ function safeReportDiagnosticLabel(value, authToken) {
     .replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 128);
 }
 
+function safeReportAccessIssue({ mode, kind, issue, ...context }, authToken) {
+  const result = { mode, kind, issue };
+  for (const key of ['className', 'domain', 'field', 'sourceClass', 'targetClass', 'stepAlias', 'direction', 'side']) {
+    const name = context[key];
+    if (typeof name === 'string' && /^[\p{L}_][\p{L}\p{N}_]{0,127}$/u.test(name) &&
+        !name.startsWith('__') && name !== 'prototype' && !Object.hasOwn(Object.prototype, name) &&
+        safeReportDiagnosticLabel(name, authToken) === name) result[key] = name;
+  }
+  return result;
+}
+
 function reportLimitErrorDetails(error, denied, authToken) {
   if (denied) return {};
   const selector = error.selectorOwner ? { selectorOwner: error.selectorOwner } : {};
-  if (error.reportClassAccess) selector.classAccess = error.reportClassAccess;
+  if (error.reportClassAccess) selector.classAccess = {
+    ...error.reportClassAccess, accessIssue: safeReportAccessIssue(error.reportClassAccess.accessIssue, authToken)
+  };
   if (error.reportRefreshStorage?.phase) selector.runtimeStorage = error.reportRefreshStorage;
   if (error.reportCall) selector.reportCall = {
     ...error.reportCall,
@@ -69268,6 +69293,7 @@ function readableClassItems(rawItems) {
 async function getExecutionClasses(cmdbuildExecRequest, limits, cache, requireTotal = false) {
   if (cache.loaded) return cache.classes;
   const { items } = await readExecutionCatalog(cmdbuildExecRequest, 'classes', { pageSize: limits.maxClassesMax, requireTotal });
+  cmdbuildExecRequest.executionCatalog ??= items;
   cache.classes = readableClassItems([...items.values()]);
   cache.ok = true;
   cache.loaded = true;
@@ -69336,6 +69362,7 @@ async function resolveCompleteSelectionBranch(request, limits, requested, cache)
       throw error;
     }
   }
+  request.executionCatalog ??= cache.selectionCatalog.items;
   const root = cache.selectionCatalog.items.get(key);
   if (root?.active === false || detailItem?.active === false) return [];
 
@@ -70178,7 +70205,7 @@ function relationReadDenied(row) {
     row?.canRead === false || row?.permissions?.canRead === false;
 }
 
-function verifiedRelationRows(rows, className, id, projection, checkRead = true) {
+function verifiedRelationRows(rows, className, id, projection, checkRead = true, rules) {
   const ids = new Set();
   return rows.every((row) => {
     const relationId = sourceFilterId(row?._id);
@@ -70187,8 +70214,11 @@ function verifiedRelationRows(rows, className, id, projection, checkRead = true)
     const domain = relationDomainName(row);
     const source = relationSourceEndpoint(row);
     const target = relationDestinationEndpoint(row);
+    const rule = rules?.get(domain.toLowerCase());
+    const anchored = (endpoint) => sameRelationEndpoint(endpoint, className, id) || (rule && endpoint.id === String(id) &&
+      domainAncestors(rule.catalog, className).has(domainClass(rule.catalog, endpoint.className)));
     return domain && source.className && target.className && sourceFilterId(source.id) && sourceFilterId(target.id) &&
-      (sameRelationEndpoint(source, className, id) || sameRelationEndpoint(target, className, id)) &&
+      (anchored(source) || anchored(target)) &&
       (!projection || projection.accepts(domain, source, target));
   });
 }
@@ -70207,28 +70237,89 @@ function executionRelationAccess(request) {
   return request.reportSourceCache?.verified?.relationAccess || request.reportResultState?.relationAccess;
 }
 
-async function readExecutionRelations(request, className, id, readLimit, limit, domains, targets, direction = 'both', exclusions) {
+// A relation response is card-relative. Its physical source can be the
+// destination of the domain. Only normalize a parent label for the anchor
+// whose ID and actual subclass are already known from the driving row.
+function resolveExecutionRelation(request, row, rule, className, id, targets, direction) {
+  const source = relationSourceEndpoint(row);
+  const destination = relationDestinationEndpoint(row);
+  const ancestors = domainAncestors(rule.catalog, className);
+  const anchor = (endpoint) => endpoint.id === String(id) && ancestors.has(domainClass(rule.catalog, endpoint.className));
+  const sourceMatches = anchor(source);
+  const destinationMatches = anchor(destination);
+  const sourceClass = sourceMatches ? className : domainClass(rule.catalog, source.className);
+  const destinationClass = destinationMatches ? className : domainClass(rule.catalog, destination.className);
+  const related = sourceMatches ? destination : source;
+  const target = sourceMatches ? destinationClass : sourceClass;
+  const actual = relationDirection(row).toLowerCase();
+  const requested = domainDirection(direction);
+  if (actual && requested !== 'both' && domainDirection(actual) !== requested) return null;
+  if (targets.size && !targets.has(related.className.toLowerCase()) && !targets.has(target?.toLowerCase())) return null;
+  const fail = (issue) => failExecutionDomain(request, rule.name, {
+    issue, direction: requested, sourceClass: className, targetClass: target
+  });
+  if ((!sourceMatches && !destinationMatches) || !target || !related.id) fail('domain_inheritance_unconfirmed');
+  const driver = domainMembership(rule, className);
+  const other = domainMembership(rule, target);
+  let side = domainDirection(actual);
+  if (!actual) {
+    const orientations = ['source', 'destination'].filter((candidate) => !domainTransitionIssue(rule, driver, other, candidate));
+    if (!orientations.length) return null;
+    if (orientations.length !== 1) fail('domain_direction_ambiguous');
+    [side] = orientations;
+  } else {
+    if (side !== 'source' && side !== 'destination') fail('domain_direction_mismatch');
+    const cause = domainTransitionIssue(rule, driver, other, side);
+    if (cause?.issue === 'domain_endpoint_disabled') return null;
+    if (cause) fail(cause.issue);
+  }
+  if (requested !== 'both' && side !== requested) return null;
+  return { ...row, domain: rule.name, _sourceType: sourceClass, _destinationType: destinationClass,
+    _direction: side === 'source' ? 'direct' : 'inverse' };
+}
+
+async function readExecutionRelations(request, className, id, readLimit, limit, domains, targets, direction, rules) {
   const path = `/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}/relations?limit=${readLimit}`;
   const state = request.reportSourceCache;
   const access = executionRelationAccess(request);
   const projection = relationSourceAccess(access, className, domains);
-  const domainFilter = new Set(domains.map((name) => name.toLowerCase()));
-  // One reusable subset per proved domain and direction. The current step
-  // may consume fewer targets, but can never add a target outside the proof.
+  const domainFilter = new Set(rules.keys());
+  let normalized = [];
+  const prepare = async (response) => {
+    if (!response.ok || !Array.isArray(response.json?.data)) return response;
+    const raw = response.json.data;
+    if (!domains.length) {
+      const observed = new Set();
+      for (const row of raw.slice(0, limit)) {
+        const actual = relationDirection(row).toLowerCase();
+        if (actual && direction !== 'both' && domainDirection(actual) !== domainDirection(direction)) continue;
+        if (targets.size && ![relationSourceEndpoint(row), relationDestinationEndpoint(row)]
+            .some((end) => targets.has(end.className.toLowerCase()))) continue;
+        const domain = relationDomainName(row);
+        if (domain) observed.add(domain);
+      }
+      rules = await executionDomainRules(request, observed);
+    }
+    // Limits and page completeness use raw counts, not the selected subset.
+    normalized = [];
+    for (const row of raw.slice(0, limit)) {
+      const rule = rules.get(relationDomainName(row).toLowerCase());
+      if (!rule) continue;
+      const resolved = resolveExecutionRelation(request, row, rule, className, id, projection?.targets || targets, direction);
+      if (resolved) normalized.push(resolved);
+    }
+    return response;
+  };
   const matches = (row, shared = false) => {
     const domain = relationDomainName(row);
-    if (domainFilter.size && !domainFilter.has(domain.toLowerCase())) return false;
+    if (!domain || !rules.has(domain.toLowerCase())) return false;
     const chosen = chooseRelatedEndpoint(row, className, id, direction);
-    if (!chosen || (access && chosen.sourceSide === 'unknown')) return false;
+    if (!chosen || chosen.sourceSide === 'unknown') return false;
     const target = chosen.relatedEndpoint.className;
     if (!(shared && projection) && targets.size && !targets.has(target.toLowerCase())) return false;
-    const actual = relationDirection(row).toLowerCase();
-    const side = actual === 'direct' ? 'source' : actual === 'inverse' ? 'destination' : chosen.sourceSide;
-    if (access) return Boolean(projection?.permitsTarget(domain, target, side));
-    const excluded = exclusions?.get(domain.toLowerCase());
-    if (!excluded) return true;
-    const other = side === 'source' ? 'destination' : 'source';
-    return !excluded[side]?.has(className.toLowerCase()) && !excluded[other].has(target.toLowerCase());
+    const side = domainDirection(relationDirection(row));
+    if (!['source', 'destination'].includes(side)) return false;
+    return !access || Boolean(projection?.permitsTarget(domain, target, side));
   };
   const selectedRows = (rows) => {
     const selected = rows.filter((row) => matches(row));
@@ -70239,13 +70330,13 @@ async function readExecutionRelations(request, className, id, readLimit, limit, 
     if (!response.ok) return response;
     const rows = Array.isArray(response.json?.data) ? response.json.data : [];
     const incomplete = recordIncompleteRelationRead(request, response, rows, limit, readLimit);
-    const selected = selectedRows(rows.slice(0, limit));
+    const selected = selectedRows(normalized);
     return { ok: true, relationCount: rows.length, incomplete,
       rows: projection ? selected.map((row) => projectExecutionRelation(row, projection)) : selected };
   };
-  if (!state?.verified) return fromResponse(await request(path));
+  if (!state?.verified || !domains.length && !projection) return fromResponse(await prepare(await request(path)));
   const maximum = Math.min(limit, REPORT_SOURCE_CACHE_MAX_ROWS);
-  const identity = ['relations-v2', className, String(id), [...domainFilter].sort(), direction,
+  const identity = ['relations-v3', className, String(id), [...domainFilter].sort(), direction,
     projection ? null : [...targets].sort()];
   let direct;
   const accepts = (entry) => Array.isArray(entry?.rows) && Number.isSafeInteger(entry.total) &&
@@ -70253,30 +70344,58 @@ async function readExecutionRelations(request, className, id, readLimit, limit, 
     entry.rows.every((row) => matches(row, true)) &&
     verifiedRelationRows(entry.rows, className, id, projection);
   const { value, cache } = await readVerifiedSource(request, state, identity, projection,
-    async () => {
-      direct = await request(path, { bypassSourceMemo: true, verifiedSourceRead: true });
+    async (_verify, stamp) => {
+      const { response, readStamp } = await readVerifiedRelationPage(request, path, stamp);
+      direct = await prepare(response);
       const page = selectionPageEvidence(direct, 0, readLimit, null);
       const complete = direct.ok && direct.json?.success !== false && !page.conflict &&
         page.total === page.rows.length && page.total <= maximum &&
-        verifiedRelationRows(page.rows, className, id, null, false);
+        verifiedRelationRows(page.rows, className, id, null, false, rules);
       if (!complete) return { value: null, reason: 'incomplete_source' };
-      const subset = page.rows.filter((row) => matches(row, true));
+      const subset = normalized.filter((row) => matches(row, true));
       // A denial on another step must not become a reusable negative result.
       if (subset.some(relationReadDenied)) {
         if (subset.some((row) => relationReadDenied(row) && matches(row))) throw sharedReportProjectionDenied();
         return { value: null, reason: 'incomplete_source' };
       }
       const rows = subset.map((row) => projectExecutionRelation(row, projection));
-      return { value: { rows, total: page.total }, savedRestCalls: 1 };
+      return { value: { rows, total: page.total }, savedRestCalls: 1, readStamp };
     }, accepts);
   request.recordSharedRelationEvidence?.(cache);
   if (direct && !accepts(value)) return fromResponse(direct);
   return { ok: true, relationCount: value.total, rows: selectedRows(value.rows) };
 }
 
+async function readVerifiedRelationPage(request, path, readStamp) {
+  const memo = request.sourceReadMemo ??= { responses: new Map(), bytes: 0 };
+  const key = 'verified-relations:' + path;
+  const previous = memo.responses.get(key);
+  if (previous && previous.readStamp.readOrder > request.reportSourceCache.verified.refreshOrder) return previous;
+  const response = await request(path, { bypassSourceMemo: true, verifiedSourceRead: true });
+  if (readStamp && response.ok && response.json?.success !== false && Array.isArray(response.json?.data)) {
+    const bytes = Buffer.byteLength(key) + Buffer.byteLength(JSON.stringify(response.json));
+    if (memo.bytes + bytes <= 8 * 1024 * 1024) {
+      memo.responses.set(key, { response: { ok: true, statusCode: response.statusCode, json: response.json }, readStamp });
+      memo.bytes += bytes;
+    }
+  }
+  return { response, readStamp };
+}
+
 async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id, domainName, targetClass) {
   const key = JSON.stringify([className, id, domainName, targetClass]);
   if (pathCache.relations.has(key)) return pathCache.relations.get(key);
+  const rules = await executionDomainRules(cmdbuildExecRequest, [domainName]);
+  if (!executionRelationAccess(cmdbuildExecRequest)) {
+    const rule = rules.get(domainName.toLowerCase());
+    const target = domainClass(rule.catalog, targetClass);
+    if (!target) failExecutionDomain(cmdbuildExecRequest, domainName, { issue: 'domain_target_missing', targetClass });
+    const selection = cmdbuildExecRequest.selectionClasses?.get(cmdbuildExecRequest.activeStep?.()?.alias);
+    const drivers = selection?.has(className) ? selection : [className];
+    const { eligibleDrivers } = domainBranches(rule, drivers, [target], 'both', (failure) =>
+      failExecutionDomain(cmdbuildExecRequest, domainName, { direction: 'both', ...failure }));
+    if (!eligibleDrivers.has(className)) return [];
+  }
   const relationLimit = toPositiveInt(
     pathCache.maxRelationsPerCard,
     100,
@@ -70285,7 +70404,7 @@ async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, i
   const relationLimitMax = pathCache.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard;
   const readLimit = Math.min(relationLimit + 1, relationLimitMax);
   const response = await readExecutionRelations(cmdbuildExecRequest, className, id, readLimit, relationLimit,
-    [domainName], new Set([targetClass.toLowerCase()]));
+    [domainName], new Set([targetClass.toLowerCase()]), 'both', rules);
   if (response.incomplete) pathCache.relationLimitReached = true;
   const relations = response.rows || [];
   pathCache.relations.set(key, relations);
@@ -71135,8 +71254,9 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
       classScopeTruncated = true;
       break;
     }
+    for (const className of targetClassNames) selectedClasses.add(className);
+    (cmdbuildExecRequest.selectionClasses ??= new Map()).set(step.as, selectedClasses);
     if (requireComplete) {
-      for (const className of targetClassNames) selectedClasses.add(className.toLowerCase());
       if (selectionClassBudgetExceeded(cmdbuildExecRequest, limits, selectedClasses.size)) {
         classScopeTruncated = true;
         break;
@@ -71687,40 +71807,35 @@ async function buildRelationResultRow(cmdbuildExecRequest, pathCache, driverRow,
 
 // Drafts, static publications and uncached runs do not necessarily have a
 // class proof. Resolve exclusions once per domain, never once per card.
-async function executionDomainExclusions(request, domains, targets, direction) {
-  const exclusions = new Map();
+async function executionDomainRules(request, domains) {
+  const rules = new Map();
   for (const domain of new Set(domains)) {
     validateCmdbuildIdentifier(domain, 'expandRelations domain');
-    const cache = request.domainExclusions ??= new Map();
+    const cache = executionRelationAccess(request)?.domainRules || (request.domainRules ??= new Map());
     if (!cache.has(domain)) {
       const response = await request('/cmdbuild/services/rest/v3/domains/' + encodeURIComponent(domain));
       const data = response.json?.data;
       if (isPermissionDeniedStatus(response.statusCode) || relationReadDenied(data) || data?.active === false) {
         throw sharedReportProjectionDenied();
       }
-      const source = data?.disabledSourceDescendants ?? [];
-      const destination = data?.disabledDestinationDescendants ?? [];
-      if (!response.ok || response.json?.success === false || data?.name !== domain ||
-          ![source, destination].every((list) => Array.isArray(list) &&
-            list.every((name) => typeof name === 'string' && /^[A-Za-z][A-Za-z0-9_]*$/.test(name)))) {
-        throw reportClassAccessError({ reason: 'domain_endpoints_unconfirmed',
-          accessIssue: { kind: 'domain', issue: 'domain_metadata_invalid' } });
+      if (!response.ok || response.json?.success === false || data?.name !== domain) {
+        failExecutionDomain(request, domain, { issue: 'domain_metadata_invalid' });
       }
-      cache.set(domain, {
-        source: new Set(source.map((name) => name.toLowerCase())),
-        destination: new Set(destination.map((name) => name.toLowerCase()))
-      });
+      if (!request.domainClassIndex) {
+        const catalog = request.executionCatalog || (await readExecutionCatalog(request, 'classes')).items;
+        request.domainClassIndex = domainCatalog(catalog.values());
+      }
+      cache.set(domain, domainRule(data, request.domainClassIndex, (issue, side, className) =>
+        failExecutionDomain(request, domain, { issue, side, className })));
     }
-    const disabled = cache.get(domain);
-    const side = ['source', 'direct'].includes(direction) ? 'destination' :
-      ['destination', 'inverse'].includes(direction) ? 'source' : null;
-    if (side && targets.size && [...targets].every((name) => disabled[side].has(name))) {
-      throw reportClassAccessError({ reason: 'domain_endpoints_unconfirmed',
-        accessIssue: { kind: 'domain', issue: 'domain_endpoint_disabled', side } });
-    }
-    exclusions.set(domain.toLowerCase(), disabled);
+    rules.set(domain.toLowerCase(), cache.get(domain));
   }
-  return exclusions;
+  return rules;
+}
+
+function failExecutionDomain(request, domain, details) {
+  const accessIssue = { kind: 'domain', domain, stepAlias: request.activeStep?.()?.alias, ...details };
+  throw reportClassAccessError({ reason: 'domain_endpoints_unconfirmed', accessIssue });
 }
 
 async function executeExpandRelations(cmdbuildExecRequest, step, params, context, limits, restriction = null) {
@@ -71731,7 +71846,7 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
   const targetClassNames = normalizeStringList(readStepOrParam(step, params, 'targetClass', 'targetClassParam'));
   const targetClassFilter = new Set();
   const requestedDirection = step.direction || 'both';
-  let exclusions;
+  const targets = new Set();
   if (targetClassNames.length) {
     const classesCache = { loaded: false, classes: [], ok: false };
     const resolvedClassCache = new Map();
@@ -71740,19 +71855,26 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
       validateCmdbuildIdentifier(className, 'expandRelations targetClass');
       const resolved = await resolveExecutionClassNames(cmdbuildExecRequest, limits, className, classesCache, resolvedClassCache, requireComplete);
       if (!resolved) return { columns: [], rows: [], truncated: true };
-      resolved.forEach((item) => targetClassFilter.add(item.toLowerCase()));
+      for (const item of resolved) {
+        targets.add(item);
+        targetClassFilter.add(item.toLowerCase());
+      }
       if (requireComplete && selectionClassBudgetExceeded(cmdbuildExecRequest, limits, targetClassFilter.size)) {
         return { columns: [], rows: [], truncated: true };
       }
     }
     if (requireComplete && !targetClassFilter.size) return { columns: [], rows: [], truncated: false };
-    if (driverRows.length && domains.length && !executionRelationAccess(cmdbuildExecRequest)) {
-      const classes = classesCache.selectionCatalog?.items.values() || classesCache.classes;
-      for (const item of classes) {
-        if (!item.parent || !targetClassFilter.has(item.name.toLowerCase())) continue;
-        exclusions = await executionDomainExclusions(cmdbuildExecRequest, domains, targetClassFilter, requestedDirection);
-        break;
-      }
+  }
+  const rules = await executionDomainRules(cmdbuildExecRequest, domains);
+  const allowedDrivers = new Set();
+  if (targets.size && rules.size) {
+    const useSelection = !step.sourceClass && !step.sourceClassParam && !step.sourceClassColumn && !step.classColumn;
+    const drivers = (useSelection && cmdbuildExecRequest.selectionClasses?.get(step.from)) ||
+      new Set(driverRows.map((row) => resolveRelationSourceClass(step, params, row)).filter(Boolean));
+    for (const rule of rules.values()) {
+      const { eligibleDrivers } = domainBranches(rule, drivers, targets, requestedDirection, (failure) =>
+        failExecutionDomain(cmdbuildExecRequest, rule.name, { direction: domainDirection(requestedDirection), ...failure }));
+      for (const name of eligibleDrivers) allowedDrivers.add(name);
     }
   }
   const fetchRelated = step.fetchRelated !== false;
@@ -71781,11 +71903,12 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
       throw new Error('expandRelations source class or id resolved to an empty value.');
     }
     validateCmdbuildIdentifier(sourceClass, 'expandRelations sourceClass');
+    if (rules.size && targets.size && !allowedDrivers.has(sourceClass)) continue;
     if (restriction && !reportTableRowMatches({ SourceId: sourceId }, restriction)) continue;
 
     const relationReadLimit = Math.min(perCardLimit + 1, limits.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard);
     const relations = await readExecutionRelations(cmdbuildExecRequest, sourceClass, sourceId, relationReadLimit,
-      perCardLimit, domains, targetClassFilter, requestedDirection, exclusions);
+      perCardLimit, domains, targetClassFilter, requestedDirection, rules);
     if (!relations.ok) {
       throw new Error(`CMDBuild relations request for ${sourceClass}/${sourceId} failed with status ${relations.statusCode}.`);
     }
@@ -72905,6 +73028,8 @@ function createExecutionRequest(authToken, limits, options = {}) {
   request.assertDeadline = () => assertExecutionDeadline(deadlineAt, deadlineTimeoutMs);
   request.extendDeadline = (elapsed) => { if (deadlineAt) deadlineAt += elapsed; };
   request.hasCachedSourceRead = (path) => memo?.responses.has(path) === true;
+  request.sourceReadMemo = memo;
+  request.activeStep = options.activeStep;
   request.getRestCallBreakdown = () => ({ ...breakdown });
   request.assertAccess = assertAccess;
   request.reportSourceCache = options.reportSourceCache;
@@ -73270,6 +73395,8 @@ function callableReportScope(spec, output) {
 
 function reportFunctionError(reason, message, status, details, cause) {
   return Object.assign(snapshotStoreError(reason, message, status), {
+    ...(reason === 'report_class_access_unconfirmed' && status === 422 && cause?.reportClassAccess
+      ? { reportClassAccess: cause.reportClassAccess } : {}),
     reportCall: details, ...(cause?.reportLimits ? { reportLimits: cause.reportLimits,
       reportLimitsOmitted: cause.reportLimitsOmitted } : {})
   });

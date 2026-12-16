@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { domainBranches, domainCatalog, domainClass, domainDirection, domainRule } from './report-domain.mjs';
 import { resolveTemplateParameters } from './template-parameters.mjs';
 import { normalizeLargeTablePresentation } from './report-table-pages.mjs';
 import { validateEdgeAggregation } from './diagram-edge-aggregation.mjs';
@@ -205,6 +206,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     let partial = false;
     let removedProjection = false;
     let catalog;
+    let classIndex;
     const read = async (path) => {
       assertDeadline?.();
       const response = await request(REST + path);
@@ -279,7 +281,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       }
       return false;
     };
-    const branch = async (name, possibleConcreteRoot = false) => {
+    const branch = async (name) => {
       await readCatalog();
       await classInfo(name);
       const root = catalog.get(name);
@@ -288,9 +290,6 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (descendants.some(deniedMetadata)) fail('access_denied', true);
       const children = descendants.filter((item) => item.prototype !== true).map(({ name }) => name);
       const selected = children.length ? sorted(children) : root.prototype === true ? [] : [name];
-      // Run may use a permission-filtered or shortened class catalog; never
-      // assume that it could not also open the requested concrete class.
-      if (possibleConcreteRoot && children.length && root.prototype !== true) selected.push(name);
       if (!selected.length) fail('metadata_unconfirmed');
       for (const child of selected) await classInfo(child);
       return selected;
@@ -332,72 +331,35 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         throw error;
       }
       await readCatalog();
-      const side = async (key, disabledKey) => {
-        const root = data[key];
-        if (!technicalName(root) || !catalog.has(root)) failDomain('domain_root_missing', context, key, root);
-        // CMDBuild can list descendants outside this session's catalog. A list
-        // entry never grants access: prove the actual path to the root below.
-        const endpoints = data[`${key}s`] ?? [];
-        const disabled = data[disabledKey] ?? [];
-        if (![endpoints, disabled].every((items) => Array.isArray(items) && items.every(technicalName))) {
-          failDomain('domain_metadata_invalid', context, key, root);
-        }
-        await classInfo(root);
-        return { root, used: new Set(), disabled: new Set(disabled.map((item) => item.toLowerCase())) };
-      };
-      const source = await side('source', 'disabledSourceDescendants');
-      const destination = await side('destination', 'disabledDestinationDescendants');
-      const entry = { source, destination };
+      classIndex ??= domainCatalog(catalog.values());
+      const rule = domainRule(data, classIndex, (issue, side, root) => failDomain(issue, context, side, root));
+      await classInfo(rule.source.root);
+      await classInfo(rule.destination.root);
+      const entry = { rule, used: { source: new Set(), destination: new Set() } };
       domains.set(name, entry);
       return entry;
     };
-    const endpoints = async (domain, drivers, targets, direction, allDrivers) => {
+    const endpoints = async (domain, drivers, targets, direction) => {
       const context = { domain, direction, sourceClass: drivers[0], targetClass: [...targets][0] };
-      const sides = await domainInfo(context);
-      const orientations = direction === 'both' ? ['source', 'destination'] : [direction];
-      const resolved = new Set();
-      let mismatch;
-      for (const driver of drivers) {
-        let matched = false;
-        if (allDrivers) mismatch = undefined;
-        for (const from of orientations) {
-          const to = from === 'source' ? 'destination' : 'source';
-          if (!inherits(driver, sides[from].root)) {
-            const reversed = direction !== 'both' && inherits(driver, sides[to].root);
-            mismatch ??= [reversed ? 'domain_direction_mismatch' : 'domain_inheritance_unconfirmed',
-              { ...context, sourceClass: driver }, from, driver];
-            continue;
-          }
-          for (const target of targets) {
-            if (!catalog.has(target)) failDomain('domain_target_missing', { ...context, targetClass: target }, to, target);
-            if (!inherits(target, sides[to].root)) {
-              mismatch ??= ['domain_inheritance_unconfirmed', { ...context, sourceClass: driver, targetClass: target }, to, target];
-              continue;
-            }
-            const blocked = sides[from].disabled.has(driver.toLowerCase()) ? from :
-              sides[to].disabled.has(target.toLowerCase()) ? to : null;
-            if (blocked) {
-              mismatch = ['domain_endpoint_disabled', { ...context, sourceClass: driver, targetClass: target },
-                blocked, blocked === from ? driver : target];
-              continue;
-            }
-            sides[from].used.add(driver);
-            sides[to].used.add(target);
-            matched = true;
-            resolved.add(target);
-          }
-        }
-        if (!matched && allDrivers) failDomain(...mismatch);
+      const { rule, used } = await domainInfo(context);
+      const selected = [...targets].map((name) => {
+        const target = domainClass(rule.catalog, name);
+        if (!target) failDomain('domain_target_missing', { ...context, targetClass: name }, undefined, name);
+        return target;
+      });
+      const result = domainBranches(rule, drivers, selected, direction, ({ issue, side, className, ...pair }) =>
+        failDomain(issue, { ...context, ...pair }, side, className));
+      for (const key of ['source', 'destination']) {
+        for (const name of result.used[key]) used[key].add(name);
       }
-      if (!resolved.size) failDomain(...mismatch);
-      return sorted(resolved);
+      return sorted(result.resolved);
     };
     const pathProof = async (names, path, structural, depth = 0) => {
       if (typeof path !== 'string' || depth > 4) fail();
       const domain = /^\{([A-Za-z][A-Za-z0-9_]*):([A-Za-z][A-Za-z0-9_]*)\}(?:\.(.+))?$/.exec(path);
       if (domain) {
-        await endpoints(domain[1], names, [domain[2]], 'both', true);
-        return pathProof([domain[2]], domain[3] || 'Code', structural, depth + 1);
+        const targets = await endpoints(domain[1], names, [domain[2]], 'both');
+        return pathProof(targets, domain[3] || 'Code', structural, depth + 1);
       }
       const dot = path.indexOf('.');
       const head = dot < 0 ? path : path.slice(0, dot);
@@ -681,7 +643,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         only(step, exists ? [...EXPAND_STEP, ...MATCH_KEYS] : EXPAND_STEP);
         const origin = aliases.get(step.from);
         if (!origin || origin.relation || origin.reportFields || origin.inputs) fail();
-        const direction = { direct: 'source', inverse: 'destination' }[step.direction] || step.direction || 'both';
+        const direction = domainDirection(step.direction);
         if (!['source', 'destination', 'both'].includes(direction)) fail();
         const selected = list(operand(step, 'domain', 'domainParam'), technicalName);
         const targetNames = list(operand(step, 'targetClass', 'targetClassParam'), technicalName);
@@ -692,14 +654,16 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           return [name, item.parent || '', item.active === true, item.prototype === true, deniedMetadata(item)];
         });
         if (JSON.stringify(topology(catalog)) !== JSON.stringify(topology(publicCatalog))) fail('metadata_unconfirmed');
-        for (const name of targetNames) {
-          if (!catalog.has(name)) failDomain('domain_target_missing', {
-            domain: selected[0], direction, sourceClass: origin.names[0], targetClass: name
-          }, direction === 'both' ? undefined : direction === 'source' ? 'destination' : 'source', name);
-          for (const candidate of await branch(name, true)) targets.add(candidate);
+        classIndex ??= domainCatalog(catalog.values());
+        for (const requested of targetNames) {
+          const name = domainClass(classIndex, requested);
+          if (!name) failDomain('domain_target_missing', {
+            domain: selected[0], direction, sourceClass: origin.names[0], targetClass: requested
+          }, direction === 'both' ? undefined : direction === 'source' ? 'destination' : 'source', requested);
+          for (const candidate of await branch(name)) targets.add(candidate);
         }
         const names = new Set();
-        for (const domain of selected) for (const name of await endpoints(domain, origin.names, targets, direction, false)) names.add(name);
+        for (const domain of selected) for (const name of await endpoints(domain, origin.names, targets, direction)) names.add(name);
         const prefix = step.sourcePrefix ?? 'Source_';
         if (!fieldName(prefix)) fail();
         if (step.includeSource !== false) {
@@ -987,8 +951,8 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     const dependencies = { classes: sorted(classes.keys()), domains: sorted(domains.keys()) };
     const hiddenColumnsByTable = Object.fromEntries(hidden);
     const domainShape = dependencies.domains.map((name) => [name, ...['source', 'destination'].map((key) => {
-      const { root, used } = domains.get(name)[key];
-      return [root, sorted(used)];
+      const { rule, used } = domains.get(name);
+      return [rule[key].root, sorted(used[key])];
     })]);
     // Execution traces include source-column counts even when a table projects fewer fields.
     const classShape = dependencies.classes.map((name) => {
@@ -1001,7 +965,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       fields, [...hidden]])).digest('hex');
     assertDeadline?.();
     return { ok: true, shapeHash, dependencies, fields, fieldCount: fields.length, hiddenColumnsByTable, executionSpec, partial,
-      sourceAccess: { classShape, domainShape } };
+      sourceAccess: { classShape, domainShape, domainRules: new Map([...domains].map(([name, entry]) => [name, entry.rule])) } };
   } catch (error) {
     if (error?.reportLimits || ['report_execution_limit', 'table_result_incomplete', 'draft_preview_timeout',
       'execution_cancelled'].includes(error?.code)) throw error;

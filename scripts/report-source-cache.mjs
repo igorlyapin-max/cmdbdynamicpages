@@ -87,7 +87,7 @@ export function reportSourceAccess(proof) {
     };
     projection.accepts = (card) => Object.keys(card).every((key) => allowed(card, key));
   }
-  return { classes, domains };
+  return { classes, domains, domainRules: proof.sourceAccess.domainRules };
 }
 
 // A card-scoped /relations response is not domain-filtered by CMDBuild.

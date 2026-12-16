@@ -409,8 +409,11 @@ default `Off` хранится отдельно в Redis per root и дейст�
 `finish_reason` и detailed token usage помогают диагностировать output budget.
 Тела не идут в stdout; обычные structured logs и operational sink остаются обязательными.
 
-Для diagnostics API нужны `admin_classes_modify` плюс чтение конфигурации root;
-mutations дополнительно требуют same-origin CSRF. Все ответы `no-store`; redaction
+Для diagnostics API и сохранения политики диагностики нужны `rolePrivileges.admin_classes_modify=true`
+в текущей сессии и `data._can_read=true` в ответе `GET /cmdbuild/services/rest/v3/classes/Cst_QueryToolConfig`
+(для другого root подставьте его класс конфигурации). Чтения карточки недостаточно.
+Для сохранения нужны C на новую или U на существующую карточку конфигурации.
+Изменяющие запросы требуют same-origin CSRF. Все ответы `no-store`; redaction
 до Redis. Restart и сохранение policy не продлевают TTL capture/существующих traces.
 Отказ Redis не должен ломать Assistant. Capture не включается через
 `CMDP_DIAGNOSTIC_MODE`. API и очистка: [Assistant Capture](runbook.ru.md#assistant-capture),
@@ -775,7 +778,18 @@ componentId: view.custompages.CmdbDynamicPages.CmdbDynamicPages
 active: true
 ```
 
-Проверить launcher и runtime через same-origin front или backend proxy, согласно deployment guide.
+Назначьте группам CMDBuild права по [схеме для читателя, редактора и администратора](deployment-guide.ru.md#6-права-cmdbuild) ([English](deployment-guide.md#6-cmdbuild-permissions)).
+
+Если права различаются по карточкам или связям, до запуска на всех экземплярах задайте
+`CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=0` и оставьте `CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES` пустым.
+Отдельно задайте `spec.cache.scopeMode` = `privateUser` или `disabled` для каждого такого шаблона, включая вызываемые.
+Отключение проверки по классу не отключает кэш результатов.
+
+Проверки через same-origin front или backend proxy:
+
+1. **Читатель без административной роли.** Откройте динамический отчёт без опубликованного снимка из меню и по прямой ссылке. Для меню укажите код шаблона, например `/cmdbuild/ui/?cmdpTemplate=AssetReport&root=Cst_QueryTool#custompages/CmdbDynamicPages`. Без кода откроется Designer. При разных правах повторите запрос с теми же параметрами под вторым читателем и сверьте доступные каждому карточки и связи.
+2. **Редактор.** Для проверки публикации сохраните отдельный активный шаблон без `callReport` с публичными тестовыми данными, `publish.mode=staticSnapshot` и `publish.warningAccepted=true`. Проверьте историю, опубликуйте из Designer и откройте ссылку без сессии с теми же параметрами. Готовый снимок не проверяет права читателя на источники.
+3. **Администратор.** Проверьте в текущей сессии `rolePrivileges.admin_classes_modify=true`, доступ к схеме, сохранение и повторное чтение лимитов в тестовом корне. Отдельно проверьте статус и сохранение политики диагностики помощника по условиям выше. Включать захват для этого не нужно.
 
 ## CI/CD требования
 

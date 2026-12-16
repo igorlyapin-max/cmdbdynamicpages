@@ -9,7 +9,7 @@ English branch. Russian branch: [deployment-guide.ru.md](deployment-guide.ru.md)
 - Redis is reachable at `redis://127.0.0.1:6379/0`; production Redis must require a password.
 - The project-only nginx front is available at `http://localhost:8088`; it exposes only `/cmdbuild/*` and `/health/*`.
 - First technical schema creation requires a CMDBuild role with `admin_classes_modify` and access to the metadata/classes API.
-- Designer access is access to the project's technical schema: a user who can edit technical classes can create and change runtime endpoint templates.
+- Dynamic reports do not require an administrator account. Use the [viewer, editor and administrator permissions matrix](#6-cmdbuild-permissions).
 
 ## 2. Backend/proxy
 
@@ -42,7 +42,7 @@ CMDP_LOG_FORMAT=json
 CMDP_DIAGNOSTIC_MODE=off
 ```
 
-Shared report source caching is optional and disabled by default. Use the `CMDBDYNAMIC_SHARED_REPORT_SOURCE_*` settings in `.env.example` only after verifying the [source visibility requirements](runbook.md#report-source-reads).
+The `CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES` list is empty by default. It governs shared sources for snapshot publication and when class-based checks are off. It does not disable caching for verified dynamic reports. Check the [source visibility requirements](runbook.md#report-source-reads) before startup.
 
 The repository includes a backend `Dockerfile` for container deployment. The image runs as the `node` user, listens on `8093`, and uses `/health/live` only as the container liveness healthcheck. Structured logs always go to stdout/stderr; the platform collector, agent, or sidecar owns their onward delivery. `docker compose ... logs` proves only local output; verify the external route with `scripts/verify-platform-log-route.sh` and a platform-owned collector query. The base Compose file does not configure a Docker logging driver or a syslog topology.
 
@@ -195,25 +195,108 @@ required operational log sink. See [Assistant capture](runbook.md#assistant-capt
 
 ## 6. CMDBuild permissions
 
-Template editors need read/create/update on the technical classes:
+**To open a dynamic report by direct link**, a viewer needs read access to the template, configuration and report data. Write access, version history and the Custom Page are not required. **To view an existing published static snapshot**, the BFF does not require a CMDBuild login. Take this into account when selecting data for publication.
 
-```text
-<Root>QueryTemplate
-<Root>QueryTemplateVersion
-<Root>QueryToolConfig
+### Assign permissions to groups
+
+The BFF does not have separate administrator accounts. It checks the permissions of the current CMDBuild session. `Report_Viewer`, `Report_Designer` and `Report_Admin` are suggested CMDBuild group names. The names themselves grant no permissions.
+
+This example uses the `Cst_QueryTool` root. For a different root, use the actual class names from its technical schema. **R** means read, **C** create, **U** update and **D** delete. These are operations, not necessarily four separate switches in CMDBuild.
+
+| Object or privilege | Viewer (`Report_Viewer`) | Editor (`Report_Designer`) | Administrator (`Report_Admin`) |
+|---|---|---|---|
+| `Cst_QueryTool` (superclass) | No separate grant required | R | Full schema access |
+| `Cst_QueryTemplate` | R | R, C, U | R, C, U, D |
+| `Cst_QueryTemplateVersion` | Not required | R, C | R, C, U, D |
+| `Cst_QueryToolConfig` | R | R | R, C, U |
+| Custom Page `CmdbDynamicPages` | R only for menu access | R | R |
+| Report data classes and fields in use | R | R | R |
+| Classes reached through references and relations, including relevant subclasses | R | R | R |
+| Domains and relations in use | R | R | R |
+| Lookups in use | R | R | R |
+| `admin_classes_modify` | No | No | Yes |
+
+The administrator column covers schema maintenance. Recording normal version history does not need U or D. Do not grant editors write access to the entire superclass. Check effective permissions on each subclass, including inherited permissions.
+
+1. In the Administration Module open [Groups and Permissions](https://docs.cmdbuild.org/docs/4.2/administrator/security-and-administration/groups-and-permissions), select or create a group and apply the matrix under **Permissions → Classes**. If the interface groups operations under `Write`, verify effective create, update and delete permissions. Hiding a button does not revoke the operation.
+2. Check visibility of the required cards and fields. For templates check `Code`, `Active` and `SpecJson`. For the root configuration check `Code`/`RootCode`, `Active` and `RuntimeConfigJson`. Defaults apply when there is no active configuration. An ordinary run can also use defaults after a denied read. Check `GET /cmdbuild/custom-api/config?root=Cst_QueryTool` separately: denial blocks calculation when opening large table pages, publishing or reading a called report (`callReport`).
+3. List the dependencies of selections, filters, joins, grouping and diagrams. Check data and metadata access as the group: both domain endpoints, direction, allowed subclasses, references and lookups, including parent lookups in a hierarchy. The domain and lookup rows describe effective access through CMDBuild, not separate permissions tabs.
+4. For menu access grant **Custom pages → CmdbDynamicPages → Read**. Include the saved template code in the group menu link, for example `/cmdbuild/ui/?cmdpTemplate=AssetReport&root=Cst_QueryTool#custompages/CmdbDynamicPages`. Without a code the page opens Designer. Direct report links do not require Custom Page access. Assign the group to the user and verify the result in a new session using that group.
+
+### Opening a report
+
+Direct link: `/cmdbuild/dynamicpages/ui/run/<TemplateCode>?root=Cst_QueryTool`. The diagram shows the BFF checks. An external reverse proxy may require its own login.
+
+```mermaid
+flowchart TD
+    URL["Open the report link"] --> SNAP["Find snapshot in Redis"]
+    SNAP -->|Found| PUBLIC["Show snapshot without login"]
+    SNAP -->|Error| STORE["503: check storage"]
+    SNAP -->|Not found| TOKEN{"Session cookie present?"}
+    TOKEN -->|No| MISS["Public page: snapshot missing"]
+    TOKEN -->|Yes| SESSION{"Valid session?"}
+    SESSION -->|No| LOGIN["401: sign in to CMDBuild"]
+    SESSION -->|Yes| TECH["Read template and settings"]
+    TECH -->|Error| CHECK["Check reason by request ID"]
+    TECH -->|Success| CACHE{"Caching enabled?"}
+    CACHE -->|No| RUN["Run with the current user's permissions"]
+    CACHE -->|Yes| ACCESS["Check access to dependencies"]
+    ACCESS -->|Required check failed| CHECK
+    ACCESS -->|May skip cache| RUN
+    ACCESS -->|Access confirmed| HIT{"Fresh result?"}
+    HIT -->|Yes| SHOW["Show report"]
+    HIT -->|No| RUN
+    RUN -->|Success| SHOW
+    RUN -->|Error| CHECK
 ```
 
-This is the primary Designer access control. If a user can open Designer and write `QueryTemplate`/`QueryToolConfig`, that user can change runtime endpoint behavior. Grant editor access through the same CMDBuild permission process used for the technical classes.
+- **Static snapshot.** For matching parameters the BFF serves the saved data without checking the viewer's access to the source classes. An anonymous request does not create a missing snapshot. Reloading a snapshot does not recalculate it. A signed-in viewer with report execution rights can recalculate for personal use. Shared snapshot refresh requires explicit opt-in in publication settings and the current user's permission to publish, not the identity of the previous publisher.
+- **Dynamic report.** Ordinary tables, large table pages and D2 diagrams use the permissions of their respective sources. For `callReport` also check read access to every called template and the data behind its export. Creating or refreshing a shared static snapshot with `callReport` is unsupported (`snapshot_report_call_unsupported`).
 
-Runtime users need:
+### Caching and card access
 
-```text
-read on <Root>QueryTemplate
-read on <Root>QueryTemplateVersion
-read on custom page CmdbDynamicPages
-```
+The default is `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=1`. Keep this policy only if class read grants access to every card and reading the domain and both endpoint classes grants access to every relation. With this policy, `spec.cache.scopeMode` controls field checks and result reuse:
 
-Business data is always read using the current CMDBuild user's permissions.
+- `permissionOnly`: a used, active attribute inherits confirmed class read access only when both `_can_read` and `permissions._can_read` are absent. Explicit denials still apply.
+- `visibilityHash`: field read access must be explicit. An optional column can be hidden, but a required filter field or join key cannot be skipped. This checks fields, not card isolation.
+- `privateUser`: results are cached separately for each user. Fields do not inherit class access.
+- `disabled`: template caching is off.
+
+**If users can see different cards or relations**, complete both steps before allowing access:
+
+1. On all instances set `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=0` before startup and leave `CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES` empty. Turning off class-based checks does not by itself turn off result caching.
+2. For each affected template, including called reports, open **Caching → Access mode** in Designer. Select **Private per user** (`privateUser`) or **Disabled** (`disabled`). Apply cache settings, save the template and check `spec.cache.scopeMode`. Do not publish data with user-specific visibility in a shared snapshot.
+
+### Who can change a report
+
+- **Designer.** Opening `/cmdbuild/dynamicpages/ui/designer` requires a session. Template read access allows viewing descriptions and specifications, not saving changes. Hiding the Custom Page does not revoke technical class permissions.
+- **Saving and publishing.** Creating a template requires C on the template class. For ordinary creation CMDBuild checks this on write. The BFF checks the template card's `_can_update` flag for updates and publication, and `_can_delete` for deletion. The class flag is used only if the corresponding card flag has no boolean value. Protected templates cannot be deleted. There is no separate publish permission. History is written after saving: check `versionLog.success` on failure, as the template may have been saved already.
+- **Administration.** For schema creation, execution limit changes and diagnostics management, check `rolePrivileges.admin_classes_modify=true` in the current session. The assistant diagnostics API and policy updates also require `data._can_read=true` in the response to `GET /cmdbuild/services/rest/v3/classes/Cst_QueryToolConfig`. Reading the card alone is insufficient.
+- **Settings.** Saving configuration requires C for a new card or U for an existing one. Do not grant this write access just to edit templates: general and assistant settings do not separately require `admin_classes_modify`.
+
+### Verify permissions
+
+1. **Viewer.** In a new non-admin session, open a **dynamic** report without a published snapshot from the menu and by direct link. Check known data and a second page or diagram. If permissions differ, run the same query first as the viewer with broader access, then as the restricted viewer. Repeat with identical parameters. Each viewer must see only their permitted cards and relations.
+2. **Editor.** To test publication, check Redis availability and use a separate active template without `callReport` and with data approved for public display. Select `publish.mode=staticSnapshot`, accept the warning (`publish.warningAccepted=true`), save the template and check version history. Publish from Designer and open the link with identical parameters without a session. This does not test dynamic report permissions.
+3. **Write denial.** As a viewer, verify that updating and publishing this same prepared template are denied (`403 template_update_forbidden`). A `400 publication_settings_not_saved` indicates a template configuration issue, not a permission denial.
+4. **Administrator.** Check the schema, save execution limits in a test root and read them back. Check assistant diagnostics status and separately verify that the policy can be saved. Saving the policy does not start capture.
+
+On failure, match the request ID (`X-Request-ID`) to backend logs or a Diagnostics entry if capture was active before the request. See the [runbook](runbook.md).
+
+| Symptom | What to check |
+|---|---|
+| Missing page without a session (`snapshot-miss`) | No snapshot matches the parameters. For a dynamic run, sign in to CMDBuild through the same origin first. |
+| HTTP 401 / `cmdbuild_session_invalid` | Validity of the supplied CMDBuild session. |
+| `technical_schema_access_denied` | Root in the link, technical class and template or configuration card read permissions. |
+| `report_runtime_config_unavailable` | For report calculation check the CMDBuild response and `RuntimeConfigJson` format. |
+| `runtime_config_unavailable` | When saving limits and diagnostics policy, check `RuntimeConfigJson`, a complete list (`meta.total` matches the card count) and no duplicate configurations for the root. |
+| `data_access_denied` | Read access to source and related data, and to `Cst_QueryToolConfig` for strict settings checks. |
+| HTTP 403 `report_execution_limits_forbidden` / `Assistant diagnostics access denied.` | The current session privilege and, for diagnostics, an explicit configuration class read grant. |
+| `metadata_permission_unconfirmed` | Metadata availability, `active` and `_can_read`. This may explain a cache bypass even when the report succeeds. |
+| HTTP 422 `report_class_access_unconfirmed` with `domain_endpoints_unconfirmed` | Check the domain side, direction, inheritance and excluded subclasses in `diagnostics.classAccess.accessIssue`. This need not indicate a permission denial. |
+| HTTP 403 `template_update_forbidden` | The specific template card's `_can_update` flag, then the class flag if the card flag is absent. |
+
+### Designer assistant settings
 
 The optional LiteLLM assistant does not participate in runtime page rendering. Enable it only for Designer draft generation with `Cst_QueryToolConfig.RuntimeConfigJson.assistant.llm.enabled`, `LITELLM_BASE_URL`, `CMDP_LITELLM_ALLOWED_BASE_URLS`, `LITELLM_MODEL`, and `LITELLM_API_KEY_FILE` or `LITELLM_API_KEY`. Keep the API key outside git and route it through the deployment secret mechanism. RuntimeConfig base URLs outside the server-side allowlist are rejected before the API key is used. `CMDP_ASSISTANT_ENABLED` is deprecated and no longer gates assistant calls. Assistant MCP settings are stored in `Cst_QueryToolConfig.RuntimeConfigJson.assistant.mcp`; `assistant.mcp.timeoutMs` (1000-60000 ms) bounds the complete MCP-context collection phase and one LiteLLM attempt. On a context deadline, the backend returns partial context with an explicit warning and stops starting new MCP reads. D2 interpretation allows up to two attempts. D2 mapping runs resumable `roles` and `topology` stages with one LiteLLM call per HTTP request; the browser automatically retries a recoverable stage once using the same session-bound TTL checkpoint. After `roles` succeeds, its validated output is reused by `topology`, so retrying connections does not query roles again. The browser timeout covers one LiteLLM attempt plus transport grace and stays below the default nginx custom API timeout. Browser cancellation aborts the active LiteLLM request and releases its execution slot. `CMDP_ASSISTANT_TIMEOUT_MS` is unsupported. `/cmdbuild/custom-api/mcp` is read-only, current-user scoped, and should stay unavailable to unauthenticated callers through the normal CMDBuild cookie boundary.
 
@@ -295,4 +378,4 @@ http://127.0.0.1:8093/metrics
 - Set `CMDBDYNAMICPAGES_CSRF_SECRET` from an external stable secret; the random fallback is for local/dev only.
 - Set `CMDBDYNAMIC_REDIS_REQUIRED=true` for production scale-out or when static snapshots are part of the service contract.
 - Redis RDB snapshot is required for static snapshot pages.
-- If a static snapshot is absent in Redis, runtime returns `Страница отсутствует для загрузки`; an administrator must republish the snapshot.
+- If an anonymous request returns `Страница отсутствует для загрузки`, check the root, template code and parameters. For a dynamic run, sign in to CMDBuild. If a public snapshot is required but missing, a user with template update and source read permissions must publish it.

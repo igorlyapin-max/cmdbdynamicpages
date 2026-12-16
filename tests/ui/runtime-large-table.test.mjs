@@ -1160,12 +1160,43 @@ for (const locale of ['ru', 'en']) {
     });
   });
 
+  test(`Viewer explains ambiguous domain direction without a cache mode and rejects invalid modes (${locale})`, async () => {
+    const issue = { kind: 'domain', domain: 'AssetSite', issue: 'domain_direction_ambiguous', sourceClass: 'Asset', targetClass: 'Site' };
+    const detail = locale === 'ru' ? 'Домен AssetSite: Не удалось однозначно определить направление связи' :
+      'Domain AssetSite: Could not determine the relationship direction unambiguously';
+    const modes = [{}, { mode: 'unknown' }, { mode: null }, { mode: '' }];
+    let index = 0;
+    await withViewer({ kind: 'dynamic', locale, respond: () => {
+      if (index < modes.length) return { status: 422, body: { reason: 'report_class_access_unconfirmed',
+        diagnostics: { classAccess: { accessIssue: { ...issue, ...modes[index] } } } } };
+      return shellPayload(undefined, [ordinary], { cache: { enabled: true, status: 'bypass', configuredScopeMode: 'permissionOnly',
+        reason: 'domain_endpoints_unconfirmed', accessIssue: issue } });
+    } }, async (page) => {
+      const alert = page.getByRole('alert');
+      assert.ok((await alert.innerText()).includes(detail));
+      assert.doesNotMatch(await alert.innerText(), /Режим доступа:|Access mode:|domain_direction_ambiguous/);
+      while (++index < modes.length) {
+        await page.reload();
+        const text = await alert.innerText();
+        assert.match(text, locale === 'ru' ? /Не удалось проверить классы, связанные доменом/ :
+          /The classes linked by the domain could not be verified/);
+        assert.doesNotMatch(text, /AssetSite|unknown|null|domain_direction_ambiguous/);
+      }
+      await page.reload();
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      const tooltip = await page.locator('[data-runtime-cache-tooltip]').innerText();
+      assert.ok(tooltip.includes(detail));
+      assert.doesNotMatch(tooltip, /Режим доступа:|Access mode:|domain_direction_ambiguous/);
+    });
+  });
+
   test(`Viewer explains ordinary report domain failures once on load and refresh (${locale})`, async () => {
     const ru = locale === 'ru';
+    const stepAlias = 'findSite' + 'X'.repeat(64);
     const failure = { status: 422, body: { success: false, reason: 'report_class_access_unconfirmed',
       message: 'hidden server message', diagnostics: { classAccess: { reason: 'domain_endpoints_unconfirmed',
         accessIssue: { kind: 'domain', mode: 'permissionOnly', issue: 'domain_direction_mismatch',
-          domain: 'AssetSite', sourceClass: 'Asset', targetClass: 'Site', stepAlias: 'findSite' } } } } };
+          domain: 'AssetSite', sourceClass: 'Asset', targetClass: 'Site', stepAlias } } } } };
     let failed = true;
     await withViewer({ kind: 'dynamic', locale, respond: ({ params }) => {
       if (params.refresh === '1') return failure;
@@ -1179,8 +1210,14 @@ for (const locale of ['ru', 'en']) {
         assert.match(text, ru ? /Домен AssetSite: Направление связи/ : /Domain AssetSite: The relationship direction/);
         assert.match(text, ru ? /Исходный класс: Asset.*Целевой класс: Site.*Шаг: findSite/ :
           /Source class: Asset.*Target class: Site.*Step: findSite/);
+        assert.ok(text.includes(stepAlias));
         assert.equal(text.split(id).length, 2, text);
         assert.doesNotMatch(text, /hidden|domain_|permissionOnly/);
+        await page.setViewportSize({ width: 390, height: 840 });
+        await assertVisibleInWidth(alert, 390);
+        assert.ok(await alert.evaluate((node) => node.scrollWidth <= node.clientWidth));
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        await page.setViewportSize({ width: 1280, height: 900 });
       }
       await checkFailure('ordinary-request');
       assert.match(await alert.innerText(), ru ? /Идентификатор запроса: ordinary-request/ : /Request ID: ordinary-request/);
@@ -1294,6 +1331,146 @@ for (const locale of ['ru', 'en']) {
       assert.equal(await refresh.count(), 0);
       assert.match(await alert.innerText(), ru ? /CMDBuild запретил чтение данных/ : /CMDBuild denied access to data/);
       assert.doesNotMatch(await alert.innerText(), /домен|domain|child-page/i);
+    });
+  });
+
+  test(`Viewer keeps independent rows and options failures until each retry succeeds (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const retryOptions = deferred();
+    const retryRows = deferred();
+    const nextObject = deferred();
+    let options = 0;
+    let rows = 0;
+    const failure = (domain, id) => ({ status: 422, headers: { 'X-Request-ID': id }, body: {
+      reason: 'report_class_access_unconfirmed', diagnostics: { classAccess: { reason: 'domain_endpoints_unconfirmed',
+        accessIssue: { kind: 'domain', mode: 'permissionOnly', issue: 'domain_endpoint_disabled', domain } } }
+    } });
+    await withViewer({ kind: 'dynamic', locale, async respond({ query }) {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [keyed], {
+        cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer' }
+      });
+      if (query.op === 'options') {
+        if (++options === 2) return failure('OptionsDomain', 'options-request');
+        if (options === 3) await retryOptions.promise;
+        return { items: [{ key: 'one', label: 'One' }, { key: 'two', label: 'Two' }], total: 2, offset: 0, limit: 10 };
+      }
+      if (query.key === 'two') await nextObject.promise;
+      else if (++rows === 2 || rows === 4) return failure('RowsDomain', 'rows-request');
+      else if (rows === 3) await retryRows.promise;
+      return rowPage(query, [query.key + '-' + query.offset], { viewId: query.key, total: 2, pageCache: { status: 'hit' } });
+    } }, async (page) => {
+      const status = page.locator('[data-runtime-table-cache-status]');
+      const picker = action(page, 'picker');
+      const rowRetry = action(page, 'rows-retry');
+      const optionRetry = action(page, 'options-retry');
+      const rowIssue = ru ? /Таблица: Домен RowsDomain.*Идентификатор запроса: rows-request/ :
+        /Table: Domain RowsDomain.*Request ID: rows-request/;
+      const optionIssue = ru ? /Варианты: Домен OptionsDomain.*Идентификатор запроса: options-request/ :
+        /Options: Domain OptionsDomain.*Request ID: options-request/;
+      try {
+        await picker.click();
+        await action(page, 'option').first().click();
+        await action(page, 'rows-next').click();
+        await rowRetry.waitFor();
+        await picker.click();
+        await optionRetry.waitFor();
+        assert.match(await status.textContent(), rowIssue);
+        assert.match(await status.textContent(), optionIssue);
+        await optionRetry.click();
+        assert.match(await status.textContent(), optionIssue);
+        retryOptions.resolve();
+        await action(page, 'option').first().waitFor();
+        await page.keyboard.press('Escape');
+        await page.locator('[data-action="runtime-refresh"]').focus();
+        await status.waitFor();
+        const text = await status.innerText();
+        assert.match(text, rowIssue);
+        assert.doesNotMatch(text, /OptionsDomain|options-request|Загружено из кэша|Loaded from cache/);
+        await page.keyboard.press('Escape');
+        await rowRetry.click();
+        assert.match(await status.textContent(), rowIssue);
+        retryRows.resolve();
+        await page.getByText('one-1', { exact: true }).waitFor();
+        assert.doesNotMatch(await status.textContent(), /RowsDomain|rows-request/);
+        await action(page, 'rows-prev').click();
+        await rowRetry.waitFor();
+        assert.match(await status.textContent(), rowIssue);
+        await picker.click();
+        await action(page, 'option').last().click();
+        assert.doesNotMatch(await status.textContent(), /RowsDomain|rows-request/);
+        assert.equal(await rowRetry.count(), 0);
+        nextObject.resolve();
+        await page.getByText('two-0', { exact: true }).waitFor();
+      } finally {
+        retryOptions.resolve();
+        retryRows.resolve();
+        nextObject.resolve();
+      }
+    });
+  });
+
+  test(`Viewer retains an options error through rows retry and clears it on report replacement (${locale})`, async () => {
+    let options = 0;
+    let rows = 0;
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query, refreshId }) => {
+      if (!query) return shellPayload({ kind: 'dynamic' }, [refreshId ? table(keyed.name, 'all') : keyed], {
+        cache: { enabled: true, status: refreshId ? 'refresh' : 'ready', resultScopeReason: 'paged_viewer' }
+      });
+      if (refreshId) return rowPage(query, ['Updated']);
+      if (query.op === 'options' && !options++) return { items: [{ key: 'one', label: 'One' }], total: 1, offset: 0, limit: 10 };
+      if (query.op === 'rows' && rows++) return rowPage(query, ['Recovered']);
+      return { status: 502, headers: { 'X-Request-ID': query.op + '-failed' }, body: { success: false } };
+    } }, async (page) => {
+      const status = page.locator('[data-runtime-table-cache-status]');
+      const picker = action(page, 'picker');
+      await picker.click();
+      await action(page, 'option').click();
+      await action(page, 'rows-retry').waitFor();
+      await picker.click();
+      await action(page, 'options-retry').waitFor();
+      await page.keyboard.press('Escape');
+      assert.match(await status.textContent(), /rows-failed/);
+      await action(page, 'rows-retry').click();
+      await page.getByText('Recovered', { exact: true }).waitFor();
+      assert.doesNotMatch(await status.textContent(), /rows-failed/);
+      assert.match(await status.textContent(), locale === 'ru' ? /Варианты: .*Идентификатор запроса: options-failed/ :
+        /Options: .*Request ID: options-failed/);
+      await page.locator('[data-action="runtime-refresh"]').click();
+      await page.getByText('Updated', { exact: true }).waitFor();
+      assert.doesNotMatch(await status.textContent(), /options-failed|rows-failed/);
+    });
+  });
+
+  test(`Viewer keeps options retry reachable at 844x270 with long domain diagnostics (${locale})`, async () => {
+    const viewport = { width: 844, height: 270 };
+    let failed = true;
+    await withViewer({ kind: 'dynamic', locale, viewport, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic' }, [keyed], { cache: { enabled: true, status: 'ready' } });
+      if (!failed) return { items: [{ key: 'one', label: 'One' }], total: 1, offset: 0, limit: 10 };
+      return { status: 422, body: { reason: 'report_class_access_unconfirmed', diagnostics: { classAccess: {
+        reason: 'domain_endpoints_unconfirmed', accessIssue: { kind: 'domain', mode: 'permissionOnly',
+          issue: 'domain_endpoint_disabled', domain: 'AssetInventoryToEquipmentCategory',
+          className: 'InfrastructureEquipmentProductCategory', sourceClass: 'EnterpriseInventoryEquipmentClass',
+          targetClass: 'EnterpriseInventoryNetworkEquipmentCategory', stepAlias: 'ManagedServicesInventoryRelationshipCheck' }
+      } } } };
+    } }, async (page, calls) => {
+      await action(page, 'picker').click();
+      const retry = action(page, 'options-retry');
+      await retry.waitFor();
+      const box = await retry.boundingBox();
+      assert.ok(box.y >= 0 && box.y + box.height <= viewport.height, JSON.stringify(box));
+      assert.equal(await retry.innerText(), locale === 'ru' ? 'Повторить' : 'Retry');
+      const alert = page.getByRole('alert');
+      assert.ok((await alert.innerText()).includes(calls.find(({ query }) => query?.op === 'options').requestId));
+      await alert.focus();
+      await page.keyboard.press('End');
+      await page.waitForFunction(() => document.querySelector('[data-large-option-status]').scrollTop > 0);
+      await page.keyboard.press('Tab');
+      assert.ok(await retry.evaluate((button) => document.activeElement === button));
+      failed = false;
+      await retry.click();
+      await action(page, 'option').waitFor();
+      assert.equal(await alert.count(), 0);
     });
   });
 

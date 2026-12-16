@@ -4683,6 +4683,7 @@ test('Extraction preview rejects unreadable source cards without a second read',
 test('Extraction preview batches relation endpoints by class and preserves repeated rows and source columns', async (t) => {
   const { preview, requests } = await extractionFixture(t, {
     classes: [{ name: 'Widget', active: true }, { name: 'Part', active: true }],
+    domains: [{ name: 'HasPart', source: 'Widget', destination: 'Part' }],
     attributesByClass: { Part: [{ name: 'Label', type: 'string', _can_read: true }] },
     cardsByClass: {
       Widget: [{ _id: 11, Code: 'W-11', SerialNumber: 'SN-11' }],
@@ -4715,6 +4716,7 @@ test('Extraction preview batches relation endpoints by class and preserves repea
 
 test('relation result tables normalize typed fields by related card class and reuse attribute metadata', async (t) => {
   const mock = await startMockCmdbuild(t, {
+    domains: [{ name: 'SourceTarget', source: 'Source', destination: 'Target' }],
     classes: [
       { _id: 1, name: 'Source', description: 'Source', active: true },
       { _id: 2, name: 'Target', description: 'Target', active: true }
@@ -4803,6 +4805,7 @@ test('relation result tables normalize typed fields by related card class and re
 
 test('all relation execution paths use the shared runtime per-card limit', async (t) => {
   const mock = await startMockCmdbuild(t, {
+    domains: [{ name: 'SourceTarget', source: 'Source', destination: 'Target' }],
     classes: [
       { _id: 1, name: 'Source', description: 'Source', active: true },
       { _id: 2, name: 'Target', description: 'Target', active: true }
@@ -8713,6 +8716,8 @@ test('large-table publication distinguishes relation totals, unconfirmed ends an
   const mock = await startMockCmdbuild(t, {
     templateCodeFilter: true,
     templates: [templateCard('ClampedRelationPage', relationSpec), templateCard('LargeTableMembershipBudget', budgetSpec)],
+    classes: ['ARM', 'IS'].map((name) => ({ name, active: true })),
+    domains: [{ name: 'AssetSystem', source: 'ARM', destination: 'IS' }],
     armCards: [asset],
     responseOverride(url) {
       if (url.pathname.endsWith('/classes/IS/cards')) {
@@ -9489,6 +9494,7 @@ test('snapshot reader resolves relation targets past a partial catalog without s
   const { mock, templateUrl, headers } = await startTemplateRace(t, code, {
     templates: [templateCard(code, spec)], classes: catalog,
     armCards: [{ _id: 501, Code: 'Source' }],
+    domains: [{ name: 'AssetTarget', source: 'ARM', destination: 'Target' }],
     responseOverride(url) {
       if (url.pathname.endsWith('/classes/Target')) return { statusCode: detailStatus, body: { success: false } };
       if (url.pathname.endsWith('/ARM/cards/501/relations')) return {
@@ -9779,6 +9785,7 @@ test('large report selector from Object Flow restricts relation reads before exe
     _destinationCode: code });
   const mock = await startMockCmdbuild(t, {
     templates: [templateCard('PagedRelations', spec), templateCard('PagedRelationTargets', targetMatch)], templateCodeFilter: true,
+    domains: [{ name: 'SourceTarget', source: 'Source', destination: 'Target' }],
     classes: [...classes, ...['Cst_QueryTool', 'Cst_QueryToolConfig', 'Cst_QueryTemplate', 'Cst_QueryTemplateVersion']
       .map((name) => ({ _id: name, name, active: true }))],
     cardsByClass: { Source: [{ _id: 11, Code: 'A', Description: 'First' }, { _id: 12, Code: 'B', Description: 'Second' }] },
@@ -13650,6 +13657,8 @@ test('runtime relation cache isolates users and access contexts and expires desp
   };
   const fixture = await transferApiFixture(t, {
     templates: [templateCard(code, spec)],
+    classes: ['ARM', 'Location'].map((name) => ({ name, active: true })),
+    domains: [{ name: 'AssetLocation', source: 'ARM', destination: 'Location' }],
     confirmArmTotal: true, armCards: [{ _id: 501, Code: 'ASSET' }],
     responseOverride(url, req) {
       const token = req.headers['cmdbuild-authorization'];
@@ -13720,6 +13729,8 @@ test('runtime relation path cache rejects eligible refresh on related card denia
   };
   const fixture = await transferApiFixture(t, {
     templates: [templateCard(code, spec)],
+    classes: ['ARM', 'Location'].map((name) => ({ name, active: true })),
+    domains: [{ name: 'AssetLocation', source: 'ARM', destination: 'Location' }],
     configCards: [{ _id: 1, Code: 'Cst_QueryTool', RootCode: 'Cst_QueryTool', Active: true,
       RuntimeConfigJson: JSON.stringify({ runtimeCache: { refreshCooldownSec: 1 } }) }],
     confirmArmTotal: true, armCards: [{ _id: 501, Code: 'ASSET-1' }, { _id: 502, Code: 'ASSET-2' }],

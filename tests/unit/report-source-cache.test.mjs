@@ -223,8 +223,8 @@ test('only complete relation projections are shared, including empty results and
   }
 });
 
-test('different domain paths on the same card cannot consume another cached subset', async () => {
-  const { create, data, reads } = fixture();
+test('different domain paths share a raw read but keep separate projections with its original order and age', async () => {
+  const { create, data, reads, store } = fixture();
   data.relations = response([relation, { ...relation, _id: 8, _domain: 'Backup', _destinationId: 3 }]);
   const paths = [{ path: '{At:Site}.Code', as: 'PrimarySite' }, { path: '{Backup:Site}.Code', as: 'BackupSite' }];
   const plan = { steps: [{ ...select, columns: paths }], tables: [{ ...table, columns: paths.map((p) => p.as) }] };
@@ -234,7 +234,11 @@ test('different domain paths on the same card cannot consume another cached subs
     assert.equal(rows[0].PrimarySite, 'related');
     assert.equal(rows[0].BackupSite, 'alternate');
     assert.equal(execution.state.skipResultCache, false);
-    assert.deepEqual(reads, { lists: 1, relations: 2, cards: 2 });
+    assert.deepEqual(reads, { lists: 1, relations: 1, cards: 2 });
+    const subsets = [...store.entries.values()].filter((entry) => entry.value.total === 2);
+    assert.deepEqual(subsets.map((entry) => entry.value.rows.map((row) => row._domain)), [['At'], ['Backup']]);
+    assert.equal(subsets[0].readOrder, subsets[1].readOrder);
+    assert.equal(subsets[0].startedAt, subsets[1].startedAt);
   }
 });
 

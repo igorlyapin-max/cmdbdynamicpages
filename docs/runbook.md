@@ -133,7 +133,7 @@ Trace writes are asynchronous: `diagnostics.assistantTrace.storageStatus` is `pe
 A reference is not proof of persistence. On expansion, UI retries a known `pending`
 reference for at most 5 seconds; it does not poll arbitrary missing traces.
 
-1. Use an admin session with `admin_classes_modify` and read access to the root's configuration.
+1. Check `rolePrivileges.admin_classes_modify=true` in the current session and explicit `data._can_read=true` in the response to `GET /cmdbuild/services/rest/v3/classes/Cst_QueryToolConfig` (substitute your root's configuration class). Reading the card alone is insufficient. Saving the policy also requires permission to create a new configuration card or update the existing one.
 2. Read `GET /cmdbuild/custom-api/assistant/diagnostics/status?root=<Root>`.
    Activate `POST .../diagnostics/capture?root=<Root>` with JSON
    `{"mode":"Verbose","durationSec":900,"confirmed":true}` and normal same-origin CSRF protection.
@@ -282,7 +282,10 @@ Check `NODE_ENV=production`, `CMDBDYNAMICPAGES_CSRF_SECRET`, and `CMDP_PUBLIC_OR
 
 ### Runtime iframe shows login or no data
 
-Check same-origin access through nginx/ingress and the `?root=<technicalRoot>` in the viewer URL. Add `json=true` to the viewer URL to inspect the result using the same selection as HTML and D2. A matching published snapshot is served without contacting CMDBuild even if the cookie is absent or expired. Only a miss reaches the protected path: `401 cmdbuild_session_invalid` means re-authenticate, `403 technical_schema_access_denied` means check read grants on the selected technical schema, and `403 data_access_denied` means check read grants on the business data. A protected `403` does not trigger another snapshot lookup. Use the `X-Request-ID` response header to find the corresponding structured logs.
+Check same-origin access through nginx/ingress and `?root=<technicalRoot>` in the viewer URL. Add `json=true` to inspect the result using the same selection as HTML and D2. A matching published snapshot is served without contacting CMDBuild even if the cookie is absent or expired.
+
+- No snapshot and no session cookie: HTTP 200 with `snapshotFound=false` and `cache.status=snapshot-miss`. For a dynamic run, sign in to CMDBuild through the same origin.
+- No snapshot but a cookie was sent: `401 cmdbuild_session_invalid` means re-authenticate. For `403 technical_schema_access_denied` check read grants on the selected technical schema. For `403 data_access_denied` check read grants on the business data and, for strict settings checks, the root configuration. A protected `403` does not trigger another snapshot lookup. Use the `X-Request-ID` response header to find the corresponding structured logs.
 
 ### Static snapshot is missing or unavailable
 
@@ -385,12 +388,20 @@ Identical successful restricted REST reads can be reused in memory within one ca
 node --test --test-name-pattern='source read' tests/api/report-publication-review.test.mjs
 ```
 
-**Dynamic report cache.** The default is `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=1`. Check explicitly pinned environment settings on upgrade. Use this policy only if class read grants access to every card and domain plus endpoint read grants access to every relation. With per-row or per-relation restrictions set it to `0` before startup and leave shared source classes empty. Test with representative accounts.
+**Dynamic report cache.** The default is `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=1`. Check explicitly pinned environment settings on upgrade. Use this policy only if class read grants access to every card and reading the domain and both endpoint classes grants access to every relation.
 
-The server checks CMDBuild metadata before serving a shared result. Scope includes endpoint, root, tenant, locale, classes, domains and fields. Mandatory access denial stops delivery; unsupported plans do not get shared results.
+**If card or relation visibility differs by user:**
+
+1. On all instances set `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=0` before startup and leave `CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES` empty. This does not disable result caching: in `permissionOnly` mode, checking a sample of cards does not establish equal visibility of all rows. With `visibilityHash`, supported selections compare visible data, but this does not establish visibility of all relations.
+2. Before allowing access, open each affected template in Designer, including called reports. Under **Caching → Access mode**, select **Private per user** (`privateUser`) or **Disabled** (`disabled`). Apply cache settings and save the template. Check `spec.cache.scopeMode`. Do not publish this data in a shared snapshot.
+3. Run a dynamic report without a snapshot first as a viewer with broader access and then as a restricted viewer. Repeat with identical parameters and check that each viewer sees only their permitted cards and relations.
+
+**With class-based checks enabled** (`CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=1`), the server checks CMDBuild metadata before serving a shared result. Scope includes endpoint, root, tenant, locale, classes, domains and fields. Mandatory access denial stops delivery; unsupported plans do not get shared results.
 
 - **Permission checks only** (`permissionOnly`). A used attribute with `active: true` but neither `_can_read` nor `permissions._can_read` inherits a confirmed class read grant. For example, `Asset.Code` can be cached in both source and result caches. Unused fields without confirmed grants are excluded from cached sources. Use only where an omitted flag means class-level access.
-- **Check field visibility** (`visibilityHash`) requires explicit confirmation. It can omit optional columns, but still requires filter, matching and grouping fields. `privateUser` keeps personal isolation and does not inherit class grants.
+- **Check field visibility** (`visibilityHash`) requires explicit confirmation. It can omit optional columns, but still requires filter, matching and grouping fields. Field checks do not provide card isolation.
+- **Private per user** (`privateUser`) isolates results by user. Fields do not inherit class grants.
+- **Disabled** (`disabled`) turns off template caching.
 
 An explicit denial, inactive field or malformed flag is not an omitted flag. Classes and domains still need confirmed read access. For `metadata_permission_unconfirmed`, check the Refresh tooltip and inspect the indicated object's `active` and `_can_read` as the reader. Increasing the TTL or clearing Redis cannot resolve this.
 
@@ -398,12 +409,15 @@ An explicit denial, inactive field or malformed flag is not an omitted flag. Cla
 
 A superclass selection includes only subclasses enabled on the domain. If an explicitly selected subclass is disabled, check the domain configuration. A denied relation outside the requested direction, domain or target class does not block the selected rows. A denied selected relation returns HTTP 403.
 
-On upgrade to `00.00.00.46`, dynamic results and cached relation selections rebuild automatically. Do not flush Redis. Verify and republish affected static snapshots: changes to relation selection and hierarchical lookup display do not rewrite published data.
+**When upgrading from `00.00.00.46`**, the dynamic result key and the relation source key change versions. The first request rebuilds the data and old keys expire according to their TTL. Do not flush Redis or change the shared prefix.
+
+Static snapshots are not recalculated. Compare previously published data, especially relations and hierarchical lookup paths, with a correct run using the same parameters. Immediately revoke any snapshot containing restricted data. After checking the corrected data, republish the affected snapshots and verify their public links. Use dynamic mode only for `callReport`.
 
 For HTTP 422 `report_class_access_unconfirmed` with reason `domain_endpoints_unconfirmed`, inspect `diagnostics.classAccess.accessIssue` or search capture by request ID. Basic records the issue code; Verbose also includes available technical names, domain side and step. Check as the same reader:
 
 - `domain_root_missing` / `domain_target_missing`: check that the root or requested class exists in the CMDBuild catalog.
 - `domain_inheritance_unconfirmed` / `domain_direction_mismatch`: check ancestry and direction in Related objects.
+- `domain_direction_ambiguous`: both directions match the classes. Check whether CMDBuild returns `_direction` or `_is_direct` for the card's relation. Without a direction flag the report stops with HTTP 422 instead of caching an empty result.
 - `domain_endpoint_disabled` / `domain_metadata_invalid`: check excluded subclasses and the format of the domain lists.
 
 An explicit domain read denial returns HTTP 403. Capture and the `runtime.class_access_unconfirmed` event identify `domain_access_denied` without disclosing object names.
@@ -412,7 +426,7 @@ While capture is active, search by request ID for `report-cache.access` or `repo
 
 Page size and CSV settings never disable these checks. Unknown presentation settings and unsupported operations in `visibilityHash` mode cannot fall back to the original projection. Missing permission flags without a denial may allow session-only execution.
 
-Upgrade all backend instances together. Versioned verified source, result and index keys start cold. No Redis flush or static snapshot republication is required for this cache change. Check previously published reports with custom page sizes and restricted columns individually; revoke and republish affected snapshots as needed.
+Upgrade all backend instances together. New verified source, result and index keys populate on first use. The key change does not require republishing every snapshot. Check previously published reports with custom page sizes and restricted columns individually; revoke and republish affected snapshots as needed.
 
 1. **Sources (L1, Redis 7.4+).** Compatible templates can reuse complete card lists, references and relations with matching upstream filters or anchors, projection and access. Local predicates alone do not split sources. The `requireSourceRestriction` policy applies before lookup. Multi-page list verification compares two passes against the execution budget. It is not a transactional snapshot. Inconsistent or incomplete reads are not stored.
 2. **Results (L2).** Ordinary results, shell, options, large-table index including aggregates and raw rows, and eligible D2 outputs are cached separately. Page number, search and sort do not split the index. Composed reports check child exports rather than caching the whole parent. Concurrent requests for a key wait for one build. Only complete results are published; entries above 32 MiB use 1 MiB parts up to 64 MiB.
@@ -440,7 +454,7 @@ Correlate `X-Request-ID`, `cache.status`, `pageCache.status` and `sourceStatus`.
 
 Before rolling out this version, check saved dynamic templates for more than one large-table selector bound to the same input parameter. Keep the parameter binding on only one selector and save the template in Designer. Stop old BFF instances before routing requests to the new version; do not flush Redis. Invalid or incomplete reads of Runtime settings prevent a scoped execution-limits save from changing any settings.
 
-Before the access-policy rollout, turn off `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE` on old instances or remove them from traffic. The new key version applies to dynamic results and indexes; reopen existing dynamic views. Existing keys expire normally. Source caches and published snapshots are not cleared. Keep shared class caching disabled on rollback. Verify and rebuild affected snapshots individually; revoke only confirmed unsafe snapshots before rebuilding.
+Before changing access policy, remove old instances from traffic or turn off class-based checks on them and follow the steps for differing card and relation visibility. Reopen existing dynamic views (`viewId`). Keep those restrictions on rollback. Verify and rebuild snapshots affected by join or field mapping errors individually; revoke any snapshot containing restricted data before rebuilding it.
 
 L1 storage limits: 20,000 cards per list, 8 MiB per entry, 64 MiB and 1,024 entries per source namespace. The 64 MiB L2 cap applies to one complete serialized record. Raising execution row limits does not increase Redis entry capacity. Reduce the selection or projected data size; a smaller page does not shrink the index.
 
@@ -452,7 +466,7 @@ Successful `cache.status=bypass` with `cache.reason=access_probe_unconfirmed` me
 
 For reports reading relations, verify domain and endpoint access. With class policy enabled, relations do not by themselves require a private cache.
 
-When class policy is disabled, results may be isolated by user. Forced refresh never overrides access checks.
+When class policy is disabled, check `spec.cache.scopeMode`: use `privateUser` or `disabled` if card or relation visibility differs by user. Forced refresh never overrides access checks.
 
 ### Designer cannot save templates
 
