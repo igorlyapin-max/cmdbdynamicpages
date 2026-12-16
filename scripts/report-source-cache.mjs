@@ -45,7 +45,8 @@ export function reportSourceAccess(proof) {
   for (const entry of domainShape) {
     if (!Array.isArray(entry) || entry.length !== 3 || typeof entry[0] !== 'string' || domains.has(entry[0])) return null;
     for (const side of entry.slice(1)) {
-      if (!Array.isArray(side) || !classes.has(side[0]) || !Array.isArray(side[1]) || !Array.isArray(side[2])) return null;
+      if (!Array.isArray(side) || side.length !== 2 || !classes.has(side[0]) ||
+          !Array.isArray(side[1]) || !side[1].length || !side[1].every((name) => classes.has(name))) return null;
     }
     domains.set(entry[0], entry);
   }
@@ -90,25 +91,45 @@ export function reportSourceAccess(proof) {
 }
 
 // A card-scoped /relations response is not domain-filtered by CMDBuild.
-// Reuse it only when every returned domain and both endpoints are proved.
+// Only the concrete endpoints proved for this report can back a projection.
 export function relationSourceAccess(access, className, requestedDomains) {
   if (!access?.classes.has(className)) return null;
   const names = requestedDomains?.length ? [...new Set(requestedDomains)].sort() : [...access.domains.keys()];
   if (!names.length || names.some((name) => !access.domains.has(name))) return null;
   const shapes = names.map((name) => access.domains.get(name));
   const endpoints = new Set();
+  const targets = new Set();
   const domains = new Map();
+  const permits = ([, used], name) => used.includes(name);
   for (const [domain, source, destination] of shapes) {
     domains.set(domain, [source, destination]);
-    for (const [root, enabled, disabled] of [source, destination]) {
-      for (const name of [root, ...enabled]) if (!disabled.includes(name) && access.classes.has(name)) endpoints.add(name);
+    for (const [from, to] of [[source, destination], [destination, source]]) {
+      if (!permits(from, className)) continue;
+      endpoints.add(className);
+      for (const name of to[1]) {
+        endpoints.add(name);
+        targets.add(name.toLowerCase());
+      }
     }
   }
-  if (!endpoints.has(className)) return null;
-  const permits = ([root, enabled, disabled], name) => (root === name || enabled.includes(name)) && !disabled.includes(name);
+  if (!targets.size) return null;
   const labels = [...endpoints].sort().map((name) => [name, access.classes.get(name).labels]);
   return {
     shape: [shapes, labels],
+    targets,
+    permitsTarget(domain, target, side) {
+      const entry = domains.get(domain);
+      if (!entry) return false;
+      const [from, to] = entry;
+      return side === 'source'
+        ? permits(from, className) && permits(to, target)
+        : permits(to, className) && permits(from, target);
+    },
+    projectLabels(side) {
+      const target = access.classes.get(side.className);
+      return { ...side, code: target?.readable('Code') ? side.code : '',
+        description: target?.readable('Description') ? side.description : '' };
+    },
     accepts(domain, source, destination) {
       if (!domains.has(domain)) return false;
       const [from, to] = domains.get(domain);

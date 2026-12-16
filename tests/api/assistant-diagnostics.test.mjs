@@ -81,6 +81,12 @@ async function fixture(t, options = {}) {
             socket.write(resp(commit ? 'OK' : 0));
             continue;
           }
+          if (keys[0].includes(':runtime-result-generation:') && n === 2) {
+            const value = read(keys[0]) || argv[0];
+            strings.set(keys[0], { value, until: Infinity });
+            socket.write(resp(value));
+            continue;
+          }
           if (keys[0].includes(':report-source-epoch:')) {
             const [action, cooldown, nonce] = argv;
             const refresh = action !== '0';
@@ -186,6 +192,7 @@ async function fixture(t, options = {}) {
     else if (path.endsWith('/classes')) data = [{ name: 'Asset', description: 'Asset', _can_read: true, active: true }];
     else if (path.endsWith('/classes/Asset')) data = { name: 'Asset', description: 'Asset', _can_read: true, active: true };
     else if (path.endsWith('/classes/Asset/attributes') && options.assetAttributes) data = options.assetAttributes;
+    else if (path.endsWith('/domains/Related') && options.domain) data = options.domain;
     else if (path.endsWith('/classes/Asset/cards')) {
       await options.assetReadWait?.();
       data = options.assetCards || [];
@@ -207,7 +214,7 @@ async function fixture(t, options = {}) {
   const child = spawn(process.execPath, ['scripts/dev-proxy-server.mjs'], { env: {
     ...process.env, NODE_ENV: 'test', PROXY_HOST: '127.0.0.1', PROXY_PORT: String(port),
     CMDBUILD_ORIGIN: `http://127.0.0.1:${upstreamPort}`, CMDBDYNAMIC_REDIS_ENABLED: 'true',
-    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '0', // Per-card fixture without class metadata.
+    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: options.classAccess ? '1' : '0',
     CMDBDYNAMIC_REDIS_URL: `redis://127.0.0.1:${redisPort}`, CMDBDYNAMIC_REDIS_KEY_PREFIX: `diag-test-${port}`,
     CMDP_INPUT_MAX_COLLECTION_ITEMS: '5000', CMDP_INPUT_MAX_TOTAL_ITEMS: '50000',
     CMDBDYNAMICPAGES_CSRF_SECRET: 'diagnostic-test-csrf-secret', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'warn',
@@ -448,6 +455,99 @@ async function exportFinishedTrace(f, response, mode, root = 'Trace_QueryTool') 
   assert.equal(trace.statusCode, response.status);
   return trace;
 }
+
+test('capture explains HTTP 200 cache bypass on initial run and page load, with names only in Verbose', async (t) => {
+  const templates = ['Regular', 'Paged'].map((code, i) => ({
+    _id: i + 1, Code: code, Active: true, SpecJson: JSON.stringify({
+      version: 1, cache: { scopeMode: 'visibilityHash' },
+      steps: [{ type: 'selectCards', className: 'Asset', as: 'items' }],
+      result: { tables: [{ name: 'items', columns: ['ModelName'],
+        ...(i ? { presentation: { largeTable: { mode: 'all' } } } : {}) }] }
+    })
+  }));
+  const f = await fixture(t, { templates, classAccess: true,
+    assetAttributes: [{ name: 'ModelName', active: true, type: 'string' }],
+    assetCards: [{ _id: 7, ModelName: 'PrivateModelValue' }] });
+  const query = new URLSearchParams({ cmdpTable: JSON.stringify({ op: 'rows', table: 'items', limit: 10 }) });
+  for (const mode of ['Basic', 'Verbose']) {
+    const control = await f.request('/assistant/diagnostics/capture', {
+      method: 'POST', body: { mode, confirmed: true, durationSec: 60 }
+    });
+    assert.equal(control.status, 200);
+    for (const url of ['/templates/Regular/run?json=1', '/templates/Paged/table-page?' + query]) {
+      const id = randomUUID();
+      const reply = await f.request(url, { headers: { 'X-Request-ID': id } });
+      assert.equal(reply.status, 200, JSON.stringify(reply.json));
+      assert.equal((reply.json.cache || reply.json.pageCache).accessIssue.field, 'ModelName');
+      let summary;
+      await waitUntil(async () => {
+        const list = await f.request('/assistant/diagnostics/traces?requestId=' + id);
+        summary = list.json.traces[0];
+        return Boolean(summary);
+      }, 'Expected standalone report access evidence');
+      assert.equal(summary.action, reply.json.cache ? 'report-cache.access' : 'report-page.rows');
+      const detail = await f.request('/assistant/diagnostics/traces/' + summary.id + '/export');
+      const meta = detail.json.trace.spans[0].metadata;
+      assert.equal(meta.httpRequestId, id);
+      assert.equal(meta.outcome, 'completed');
+      assert.equal(meta.classAccess.mode, 'visibilityHash');
+      assert.equal(meta.classAccess.reason, 'metadata_permission_unconfirmed');
+      assert.deepEqual(meta.classAccess.dependencies, { classes: 1, fields: 1, domains: 0 });
+      assert.deepEqual(meta.classAccess.accessIssue, { kind: 'attribute', issue: 'missing_read',
+        ...(mode === 'Verbose' ? { mode: 'visibilityHash', className: 'Asset', field: 'ModelName' } : {}) });
+      const state = meta.resultCache || meta.pageCache;
+      assert.equal(state.status, 'bypass');
+      assert.equal(state.sourceStatus, 'bypass');
+      assert.doesNotMatch(JSON.stringify(detail.json.trace), /PrivateModelValue|admin-test-session/);
+      if (mode === 'Basic') assert.doesNotMatch(JSON.stringify(detail.json.trace), /ModelName|Asset/);
+    }
+  }
+});
+
+test('page capture distinguishes a disabled endpoint from a denied domain without exposing names in Basic', async (t) => {
+  const domain = { name: 'Related', active: true, _can_read: true, source: 'Asset', destination: 'Asset',
+    disabledDestinationDescendants: ['Asset'] };
+  const spec = {
+    version: 1, cache: { scopeMode: 'permissionOnly' },
+    steps: [{ type: 'selectCards', className: 'Asset', as: 'items' },
+      { type: 'expandRelations', as: 'linked', from: 'items', domain: 'Related', direction: 'direct', targetClass: 'Asset' }],
+    result: { tables: [{ name: 'linked', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } }] }
+  };
+  const f = await fixture(t, { classAccess: true, domain,
+    templates: [{ _id: 1, Code: 'Network', Active: true, SpecJson: JSON.stringify(spec) }],
+    assetAttributes: [{ name: 'Code', active: true, type: 'string' }] });
+  const query = new URLSearchParams({ cmdpTable: JSON.stringify({ op: 'rows', table: 'linked', limit: 10 }) });
+  for (const [mode, allowed] of [['Basic', true], ['Verbose', true], ['Verbose', false]]) {
+    domain._can_read = allowed;
+    const control = await f.request('/assistant/diagnostics/capture', {
+      method: 'POST', body: { mode, confirmed: true, durationSec: 60 }
+    });
+    assert.equal(control.status, 200);
+    const id = randomUUID();
+    const reply = await f.request('/templates/Network/table-page?' + query, { headers: { 'X-Request-ID': id } });
+    assert.equal(reply.status, allowed ? 422 : 403, JSON.stringify(reply.json));
+    if (allowed) assert.equal(reply.json.diagnostics.classAccess.accessIssue.domain, 'Related');
+    else assert.equal(reply.json.diagnostics, undefined);
+    let summary;
+    await waitUntil(async () => {
+      const list = await f.request('/assistant/diagnostics/traces?requestId=' + id);
+      summary = list.json.traces[0];
+      return Boolean(summary);
+    }, 'Expected standalone domain evidence');
+    const detail = await f.request('/assistant/diagnostics/traces/' + summary.id + '/export');
+    const meta = detail.json.trace.spans[0].metadata;
+    assert.equal(meta.classAccess.reason, allowed ? 'domain_endpoints_unconfirmed' : 'access_denied');
+    const issue = meta.classAccess.accessIssue;
+    assert.equal(issue.issue, allowed ? 'domain_endpoint_disabled' : 'domain_access_denied');
+    if (mode === 'Verbose' && allowed) {
+      assert.equal(issue.domain, 'Related');
+      assert.equal(issue.sourceClass, 'Asset');
+      assert.equal(issue.targetClass, 'Asset');
+      assert.equal(issue.side, 'destination');
+      assert.equal(issue.stepAlias, 'linked');
+    } else assert.doesNotMatch(JSON.stringify(meta), /Related|Asset|linked/);
+  }
+});
 
 test('report refresh capture groups only admitted server requests and the browser receipt by refresh ID', async (t) => {
   const root = 'Trace_QueryTool';

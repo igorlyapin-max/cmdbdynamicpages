@@ -143,11 +143,23 @@ for (const mode of ['permissionOnly', 'visibilityHash']) {
     assert.equal(reads(), 0);
   });
 
-  test(`${mode} runs personally without sharing if a required read flag is missing`, async (t) => {
+  test(`${mode} respects the cache policy for an absent field flag without masking a denial`, async (t) => {
     const { run, code, reads } = mixedAccessFixture(t);
     delete code._can_read;
     await assert.rejects(run(mode), { cmdbuildStatus: 403 });
     assert.equal(reads(), 0, 'the original spec would expose Description');
+    if (mode === 'permissionOnly') {
+      for (const expected of ['built', 'hit']) {
+        const { result, cache } = await run(mode, ['Code']);
+        assert.equal(cache.resultStatus, expected);
+        assert.equal(cache.accessIssue, undefined);
+        assert.deepEqual(result.tables[0].rows, [{ Code: 'visible-1' }]);
+      }
+      code._can_read = false;
+      await assert.rejects(run(mode, ['Code']), { cmdbuildStatus: 403 });
+      assert.equal(reads(), 1);
+      return;
+    }
     for (const value of ['visible-1', 'visible-2']) {
       const { result, cache } = await run(mode, ['Code']);
       assert.equal(cache.resultStatus, 'bypass');
@@ -157,6 +169,14 @@ for (const mode of ['permissionOnly', 'visibilityHash']) {
     }
   });
 }
+
+test('privateUser still bypasses the result without a confirmed field grant', async (t) => {
+  const { run, code } = mixedAccessFixture(t);
+  delete code._can_read;
+  const { cache } = await run('privateUser', ['Code']);
+  assert.equal(cache.resultStatus, 'bypass');
+  assert.equal(cache.accessIssue.mode, 'privateUser');
+});
 
 test('an unsupported block cannot authorize a rejected sibling in the original visibilityHash plan', async (t) => {
   const { runSpec, reads } = mixedAccessFixture(t);

@@ -107,15 +107,18 @@ function deniedMetadata(value) {
     value?.canRead === false || value?.permissions?.canRead === false;
 }
 
-function confirmedMetadata(value, requireRead = true) {
+function metadataIssue(value, requireRead = true) {
+  if (value.active === undefined) return 'missing_active';
+  if (typeof value.active !== 'boolean') return 'invalid_active';
+  if (value.permissions !== undefined && !record(value.permissions)) return 'invalid_permissions';
   const flags = [value._can_read, value.permissions?._can_read];
-  return typeof value.active === 'boolean' && (value.permissions === undefined || record(value.permissions)) &&
-    flags.every((flag) => flag === undefined || typeof flag === 'boolean') &&
-    (!requireRead || !value.active || flags.includes(true));
+  if ([...flags, value.canRead, value.permissions?.canRead].some((flag) =>
+    flag !== undefined && typeof flag !== 'boolean')) return 'invalid_read';
+  if (requireRead && value.active && !flags.includes(true)) return 'missing_read';
 }
 
-function attributeShape(attribute) {
-  return [attribute.active === true, !deniedMetadata(attribute) && confirmedMetadata(attribute), attribute?.type ?? null,
+function attributeShape(attribute, inherited) {
+  return [attribute.active === true, !deniedMetadata(attribute) && (inherited || !metadataIssue(attribute)), attribute?.type ?? null,
     attribute?.targetClass ?? attribute?.targetType ?? null, attribute?.lookupType ?? null,
     attribute?.multiple === true || attribute?.multiValued === true];
 }
@@ -173,8 +176,13 @@ function setPairs(on) {
  * `request(path)` must return the CMDBuild request envelope for a GET.
  */
 export async function prepareReportClassAccess({ spec, params = {}, request, mode, verifiedD2 = false, allowReportCalls = false,
-  maxClasses = 50000, maxDomains = 50000, assertDeadline } = {}) {
+  maxClasses = 50000, maxDomains = 50000, assertDeadline, diagnostics, requireExplicitFieldRead = false } = {}) {
   let deniedProjection = false;
+  const classes = new Map();
+  const domains = new Map();
+  const usedFields = new Map();
+  const inheritedFields = new Set();
+  let accessIssue;
   try {
     if (!['permissionOnly', 'visibilityHash'].includes(mode)) fail('unsupported_mode');
     const diagramSpecs = spec?.result?.diagrams ?? [];
@@ -191,15 +199,11 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     if (!diagramSpecs.length && spec.result.presentation?.outputMode === 'diagrams') fail();
     const values = resolveTemplateParameters(spec, params).values;
     const executionSpec = structuredClone(spec);
-    const classes = new Map();
-    const domains = new Map();
     const aliases = new Map();
-    const usedFields = new Map();
     const hidden = new Map();
     const evidence = [];
     let partial = false;
     let removedProjection = false;
-    let permissionUnconfirmed = false;
     let catalog;
     const read = async (path) => {
       assertDeadline?.();
@@ -209,11 +213,12 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (!response?.ok || response.json?.success === false) fail('metadata_unconfirmed');
       return response.json || {};
     };
-    const detail = async (path, name) => {
+    const detail = async (path, name, kind) => {
       const { data } = await read(path);
       if (deniedMetadata(data) || data?.active === false) fail('access_denied', true);
       if (!record(data) || data.name !== name) fail('metadata_unconfirmed');
-      if (!confirmedMetadata(data)) permissionUnconfirmed = true;
+      const issue = metadataIssue(data);
+      if (issue) accessIssue ??= { kind, issue, ...(kind === 'domain' ? { domain: name } : { className: name }) };
       return data;
     };
     const readList = async (path, kind) => {
@@ -238,7 +243,11 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           folded.add(item.name.toLowerCase());
           items.set(item.name, item);
           // Catalogs establish topology. Check attribute permissions at their use sites.
-          if (!attributes && !deniedMetadata(item) && typeof item.active !== 'boolean') fail('metadata_permission_unconfirmed');
+          if (!attributes && !deniedMetadata(item) && typeof item.active !== 'boolean') {
+            // The full catalog may contain unrelated classes. Do not expose their names.
+            accessIssue ??= { kind: 'class', issue: metadataIssue(item) };
+            fail('metadata_permission_unconfirmed');
+          }
           if (!attributes && item.prototype !== undefined && typeof item.prototype !== 'boolean') fail('metadata_unconfirmed');
         }
       } while (items.size < total);
@@ -254,8 +263,9 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (classes.size >= maxClasses) fail('metadata_unconfirmed');
       const entry = catalog?.get(name);
       if (deniedMetadata(entry) || entry?.active === false) fail('access_denied', true);
-      if (entry && !confirmedMetadata(entry, false)) permissionUnconfirmed = true;
-      await detail(`/classes/${encodeURIComponent(name)}?scope=service`, name);
+      const issue = entry && metadataIssue(entry, false);
+      if (issue) accessIssue ??= { kind: 'class', className: name, issue };
+      await detail(`/classes/${encodeURIComponent(name)}?scope=service`, name, 'class');
       const fields = await readList(`/classes/${encodeURIComponent(name)}/attributes?scope=service&limit=1000`, 'attributes');
       classes.set(name, fields);
       return fields;
@@ -290,9 +300,13 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       const attribute = fields.get(field);
       const denied = deniedMetadata(attribute) || attribute?.active === false;
       // Continue tracing unknown reads so a later explicit denial always wins.
-      if (attribute && !denied && !confirmedMetadata(attribute)) permissionUnconfirmed = true;
       const allowed = !denied && (Boolean(attribute) || CARD_FIELDS.has(field));
       const key = JSON.stringify([name, field]);
+      const issue = attribute && !denied && metadataIssue(attribute);
+      // Only fields visited by the proof can inherit an explicit class grant.
+      // An unconfirmed class or domain still prevents the entire proof from succeeding.
+      if (issue === 'missing_read' && mode === 'permissionOnly' && !requireExplicitFieldRead) inheritedFields.add(key);
+      else if (issue) accessIssue ??= { kind: 'attribute', className: name, field, issue };
       usedFields.set(key, [name, field, allowed, structural || usedFields.get(key)?.[3] === true]);
       if (!allowed && (structural || mode === 'permissionOnly')) {
         fail(structural ? 'structural_field_unconfirmed' : 'display_fields_unconfirmed', denied);
@@ -300,20 +314,36 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       deniedProjection ||= denied;
       return { allowed, attribute };
     };
-    const domainInfo = async (name) => {
+    let stepAlias;
+    const failDomain = (issue, context, side, className) => {
+      accessIssue = { kind: 'domain', issue, stepAlias, ...context, side, className };
+      fail('domain_endpoints_unconfirmed');
+    };
+    const domainInfo = async (context) => {
+      const name = context.domain;
       if (!technicalName(name)) fail();
       if (domains.has(name)) return domains.get(name);
       if (domains.size >= maxDomains) fail('metadata_unconfirmed');
-      const data = await detail(`/domains/${encodeURIComponent(name)}`, name);
+      let data;
+      try {
+        data = await detail(`/domains/${encodeURIComponent(name)}`, name, 'domain');
+      } catch (error) {
+        if (error?.classProof?.denied) accessIssue = { kind: 'domain', issue: 'domain_access_denied' };
+        throw error;
+      }
       await readCatalog();
       const side = async (key, disabledKey) => {
-        if (!technicalName(data[key]) || !catalog.has(data[key])) fail('domain_endpoints_unconfirmed');
+        const root = data[key];
+        if (!technicalName(root) || !catalog.has(root)) failDomain('domain_root_missing', context, key, root);
+        // CMDBuild can list descendants outside this session's catalog. A list
+        // entry never grants access: prove the actual path to the root below.
         const endpoints = data[`${key}s`] ?? [];
         const disabled = data[disabledKey] ?? [];
-        if (![endpoints, disabled].every((items) => Array.isArray(items) && items.every((item) =>
-          technicalName(item) && catalog.has(item) && inherits(item, data[key])))) fail('domain_endpoints_unconfirmed');
-        await classInfo(data[key]);
-        return { root: data[key], endpoints: new Set([data[key], ...endpoints]), disabled: new Set(disabled) };
+        if (![endpoints, disabled].every((items) => Array.isArray(items) && items.every(technicalName))) {
+          failDomain('domain_metadata_invalid', context, key, root);
+        }
+        await classInfo(root);
+        return { root, used: new Set(), disabled: new Set(disabled.map((item) => item.toLowerCase())) };
       };
       const source = await side('source', 'disabledSourceDescendants');
       const destination = await side('destination', 'disabledDestinationDescendants');
@@ -321,25 +351,45 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       domains.set(name, entry);
       return entry;
     };
-    const permits = (side, name) => !side.disabled.has(name) &&
-      [...side.endpoints].some((endpoint) => inherits(name, endpoint));
     const endpoints = async (domain, drivers, targets, direction, allDrivers) => {
-      const sides = await domainInfo(domain);
+      const context = { domain, direction, sourceClass: drivers[0], targetClass: [...targets][0] };
+      const sides = await domainInfo(context);
       const orientations = direction === 'both' ? ['source', 'destination'] : [direction];
       const resolved = new Set();
+      let mismatch;
       for (const driver of drivers) {
         let matched = false;
+        if (allDrivers) mismatch = undefined;
         for (const from of orientations) {
           const to = from === 'source' ? 'destination' : 'source';
-          if (!permits(sides[from], driver)) continue;
-          for (const target of targets) if (permits(sides[to], target)) {
+          if (!inherits(driver, sides[from].root)) {
+            const reversed = direction !== 'both' && inherits(driver, sides[to].root);
+            mismatch ??= [reversed ? 'domain_direction_mismatch' : 'domain_inheritance_unconfirmed',
+              { ...context, sourceClass: driver }, from, driver];
+            continue;
+          }
+          for (const target of targets) {
+            if (!catalog.has(target)) failDomain('domain_target_missing', { ...context, targetClass: target }, to, target);
+            if (!inherits(target, sides[to].root)) {
+              mismatch ??= ['domain_inheritance_unconfirmed', { ...context, sourceClass: driver, targetClass: target }, to, target];
+              continue;
+            }
+            const blocked = sides[from].disabled.has(driver.toLowerCase()) ? from :
+              sides[to].disabled.has(target.toLowerCase()) ? to : null;
+            if (blocked) {
+              mismatch = ['domain_endpoint_disabled', { ...context, sourceClass: driver, targetClass: target },
+                blocked, blocked === from ? driver : target];
+              continue;
+            }
+            sides[from].used.add(driver);
+            sides[to].used.add(target);
             matched = true;
             resolved.add(target);
           }
         }
-        if (!matched && allDrivers) fail('domain_endpoints_unconfirmed');
+        if (!matched && allDrivers) failDomain(...mismatch);
       }
-      if (!resolved.size) fail('domain_endpoints_unconfirmed');
+      if (!resolved.size) failDomain(...mismatch);
       return sorted(resolved);
     };
     const pathProof = async (names, path, structural, depth = 0) => {
@@ -568,6 +618,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     for (const [index, step] of spec.steps.entries()) {
       const output = executionSpec.steps[index];
       if (!record(step) || !fieldName(step.as) || aliases.has(step.as)) fail();
+      stepAlias = step.as;
       let source;
       if (step.type === 'callReport' && allowReportCalls) {
         only(step, [...BASIC_STEP, 'id', 'reportCode', 'exportName', 'bindings', 'output']);
@@ -641,7 +692,12 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           return [name, item.parent || '', item.active === true, item.prototype === true, deniedMetadata(item)];
         });
         if (JSON.stringify(topology(catalog)) !== JSON.stringify(topology(publicCatalog))) fail('metadata_unconfirmed');
-        for (const name of targetNames) for (const candidate of await branch(name, true)) targets.add(candidate);
+        for (const name of targetNames) {
+          if (!catalog.has(name)) failDomain('domain_target_missing', {
+            domain: selected[0], direction, sourceClass: origin.names[0], targetClass: name
+          }, direction === 'both' ? undefined : direction === 'source' ? 'destination' : 'source', name);
+          for (const candidate of await branch(name, true)) targets.add(candidate);
+        }
         const names = new Set();
         for (const domain of selected) for (const name of await endpoints(domain, origin.names, targets, direction, false)) names.add(name);
         const prefix = step.sourcePrefix ?? 'Source_';
@@ -681,6 +737,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       aliases.set(step.as, source);
       evidence.push([step.as, step.type, source.names]);
     }
+    stepAlias = undefined;
 
     const provePresentation = async (settings, source) => {
       for (const key of ['sortColumn', 'groupBy']) if (settings[key]) await resolveColumn(source, settings[key], true);
@@ -926,20 +983,21 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (!bindings.length) fail('diagram_access_unconfirmed');
       evidence.push(['diagram', diagram.id, imported.sourceHash, bindings]);
     }
-    if (permissionUnconfirmed) fail(partial ? 'display_fields_unconfirmed' : 'metadata_permission_unconfirmed', deniedProjection);
+    if (accessIssue) fail(partial ? 'display_fields_unconfirmed' : 'metadata_permission_unconfirmed', deniedProjection);
     const dependencies = { classes: sorted(classes.keys()), domains: sorted(domains.keys()) };
     const hiddenColumnsByTable = Object.fromEntries(hidden);
     const domainShape = dependencies.domains.map((name) => [name, ...['source', 'destination'].map((key) => {
-      const { root, endpoints, disabled } = domains.get(name)[key];
-      return [root, sorted(endpoints), sorted(disabled)];
+      const { root, used } = domains.get(name)[key];
+      return [root, sorted(used)];
     })]);
     // Execution traces include source-column counts even when a table projects fewer fields.
     const classShape = dependencies.classes.map((name) => {
       const fields = classes.get(name);
-      return [name, sorted(fields.keys()).map((field) => [field, ...attributeShape(fields.get(field))])];
+      return [name, sorted(fields.keys()).map((field) =>
+        [field, ...attributeShape(fields.get(field), inheritedFields.has(JSON.stringify([name, field])))])];
     });
     const fields = sorted(usedFields.keys()).map((key) => usedFields.get(key));
-    const shapeHash = createHash('sha256').update(JSON.stringify([2, dependencies, evidence, classShape, domainShape,
+    const shapeHash = createHash('sha256').update(JSON.stringify([3, dependencies, evidence, classShape, domainShape,
       fields, [...hidden]])).digest('hex');
     assertDeadline?.();
     return { ok: true, shapeHash, dependencies, fields, fieldCount: fields.length, hiddenColumnsByTable, executionSpec, partial,
@@ -953,5 +1011,10 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       return { ...failure, denied: true };
     }
     return failure;
+  } finally {
+    if (diagnostics) {
+      diagnostics.dependencies = { classes: classes.size, domains: domains.size, fields: usedFields.size };
+      if (accessIssue) diagnostics.accessIssue = { mode, ...accessIssue };
+    }
   }
 }

@@ -96,6 +96,30 @@ test('lookup translation fallback is local to the card, including cached and unr
   assert.deepEqual(warnings, ['lookup_value_unavailable']);
 });
 
+test('a missing dictionary label never binds a cached path to the first card translation', async () => {
+  for (const translatedFirst of [true, false]) {
+    const { display, warnings, calls } = hierarchy({
+      Models: [{ _id: 1, parent_type: 'Types', parent_id: 2 }],
+      Types: [{ _id: 2, description: 'Printer' }]
+    });
+    for (const translated of [translatedFirst, !translatedFirst, translatedFirst]) {
+      const result = await display('Models', 1, 'HP', ', ', { translations: translated ? 'Laser' : '' });
+      assert.equal(result, translated ? 'Printer \\ Laser' : 'HP');
+    }
+    assert.deepEqual(warnings, ['lookup_value_unavailable']);
+    assert.deepEqual(calls, [['Models', 0], ['Types', 0]]);
+  }
+});
+
+test('related lookup arrays keep per-card order, translations, missing positions and separator', async () => {
+  const { display, warnings } = hierarchy({ Models: models, Types: types, Categories: [{ _id: 3, description: 'A' }] });
+  assert.equal(await display('Models', [[2, 404], [], [1, 2]], '', ' / ', {
+    translations: [['First', ''], [], ['', 'Last']],
+    descriptions: [['HP', 'Missing'], [], ['HP', 'HP']]
+  }), 'A \\ Сканер \\ First / Missing / A \\ Принтер \\ HP 4000 / A \\ Сканер \\ Last');
+  assert.deepEqual(warnings, ['lookup_value_unavailable']);
+});
+
 test('missing, denied or unreadable parents preserve only visible labels and warn once per reason', async () => {
   for (const Categories of [undefined, { ok: false, statusCode: 403 }, [],
     [{ _id: 3, _can_read: false, description: 'Private' }]]) {

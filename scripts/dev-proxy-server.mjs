@@ -11015,7 +11015,7 @@ function dynamicPagesClientScript() {
       cacheAllowManualRefresh: 'Allow manual refresh',
       cacheApply: 'Apply cache settings',
       cacheApplied: 'Cache settings applied to Spec JSON.',
-      cacheSharedAccessHelp: 'Both "{permissions}" and "{visibility}" check access to the classes, fields and domains used by the report. Users with the same verified permissions share the cache even if their roles differ.',
+      cacheSharedAccessHelp: 'The cache is shared when access to the report’s classes, fields and domains matches, even if roles differ. With class-based checks, "{permissions}" lets an active field without a read flag inherit class access. "{visibility}" requires explicit field access.',
       cachePrivateUserHelp: 'A private cache keeps results separate for each CMDBuild user.',
       deleteTemplate: 'Delete',
       deleteTemplateConfirm: 'Delete template {code}?',
@@ -12095,6 +12095,17 @@ function dynamicPagesClientScript() {
       runtimeCacheReasonRelationRecheck: 'Relations are read again with the current session; the complete report is not reused.',
       runtimeCacheReasonSourceRestriction: 'The result cache cannot verify access without an unfiltered read, which this template forbids.',
       runtimeCacheReasonAccess: 'Access to the cached result could not be confirmed.',
+      runtimeCacheIssue_missing_read: 'CMDBuild did not provide _can_read',
+      runtimeCacheIssue_invalid_read: 'CMDBuild returned an invalid value for _can_read',
+      runtimeCacheIssue_missing_active: 'CMDBuild did not provide active',
+      runtimeCacheIssue_invalid_active: 'CMDBuild returned an invalid value for active',
+      runtimeCacheIssue_invalid_permissions: 'CMDBuild returned an invalid permissions object',
+      runtimeCacheIssue_domain_root_missing: 'The root class was not found in the CMDBuild catalog',
+      runtimeCacheIssue_domain_target_missing: 'The target class was not found in the CMDBuild catalog',
+      runtimeCacheIssue_domain_inheritance_unconfirmed: 'Could not verify class inheritance for this domain',
+      runtimeCacheIssue_domain_endpoint_disabled: 'The class is disabled for this domain',
+      runtimeCacheIssue_domain_direction_mismatch: 'The relationship direction does not match the selected classes',
+      runtimeCacheIssue_domain_metadata_invalid: 'CMDBuild returned invalid metadata for this domain',
       runtimeCachePaged: 'Pages use the prepared table without reading the cards again. When the report opens, the table may be loaded from the cache.',
       pageCacheRows: 'Table',
       pageCacheOptions: 'Options',
@@ -12876,7 +12887,7 @@ function dynamicPagesClientScript() {
       cacheAllowManualRefresh: 'Разрешить ручное обновление',
       cacheApply: 'Применить настройки кэша',
       cacheApplied: 'Настройки кэша применены к Spec JSON.',
-      cacheSharedAccessHelp: 'В режимах «{permissions}» и «{visibility}» проверяются права на классы, поля и домены отчёта. Пользователи с одинаковыми подтверждёнными правами используют общий кэш независимо от роли.',
+      cacheSharedAccessHelp: 'При одинаковых правах на классы, поля и домены отчёта кэш общий независимо от роли. При проверке по классам в режиме «{permissions}» активное поле без признака чтения наследует право класса. В режиме «{visibility}» нужно явное разрешение на чтение поля.',
       cachePrivateUserHelp: 'Персональный кэш хранит результаты отдельно для каждого пользователя CMDBuild.',
       deleteTemplate: 'Удалить',
       deleteTemplateConfirm: 'Удалить шаблон {code}?',
@@ -13956,6 +13967,17 @@ function dynamicPagesClientScript() {
       runtimeCacheReasonRelationRecheck: 'Связи перечитываются под текущей сессией; готовый отчёт не переиспользуется.',
       runtimeCacheReasonSourceRestriction: 'Для проверки доступа к кэшу результата нужна выборка без фильтра, которую шаблон запрещает.',
       runtimeCacheReasonAccess: 'Не удалось подтвердить доступ к данным из кэша результата.',
+      runtimeCacheIssue_missing_read: 'CMDBuild не передал _can_read',
+      runtimeCacheIssue_invalid_read: 'CMDBuild передал некорректное значение _can_read',
+      runtimeCacheIssue_missing_active: 'CMDBuild не передал active',
+      runtimeCacheIssue_invalid_active: 'CMDBuild передал некорректное значение active',
+      runtimeCacheIssue_invalid_permissions: 'CMDBuild передал некорректный объект permissions',
+      runtimeCacheIssue_domain_root_missing: 'Корневой класс не найден в каталоге CMDBuild',
+      runtimeCacheIssue_domain_target_missing: 'Целевой класс не найден в каталоге CMDBuild',
+      runtimeCacheIssue_domain_inheritance_unconfirmed: 'Не удалось подтвердить наследование классов для этого домена',
+      runtimeCacheIssue_domain_endpoint_disabled: 'Класс отключён для этого домена',
+      runtimeCacheIssue_domain_direction_mismatch: 'Направление связи не соответствует выбранным классам',
+      runtimeCacheIssue_domain_metadata_invalid: 'CMDBuild передал некорректные метаданные домена',
       runtimeCachePaged: 'Страницы берутся из подготовленной таблицы без повторного чтения карточек. При открытии отчёта таблица может быть загружена из кэша.',
       pageCacheRows: 'Таблица',
       pageCacheOptions: 'Варианты',
@@ -24662,7 +24684,12 @@ function dynamicPagesClientScript() {
   }
 
   function visualizationLookupColumns(spec, tableName, columns, missing) {
-    var origins = reportLookupOrigins(spec);
+    var origins = reportLookupOrigins(spec, function (alias) {
+      var closed = reportClosedOutputFields(spec, alias);
+      if (closed) return closed;
+      viewLargeFieldMetadata(spec, alias).missing.forEach(function (name) { missing.add(name); });
+      return viewLargeMaterializedFields(spec, alias, missing).keys();
+    });
     var root = (spec.steps || []).some(function (step) { return step?.as === tableName; })
       ? tableName : viewComposerSourceAliasForTable(spec, tableName);
     return columns.filter(function (column) {
@@ -30239,6 +30266,67 @@ function dynamicPagesClientScript() {
     return scope === 'endpoint' ? t('runtimeCacheSharedResult') : scope === 'per-user' ? t('runtimeCachePrivateResult') : '';
   }
 
+  function runtimeCacheModeLabel(mode) {
+    if (mode === 'permissionOnly') return t('cachePermissionOnly');
+    if (mode === 'visibilityHash') return t('cacheVisibilityHash');
+    if (mode === 'privateUser') return t('cachePrivateUser');
+    return '';
+  }
+
+  function runtimeCacheAccessIssueText(issue, configuredMode) {
+    var mode = runtimeCacheModeLabel(issue?.mode);
+    if (!mode || !['class', 'attribute', 'domain'].includes(issue.kind) || typeof issue.issue !== 'string') return '';
+    var key = 'runtimeCacheIssue_' + issue.issue;
+    if (!Object.hasOwn(I18N.en, key)) return '';
+    function identifier(value, field) {
+      if (typeof value !== 'string' || value.length > 128 || value.startsWith('__') ||
+          value === 'prototype' || Object.hasOwn(Object.prototype, value)) return '';
+      var pattern = field ? /^[\\p{L}_][\\p{L}\\p{N}_]*$/u : /^[A-Za-z][A-Za-z0-9_]*$/;
+      return pattern.test(value) ? value : '';
+    }
+    var name = identifier(issue.kind === 'domain' ? issue.domain : issue.className);
+    if (issue.kind === 'attribute') {
+      var field = identifier(issue.field, true);
+      name = field ? [name, field].filter(Boolean).join('.') : name && '(' + t('class') + ': ' + name + ')';
+    }
+    var target = [t(issue.kind), name].filter(Boolean).join(' ');
+    var details = [target + ': ' + t(key)];
+    if (issue.issue.startsWith('domain_')) {
+      if (issue.kind !== 'domain') return '';
+      var source = identifier(issue.sourceClass);
+      var destination = identifier(issue.targetClass);
+      var affected = identifier(issue.className);
+      var step = identifier(issue.stepAlias, true);
+      if (affected) details.push(t('class') + ': ' + affected);
+      if (source) details.push(t('relationSourceClass') + ': ' + source);
+      if (destination) details.push(t('relationTargetClass') + ': ' + destination);
+      if (step) details.push(t('traceStep') + ': ' + step);
+    }
+    return (issue.mode === configuredMode ? '' : t('cacheScopeMode') + ': ' + mode + '. ') + details.join('. ');
+  }
+
+  function runtimeDomainIssueText(info, configuredMode) {
+    var issue = info?.accessIssue;
+    var endpoint = issue?.kind === 'domain' && typeof issue.issue === 'string' && issue.issue.startsWith('domain_');
+    if (info?.reason && info.reason !== 'domain_endpoints_unconfirmed') return '';
+    if (!endpoint && !info?.reason) return '';
+    return (endpoint && runtimeCacheAccessIssueText(issue, configuredMode)) || t('pageCache_domain_endpoints_unconfirmed');
+  }
+
+  function runtimeCacheResultReason(info, configuredMode) {
+    var status = info.resultStatus || info.status;
+    if (info.reason === 'domain_endpoints_unconfirmed') {
+      return status === 'bypass' ? runtimeDomainIssueText(info, configuredMode) : '';
+    }
+    if (info.reason === 'metadata_permission_unconfirmed' || (!info.reason && info.accessIssue)) {
+      if (status !== 'bypass') return '';
+      return runtimeCacheAccessIssueText(info.accessIssue, configuredMode) || t('pageCache_metadata_permission_unconfirmed');
+    }
+    if (!info.reason || info.reason === status) return '';
+    var key = cacheEvidenceKey(info.reason);
+    return key === 'pageCache_unknown' ? '' : t(key);
+  }
+
   function runtimeCacheVolume(info) {
     var volume = [];
     if (Number.isSafeInteger(info.rows) && info.rows >= 0) volume.push(t('pageCacheRowCount', { count: info.rows.toLocaleString(state.language) }));
@@ -30253,13 +30341,16 @@ function dynamicPagesClientScript() {
     var statuses = tables.flatMap(function (item) {
       if (item.view.kind !== 'dynamic' || item.awaitingSelection) return [];
       var page = item.page || item.options;
-      if (item.keyed && !item.selection && !page) return [];
+      if (item.keyed && !item.selection && !page && !item.domainFailure) return [];
       var info = page?.pageCache;
       var title = tables.length > 1 ? item.table.title || item.table.name : t('pageCacheRows');
-      var prefix = item.page ? title : t('pageCacheOptions') + (tables.length > 1 ? ' (' + title + ')' : '');
-      if (!info) return page?.tableCache ? [] : [title + ': ' + t('pageCache_unknown')];
-      var details = [cacheEvidenceText(info.status, info.reason), runtimeCacheScopeLabel(info.scope), runtimeCacheVolume(info)];
-      var lines = [prefix + ': ' + details.filter(Boolean).join('. ')];
+      var optionsTitle = t('pageCacheOptions') + (tables.length > 1 ? ' (' + title + ')' : '');
+      var prefix = item.page ? title : optionsTitle;
+      var failure = item.domainFailure;
+      var lines = failure ? [(failure.op === 'options' ? optionsTitle : title) + ': ' + failure.text] : [];
+      if (!info) return page?.tableCache || lines.length ? lines : [title + ': ' + t('pageCache_unknown')];
+      var details = [cacheEvidenceText(info.status), runtimeCacheResultReason(info), runtimeCacheScopeLabel(info.scope), runtimeCacheVolume(info)];
+      lines.push(prefix + ': ' + details.filter(Boolean).join('. '));
       var timing = runtimeSourceTiming(info.sourceCreatedAt, info.sourceExpiresAt, now);
       if (info.sourceStatus || info.sourceReason || timing) lines.push(t('pageCacheSources') + ': ' +
         cacheEvidenceText(info.sourceStatus, info.sourceReason) + (timing ? '. ' + timing : ''));
@@ -30294,8 +30385,7 @@ function dynamicPagesClientScript() {
   function runtimeCacheTooltipHtml(cache, refreshText, expiresText, ageText, now) {
     var generated = cache.generatedAt || cache.publishedAt;
     var html = [];
-    var configured = { permissionOnly: 'cachePermissionOnly', privateUser: 'cachePrivateUser',
-      visibilityHash: 'cacheVisibilityHash', disabled: 'cacheDisabled' }[cache.configuredScopeMode];
+    var configured = cache.configuredScopeMode === 'disabled' ? t('cacheDisabled') : runtimeCacheModeLabel(cache.configuredScopeMode);
     var paged = cache.resultScopeReason === 'paged_viewer';
     var resultMode = cache.scope === 'disabled' || cache.scopeMode === 'disabled' || (cache.resultStatus || cache.status) === 'bypass'
       ? t('runtimeCacheNoResult')
@@ -30308,11 +30398,12 @@ function dynamicPagesClientScript() {
     function line(label, value) {
       html.push('<span>' + escapeHtml(t(label)) + ': ' + escapeHtml(value) + '</span>');
     }
-    if (typeof configured === 'string') line('runtimeCacheConfiguredMode', t(configured));
+    if (configured) line('runtimeCacheConfiguredMode', configured);
     if (paged) html.push('<span>' + escapeHtml(t('runtimeCachePaged')) + '</span>');
     if (!paged || cache.resultStatus) {
       if (resultMode) line('runtimeCacheResultMode', resultMode);
-      if (cache.reason && cacheEvidenceKey(cache.reason) !== 'pageCache_unknown') line('runtimeCacheReason', cacheEvidenceText(cache.reason));
+      var resultReason = runtimeCacheResultReason(cache, cache.configuredScopeMode);
+      if (resultReason) line('runtimeCacheReason', resultReason);
       else if (typeof reason === 'string') line('runtimeCacheReason', t(reason));
       var status = runtimeCacheStatusLabel(cache);
       if (status) line('runtimeCacheResultStatus', [status, runtimeCacheVolume(cache)].filter(Boolean).join('. '));
@@ -30794,6 +30885,8 @@ function dynamicPagesClientScript() {
     var diagrams = outputMode === 'tables' ? [] : visibleResultDiagrams(resultBody ? (resultBody.diagrams || []) : []);
     var cacheHtml = viewerHeader ? '' : renderRuntimeCacheControl(result);
     if (!result.ok) {
+      var domainFailure = viewerDomainFailureText(result, result.refreshId);
+      if (domainFailure) return renderRuntimeNotice(domainFailure, cacheHtml, 'error', result.refreshId);
       var reason = result.json && (result.json.reason || result.json.code);
       var message = errorText(result);
       if (reason === 'cmdbuild_session_invalid' || result.status === 401) message = t('runtimeSessionInvalid');
@@ -31755,6 +31848,9 @@ function dynamicPagesClientScript() {
     var previousVisual = getStoredVisualModel(spec, 'viewComposer');
     var previousOutputAlias = visibleRuntimeResultTables(spec.result.tables, spec, { composerOnly: true })[0]?.name
       || previousVisual?.output?.alias;
+    var previousView = spec.steps.find(function (step) {
+      return step?.type === 'enrichRows' && step.purpose === 'viewComposer' && step.as === previousOutputAlias;
+    });
     var declaredSources = new Map();
     if (Array.isArray(previousVisual?.sources)) previousVisual.sources.forEach(function (item) {
       if (item?.alias) declaredSources.set(item.alias, item);
@@ -31822,19 +31918,21 @@ function dynamicPagesClientScript() {
     else tablePresentation.hideTitle = true;
     var storedPresentation = getStoredVisualModel(spec, 'presentation');
     var storedSettings = storedPresentation?.presentation || storedPresentation;
-    // On the first Final data edit the source table becomes a view. Keep only
-    // visible columns, never an extra technical projection used for filtering.
-    function lookupFor(alias) {
-      var local = spec.result.tables.find(function (item) { return item?.name === alias; });
-      var named = (spec.result.presentation || storedSettings)?.tables?.find?.(function (item) { return item?.name === alias; });
-      return local?.presentation?.lookupDisplay ?? named?.lookupDisplay;
-    }
-    var previousLookup = lookupFor(outputAlias);
-    if (!previousLookup && !previousOutputAlias) previousLookup = lookupFor(model.sourceAlias);
-    var lookupColumns = fields.filter(function (field) { return previousLookup?.[field] === 'fullPath'; });
+    // Read the original table before alias normalization. A reused output name
+    // does not identify the same field after changing the source or its path.
+    var lookupAlias = previousOutputAlias || model.sourceAlias;
+    var originalTable = findResultTableByName(previousSpec, lookupAlias);
+    var originalNamed = (spec.result.presentation || storedSettings)?.tables?.find?.(function (item) { return item?.name === lookupAlias; });
+    var previousLookup = originalTable?.presentation?.lookupDisplay ?? originalNamed?.lookupDisplay;
+    var sameSource = !previousOutputAlias || (previousView?.from || previousVisual?.source?.alias) === model.sourceAlias;
+    var previousPaths = new Map(normalizePathColumnSpecs(previousView?.columns).map(function (column) { return [column.as, column.path]; }));
+    var lookupColumns = fields.filter(function (field) {
+      return sameSource && (!previousPaths.has(field) || previousPaths.get(field) === field) &&
+        (previousLookup?.[field] === 'fullPath' || previousLookup?.[field] === 'leaf');
+    });
     delete tablePresentation.lookupDisplay;
     if (lookupColumns.length) {
-      tablePresentation.lookupDisplay = Object.fromEntries(lookupColumns.map(function (field) { return [field, 'fullPath']; }));
+      tablePresentation.lookupDisplay = Object.fromEntries(lookupColumns.map(function (field) { return [field, previousLookup[field]]; }));
       spec.result.presentation ||= {};
       spec.result.presentation.tables ||= [];
     }
@@ -39664,6 +39762,15 @@ function dynamicPagesClientScript() {
     return rows;
   }
 
+  function viewerDomainFailureText(response, refreshId) {
+    if (response?.status !== 422 || (response.json?.reason || response.json?.code) !== 'report_class_access_unconfirmed') return '';
+    var access = response.json.diagnostics?.classAccess;
+    var detail = runtimeDomainIssueText(access, access?.accessIssue?.mode);
+    if (!detail) return '';
+    var id = response.requestId;
+    return detail + '.' + (id && id !== refreshId ? ' ' + t('runtimeRequestId') + ': ' + id + '.' : '');
+  }
+
   function viewerFailureDetail(response, error, id) {
     var reason = viewerRefreshFailureReason(response, error);
     var detail = reason === 'request_timeout'
@@ -39677,6 +39784,10 @@ function dynamicPagesClientScript() {
   function largeTableRequest(item, op, offset, order) {
     if (item.awaitingSelection && op !== 'options') return;
     largeTableStop(item, op);
+    if (item.domainFailure?.op === op) {
+      item.domainFailure = null;
+      updatePagedRuntimeCacheTiming(Date.now());
+    }
     var picker = op === 'options';
     var destination = item.node;
     var status = picker ? '[data-large-option-status]' : '[data-large-status]';
@@ -39717,21 +39828,30 @@ function dynamicPagesClientScript() {
         result && result.status === 401 ? t('runtimeSessionInvalid') : reason === 'data_access_denied' ? t('runtimeDataAccessDenied') :
         result && result.status === 403 ? t('runtimeTemplateAccessDenied') : t('largeTableError'));
       var id = result?.requestId || error?.requestId || error?.diagnostic?.clientRequestId;
-      message += message === t('largeTableError') ? viewerFailureDetail(result, error, id) :
-        id ? ' ' + t('runtimeRequestId') + ': ' + id + '.' : '';
+      var domainFailure = item.view.kind === 'dynamic' && viewerDomainFailureText(result);
+      if (domainFailure) {
+        message = t('largeTableError') + ' ' + domainFailure;
+      } else {
+        message += message === t('largeTableError') ? viewerFailureDetail(result, error, id) :
+          id ? ' ' + t('runtimeRequestId') + ': ' + id + '.' : '';
+      }
       if ((!picker && conflict) || (picker && item.restoringSelection)) {
         // Recovery clears the old grid; reopening should retry the requested sort.
         if (order) Object.assign(item, order);
         showLargeTableRecovery(item, message, recoverViewFocus);
-        return;
+      } else {
+        statusNode.setAttribute('role', 'alert');
+        statusNode.textContent = message;
+        var target = picker ? item.node.querySelector('[data-large-option-pager]') : destination.querySelector('[data-large-message-action]');
+        item.retry[op] = { offset: offset, order: order };
+        var action = conflict ? (item.view.kind === 'public' ? 'reload' : 'reopen') : op + '-retry';
+        var label = conflict ? (item.view.kind === 'public' ? 'snapshotReload' : 'largeTableReopen') : 'largeTableRetry';
+        target.innerHTML = largeTableButton(action, label, escapeHtml(t(label)));
       }
-      statusNode.setAttribute('role', 'alert');
-      statusNode.textContent = message;
-      var target = picker ? item.node.querySelector('[data-large-option-pager]') : destination.querySelector('[data-large-message-action]');
-      item.retry[op] = { offset: offset, order: order };
-      var action = conflict ? (item.view.kind === 'public' ? 'reload' : 'reopen') : op + '-retry';
-      var label = conflict ? (item.view.kind === 'public' ? 'snapshotReload' : 'largeTableReopen') : 'largeTableRetry';
-      target.innerHTML = largeTableButton(action, label, escapeHtml(t(label)));
+      if (domainFailure) {
+        item.domainFailure = { op: op, text: domainFailure };
+        updatePagedRuntimeCacheTiming(Date.now());
+      }
     }
     return requestViewerTablePage(item, op, params, function (query) {
       if (!active()) throw viewerRefreshCancelled();
@@ -39831,6 +39951,7 @@ function dynamicPagesClientScript() {
 
   function resetLargeTableRows(item, keepCsv) {
     largeTableStop(item, 'rows');
+    item.domainFailure = null;
     item.page = null;
     if (item.csvButton) {
       if (!keepCsv && !item.csvCancelledByRefresh && !cancelPagedCsv(item)) {
@@ -40676,10 +40797,18 @@ function dynamicPagesClientScript() {
     } else {
       syncViewerCsvRefresh();
       app.querySelector('[data-runtime-refresh-notice]')?.remove();
+      app.querySelector('[data-runtime-refresh-domain-error]')?.remove();
       refreshRuntimeCountdown();
     }
-    function keepDisplayedResult(message, failed, id) {
+    function keepDisplayedResult(message, failed, id, domainFailure) {
       syncViewerCsvRefresh();
+      if (domainFailure) {
+        message += ' ' + domainFailure;
+        var line = document.createElement('span');
+        line.setAttribute('data-runtime-refresh-domain-error', '');
+        line.textContent = t('runtimeRefresh') + ': ' + domainFailure;
+        app.querySelector('[data-runtime-cache-tooltip]')?.prepend(line);
+      }
       showViewerRefreshNotice(message, failed, id);
       refreshRuntimeCountdown();
     }
@@ -40738,8 +40867,9 @@ function dynamicPagesClientScript() {
       if (refresh && ![404, 410].includes(result.status) &&
           (!result.ok || result.json?.success !== true || cache?.status !== 'refresh' || !hasResult)) {
         finishRefresh();
-        var summary = reportLimitSummary(result.diagnostic);
-        keepDisplayedResult(t('runtimeCacheRefreshUnavailable') + (summary ? ' ' + summary : ''), true, attempt.id);
+        var domainFailure = viewerDomainFailureText(result, attempt.id);
+        var summary = !domainFailure && reportLimitSummary(result.diagnostic);
+        keepDisplayedResult(t('runtimeCacheRefreshUnavailable') + (summary ? ' ' + summary : ''), true, attempt.id, domainFailure);
         return reportViewerRefresh(attempt, 'display_preserved', viewerRefreshFailureReason(result));
       }
       var prepared;
@@ -40779,8 +40909,10 @@ function dynamicPagesClientScript() {
         var message = cancelled ? 'runtimeRefreshCancelled' : rendering ? 'runtimeRefreshRenderFailed' :
           attempt.phase === 'run' ? 'runtimeCacheRefreshUnavailable' : 'runtimeRefreshChildrenFailed';
         var unconfirmed = rendering && displayBefore !== app.firstElementChild;
-        var detail = cancelled || rendering ? '' : viewerFailureDetail(response, error, attempt.phase === 'run' ? '' : attempt.httpRequestId);
-        keepDisplayedResult(t(message) + detail, true, attempt.id);
+        var domainFailure = !cancelled && !rendering && viewerDomainFailureText(response, attempt.id);
+        var detail = cancelled || rendering || domainFailure ? '' :
+          viewerFailureDetail(response, error, attempt.phase === 'run' ? '' : attempt.httpRequestId);
+        keepDisplayedResult(t(message) + detail, true, attempt.id, domainFailure);
         reportViewerRefresh(attempt, cancelled ? 'cancelled' : unconfirmed ? 'display_unconfirmed' : 'display_preserved', cancelled ? 'none' : reason);
         return;
       }
@@ -45616,8 +45748,8 @@ function runtimeUserCacheScope(sessionData, permissionSensitive = false) {
 const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 2;
 const REPORT_CLASS_ACCESS_CACHE = (process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE ?? '1') === '1';
-const REPORT_CLASS_ACCESS_POLICY = 5;
-const REPORT_RUNTIME_RESULT_VERSION = 8;
+const REPORT_CLASS_ACCESS_POLICY = 6;
+const REPORT_RUNTIME_RESULT_VERSION = 10;
 
 function reportCacheTenantConfirmed(sessionData) {
   const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
@@ -45724,13 +45856,14 @@ export function createVerifiedSourceCache(authToken, root, template, sessionData
   const privateUser = cacheConfig.scopeMode === 'privateUser';
   const perUser = privateUser || cacheConfig.shareMode === 'user';
   const ttlMs = Math.min(cacheConfig.ttlSeconds * 1000, VERIFIED_SOURCE_RETENTION_MS);
-  const access = privateUser ? null : reportSourceAccess(proof);
+  const relationAccess = reportSourceAccess(proof);
+  const access = privateUser ? null : relationAccess;
   const confirmed = session && reportCacheTenantConfirmed(sessionData) && (!perUser || session.userId || session.username) &&
     (privateUser || access) && Number.isSafeInteger(ttlMs) && ttlMs > 0 && Number.isSafeInteger(refreshOrder) && refreshOrder >= 0;
   // Never bind an attested source to the role, report, result parameters or the consuming report's TTL.
   const owner = privateUser ? [sha256Hex(authToken), runtimeUserCacheScope(sessionData), sessionData?.rolePrivileges || {}, session?.multigroup]
     : perUser ? [session?.userId, session?.username] : null;
-  const scope = hashJson(['verified-source-v1', root, reportClassAccessContext(sessionData), owner, templateEpoch]);
+  const scope = hashJson(['verified-source-v2', root, reportClassAccessContext(sessionData), owner, templateEpoch]);
   const refs = new Map();
   return {
     scope, ttlMs, expiresAt: Infinity, namespace: VERIFIED_SOURCE_NAMESPACE, refs, reads: new Set(),
@@ -45738,10 +45871,8 @@ export function createVerifiedSourceCache(authToken, root, template, sessionData
     command: (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt }),
     verified: {
       scope, refs, deadlineAt, refresh, refreshOrder,
-      access, privateUser, perUser, confirmed: Boolean(confirmed),
-      lookupScope: hashJson(runtimeUserCacheScope(sessionData, true)),
-      stepDomains: new Map((proof?.executionSpec?.steps || []).filter((step) => step.type === 'expandRelations' && step.domain)
-        .map((step) => [step.as, normalizeStringList(step.domain)]))
+      access, relationAccess, privateUser, perUser, confirmed: Boolean(confirmed),
+      lookupScope: hashJson(runtimeUserCacheScope(sessionData, true))
     }
   };
 }
@@ -46884,19 +47015,39 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
     if (await runtimeD2ExecutableAttested(workflowSpec, diagram, spec)) verifiedDiagrams.add(diagram);
   }
   const metadata = new Map();
-  const prove = (scoped) => prepareReportClassAccess({
-    spec: scoped, params: applyTemplateParamDefaults(scoped, inputParams), mode,
-    maxClasses: REPORT_EXECUTION_CAPS.maxClassesMax, maxDomains: REPORT_EXECUTION_CAPS.maxDomainsMax,
-    assertDeadline: request.assertDeadline,
-    allowReportCalls: executionOptions.allowReportCalls === true,
-    verifiedD2: (scoped.result?.diagrams || []).every((item) => verifiedDiagrams.has(item)),
-    request(path) {
-      // The proof distinguishes an explicit denial from missing metadata.
-      // Its requests still consume the execution budget.
-      if (!metadata.has(path)) metadata.set(path, request(path, { advisory: true }));
-      return metadata.get(path);
+  const prove = async (scoped) => {
+    const diagnostics = {};
+    const result = await prepareReportClassAccess({
+      spec: scoped, params: applyTemplateParamDefaults(scoped, inputParams), mode, diagnostics,
+      requireExplicitFieldRead: !enabled || config.scopeMode !== 'permissionOnly',
+      maxClasses: REPORT_EXECUTION_CAPS.maxClassesMax, maxDomains: REPORT_EXECUTION_CAPS.maxDomainsMax,
+      assertDeadline: request.assertDeadline,
+      allowReportCalls: executionOptions.allowReportCalls === true,
+      verifiedD2: (scoped.result?.diagrams || []).every((item) => verifiedDiagrams.has(item)),
+      request(path) {
+        // The proof distinguishes an explicit denial from missing metadata.
+        // Its requests still consume the execution budget.
+        if (!metadata.has(path)) metadata.set(path, request(path, { advisory: true }));
+        return metadata.get(path);
+      }
+    });
+    if (result.ok) return result;
+    const failure = { ...result, dependencyCounts: diagnostics.dependencies };
+    if (result.denied && diagnostics.accessIssue?.issue === 'domain_access_denied') {
+      failure.accessIssue = { mode: config.scopeMode, kind: 'domain', issue: 'domain_access_denied' };
+    } else if (!result.denied && ['metadata_permission_unconfirmed', 'domain_endpoints_unconfirmed'].includes(result.reason) &&
+        diagnostics.accessIssue) {
+      const { kind, issue } = diagnostics.accessIssue;
+      failure.accessIssue = { mode: config.scopeMode, kind, issue };
+      for (const key of ['className', 'domain', 'field', 'sourceClass', 'targetClass', 'stepAlias', 'direction', 'side']) {
+        const name = diagnostics.accessIssue[key];
+        if (typeof name === 'string' && /^[\p{L}_][\p{L}\p{N}_]{0,127}$/u.test(name) &&
+            !name.startsWith('__') && name !== 'prototype' && !Object.hasOwn(Object.prototype, name) &&
+            safeReportDiagnosticLabel(name, authToken) === name) failure.accessIssue[key] = name;
+      }
     }
-  });
+    return failure;
+  };
   let proof = await prove(spec);
   if (!proof.ok && !executionOptions.disallowPartialReport && mode === 'visibilityHash' && tables.length + diagrams.length > 1) {
     const canOmit = (candidate) => candidate.denied || [
@@ -46937,7 +47088,15 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
           partial ||= candidate.partial;
           hashes.push([kind, index, candidate.shapeHash]);
           for (const [name, ...shape] of candidate.sourceAccess.classShape) dependencies.classes.set(name, [name, ...shape]);
-          for (const [name, ...shape] of candidate.sourceAccess.domainShape) dependencies.domains.set(name, [name, ...shape]);
+          for (const entry of candidate.sourceAccess.domainShape) {
+            const [name] = entry;
+            const previous = dependencies.domains.get(name);
+            if (!previous) dependencies.domains.set(name, entry);
+            else for (const side of [1, 2]) {
+              if (previous[side][0] !== entry[side][0]) compatible = false;
+              previous[side][1] = [...new Set([...previous[side][1], ...entry[side][1]])].sort();
+            }
+          }
           for (const field of candidate.fields) {
             const key = JSON.stringify(field.slice(0, 2));
             if (!dependencies.fields.has(key) || field[3]) dependencies.fields.set(key, field);
@@ -46967,11 +47126,27 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
     }
   }
   countCacheDecision(proof.ok ? 'accessConfirmed' : proof.denied ? 'accessDenied' : 'accessUnconfirmed');
+  const decisions = requestContext.getStore()?.cacheDecisions;
+  if (decisions && (!decisions.classAccess || !proof.ok)) {
+    decisions.classAccess = {
+      mode: config.scopeMode, dependencies: proof.ok ? reportDependencyCounts(proof) : proof.dependencyCounts,
+      ...(proof.ok ? {} : { reason: proof.reason, accessIssue: proof.accessIssue })
+    };
+  }
   if (!proof.ok) {
-    logInfo('runtime.class_access_unconfirmed', { requestId: currentRequestId(), reason: proof.reason, denied: Boolean(proof.denied) });
+    logInfo('runtime.class_access_unconfirmed', { requestId: currentRequestId(), reason: proof.reason,
+      issue: proof.accessIssue?.issue, denied: Boolean(proof.denied) });
     if (proof.denied) throw Object.assign(new Error('CMDBuild report dependency access denied.'), { cmdbuildStatus: 403 });
   }
   return proof.ok ? { ...proof, partial: Boolean(proof.partial || Object.keys(proof.hiddenColumnsByTable || {}).length) } : proof;
+}
+
+function reportClassAccessError(proof, message = 'Report dependencies could not be verified under the class access policy.') {
+  const error = snapshotStoreError('report_class_access_unconfirmed', message, 422);
+  if (proof?.accessIssue && !proof.denied) {
+    error.reportClassAccess = { reason: proof.reason, accessIssue: proof.accessIssue, dependencies: proof.dependencyCounts };
+  }
+  return error;
 }
 
 function reportClassAccessNotice(proof) {
@@ -46984,7 +47159,7 @@ function reportClassAccessNotice(proof) {
 async function assertSameReportClassAccess(authToken, spec, params, options, proof) {
   const current = await getReportClassAccess(authToken, spec, params, options);
   if (!current?.ok) {
-    throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependency permissions could not be rechecked.', 422);
+    throw reportClassAccessError(current, 'Report dependency permissions could not be rechecked.');
   }
   if (current.shapeHash !== proof.shapeHash) {
     throw snapshotStoreError('report_class_access_changed', 'Report dependency permissions changed during execution. Run the report again.', 409);
@@ -46996,7 +47171,7 @@ async function executeCheckedComposedReport(authToken, scope, params, options, e
     maxRestCalls: options.maxRestCallsMax || options.maxRestCalls };
   const proof = await getReportClassAccess(authToken, scope, params, { ...proofOptions, restBudget: { calls: 0 } });
   if (proof && !proof.ok) {
-    throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
+    throw reportClassAccessError(proof);
   }
   const owner = options.reportFunctions;
   let composedD2Cache;
@@ -47124,7 +47299,8 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   };
   if (canExecuteWithoutProof(classAccess, configuredCache)) {
     const { ack, viewEvidence } = await sessionView();
-    const cache = unverifiedRuntimeMetadata(configuredCache, classAccess.reason);
+    const cache = { ...unverifiedRuntimeMetadata(configuredCache, classAccess.reason),
+      dependencies: classAccess.dependencyCounts, accessIssue: classAccess.accessIssue };
     if (ack?.status === 'refresh-wait') return { result: null, cache: { ...cache, ...ack } };
     const result = await executeTemplateSpec(authToken, template.spec, params, {
       ...executionOptions, selectionPlan, strictDataReads: true, reportSourceCache: null,
@@ -47137,7 +47313,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     return { result, viewEvidence, cache: { ...cache, ...ack, ...(forceRefreshRequested ? { status: 'force-refresh' } : {}) } };
   }
   if (classAccess && !classAccess.ok) {
-    throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
+    throw reportClassAccessError(classAccess);
   }
   const tenantUnconfirmed = configuredCache.enabled && configuredCache.shareMode === 'endpoint' && !reportCacheTenantConfirmed(sessionData);
   if (options.cacheDisabled || templateEpoch === null || tenantUnconfirmed) {
@@ -63003,10 +63179,10 @@ async function executePagedViewerPart(authToken, scope, inputParams, options, vi
     await assertPagedViewerGeneration(access, options);
     const cacheReason = ['unsupported_plan', 'metadata_permission_unconfirmed', 'metadata_unconfirmed'].includes(proof.reason)
       ? proof.reason : 'access';
-    return { value, access, status: 'bypass', cacheReason };
+    return { value, access, status: 'bypass', cacheReason, accessIssue: proof.accessIssue, dependencyCounts: proof.dependencyCounts };
   }
   if (!proof.ok) {
-    throw snapshotStoreError('report_class_access_unconfirmed', 'Report dependencies could not be verified under the class access policy.', 422);
+    throw reportClassAccessError(proof);
   }
   return executeVerifiedResult(authToken, scope, params, options, viewer, part, proof, execute, complete);
 }
@@ -63065,7 +63241,7 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
     });
     if (sources) sources.pageMetrics = options.pageMetrics;
     // A memory-only result still needs to veto storage when lookup paths are incomplete.
-    const reportResultState = sources || {};
+    const reportResultState = sources || { relationAccess: reportSourceAccess(proof) };
     const prepared = await execute(proof.executionSpec || scope, {
       ...options, strictDataReads: true, reportSourceCache: sources || null, reportResultState
     });
@@ -63096,10 +63272,13 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
   };
   const outcome = key ? await withCacheFlight({ ...storage, read, build }) : await build();
   const { entry, status } = outcome;
-  const dependencyCounts = { classes: proof.dependencies?.classes?.length ?? 0, domains: proof.dependencies?.domains?.length ?? 0,
-    fields: proof.fieldCount ?? 0 };
+  const dependencyCounts = reportDependencyCounts(proof);
   return { ...outcome, ...entry, access: { ...access, verifiedRefs: entry.refs, expiresAt: entry.expiresAt }, keyParts, proof, dependencyCounts,
     tableCache: status !== 'bypass' ? pagedTableCacheTiming(entry) : undefined };
+}
+
+function reportDependencyCounts(proof) {
+  return { classes: proof.dependencies.classes.length, domains: proof.dependencies.domains.length, fields: proof.fieldCount };
 }
 
 function pageCacheMetadata(outcome) {
@@ -63115,6 +63294,10 @@ function pageCacheEvidence(outcome, viewer, sources) {
   if (outcome.status === 'hit') return { ...metadata, status: 'hit', sourceStatus: 'not_read' };
   const reason = outcome.cacheReason || (viewer.noCache || !viewer.cacheConfig.enabled ? 'disabled' : 'source_only');
   const page = outcome.tableCache ? { status: 'built' } : { status: 'bypass', reason };
+  if (outcome.accessIssue) {
+    return { ...page, accessIssue: outcome.accessIssue, dependencies: outcome.dependencyCounts,
+      sourceStatus: 'bypass', sourceReason: 'access' };
+  }
   if (sources?.reads.size) {
     page.sourceStatus = sources.reads.size > 1 ? 'mixed' : [...sources.reads][0];
     if (Number.isFinite(sources.expiresAt)) page.sourceExpiresAt = new Date(sources.expiresAt).toISOString();
@@ -63603,6 +63786,7 @@ function safeReportDiagnosticLabel(value, authToken) {
 function reportLimitErrorDetails(error, denied, authToken) {
   if (denied) return {};
   const selector = error.selectorOwner ? { selectorOwner: error.selectorOwner } : {};
+  if (error.reportClassAccess) selector.classAccess = error.reportClassAccess;
   if (error.reportRefreshStorage?.phase) selector.runtimeStorage = error.reportRefreshStorage;
   if (error.reportCall) selector.reportCall = {
     ...error.reportCall,
@@ -68791,7 +68975,7 @@ function resultTableSourceStep(spec, tableName) {
 
 // Shared by Designer and execution: follow aliases back to the actual card
 // field. In a match the right-hand lookup is not an attribute of the left card.
-function reportLookupOrigins(spec) {
+function reportLookupOrigins(spec, columnsFor) {
   const steps = new Map((spec.steps || []).filter(Boolean).map((step) => [step.as, step]));
   const projections = new Map();
   const resolved = new Map();
@@ -68815,8 +68999,38 @@ function reportLookupOrigins(spec) {
       return trace(item.source === 'right' ? composeRightAlias(step) : step.from, item.column, '');
     }
     if (step.type === 'matchRows' || step.type === 'joinRows') {
-      const prefix = step.rightPrefix || (step.type === 'matchRows' ? step.with + '_' : 'Right_');
-      if (field.startsWith(prefix)) return trace(step.with, field.slice(prefix.length), classColumn && prefix + classColumn);
+      if (!columnsFor) {
+        // Before execution, retain card labels for every possible source of the output field.
+        const candidates = new Set(trace(step.from, field));
+        const prefix = step.rightPrefix || (step.type === 'matchRows' ? step.with + '_' : 'Right_');
+        const names = step.type === 'joinRows' ? [field] : [];
+        if (field.startsWith(prefix)) {
+          const name = field.slice(prefix.length);
+          names.push(name);
+          if (step.type === 'matchRows') names.push(name.replace(/_\d+$/, ''));
+        }
+        for (const name of names) for (const item of trace(step.with, name)) candidates.add(item);
+        return [...candidates];
+      }
+      if (!projections.has(alias)) {
+        const left = Array.from(columnsFor(step.from));
+        const right = Array.from(columnsFor(step.with));
+        let projection;
+        try {
+          projection = step.type === 'matchRows' ? buildMatchRowsColumnMapping(left, right, step)
+            : buildRightColumnMapping(left, right, normalizeRowOperationKeys(step), step);
+        } catch { return []; }
+        projections.set(alias, {
+          sources: new Map(projection.mapping.map(({ target, source }) => [target, source])),
+          targets: new Map(projection.mapping.map(({ source, target }) => [source, target]))
+        });
+      }
+      const { sources, targets } = projections.get(alias);
+      if (!sources.has(field)) return trace(step.from, field, classColumn);
+      return trace(step.with, sources.get(field)).map((origin) => {
+        const target = targets.get(origin.classColumn);
+        return { ...origin, classColumn: target ? classColumn.replace(/Class$/, target) : '' };
+      });
     }
     if (step.type === 'unionRows') {
       if (!projections.has(alias)) {
@@ -68983,7 +69197,7 @@ async function normalizeFinalTableRows(cmdbuildExecRequest, spec, table, rows, c
   const fullPaths = new Map();
   for (const column of columns) {
     if (lookupDisplay?.[column] !== 'fullPath') continue;
-    const origins = pathCache.origins ||= reportLookupOrigins(spec);
+    const origins = pathCache.origins ||= reportLookupOrigins(spec, pathCache.columnsFor);
     fullPaths.set(column, origins(table.name, column).map(({ step, path, classColumn }) => ({
       path, classColumn,
       classNames: step.type === 'expandRelations'
@@ -69640,7 +69854,7 @@ async function resolveCardPathValueEntries(cmdbuildExecRequest, pathCache, class
     const rest = domainMatch[3] || 'Code';
     const sourceId = card && card._id !== undefined && card._id !== null ? String(card._id) : '';
     if (!sourceId) return [];
-    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName);
+    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName, targetClass);
     const entries = [];
     for (const relation of relations) {
       if (relationDomainName(relation).toLowerCase() !== domainName.toLowerCase()) continue;
@@ -69959,11 +70173,16 @@ function recordIncompleteRelationRead(request, response, items, limit, requested
   return incomplete;
 }
 
-function verifiedRelationRows(rows, className, id, projection) {
+function relationReadDenied(row) {
+  return row?._can_read === false || row?.permissions?._can_read === false ||
+    row?.canRead === false || row?.permissions?.canRead === false;
+}
+
+function verifiedRelationRows(rows, className, id, projection, checkRead = true) {
   const ids = new Set();
   return rows.every((row) => {
     const relationId = sourceFilterId(row?._id);
-    if (!relationId || ids.has(relationId) || row._can_read === false || row.permissions?._can_read === false) return false;
+    if (!relationId || ids.has(relationId) || (checkRead && relationReadDenied(row))) return false;
     ids.add(relationId);
     const domain = relationDomainName(row);
     const source = relationSourceEndpoint(row);
@@ -69974,9 +70193,9 @@ function verifiedRelationRows(rows, className, id, projection) {
   });
 }
 
-function projectExecutionRelation(row) {
-  const source = relationSourceEndpoint(row);
-  const target = relationDestinationEndpoint(row);
+function projectExecutionRelation(row, projection) {
+  const source = projection ? projection.projectLabels(relationSourceEndpoint(row)) : relationSourceEndpoint(row);
+  const target = projection ? projection.projectLabels(relationDestinationEndpoint(row)) : relationDestinationEndpoint(row);
   return {
     _id: row._id, _domain: relationDomainName(row), _direction: relationDirection(row), _is_direct: row._is_direct,
     _sourceType: source.className, _sourceId: source.id, _sourceCode: source.code, _sourceDescription: source.description,
@@ -69984,32 +70203,79 @@ function projectExecutionRelation(row) {
   };
 }
 
-async function readExecutionRelations(request, className, id, readLimit, domainName, limit = request.maxRelationsPerCard) {
+function executionRelationAccess(request) {
+  return request.reportSourceCache?.verified?.relationAccess || request.reportResultState?.relationAccess;
+}
+
+async function readExecutionRelations(request, className, id, readLimit, limit, domains, targets, direction = 'both', exclusions) {
   const path = `/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}/relations?limit=${readLimit}`;
   const state = request.reportSourceCache;
-  if (!state?.verified) return request(path);
-  const domains = domainName ? [domainName] : request.sourceDomains?.();
-  const projection = relationSourceAccess(state.verified.access, className, domains);
-  const maximum = Math.min(limit ?? readLimit, readLimit, REPORT_SOURCE_CACHE_MAX_ROWS);
+  const access = executionRelationAccess(request);
+  const projection = relationSourceAccess(access, className, domains);
+  const domainFilter = new Set(domains.map((name) => name.toLowerCase()));
+  // One reusable subset per proved domain and direction. The current step
+  // may consume fewer targets, but can never add a target outside the proof.
+  const matches = (row, shared = false) => {
+    const domain = relationDomainName(row);
+    if (domainFilter.size && !domainFilter.has(domain.toLowerCase())) return false;
+    const chosen = chooseRelatedEndpoint(row, className, id, direction);
+    if (!chosen || (access && chosen.sourceSide === 'unknown')) return false;
+    const target = chosen.relatedEndpoint.className;
+    if (!(shared && projection) && targets.size && !targets.has(target.toLowerCase())) return false;
+    const actual = relationDirection(row).toLowerCase();
+    const side = actual === 'direct' ? 'source' : actual === 'inverse' ? 'destination' : chosen.sourceSide;
+    if (access) return Boolean(projection?.permitsTarget(domain, target, side));
+    const excluded = exclusions?.get(domain.toLowerCase());
+    if (!excluded) return true;
+    const other = side === 'source' ? 'destination' : 'source';
+    return !excluded[side]?.has(className.toLowerCase()) && !excluded[other].has(target.toLowerCase());
+  };
+  const selectedRows = (rows) => {
+    const selected = rows.filter((row) => matches(row));
+    if (selected.some(relationReadDenied)) throw sharedReportProjectionDenied();
+    return selected;
+  };
+  const fromResponse = (response) => {
+    if (!response.ok) return response;
+    const rows = Array.isArray(response.json?.data) ? response.json.data : [];
+    const incomplete = recordIncompleteRelationRead(request, response, rows, limit, readLimit);
+    const selected = selectedRows(rows.slice(0, limit));
+    return { ok: true, relationCount: rows.length, incomplete,
+      rows: projection ? selected.map((row) => projectExecutionRelation(row, projection)) : selected };
+  };
+  if (!state?.verified) return fromResponse(await request(path));
+  const maximum = Math.min(limit, REPORT_SOURCE_CACHE_MAX_ROWS);
+  const identity = ['relations-v2', className, String(id), [...domainFilter].sort(), direction,
+    projection ? null : [...targets].sort()];
   let direct;
-  const accepts = (entry) => Array.isArray(entry?.rows) && entry.rows.length <= maximum &&
+  const accepts = (entry) => Array.isArray(entry?.rows) && Number.isSafeInteger(entry.total) &&
+    entry.rows.length <= entry.total && entry.total <= maximum &&
+    entry.rows.every((row) => matches(row, true)) &&
     verifiedRelationRows(entry.rows, className, id, projection);
-  const { value, cache } = await readVerifiedSource(request, state, ['relations', className, String(id)], projection,
+  const { value, cache } = await readVerifiedSource(request, state, identity, projection,
     async () => {
       direct = await request(path, { bypassSourceMemo: true, verifiedSourceRead: true });
       const page = selectionPageEvidence(direct, 0, readLimit, null);
-      const complete = !page.conflict && page.total === page.rows.length && page.total <= maximum &&
-        verifiedRelationRows(page.rows, className, id, projection);
-      return { value: { rows: complete ? page.rows.map(projectExecutionRelation) : null },
-        savedRestCalls: 1, reason: complete ? '' : 'incomplete_source' };
+      const complete = direct.ok && direct.json?.success !== false && !page.conflict &&
+        page.total === page.rows.length && page.total <= maximum &&
+        verifiedRelationRows(page.rows, className, id, null, false);
+      if (!complete) return { value: null, reason: 'incomplete_source' };
+      const subset = page.rows.filter((row) => matches(row, true));
+      // A denial on another step must not become a reusable negative result.
+      if (subset.some(relationReadDenied)) {
+        if (subset.some((row) => relationReadDenied(row) && matches(row))) throw sharedReportProjectionDenied();
+        return { value: null, reason: 'incomplete_source' };
+      }
+      const rows = subset.map((row) => projectExecutionRelation(row, projection));
+      return { value: { rows, total: page.total }, savedRestCalls: 1 };
     }, accepts);
   request.recordSharedRelationEvidence?.(cache);
-  if (direct) return direct;
-  return { ok: true, statusCode: 200, json: { data: value.rows, meta: { total: value.rows.length } } };
+  if (direct && !accepts(value)) return fromResponse(direct);
+  return { ok: true, relationCount: value.total, rows: selectedRows(value.rows) };
 }
 
-async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id, domainName) {
-  const key = `${className}:${id}`;
+async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id, domainName, targetClass) {
+  const key = JSON.stringify([className, id, domainName, targetClass]);
   if (pathCache.relations.has(key)) return pathCache.relations.get(key);
   const relationLimit = toPositiveInt(
     pathCache.maxRelationsPerCard,
@@ -70018,10 +70284,10 @@ async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, i
   );
   const relationLimitMax = pathCache.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard;
   const readLimit = Math.min(relationLimit + 1, relationLimitMax);
-  const response = await readExecutionRelations(cmdbuildExecRequest, className, id, readLimit, domainName, relationLimit);
-  const items = response.ok && Array.isArray(response.json && response.json.data) ? response.json.data : [];
-  if (response.ok && recordIncompleteRelationRead(cmdbuildExecRequest, response, items, relationLimit, readLimit)) pathCache.relationLimitReached = true;
-  const relations = items.slice(0, relationLimit);
+  const response = await readExecutionRelations(cmdbuildExecRequest, className, id, readLimit, relationLimit,
+    [domainName], new Set([targetClass.toLowerCase()]));
+  if (response.incomplete) pathCache.relationLimitReached = true;
+  const relations = response.rows || [];
   pathCache.relations.set(key, relations);
   return relations;
 }
@@ -70037,7 +70303,7 @@ async function resolveCardPathValues(cmdbuildExecRequest, pathCache, className, 
     const rest = domainMatch[3] || 'Code';
     const sourceId = card && card._id !== undefined && card._id !== null ? String(card._id) : '';
     if (!sourceId) return [];
-    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId);
+    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName, targetClass);
     const values = [];
     for (const relation of relations) {
       if (relationDomainName(relation).toLowerCase() !== domainName.toLowerCase()) continue;
@@ -71419,14 +71685,53 @@ async function buildRelationResultRow(cmdbuildExecRequest, pathCache, driverRow,
   return row;
 }
 
+// Drafts, static publications and uncached runs do not necessarily have a
+// class proof. Resolve exclusions once per domain, never once per card.
+async function executionDomainExclusions(request, domains, targets, direction) {
+  const exclusions = new Map();
+  for (const domain of new Set(domains)) {
+    validateCmdbuildIdentifier(domain, 'expandRelations domain');
+    const cache = request.domainExclusions ??= new Map();
+    if (!cache.has(domain)) {
+      const response = await request('/cmdbuild/services/rest/v3/domains/' + encodeURIComponent(domain));
+      const data = response.json?.data;
+      if (isPermissionDeniedStatus(response.statusCode) || relationReadDenied(data) || data?.active === false) {
+        throw sharedReportProjectionDenied();
+      }
+      const source = data?.disabledSourceDescendants ?? [];
+      const destination = data?.disabledDestinationDescendants ?? [];
+      if (!response.ok || response.json?.success === false || data?.name !== domain ||
+          ![source, destination].every((list) => Array.isArray(list) &&
+            list.every((name) => typeof name === 'string' && /^[A-Za-z][A-Za-z0-9_]*$/.test(name)))) {
+        throw reportClassAccessError({ reason: 'domain_endpoints_unconfirmed',
+          accessIssue: { kind: 'domain', issue: 'domain_metadata_invalid' } });
+      }
+      cache.set(domain, {
+        source: new Set(source.map((name) => name.toLowerCase())),
+        destination: new Set(destination.map((name) => name.toLowerCase()))
+      });
+    }
+    const disabled = cache.get(domain);
+    const side = ['source', 'direct'].includes(direction) ? 'destination' :
+      ['destination', 'inverse'].includes(direction) ? 'source' : null;
+    if (side && targets.size && [...targets].every((name) => disabled[side].has(name))) {
+      throw reportClassAccessError({ reason: 'domain_endpoints_unconfirmed',
+        accessIssue: { kind: 'domain', issue: 'domain_endpoint_disabled', side } });
+    }
+    exclusions.set(domain.toLowerCase(), disabled);
+  }
+  return exclusions;
+}
+
 async function executeExpandRelations(cmdbuildExecRequest, step, params, context, limits, restriction = null) {
   const driverRows = resolveRelationDriverRows(step, context, limits);
   const maxRows = limits.maxRows;
   const perCardLimit = toPositiveInt(limits.maxRelationsPerCard, 100, limits.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard);
   const domains = normalizeStringList(readStepOrParam(step, params, 'domain', 'domainParam'));
-  const domainFilter = new Set(domains.map((item) => item.toLowerCase()));
   const targetClassNames = normalizeStringList(readStepOrParam(step, params, 'targetClass', 'targetClassParam'));
   const targetClassFilter = new Set();
+  const requestedDirection = step.direction || 'both';
+  let exclusions;
   if (targetClassNames.length) {
     const classesCache = { loaded: false, classes: [], ok: false };
     const resolvedClassCache = new Map();
@@ -71441,8 +71746,15 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
       }
     }
     if (requireComplete && !targetClassFilter.size) return { columns: [], rows: [], truncated: false };
+    if (driverRows.length && domains.length && !executionRelationAccess(cmdbuildExecRequest)) {
+      const classes = classesCache.selectionCatalog?.items.values() || classesCache.classes;
+      for (const item of classes) {
+        if (!item.parent || !targetClassFilter.has(item.name.toLowerCase())) continue;
+        exclusions = await executionDomainExclusions(cmdbuildExecRequest, domains, targetClassFilter, requestedDirection);
+        break;
+      }
+    }
   }
-  const requestedDirection = step.direction || 'both';
   const fetchRelated = step.fetchRelated !== false;
   const distinct = Boolean(step.distinct);
   const relatedCardCache = new Map();
@@ -71459,7 +71771,7 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
   let relationLimitReached = false;
   let relationsRead = 0;
   const sourceRead = () => ({ mode: 'anchored', upstreamCount: relationsRead, localCount: rows.length,
-    ...(domainFilter.size || requestedDirection !== 'both' || targetClassFilter.size ? { reason: 'local_predicate' } : {}) });
+    ...(domains.length || requestedDirection !== 'both' || targetClassFilter.size ? { reason: 'local_predicate' } : {}) });
 
   for (const driverRow of driverRows) {
     const sourceClass = resolveRelationSourceClass(step, params, driverRow);
@@ -71472,22 +71784,19 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
     if (restriction && !reportTableRowMatches({ SourceId: sourceId }, restriction)) continue;
 
     const relationReadLimit = Math.min(perCardLimit + 1, limits.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard);
-    const relations = await readExecutionRelations(cmdbuildExecRequest, sourceClass, sourceId, relationReadLimit);
+    const relations = await readExecutionRelations(cmdbuildExecRequest, sourceClass, sourceId, relationReadLimit,
+      perCardLimit, domains, targetClassFilter, requestedDirection, exclusions);
     if (!relations.ok) {
       throw new Error(`CMDBuild relations request for ${sourceClass}/${sourceId} failed with status ${relations.statusCode}.`);
     }
 
-    const relationItems = Array.isArray(relations.json && relations.json.data) ? relations.json.data : [];
-    relationsRead += relationItems.length;
-    if (recordIncompleteRelationRead(cmdbuildExecRequest, relations, relationItems, perCardLimit, relationReadLimit)) relationLimitReached = true;
-    for (const relation of relationItems.slice(0, perCardLimit)) {
+    relationsRead += relations.relationCount;
+    if (relations.incomplete) relationLimitReached = true;
+    for (const relation of relations.rows) {
       const domain = relationDomainName(relation);
-      if (domainFilter.size && !domainFilter.has(domain.toLowerCase())) continue;
-
       const chosen = chooseRelatedEndpoint(relation, sourceClass, sourceId, requestedDirection);
       if (!chosen || !chosen.relatedEndpoint.className || !chosen.relatedEndpoint.id) continue;
       const relatedClass = chosen.relatedEndpoint.className;
-      if (targetClassFilter.size && !targetClassFilter.has(relatedClass.toLowerCase())) continue;
       validateCmdbuildIdentifier(relatedClass, 'expandRelations related class');
 
       const distinctKey = `${sourceClass}:${sourceId}:${domain}:${relatedClass}:${chosen.relatedEndpoint.id}`;
@@ -72601,7 +72910,6 @@ function createExecutionRequest(authToken, limits, options = {}) {
   request.reportSourceCache = options.reportSourceCache;
   request.reportResultState = options.reportResultState || options.reportSourceCache;
   request.maxRelationsPerCard = limits.maxRelationsPerCard;
-  request.sourceDomains = () => options.reportSourceCache?.verified?.stepDomains.get(options.activeStep?.()?.alias);
   request.requireSourceRestriction = options.requireSourceRestriction === true;
   let sharedRelationEvidence;
   request.recordSharedRelationEvidence = (evidence) => {
@@ -72982,7 +73290,7 @@ async function proveReportExportAccess(authToken, scope, params, options) {
   }
   if ((options.requireReportExportAccess || reportClassAccessEnabled(normalizeTemplateCacheConfig(scope))) &&
       (!proof?.ok || proof.unavailableBlocks)) {
-    throw snapshotStoreError('report_class_access_unconfirmed', 'The called report export permissions could not be verified.', 422);
+    throw reportClassAccessError(proof, 'The called report export permissions could not be verified.');
   }
   return proof;
 }
@@ -73185,7 +73493,8 @@ async function executeReportCall(authToken, step, parentParams, options) {
     details.cache = cached ? 'hit' : cache ? 'miss' : 'bypass';
     if (!data) {
       const execution = await executeSnapshotReportPhase(authToken, proof?.executionSpec || scope, params,
-        { ...childOptions, reportFunctionOutput: output, reportSourceCache: sourceCache }, reportLimitContext);
+        { ...childOptions, reportFunctionOutput: output, reportSourceCache: sourceCache,
+          reportResultState: sourceCache || { relationAccess: reportSourceAccess(proof) } }, reportLimitContext);
       data = execution.data;
       if (!data) {
         throw attachReportLimits(reportFunctionError('report_call_incomplete',
@@ -73628,7 +73937,9 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
   const defaultEmptyText = emptyResultTextFromSpec(spec);
   const defaultPermissionDeniedText = permissionDeniedTextFromSpec(spec);
   const resultTables = Array.isArray(spec.result && spec.result.tables) ? spec.result.tables : [];
-  const finalTableNormalizationCache = { attributes: new Map(), params: effectiveParams };
+  const finalTableNormalizationCache = {
+    attributes: new Map(), params: effectiveParams, columnsFor: (alias) => inferColumns(context[alias])
+  };
   const tables = [];
   for (const table of resultTables) {
     const source = context[table.name] || { columns: [], rows: [], truncated: false };
@@ -74108,7 +74419,8 @@ function bindReportRefreshCapture(req, res, url) {
   const [, collection, templateCode, route] = match;
   const receipt = collection === 'templates' && route === 'refresh-diagnostics';
   const refreshId = String(req.headers['x-cmdp-refresh-id'] || '').toLowerCase();
-  const standalone = !refreshId && route === 'table-page' && req.method === 'GET';
+  const standalone = !refreshId && req.method === 'GET' &&
+    (route === 'table-page' || collection === 'templates' && route === 'run');
   if (!receipt && (!REDIS_ENABLED || !standalone && !REPORT_REFRESH_UUID.test(refreshId))) return null;
   const authToken = backendAuthFromRequest(req, url).token;
   if (!receipt && !authToken) return null;
@@ -74124,10 +74436,10 @@ function bindReportRefreshCapture(req, res, url) {
   const supplied = String(req.cmdpRequestId || '').toLowerCase();
   const httpRequestId = REPORT_REFRESH_UUID.test(supplied) || /^[a-f0-9]{16,64}$/.test(supplied) ? supplied : undefined;
   if (standalone && !httpRequestId) return null;
-  const primary = collection === 'templates' &&
+  const primary = !standalone && collection === 'templates' &&
     (req.method === 'POST' && route === 'refresh-snapshot' ||
       req.method === 'GET' && route === 'run' && url.searchParams.get('refresh') === '1');
-  let phase = primary ? route === 'run' ? 'run' : 'snapshot' : '';
+  let phase = primary ? route === 'run' ? 'run' : 'snapshot' : standalone && route === 'run' ? 'access' : '';
   const rawTable = url.searchParams.get('cmdpTable');
   if (!phase && req.method === 'GET' && rawTable?.length <= 16384) {
     const op = safeJsonValue(rawTable, null)?.op;
@@ -74191,6 +74503,15 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
   if (capture.cacheDecisions && Object.keys(capture.cacheDecisions).length) {
     metadata.cacheDecisions = assistantTraceCounts(capture.cacheDecisions,
       ['accessConfirmed', 'accessDenied', 'accessUnconfirmed', 'generationsRotated', 'sourcesRetired']);
+    const access = capture.cacheDecisions.classAccess;
+    if (access) {
+      const { mode, reason, dependencies, accessIssue } = access;
+      metadata.classAccess = { mode, reason, dependencies: assistantTraceCounts(dependencies, ['classes', 'domains', 'fields']) };
+      if (accessIssue) {
+        const { kind, issue } = accessIssue;
+        metadata.classAccess.accessIssue = capture.status.mode === 'Verbose' ? accessIssue : { kind, issue };
+      }
+    }
   }
   if (payload?.cache?.resultStatus) {
     const { resultStatus, sourceStatus, scope, dependencies } = payload.cache;
@@ -74214,7 +74535,11 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
         metadata.execution.returnedRows = (payload.items || payload.table.rows).length;
       }
     }
-    if (payload?.pageCache) metadata.pageCache = payload.pageCache;
+    if (payload?.pageCache) {
+      // Names belong only in the sanitized verbose class-access evidence.
+      const { accessIssue, ...pageCache } = payload.pageCache;
+      metadata.pageCache = pageCache;
+    }
   }
   if (capture.status.mode === 'Verbose') {
     metadata.limits = (Array.isArray(payload?.diagnostics?.limits) ? payload.diagnostics.limits : [])
@@ -74237,7 +74562,8 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
 
 function queueReportRefreshRecord(capture, metadata, id, started = capture.started, inProgress = false) {
   const policy = normalizeAssistantDiagnosticsPolicy(capture.status.policy, ASSISTANT_DIAGNOSTICS_CAPS);
-  const action = (capture.standalone ? 'report-page.' : 'report-refresh.') + metadata.phase;
+  const action = capture.phase === 'access' ? 'report-cache.access' :
+    (capture.standalone ? 'report-page.' : 'report-refresh.') + metadata.phase;
   const statusCode = metadata.statusCode;
   const terminalStatus = statusCode === null || statusCode >= 400 ||
     ['display_preserved', 'display_cleared', 'display_unconfirmed', 'access_denied'].includes(metadata.outcome) ? 'error' : 'completed';
@@ -74298,7 +74624,8 @@ function finishReportRefreshCapture(res, statusCode, payload) {
   try {
     const evidence = reportRefreshServerEvidence(capture, statusCode, payload);
     if (capture.standalone) {
-      if (evidence.outcome === 'completed') return;
+      const recordAccess = evidence.classAccess && (evidence.classAccess.reason || capture.status.mode === 'Verbose');
+      if (!recordAccess && (capture.phase === 'access' || evidence.outcome === 'completed')) return;
       const save = () => queueReportRefreshRecord(capture, evidence, crypto.randomUUID());
       if (capture.verifySession) {
         void capture.verifySession().then((session) => {

@@ -104,8 +104,8 @@ CSRF strategy:
 
 Runtime template results may be expensive because templates can scan cards and resolve reference/domain paths through CMDBuild REST. Runtime cache storage uses Redis when available, with backend in-memory fallback for local dev. Cache behavior is controlled per template in `spec.cache`:
 
-- `permissionOnly` is the default. The cache is shared inside the same endpoint/template/params after the viewer passes a lightweight probe over the classes and attributes actually used by that template. This mode assumes row-level CMDBuild scope is not different between users;
-- `visibilityHash` adds a hash of visible card ids to the cache key before sharing a result, and is intended for templates where row-level scope can differ;
+- `permissionOnly` is the default. With class-level access checks enabled, used active attributes may inherit a confirmed class read grant only if their read flags are absent. This applies to result and source projections, not to unrelated fields. Class and domain grants remain mandatory;
+- `visibilityHash` in the same policy separates results by field visibility and requires explicit grants. It can omit optional display columns, never mandatory structural fields;
 - `privateUser` keeps the result cache isolated by CMDBuild user/session scope;
 - `disabled` turns result caching off for the template.
 
@@ -137,7 +137,7 @@ Production Redis is a password-protected dependency. The backend accepts credent
 
 Runtime table sorting and text filtering are intentionally browser-local. They operate only on rows already returned by the authorized template execution and do not perform another `/run` call. Runtime text filtering is enabled by default unless Visualization explicitly disables it. Row grouping disables sorting and filtering for that table because merged cells depend on stable row order; split subtables keep sorting inside each subtable.
 
-Shared endpoint result caching is explicit template behavior. The default `permissionOnly` mode is fast and administrator-controlled, but it intentionally does not prove identical row-level visibility. Use `visibilityHash` or `privateUser` when row-level scope matters.
+Neither class-based mode proves identical row-level visibility. If access varies by row or relation, turn off `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE` and disable shared source caching before starting the backend.
 
 Permission-scope probe:
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { prepareReportClassAccess } from '../../scripts/report-class-access.mjs';
-import { reportSourceAccess } from '../../scripts/report-source-cache.mjs';
+import { relationSourceAccess, reportSourceAccess } from '../../scripts/report-source-cache.mjs';
 import { buildLargeTableIndex } from '../../scripts/report-table-pages.mjs';
 import { buildResultDiagrams } from '../../scripts/dev-proxy-server.mjs';
 import { compileObjectFlowToSpec } from '../../scripts/assistant-object-flow.mjs';
@@ -36,8 +36,8 @@ function fixture({ classes, attrs = {}, domains = {}, override = () => undefined
     if (domainMatch) return override(url) || ok(domains[domainMatch[1]]);
     throw new Error(`Unexpected proof request: ${path}`);
   };
-  const run = async (spec, params = {}, mode = 'permissionOnly', verifiedD2 = false, allowReportCalls = false) => {
-    const result = await prepareReportClassAccess({ spec, params, request, mode, verifiedD2, allowReportCalls });
+  const run = async (spec, params = {}, mode = 'permissionOnly', verifiedD2 = false, allowReportCalls = false, diagnostics) => {
+    const result = await prepareReportClassAccess({ spec, params, request, mode, verifiedD2, allowReportCalls, diagnostics });
     assert.ok(paths.every((path) => !/\/cards(?:\/|\?|$)/.test(path)), JSON.stringify(paths));
     return result;
   };
@@ -260,6 +260,75 @@ test('domain expansion validates direction, endpoint descendants and projected o
   const inverse = await fixture({ domains: { RunsAt: domain } }).run(spec([select, { ...relation, direction: 'destination' }],
     template.result.tables[0], { params: template.params }));
   assert.deepEqual(inverse, { ok: false, reason: 'domain_endpoints_unconfirmed', denied: false });
+});
+
+test('domain proofs depend on the real endpoint chains, not unreferenced catalog entries', async () => {
+  const classes = [entry('Asset'), entry('Root', { prototype: true }), entry('Mid', { parent: 'Root', prototype: true }),
+    entry('Host', { parent: 'Mid' }), entry('Subnet', { parent: 'Root' }), entry('Other')];
+  const domain = entry('At', { source: 'Asset', destination: 'Root' });
+  const expand = { type: 'expandRelations', from: 'items', domain: 'At', direction: 'direct' };
+  const host = { ...expand, as: 'hosts', targetClass: 'Host' };
+  const subnet = { ...expand, as: 'subnets', targetClass: 'Subnet' };
+  const template = spec([select, host, subnet], { name: 'subnets', columns: ['Code'] });
+  const prove = (data, plan = template) => fixture({ classes, domains: { At: data } }).run(plan);
+  const clean = await prove(domain);
+  assert.equal(clean.ok, true);
+  const extra = { ...domain, sources: ['Retired'], destinations: ['Root', 'Other', 'Archived'],
+    disabledDestinationDescendants: ['Deleted'] };
+  const proof = await prove(extra);
+  assert.equal(proof.ok, true);
+  assert.equal(proof.shapeHash, clean.shapeHash);
+  const source = relationSourceAccess(reportSourceAccess(proof), 'Asset', ['At']);
+  for (const className of ['Host', 'Subnet', 'Root', 'Mid', 'Other', 'Deleted']) {
+    assert.equal(source.accepts('At', { className: 'Asset' }, { className }), ['Host', 'Subnet'].includes(className));
+  }
+  const reversed = entry('At', { ...extra, source: 'Root', destination: 'Asset' });
+  for (const direction of ['inverse', 'both']) {
+    const plan = spec([select, { ...host, direction }], { name: 'hosts', columns: ['Code'] });
+    assert.equal((await prove(reversed, plan)).ok, true);
+  }
+  const csv = spec([select, host], { name: 'hosts', columns: ['Code'] });
+  csv.result.presentation = { csvExport: true };
+  assert.equal((await prove(extra, csv)).ok, true);
+  const diagram = savedDiagram('linked');
+  const node = diagram.nodeMappings[0];
+  node.from = 'hosts';
+  node.dataProfile.className = node.importRole.primaryCardSourceClassName = 'Host';
+  const d2 = diagramSpec(diagram, [select, host]);
+  const linked = await fixture({ classes, domains: { At: extra } }).run(d2, {}, 'permissionOnly', true);
+  assert.equal(linked.ok, true, JSON.stringify(linked));
+});
+
+test('blocked domain transitions identify the failing side and step; explicit denial omits names', async () => {
+  const base = entry('At', { source: 'Asset', destination: 'Site' });
+  for (const [change, targetClass, issue, side] of [
+    [{ destination: 'Missing' }, 'Workstation', 'domain_root_missing', 'destination'],
+    [{}, 'Missing', 'domain_target_missing', 'destination'],
+    [{ destinations: ['Contact'] }, 'Contact', 'domain_inheritance_unconfirmed', 'destination'],
+    [{ disabledDestinationDescendants: ['Workstation'] }, 'Workstation', 'domain_endpoint_disabled', 'destination'],
+    [{ disabledDestinationDescendants: ['workstation'] }, 'Workstation', 'domain_endpoint_disabled', 'destination'],
+    [{ disabledSourceDescendants: ['Asset'] }, 'Workstation', 'domain_endpoint_disabled', 'source'],
+    [{ disabledDestinationDescendants: 'Workstation' }, 'Workstation', 'domain_metadata_invalid', 'destination'],
+    [{ source: 'Site', destination: 'Asset' }, 'Workstation', 'domain_direction_mismatch', 'source'],
+    [denied, 'Workstation', 'domain_access_denied']
+  ]) {
+    const { run } = fixture({ domains: { At: { ...base, ...change } } });
+    const expand = { type: 'expandRelations', as: 'sites', from: 'items', domain: 'At', targetClass, direction: 'direct' };
+    const diagnostics = {};
+    const proof = await run(spec([select, expand], { ...table, name: 'sites' }), {}, 'permissionOnly', false, false, diagnostics);
+    assert.equal(proof.ok, false);
+    assert.equal(diagnostics.accessIssue?.issue, issue);
+    if (change === denied) {
+      assert.equal(proof.denied, true);
+      assert.deepEqual(diagnostics.accessIssue, { mode: 'permissionOnly', kind: 'domain', issue });
+    } else {
+      assert.equal(proof.reason, 'domain_endpoints_unconfirmed');
+      assert.equal(diagnostics.accessIssue.side, side);
+      assert.equal(diagnostics.accessIssue.domain, 'At');
+      assert.equal(diagnostics.accessIssue.stepAlias, 'sites');
+      assert.equal(diagnostics.accessIssue.targetClass, targetClass);
+    }
+  }
 });
 
 test('copied origin fields cannot replace the proven structural identity of a relation row', async () => {
@@ -599,6 +668,86 @@ test('class, domain and attribute permissions require positive boolean evidence;
     { ok: false, reason: 'access_denied', denied: true });
   assert.deepEqual(await fixture({ attrs: { Asset: [field('Code', conflict)] } }).run(spec()),
     { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+});
+
+test('permissionOnly inherits only missing grants for active fields actually required by the plan', async () => {
+  const missing = { _can_read: undefined };
+  const { run } = fixture({ attrs: { Asset: [field('Code', missing), field('Description', missing), field('Hidden', denied)] } });
+  const proof = await run(spec());
+  assert.equal(proof.ok, true);
+  const card = { Code: 'A', _Code_description: 'A1', Description: 'unused', _description: 'unused', Hidden: 'hidden' };
+  assert.deepEqual(reportSourceAccess(proof).classes.get('Asset').project(card), { Code: 'A', _Code_description: 'A1' });
+  const different = await run(spec([select], { ...table, columns: ['Description'] }));
+  assert.notEqual(proof.shapeHash, different.shapeHash);
+  assert.deepEqual(reportSourceAccess(different).classes.get('Asset').project(card),
+    { Description: 'unused', _description: 'unused' });
+  const diagnostics = {};
+  const strict = await run(spec(), {}, 'visibilityHash', false, false, diagnostics);
+  assert.equal(strict.reason, 'metadata_permission_unconfirmed');
+  assert.deepEqual(diagnostics.accessIssue, { mode: 'visibilityHash', kind: 'attribute', className: 'Asset', field: 'Code', issue: 'missing_read' });
+  assert.deepEqual(diagnostics.dependencies, { classes: 1, domains: 0, fields: 1 });
+  const filtered = spec([{ ...select, filters: [{ path: 'Description', op: 'exists' }] }]);
+  assert.equal(reportSourceAccess(await run(filtered)).classes.get('Asset').readable('Description'), true);
+  const blocked = spec([{ ...select, filters: [{ path: 'Hidden', op: 'exists' }] }]);
+  assert.deepEqual(await run(blocked), structuralDenied);
+});
+
+test('field inheritance applies consistently to verified diagrams, local steps in composed reports and CSV tables', async () => {
+  const missing = { _can_read: undefined };
+  const { run } = fixture({ attrs: { Asset: [field('Code', missing), field('Description', missing)] } });
+  const diagram = diagramSpec(savedDiagram('diagram'));
+  const composed = spec([call, { ...select, from: call.as, filters: [{ path: '_id', op: 'equals', valueColumn: '_id' }] }]);
+  const csv = spec();
+  csv.result.presentation = { csvExport: true };
+  for (const template of [diagram, composed, csv]) {
+    const proof = await run(template, {}, 'permissionOnly', true, true);
+    assert.equal(proof.ok, true, JSON.stringify(proof));
+    assert.equal(reportSourceAccess(proof).classes.get('Asset').readable('Code'), true);
+    assert.equal((await run(template, {}, 'visibilityHash', true, true)).reason, 'metadata_permission_unconfirmed');
+  }
+  assert.equal((await run(diagram)).reason, 'diagram_access_unconfirmed');
+  assert.equal((await run(composed)).ok, false);
+});
+
+test('references and relations still require readable classes and domains when attributes inherit', async () => {
+  const missing = { _can_read: undefined };
+  const attrs = { Asset: [field('Owner', { ...missing, type: 'reference', targetClass: 'Contact' })],
+    Contact: [field('Code', missing), field('Description', missing)] };
+  const ref = spec([select], { ...table, columns: ['Owner'] });
+  const proof = await fixture({ attrs }).run(ref);
+  assert.equal(proof.ok, true);
+  assert.deepEqual(reportSourceAccess(proof).classes.get('Asset').project({ Owner: 1, _Owner_description: 'Name' }),
+    { Owner: 1, _Owner_description: 'Name' });
+  const classes = [entry('Asset'), entry('Contact', missing)];
+  assert.equal((await fixture({ attrs, classes }).run(ref)).reason, 'metadata_permission_unconfirmed');
+  const domains = { At: entry('At', { source: 'Asset', destination: 'Contact' }) };
+  const relation = spec([select, { type: 'expandRelations', as: 'linked', from: 'items', domain: 'At', targetClass: 'Contact' }],
+    { name: 'linked', columns: ['Code'] });
+  assert.equal((await fixture({ attrs, domains }).run(relation)).ok, true);
+  const diagnostics = {};
+  delete domains.At._can_read;
+  const absent = await fixture({ attrs, domains }).run(relation, {}, 'permissionOnly', false, false, diagnostics);
+  assert.equal(absent.reason, 'metadata_permission_unconfirmed');
+  assert.deepEqual(diagnostics.accessIssue, { mode: 'permissionOnly', kind: 'domain', domain: 'At', issue: 'missing_read' });
+  domains.At._can_read = false;
+  assert.equal((await fixture({ attrs, domains }).run(relation)).denied, true);
+});
+
+test('permissionOnly never inherits malformed, inactive or explicitly denied field metadata', async () => {
+  for (const [properties, issue] of [
+    [{ active: undefined }, 'missing_active'], [{ active: 1 }, 'invalid_active'],
+    [{ _can_read: 'true' }, 'invalid_read'], [{ permissions: null }, 'invalid_permissions'],
+    [{ permissions: { _can_read: 0 } }, 'invalid_read'], [{ canRead: 'false' }, 'invalid_read']
+  ]) {
+    const diagnostics = {};
+    const { run } = fixture({ attrs: { Asset: [field('Code', { _can_read: undefined, ...properties })] } });
+    assert.equal((await run(spec(), {}, 'permissionOnly', false, false, diagnostics)).reason, 'metadata_permission_unconfirmed');
+    assert.equal(diagnostics.accessIssue.issue, issue);
+  }
+  for (const properties of [denied, { active: false }, { permissions: denied }, { canRead: false }, { permissions: { canRead: false } }]) {
+    const { run } = fixture({ attrs: { Asset: [field('Code', { _can_read: undefined, ...properties })] } });
+    assert.equal((await run(spec())).denied, true);
+  }
 });
 
 test('unused unknown permissions neither grant source access nor mask denials in paged and composed plans', async () => {

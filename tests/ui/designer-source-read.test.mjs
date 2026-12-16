@@ -691,6 +691,30 @@ test('Designer lookup display offers a union output only when both inputs are lo
   }, { catalog });
 });
 
+test('Designer lookup display offers fullPath for an unprefixed right-only joinRows column', async () => {
+  const source = template({ id: 1, parameterized: false });
+  source.spec.steps = [
+    { type: 'selectCards', as: alias, className: 'Asset', columns: ['Code'] },
+    { type: 'selectCards', as: 'sites', className: 'Site', columns: ['Code', 'Region'] },
+    { type: 'joinRows', from: alias, with: 'sites', on: 'Code', as: 'joined' }
+  ];
+  source.spec.result.tables = [{ name: 'joined', columns: ['Code', 'Region'] }];
+  const catalog = { limits: { includeAttributes: true }, classes: [
+    { name: 'Asset', attributes: [{ name: 'Code', type: 'string' }] },
+    { name: 'Site', attributes: [{ name: 'Code', type: 'string' }, { name: 'Region', type: 'lookup', lookupType: 'Regions' }] }
+  ] };
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    await seed(source, 'visualization');
+    const display = page.locator('[data-visualization-field="lookupDisplay"]');
+    assert.deepEqual(await display.evaluateAll((items) => items.map((item) => item.dataset.column)), ['Region']);
+    await display.selectOption('fullPath');
+    const saved = await saveLookupTemplate(page);
+    assertLookupDisplay(saved.spec, { Region: 'fullPath' });
+    await seed(saved, 'visualization');
+    assert.equal(await display.inputValue(), 'fullPath');
+  }, { catalog });
+});
+
 test('Designer lookup display is independent of links for direct, Source_, reference and aliased columns in RU and EN', async () => {
   const source = template({ id: 1, parameterized: false });
   const columns = ['Code', 'State', 'Tags', 'Source_Region', 'Owner', 'Owner.Kind', 'OwnerScopes', 'Owner.Name', 'Hidden', 'Unknown'];
@@ -797,6 +821,54 @@ test('Designer lookup display follows Final data and prunes removed columns on b
     await seed(last, 'visualization');
     assert.equal(await display.count(), 0);
     assert.equal(await page.locator('[data-visualization-lookups]').isVisible(), false);
+  }, { catalog });
+});
+
+test('Designer lookup display survives a custom Final data alias only for the same source and path', async () => {
+  const source = template({ id: 1, parameterized: false });
+  const columns = ['State', 'Tags', 'Kind'];
+  const lookupDisplay = { State: 'fullPath', Tags: 'leaf', Kind: 'fullPath' };
+  source.spec.steps.push({ type: 'selectCards', className: 'Other', as: 'other' },
+    { type: 'enrichRows', purpose: 'viewComposer', from: alias, as: 'summary',
+      columns: ['State', 'Tags', { path: 'PreviousKind', as: 'Kind' }] });
+  source.spec.result.tables = [
+    { name: 'summary', title: 'Assets', columns, presentation: { lookupDisplay } },
+    { name: alias, columns },
+    { name: 'other', columns }
+  ];
+  source.spec.result.presentation = { tables: [{ name: 'summary', lookupDisplay }] };
+  source.spec.visualModels = [
+    { mode: 'viewComposer', source: { alias }, output: { alias: 'summary', showOnly: false, columns: columns.map((field) => ({ field })) } },
+    { mode: 'presentation', presentation: structuredClone(source.spec.result.presentation) }
+  ];
+  const catalog = { limits: { includeAttributes: true }, classes: [
+    { name: 'Asset', attributes: [
+      { name: 'State', type: 'lookup', lookupType: 'States' }, { name: 'Tags', type: 'lookupArray', lookupType: 'Tags' },
+      { name: 'PreviousKind', type: 'lookup', lookupType: 'Kinds' }, { name: 'Kind', type: 'string' }
+    ] },
+    { name: 'Other', attributes: columns.map((name) => ({ name, type: 'string' })) }
+  ] };
+  await withDesigner({ width: 1280, height: 900 }, 'en', async ({ page, seed }) => {
+    await seed(source, 'final-view');
+    assert.equal(await page.locator('#cmdp-view-source').inputValue(), alias);
+    await page.locator('#cmdp-view-title').fill('Current assets');
+    await page.locator('#cmdp-view-title').blur();
+    assert.equal(await page.locator('#cmdp-manual-draft-error').textContent(), '');
+    const saved = await saveLookupTemplate(page);
+    const expected = { State: 'fullPath', Tags: 'leaf' };
+    const [view] = saved.spec.result.tables;
+    assert.equal(view.title, 'Current assets');
+    assertLookupDisplay(saved.spec, expected);
+    const stored = saved.spec.visualModels.find((item) => item.mode === 'presentation').presentation;
+    assert.deepEqual(stored.tables.map((item) => [item.name, item.lookupDisplay]), [[view.name, expected]]);
+    await seed(saved, 'visualization');
+    assert.equal(await page.locator('[data-visualization-field="lookupDisplay"][data-column="State"]').inputValue(), 'fullPath');
+    assert.equal(await page.locator('[data-visualization-field="lookupDisplay"][data-column="Tags"]').inputValue(), 'leaf');
+    await seed(source, 'final-view');
+    await page.locator('#cmdp-view-source').selectOption('other');
+    const switched = await saveLookupTemplate(page);
+    assert.deepEqual(switched.spec.result.tables[0].columns, columns);
+    assertLookupDisplay(switched.spec, undefined);
   }, { catalog });
 });
 

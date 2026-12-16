@@ -65,9 +65,11 @@ function fixture() {
     if (route.endsWith('/classes')) return response(classes);
     if (route.endsWith('/attributes')) return response(data.attributes[route.split('/').at(-2)]);
     if (route.endsWith('/domains/At')) return response({ ...metadata('At'), source: 'Asset', destination: 'Site' });
+    if (route.endsWith('/domains/Backup')) return response({ ...metadata('Backup'), source: 'Asset', destination: 'Site' });
     if (route.endsWith('/Asset/cards')) { reads.lists++; return data.list; }
     if (route.endsWith('/Asset/cards/1/relations')) { reads.relations++; return data.relations; }
     if (route.endsWith('/Site/cards/2')) { reads.cards++; return data.card; }
+    if (route.endsWith('/Site/cards/3')) { reads.cards++; return response({ _id: 3, Code: 'alternate' }); }
     const item = classes.find(({ name }) => route.endsWith('/classes/' + name));
     assert.ok(item, path);
     return response(item);
@@ -88,7 +90,7 @@ function fixture() {
     return {
       state,
       select: (step = steps[0]) => executeSelectCards(request, step, {}, {}, limits, dependencies, new Set(), false, null, [], { cache: state }),
-      expand: () => executeExpandRelations(request, expand, {}, { items: { rows: [{ Class: 'Asset', _id: 1 }] } }, limits)
+      expand: (budget = limits) => executeExpandRelations(request, expand, {}, { items: { rows: [{ Class: 'Asset', _id: 1 }] } }, budget)
     };
   };
   return { create, data, reads, store };
@@ -195,16 +197,64 @@ test('complete relations and Reference reads share versions; refreshing one list
   assert.deepEqual(reads, { lists: 2, relations: 1, cards: 1 });
 });
 
+test('only complete relation projections are shared, including empty results and the original limit evidence', async () => {
+  for (const matching of [false, true]) {
+    const { create, data, reads, store } = fixture();
+    const other = { ...relation, _id: 8, _domain: 'OtherDomain', _destinationDescription: 'ExcludedLabel' };
+    data.attributes.Site = data.attributes.Site.map((field) => field.name === 'Description'
+      ? { ...field, _can_read: false } : field);
+    data.relations = response([other, ...(matching ? [{ ...relation, _destinationDescription: 'UnprovedLabel' }] : [])]);
+    const cold = await create(related);
+    const first = await cold.expand();
+    assert.equal(first.rows.length, Number(matching));
+    assert.equal(cold.state.skipResultCache, false);
+    const warm = await create(related);
+    assert.deepEqual((await warm.expand()).rows, first.rows);
+    assert.equal(warm.state.reads.has('hit'), true);
+    assert.equal(reads.relations, 1);
+    assert.doesNotMatch(JSON.stringify([...store.entries.values()]), /OtherDomain|ExcludedLabel|UnprovedLabel/);
+    if (matching) {
+      const smaller = await create(related);
+      const limited = await smaller.expand({ ...limits, maxRelationsPerCard: 1 });
+      assert.equal(smaller.state.skipResultCache, true);
+      assert.equal(limited.relationLimitReached, true);
+      assert.equal(reads.relations, 2);
+    }
+  }
+});
+
+test('different domain paths on the same card cannot consume another cached subset', async () => {
+  const { create, data, reads } = fixture();
+  data.relations = response([relation, { ...relation, _id: 8, _domain: 'Backup', _destinationId: 3 }]);
+  const paths = [{ path: '{At:Site}.Code', as: 'PrimarySite' }, { path: '{Backup:Site}.Code', as: 'BackupSite' }];
+  const plan = { steps: [{ ...select, columns: paths }], tables: [{ ...table, columns: paths.map((p) => p.as) }] };
+  for (const role of ['A', 'B']) {
+    const execution = await create({ ...plan, role });
+    const { rows } = await execution.select();
+    assert.equal(rows[0].PrimarySite, 'related');
+    assert.equal(rows[0].BackupSite, 'alternate');
+    assert.equal(execution.state.skipResultCache, false);
+    assert.deepEqual(reads, { lists: 1, relations: 2, cards: 2 });
+  }
+});
+
 test('absent proof, partial or conflicting reads, and Redis failure do not publish a result', async () => {
-  for (const scenario of ['missing-proof', 'no-total', 'truncated', 'domain', 'related-id', 'redis']) {
+  for (const scenario of ['missing-proof', 'no-total', 'truncated', 'unanchored', 'denied', 'related-id', 'redis']) {
     const { create, data, reads } = fixture();
     const { state, select, expand } = await create({ ...related, ...(scenario === 'missing-proof' ? { proof: null } : {}) });
     if (scenario === 'no-total') delete data.list.json.meta.total;
     if (scenario === 'truncated') data.relations.json.meta.total = 3;
-    if (scenario === 'domain') data.relations.json.data[0] = { ...relation, _domain: 'Other' };
+    if (scenario === 'unanchored') data.relations.json.data[0] = { ...relation, _sourceId: 99, _domain: 'Other' };
+    if (scenario === 'denied') {
+      data.relations.json.data[0] = { ...relation, permissions: { canRead: false } };
+      await assert.rejects(expand(), { cmdbuildStatus: 403 });
+      assert.equal(state.refs.size, 0);
+      assert.equal(reads.cards, 0);
+      continue;
+    }
     if (scenario === 'related-id') data.card.json.data._id = 99;
     if (scenario === 'redis') state.command = async () => { throw new Error('offline'); };
-    if (['truncated', 'domain', 'related-id'].includes(scenario)) await expand();
+    if (['truncated', 'unanchored', 'related-id'].includes(scenario)) await expand();
     else await select();
     assert.equal(state.skipResultCache, true, scenario);
     assert.equal(state.reads.has('bypass'), true, scenario);

@@ -2660,8 +2660,8 @@ test('shared relation limit controls explicit and deep relation reads', () => {
   assert.doesNotMatch(relationSource, /step\.limit/);
   assert.match(pathSource, /pathCache\.maxRelationsPerCard/);
   assert.match(pathSource, /pathCache\.relationLimitReached = true/);
-  assert.match(pathSource, /readExecutionRelations\([^\n]+, readLimit, domainName, relationLimit\)/);
-  assert.match(relationSource, /readExecutionRelations\([^\n]+, relationReadLimit\)/);
+  assert.match(pathSource, /readExecutionRelations\([^\n]+, readLimit, relationLimit,\s+\[domainName\], new Set\(\[targetClass\.toLowerCase\(\)\]\)\)/);
+  assert.match(relationSource, /readExecutionRelations\([^\n]+, relationReadLimit,\s+perCardLimit, domains, targetClassFilter, requestedDirection, exclusions\)/);
   assert.match(proxySource.slice(requestStart, pathStart), /relations\?limit=\$\{readLimit\}/);
 });
 

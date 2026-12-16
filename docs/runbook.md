@@ -387,11 +387,32 @@ node --test --test-name-pattern='source read' tests/api/report-publication-revie
 
 **Dynamic report cache.** The default is `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=1`. Check explicitly pinned environment settings on upgrade. Use this policy only if class read grants access to every card and domain plus endpoint read grants access to every relation. With per-row or per-relation restrictions set it to `0` before startup and leave shared source classes empty. Test with representative accounts.
 
-The server checks CMDBuild metadata before serving a shared result. Scope includes endpoint, root, tenant, locale, classes, domains and fields. `permissionOnly` requires all used fields. `visibilityHash` separates results by field visibility and can omit optional columns, but still requires filter, matching and grouping fields. `privateUser` isolates data. Mandatory access denial stops delivery; unsupported plans do not get shared results.
+The server checks CMDBuild metadata before serving a shared result. Scope includes endpoint, root, tenant, locale, classes, domains and fields. Mandatory access denial stops delivery; unsupported plans do not get shared results.
+
+- **Permission checks only** (`permissionOnly`). A used attribute with `active: true` but neither `_can_read` nor `permissions._can_read` inherits a confirmed class read grant. For example, `Asset.Code` can be cached in both source and result caches. Unused fields without confirmed grants are excluded from cached sources. Use only where an omitted flag means class-level access.
+- **Check field visibility** (`visibilityHash`) requires explicit confirmation. It can omit optional columns, but still requires filter, matching and grouping fields. `privateUser` keeps personal isolation and does not inherit class grants.
+
+An explicit denial, inactive field or malformed flag is not an omitted flag. Classes and domains still need confirmed read access. For `metadata_permission_unconfirmed`, check the Refresh tooltip and inspect the indicated object's `active` and `_can_read` as the reader. Increasing the TTL or clearing Redis cannot resolve this.
+
+**Related objects.** Each traversal verifies the domain, both roots, direction and actual endpoint ancestry. Two steps targeting different subclasses of the same domain are checked independently. Unrelated descendants listed by the domain need not be present in the catalog. The per-card relation limit applies before filtering. Only after confirming the complete response can L1 retain relations scoped to the requested domains and target classes, including an empty match. A scoped result cannot substitute for other relations.
+
+A superclass selection includes only subclasses enabled on the domain. If an explicitly selected subclass is disabled, check the domain configuration. A denied relation outside the requested direction, domain or target class does not block the selected rows. A denied selected relation returns HTTP 403.
+
+On upgrade to `00.00.00.46`, dynamic results and cached relation selections rebuild automatically. Do not flush Redis. Verify and republish affected static snapshots: changes to relation selection and hierarchical lookup display do not rewrite published data.
+
+For HTTP 422 `report_class_access_unconfirmed` with reason `domain_endpoints_unconfirmed`, inspect `diagnostics.classAccess.accessIssue` or search capture by request ID. Basic records the issue code; Verbose also includes available technical names, domain side and step. Check as the same reader:
+
+- `domain_root_missing` / `domain_target_missing`: check that the root or requested class exists in the CMDBuild catalog.
+- `domain_inheritance_unconfirmed` / `domain_direction_mismatch`: check ancestry and direction in Related objects.
+- `domain_endpoint_disabled` / `domain_metadata_invalid`: check excluded subclasses and the format of the domain lists.
+
+An explicit domain read denial returns HTTP 403. Capture and the `runtime.class_access_unconfirmed` event identify `domain_access_denied` without disclosing object names.
+
+While capture is active, search by request ID for `report-cache.access` or `report-page.*` even on HTTP 200 when access prevented caching. See `classAccess` for mode, reason and dependency counts, and `resultCache` or `pageCache` for separate result and source statuses. Verbose also records successful checks and available technical names in `accessIssue`. Anonymous requests are excluded.
 
 Page size and CSV settings never disable these checks. Unknown presentation settings and unsupported operations in `visibilityHash` mode cannot fall back to the original projection. Missing permission flags without a denial may allow session-only execution.
 
-Upgrade all backend instances together. Versioned catalog and result keys start cold; no Redis flush is required. Existing static snapshots are unchanged. Check previously published reports with custom page sizes and restricted columns individually; revoke and republish affected snapshots as needed.
+Upgrade all backend instances together. Versioned verified source, result and index keys start cold. No Redis flush or static snapshot republication is required for this cache change. Check previously published reports with custom page sizes and restricted columns individually; revoke and republish affected snapshots as needed.
 
 1. **Sources (L1, Redis 7.4+).** Compatible templates can reuse complete card lists, references and relations with matching upstream filters or anchors, projection and access. Local predicates alone do not split sources. The `requireSourceRestriction` policy applies before lookup. Multi-page list verification compares two passes against the execution budget. It is not a transactional snapshot. Inconsistent or incomplete reads are not stored.
 2. **Results (L2).** Ordinary results, shell, options, large-table index including aggregates and raw rows, and eligible D2 outputs are cached separately. Page number, search and sort do not split the index. Composed reports check child exports rather than caching the whole parent. Concurrent requests for a key wait for one build. Only complete results are published; entries above 32 MiB use 1 MiB parts up to 64 MiB.

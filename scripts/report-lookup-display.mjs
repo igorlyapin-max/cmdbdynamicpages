@@ -74,7 +74,10 @@ export function createLookupDisplay(load, warn) {
       return supplied.join(PATH_SEPARATOR);
     }
     let id = lookupId(raw);
-    if (!typeName(type) || !id) return '';
+    if (!typeName(type) || !id) {
+      report('lookup_value_unavailable');
+      return '';
+    }
     const original = type + ':' + id;
     // The translated leaf belongs to the card and may differ between rows.
     const translated = label(translation, raw?._description_translation);
@@ -90,7 +93,7 @@ export function createLookupDisplay(load, warn) {
       }
       visited.add(key);
       const item = await entry(type, id);
-      if (!item || !(item.translation || item.label || !leaf && translated)) {
+      if (!item || (leaf && !item.translation && !item.label)) {
         report('lookup_value_unavailable');
         break;
       }
@@ -108,18 +111,32 @@ export function createLookupDisplay(load, warn) {
     return format(path, translated);
   }
   function format({ leaf, prefix }, translated) {
-    return leaf ? prefix + (leaf.translation || translated || leaf.label) : '';
+    if (!leaf) return '';
+    const text = leaf.translation || translated || leaf.label;
+    if (!text) {
+      report('lookup_value_unavailable');
+      return '';
+    }
+    return prefix + text;
   }
   return async (type, raw, leaf, separator = ', ', { translations, descriptions } = {}) => {
     if (raw == null || raw === '') return leaf;
     if (!Array.isArray(raw)) return await resolve(type, raw, translations) || leaf;
     const labels = [];
-    for (const [index, value] of raw.entries()) {
-      const translated = Array.isArray(translations) ? translations[index] : undefined;
-      const description = Array.isArray(descriptions) ? descriptions[index] : undefined;
-      labels.push(await resolve(type, value, translated) ||
-        label(translated, value?._description_translation, description, value?.description, value?.code));
+    // Related cards can each contribute an array. Descend through the parallel
+    // metadata at the same index before joining, including when a label is absent.
+    async function append(value, translated, description) {
+      if (Array.isArray(value)) {
+        for (const [index, child] of value.entries()) {
+          await append(child, Array.isArray(translated) ? translated[index] : undefined,
+            Array.isArray(description) ? description[index] : undefined);
+        }
+      } else {
+        labels.push(await resolve(type, value, translated) ||
+          label(translated, value?._description_translation, description, value?.description, value?.code));
+      }
     }
+    await append(raw, translations, descriptions);
     return labels.some(Boolean) ? labels.map((item) => item || '[...]').join(separator) : leaf;
   };
 }

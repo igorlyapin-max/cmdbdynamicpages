@@ -985,6 +985,7 @@ for (const locale of ['ru', 'en']) {
         assert.ok(help.includes(await editor.locator('option[value="' + mode + '"]').textContent()));
       }
       assert.match(help, locale === 'ru' ? /классы, поля и домены.*независимо от роли/u : /classes, fields and domains.*roles differ/u);
+      assert.match(help, locale === 'ru' ? /наследует право класса.*явное разрешение/u : /inherit class access.*explicit field access/u);
       assert.equal(await editor.locator('.warning').count(), 0);
       assert.doesNotMatch(await editor.innerText(), /построчн|record-level|прежних прав|earlier access|CMDBDYNAMIC_/iu);
     });
@@ -1048,6 +1049,276 @@ for (const locale of ['ru', 'en']) {
       await refresh.focus();
       assert.match(await pages.innerText(), ru ? /Общий кэш.*Строк: 0.*Байт: 0/u : /Shared cache.*Rows: 0.*Bytes: 0/u);
       assert.doesNotMatch(await pages.innerText(), /27|192/u);
+    });
+  });
+
+  test(`Refresh tooltip explains the result access issue separately from sources and clears it on success (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const accessIssue = { mode: 'permissionOnly', kind: 'attribute', className: 'Asset', field: 'Site_Code',
+      issue: 'missing_read', value: 'not_for_display' };
+    await withViewer({ kind: 'dynamic', locale, respond: ({ params }) => {
+      const refreshed = params.refresh === '1';
+      return shellPayload(undefined, [{ ...ordinary, rows: [{ value: refreshed ? 'New row' : 'Initial row' }] }], {
+        cache: { enabled: true, configuredScopeMode: 'permissionOnly', status: 'refresh', accessIssue,
+          reason: 'metadata_permission_unconfirmed', resultStatus: refreshed ? 'built' : 'bypass',
+          sourceStatus: refreshed ? 'hit' : 'bypass', ...(!refreshed && { sourceReason: 'access' }) }
+      });
+    } }, async (page) => {
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      await refresh.focus();
+      await assertVisibleInWidth(tooltip, 1280);
+      const text = await tooltip.innerText();
+      assert.equal(text.split(ru ? 'Только проверка прав' : 'Permission checks only').length, 2);
+      assert.match(text, ru ? /Почему: Атрибут Asset\.Site_Code: CMDBuild не передал _can_read/ :
+        /Why: Attribute Asset\.Site_Code: CMDBuild did not provide _can_read/);
+      assert.match(text, ru ? /Готовый результат: Кэш не использовался/ : /Report result: Cache not used/);
+      assert.match(text, ru ? /Источники отчёта: Кэш не использовался\. Не подтверждены условия общего доступа/ :
+        /Report sources: Cache not used\. Shared cache scope not confirmed/);
+      assert.doesNotMatch(text, /метаданным классов|class metadata|not_for_display|permissionOnly|missing_read/);
+      await refresh.press('Enter');
+      await page.getByText('New row', { exact: true }).waitFor();
+      await refresh.focus();
+      const updated = await tooltip.innerText();
+      assert.match(updated, ru ? /Источники отчёта: Загружено из кэша/ : /Report sources: Loaded from cache/);
+      assert.doesNotMatch(updated, /Почему:|Why:|Site_Code|_can_read/);
+    });
+  });
+
+  test(`Refresh tooltip switches access issues from options to rows and clears them on the next page (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const failure = { status: 'bypass', reason: 'metadata_permission_unconfirmed', sourceStatus: 'hit' };
+    await withViewer({ kind: 'dynamic', locale, viewport: { width: 390, height: 840 }, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [keyed], {
+        cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer' }
+      });
+      if (query.op === 'options') return { items: [{ key: 'one', label: 'First' }], total: 1, offset: 0, limit: 10,
+        pageCache: { ...failure, accessIssue: { mode: 'visibilityHash', kind: 'class', className: 'Site', issue: 'missing_active' } } };
+      return rowPage(query, ['Record ' + query.offset], { viewId: 'view', total: 2, pageCache: query.offset ?
+        { status: 'view', sourceStatus: 'not_read' } : { ...failure,
+          accessIssue: { mode: 'privateUser', kind: 'domain', domain: 'AssetSite', issue: 'invalid_read' } } });
+    } }, async (page) => {
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const evidence = page.locator('[data-runtime-table-cache-status]');
+      await action(page, 'picker').click();
+      await action(page, 'option').waitFor();
+      await page.keyboard.press('Escape');
+      await refresh.focus();
+      await assertVisibleInWidth(evidence, 390);
+      const options = await evidence.innerText();
+      assert.match(options, ru ? /Варианты: Кэш не использовался.*Проверка видимости полей.*Класс Site: CMDBuild не передал active/ :
+        /Options: Cache not used.*Check field visibility.*Class Site: CMDBuild did not provide active/);
+      await page.keyboard.press('Escape');
+      await action(page, 'picker').click();
+      await action(page, 'option').click();
+      await page.getByText('Record 0', { exact: true }).waitFor();
+      await refresh.focus();
+      const rows = await evidence.innerText();
+      assert.match(rows, ru ? /Таблица: Кэш не использовался.*Персонально на пользователя.*Домен AssetSite: CMDBuild передал некорректное значение _can_read/ :
+        /Table: Cache not used.*Private per user.*Domain AssetSite: CMDBuild returned an invalid value for _can_read/);
+      assert.match(rows, ru ? /Исходные данные: Загружено из кэша/ : /Source data: Loaded from cache/);
+      assert.doesNotMatch(rows, /Варианты:|Options:/);
+      assert.doesNotMatch(options + rows, /метаданным классов|class metadata|visibilityHash|privateUser|missing_active|invalid_read/);
+      await page.keyboard.press('Escape');
+      await action(page, 'rows-next').click();
+      await page.getByText('Record 1', { exact: true }).waitFor();
+      await refresh.focus();
+      assert.doesNotMatch(await evidence.innerText(), /CMDBuild|AssetSite|_can_read/);
+    });
+  });
+
+  test(`Refresh tooltip filters access issue names and rejects unknown codes (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const issue = { mode: 'permissionOnly', kind: 'class', issue: 'invalid_active' };
+    const cases = {
+      Markup: { ...issue, className: '<b>hidden</b>' },
+      Oversized: { ...issue, kind: 'attribute', issue: 'invalid_permissions', className: ['hidden'], field: 'hidden'.repeat(22) },
+      Path: { ...issue, kind: 'domain', domain: 'hidden.value' },
+      Mode: { ...issue, mode: 'hidden' }, Kind: { ...issue, kind: 'hidden' }, Code: { ...issue, issue: 'hidden' },
+      Size: { ...issue, className: 'hidden' }
+    };
+    const tables = Object.keys(cases).map((name) => table(name, 'all'));
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic' }, tables, {
+        cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer' }
+      });
+      return rowPage(query, ['Row ' + query.table], { pageCache: { status: 'bypass',
+        reason: query.table === 'Size' ? 'size' : 'metadata_permission_unconfirmed', accessIssue: cases[query.table] } });
+    } }, async (page) => {
+      for (const item of tables) await page.getByText('Row ' + item.name, { exact: true }).waitFor();
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      const evidence = page.locator('[data-runtime-table-cache-status]');
+      await assertVisibleInWidth(evidence, 1280);
+      const text = await evidence.innerText();
+      assert.match(text, ru ? /Класс: CMDBuild передал некорректное значение active/ : /Class: CMDBuild returned an invalid value for active/);
+      assert.match(text, ru ? /Атрибут: CMDBuild передал некорректный объект permissions/ : /Attribute: CMDBuild returned an invalid permissions object/);
+      assert.match(text, ru ? /Домен: CMDBuild/ : /Domain: CMDBuild/);
+      assert.match(text, ru ? /Таблица превышает допустимый размер записи в кэше/ : /Table exceeds the cache entry size limit/);
+      assert.equal(text.match(ru ? /Не удалось подтвердить доступ к метаданным классов/g :
+        /Access to class metadata could not be verified/g)?.length, 3);
+      assert.doesNotMatch(text, /hidden|invalid_active|invalid_permissions/);
+    });
+  });
+
+  test(`Viewer explains ordinary report domain failures once on load and refresh (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const failure = { status: 422, body: { success: false, reason: 'report_class_access_unconfirmed',
+      message: 'hidden server message', diagnostics: { classAccess: { reason: 'domain_endpoints_unconfirmed',
+        accessIssue: { kind: 'domain', mode: 'permissionOnly', issue: 'domain_direction_mismatch',
+          domain: 'AssetSite', sourceClass: 'Asset', targetClass: 'Site', stepAlias: 'findSite' } } } } };
+    let failed = true;
+    await withViewer({ kind: 'dynamic', locale, respond: ({ params }) => {
+      if (params.refresh === '1') return failure;
+      if (failed) return { ...failure, headers: { 'X-Request-ID': 'ordinary-request' } };
+      return shellPayload(undefined, [ordinary], { cache: { enabled: true, status: 'ready' } });
+    } }, async (page, calls) => {
+      const alert = page.getByRole('alert');
+      async function checkFailure(id) {
+        await assertVisibleInWidth(alert, 1280);
+        const text = await alert.innerText();
+        assert.match(text, ru ? /Домен AssetSite: Направление связи/ : /Domain AssetSite: The relationship direction/);
+        assert.match(text, ru ? /Исходный класс: Asset.*Целевой класс: Site.*Шаг: findSite/ :
+          /Source class: Asset.*Target class: Site.*Step: findSite/);
+        assert.equal(text.split(id).length, 2, text);
+        assert.doesNotMatch(text, /hidden|domain_|permissionOnly/);
+      }
+      await checkFailure('ordinary-request');
+      assert.match(await alert.innerText(), ru ? /Идентификатор запроса: ordinary-request/ : /Request ID: ordinary-request/);
+      failed = false;
+      await page.reload();
+      const row = page.getByText('Ordinary row', { exact: true });
+      await row.waitFor();
+      await page.locator('[data-action="runtime-refresh"]').click();
+      await alert.waitFor();
+      const refresh = calls.find(({ params }) => params.refresh === '1');
+      assert.equal(refresh.requestId, refresh.refreshId);
+      await checkFailure(refresh.requestId);
+      assert.equal(await row.isVisible(), true);
+      assert.equal(calls.some(({ query }) => query), false);
+    });
+  });
+
+  test(`Viewer explains domain endpoint failures on page load and retry without stale cache details (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const issues = [
+      ['domain_root_missing', ru ? /корневой класс/i : /root class/i],
+      ['domain_target_missing', ru ? /целевой класс не найден/i : /target class was not found/i],
+      ['domain_inheritance_unconfirmed', ru ? /наследование классов/i : /class inheritance/i],
+      ['domain_endpoint_disabled', ru ? /класс отключён/i : /class is disabled/i],
+      ['domain_direction_mismatch', ru ? /направление связи/i : /relationship direction/i],
+      ['domain_metadata_invalid', ru ? /некорректные метаданные/i : /invalid metadata/i]
+    ];
+    const context = { kind: 'domain', mode: 'permissionOnly', domain: 'AssetSite', sourceClass: 'Asset',
+      targetClass: 'Site', className: 'Office', stepAlias: 'Связи_1', side: 'destination', direction: 'source' };
+    let attempt = 0;
+    await withViewer({ kind: 'dynamic', locale, viewport: { width: 390, height: 840 }, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
+        cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer' }
+      });
+      const issue = issues[attempt++]?.[0];
+      if (issue) return { status: 422, headers: { 'X-Request-ID': 'page-' + attempt }, body: {
+        reason: 'report_class_access_unconfirmed', message: 'hidden',
+        diagnostics: { classAccess: { reason: 'domain_endpoints_unconfirmed', accessIssue: { ...context, issue } } }
+      } };
+      return rowPage(query, ['Record ' + query.offset], { viewId: 'view', total: 2,
+        pageCache: query.offset ? { status: 'hit' } : { status: 'bypass', reason: 'domain_endpoints_unconfirmed',
+          accessIssue: { ...context, issue: 'domain_root_missing' } } });
+    } }, async (page) => {
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      for (const [index, [, reason]] of issues.entries()) {
+        const alert = page.getByRole('alert').filter({ hasText: 'page-' + (index + 1) });
+        await assertVisibleInWidth(alert, 390);
+        const text = await alert.innerText();
+        assert.match(text, reason);
+        assert.match(text, ru ? /Домен AssetSite/ : /Domain AssetSite/);
+        assert.match(text, ru ? /Исходный класс: Asset.*Целевой класс: Site/ : /Source class: Asset.*Target class: Site/);
+        assert.match(text, /Office/);
+        assert.match(text, ru ? /Шаг: Связи_1/ : /Step: Связи_1/);
+        assert.doesNotMatch(text, /hidden|domain_|permissionOnly|destination/);
+        if (!index) {
+          await refresh.focus();
+          await assertVisibleInWidth(tooltip, 390);
+          assert.match(await tooltip.innerText(), reason);
+          await page.keyboard.press('Escape');
+        }
+        await action(page, 'rows-retry').click();
+      }
+      await page.getByText('Record 0', { exact: true }).waitFor();
+      await refresh.focus();
+      assert.match(await tooltip.innerText(), issues[0][1]);
+      assert.doesNotMatch(await tooltip.innerText(), /page-6|domain_|hidden/);
+      await page.keyboard.press('Escape');
+      await action(page, 'rows-next').click();
+      await page.getByText('Record 1', { exact: true }).waitFor();
+      await refresh.focus();
+      assert.doesNotMatch(await tooltip.innerText(), /AssetSite|Office|Связи_1/);
+    });
+  });
+
+  test(`Viewer refresh filters domain diagnostics and keeps request IDs and access behavior (${locale})`, async () => {
+    const ru = locale === 'ru';
+    let denied = false;
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query, refreshId }) => {
+      if (!query) return shellPayload({ kind: 'dynamic' }, [all], {
+        cache: { enabled: true, status: refreshId ? 'refresh' : 'ready' }
+      });
+      if (!refreshId) return rowPage(query, ['Original'], { viewId: 'initial' });
+      if (denied) return { status: 403, body: { reason: 'data_access_denied' } };
+      return { status: 422, headers: { 'X-Request-ID': 'child-page' }, body: { code: 'report_class_access_unconfirmed',
+        diagnostics: { classAccess: { accessIssue: { mode: 'privateUser', kind: 'domain', issue: 'domain_metadata_invalid',
+          domain: 'hidden.path', className: '__hidden', stepAlias: '<b>hidden</b>', sourceClass: ['hidden'],
+          targetClass: 'hidden'.repeat(22), direction: 'hidden', side: 'hidden' } } }
+      } };
+    } }, async (page, calls) => {
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const row = page.getByText('Original', { exact: true });
+      await row.waitFor();
+      await refresh.click();
+      const alert = page.getByRole('alert');
+      await assertVisibleInWidth(alert, 1280);
+      const message = await alert.innerText();
+      assert.match(message, ru ? /некорректные метаданные/i : /invalid metadata/i);
+      assert.match(message, ru ? /Идентификатор запроса: child-page/ : /Request ID: child-page/);
+      assert.equal(await alert.locator('[data-runtime-refresh-id]').innerText(), calls.at(-1).refreshId);
+      assert.doesNotMatch(message, /hidden|domain_|privateUser/);
+      assert.equal(await row.isVisible(), true);
+      await refresh.focus();
+      const tooltip = page.getByRole('tooltip').filter({ hasText: 'child-page' });
+      await assertVisibleInWidth(tooltip, 1280);
+      assert.doesNotMatch(await tooltip.innerText(), /hidden|domain_|privateUser/);
+      await page.keyboard.press('Escape');
+      denied = true;
+      await refresh.click();
+      await row.waitFor({ state: 'detached' });
+      assert.equal(await refresh.count(), 0);
+      assert.match(await alert.innerText(), ru ? /CMDBuild запретил чтение данных/ : /CMDBuild denied access to data/);
+      assert.doesNotMatch(await alert.innerText(), /домен|domain|child-page/i);
+    });
+  });
+
+  test(`Viewer handles unnamed domain failures in options and leaves ordinary 403 unchanged (${locale})`, async () => {
+    const ru = locale === 'ru';
+    let denied = false;
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic' }, [keyed], { cache: { enabled: true, status: 'ready' } });
+      if (denied) return { status: 403, body: { reason: 'data_access_denied' } };
+      return { status: 422, body: { reason: 'report_class_access_unconfirmed', diagnostics: { classAccess: {
+        reason: 'domain_endpoints_unconfirmed', accessIssue: { kind: 'domain', mode: 'visibilityHash', issue: 'domain_endpoint_disabled' }
+      } } } };
+    } }, async (page, calls) => {
+      await action(page, 'picker').click();
+      const alert = page.getByRole('alert');
+      await assertVisibleInWidth(alert, 1280);
+      const text = await alert.innerText();
+      assert.match(text, ru ? /Домен: Класс отключён/ : /Domain: The class is disabled/);
+      assert.ok(text.includes(calls.find(({ query }) => query?.op === 'options').requestId));
+      assert.doesNotMatch(text, /undefined|null|domain_|visibilityHash/);
+      denied = true;
+      await action(page, 'options-retry').click();
+      await action(page, 'picker').waitFor({ state: 'detached' });
+      assert.match(await alert.innerText(), ru ? /CMDBuild запретил чтение данных/ : /CMDBuild denied access to data/);
+      assert.doesNotMatch(await alert.innerText(), /домен|domain/i);
     });
   });
 
@@ -1866,6 +2137,48 @@ test('dynamic viewer separates table views and rejects late keyed rows', async (
     const reopened = calls.findLast((call) => call.query?.table === keyed.name && call.query.op === 'rows').query;
     assert.deepEqual([reopened.key, reopened.search, reopened.viewId], ['typed:&+/', 'tcp', undefined]);
     assert.deepEqual(calls.filter(({ query }) => query?.op === 'details'), []);
+  });
+});
+
+test('Viewer keeps the domain failure in the tooltip during keyed selection recovery until retry', async () => {
+  let options = 0;
+  await withViewer({ kind: 'dynamic', respond: ({ query }) => {
+    if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [keyed], {
+      cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer' }
+    });
+    if (query.op === 'options') {
+      if (++options === 2) return { status: 422, headers: { 'X-Request-ID': 'recovery-options' }, body: {
+        reason: 'report_class_access_unconfirmed', diagnostics: { classAccess: {
+          reason: 'domain_endpoints_unconfirmed',
+          accessIssue: { kind: 'domain', mode: 'permissionOnly', domain: 'AssetSite', issue: 'domain_endpoint_disabled' }
+        } }
+      } };
+      return { items: [{ key: 'one', label: 'First' }], total: 1, offset: query.offset, limit: query.limit };
+    }
+    if (query.offset) return { status: 409, body: { reason: 'table_view_expired' } };
+    return rowPage(query, [options === 1 ? 'Original row' : 'Restored row'], {
+      viewId: 'keyed-view', total: 2, pageCache: { status: 'hit' }
+    });
+  } }, async (page) => {
+    await action(page, 'picker').click();
+    await page.getByRole('button', { name: 'First', exact: true }).click();
+    await page.getByText('Original row', { exact: true }).waitFor();
+    await action(page, 'rows-next').click();
+    await action(page, 'reopen').click();
+    const alert = page.getByRole('alert').filter({ hasText: 'recovery-options' });
+    await alert.waitFor();
+    assert.match(await alert.innerText(), /Domain AssetSite: The class is disabled/);
+    const refresh = page.locator('[data-action="runtime-refresh"]');
+    const tooltip = page.locator('[data-runtime-cache-tooltip]');
+    await refresh.focus();
+    await assertVisibleInWidth(tooltip, 1280);
+    assert.match(await tooltip.innerText(), /Options: Domain AssetSite: The class is disabled.*recovery-options/);
+    await page.keyboard.press('Escape');
+    await action(page, 'reopen').click();
+    await page.getByText('Restored row', { exact: true }).waitFor();
+    await refresh.focus();
+    assert.match(await tooltip.innerText(), /Table: Loaded from cache/);
+    assert.doesNotMatch(await tooltip.innerText(), /AssetSite|recovery-options/);
   });
 });
 

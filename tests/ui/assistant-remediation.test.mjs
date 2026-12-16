@@ -2439,6 +2439,10 @@ test('Diagnostics resolves report refresh stages from one ID and distinguishes t
       action: 'report-page.rows', refreshOutcome: 'response_not_sent' }]);
     await page.getByText('Соединение закрыто до отправки ответа').waitFor();
     assert.equal(await page.getByText('Подтверждение от браузера не получено.').count(), 0);
+    await search([{ id: 'trace-access', requestId: id, templateCode: 'report',
+      action: 'report-cache.access', statusCode: 200, refreshOutcome: 'completed' }]);
+    await page.getByText('Проверка прав для кэша отчёта').waitFor();
+    assert.equal(await page.getByText('Подтверждение от браузера не получено.').count(), 0);
   });
 });
 

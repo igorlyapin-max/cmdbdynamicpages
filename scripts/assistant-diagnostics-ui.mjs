@@ -4,7 +4,8 @@ export function createAssistantDiagnosticsUi(deps) {
     ru: {
       title: 'Захват диагностики', off: 'Выключено', basic: 'Основная', verbose: 'Подробная', mode: 'Режим захвата',
       apply: 'Применить режим', refresh: 'Обновить', clear: 'Удалить записи', search: 'Найти записи', request: 'Request ID / ID обновления', template: 'Шаблон',
-      scope: 'Записываются операции Assistant, обновления отчётов и ошибки загрузки страниц таблиц. В диагностике отчётов нет строк, значений параметров и тел HTTP.',
+      scope: 'Записываются операции Assistant, обновления отчётов, ошибки загрузки страниц и причины отказа от кэша по правам. В диагностике отчётов нет строк, значений параметров и тел HTTP.',
+      access: 'Проверка прав для кэша отчёта',
       details: 'Детали группы', pageTrace: 'Диагностика страницы таблицы', refreshStatus: 'Обновить статус',
       request_timeout: 'Истекло время ожидания браузера',
       reportTrace: 'Диагностика обновления отчёта', browserUnconfirmed: 'Подтверждение от браузера не получено.',
@@ -28,7 +29,8 @@ export function createAssistantDiagnosticsUi(deps) {
     en: {
       title: 'Diagnostic capture', off: 'Off', basic: 'Basic', verbose: 'Verbose', mode: 'Capture mode',
       apply: 'Apply mode', refresh: 'Refresh', clear: 'Delete records', search: 'Find records', request: 'Request ID / Refresh ID', template: 'Template',
-      scope: 'Captures Assistant operations, report refreshes and table page failures. Report traces do not store rows, parameter values or HTTP bodies.',
+      scope: 'Captures Assistant operations, report refreshes, table page failures and access-related cache bypasses. Report traces do not store rows, parameter values or HTTP bodies.',
+      access: 'Report cache access check',
       details: 'Group details', pageTrace: 'Table page diagnostics', refreshStatus: 'Refresh status',
       request_timeout: 'Browser timeout',
       reportTrace: 'Report refresh diagnostics', browserUnconfirmed: 'Confirmation from the browser was not received.',
@@ -65,7 +67,7 @@ export function createAssistantDiagnosticsUi(deps) {
   const path = (suffix) => deps.apiPrefix + '/assistant/diagnostics/' + suffix;
   const query = () => '?root=' + encodeURIComponent(sync());
   const id = (trace) => String(trace && (trace.id || trace.traceId) || '');
-  const reportStage = (trace) => /^report-(?:refresh|page)\.(\w+)$/.exec(trace?.action)?.[1] || '';
+  const reportStage = (trace) => /^report-(?:refresh|page|cache)\.(\w+)$/.exec(trace?.action)?.[1] || '';
   const reportResult = (trace) => [
     trace.statusCode ? 'HTTP ' + trace.statusCode : '',
     text(trace.refreshOutcome || trace.status || ''),
@@ -114,7 +116,8 @@ export function createAssistantDiagnosticsUi(deps) {
     const traceId = id(trace);
     const spans = Array.isArray(trace.spans) ? trace.spans : [];
     const partial = trace.truncated || trace.capture?.truncated || trace.capture?.omitted || trace.diagnostics?.truncated || trace.diagnostics?.omitted || trace.omissions?.length;
-    const title = trace.action?.startsWith('report-page.') ? 'pageTrace' : reportStage(trace) ? 'reportTrace' : 'trace';
+    const title = trace.action === 'report-cache.access' ? 'access' :
+      trace.action?.startsWith('report-page.') ? 'pageTrace' : reportStage(trace) ? 'reportTrace' : 'trace';
     return '<section data-assistant-debug-trace="' + e(traceId) + '"><h4>' + e(text(title)) + '</h4>'
       + '<p class="code-inline">' + e(String(trace.requestId || traceId)) + '</p>'
       + (partial ? '<p class="notice warning">' + e(text('partial')) + '</p>' : '')
