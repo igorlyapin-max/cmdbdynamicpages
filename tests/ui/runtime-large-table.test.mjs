@@ -985,9 +985,128 @@ for (const locale of ['ru', 'en']) {
         assert.ok(help.includes(await editor.locator('option[value="' + mode + '"]').textContent()));
       }
       assert.match(help, locale === 'ru' ? /классы, поля и домены.*независимо от роли/u : /classes, fields and domains.*roles differ/u);
+      assert.match(help, locale === 'ru' ? /полного пути.*доступ ко всей цепочке справочников/u : /Full lookup paths.*access to the lookup chain/u);
       assert.match(help, locale === 'ru' ? /наследует право класса.*явное разрешение/u : /inherit class access.*explicit field access/u);
       assert.equal(await editor.locator('.warning').count(), 0);
       assert.doesNotMatch(await editor.innerText(), /построчн|record-level|прежних прав|earlier access|CMDBDYNAMIC_/iu);
+    });
+  });
+
+  test(`Refresh tooltip distinguishes lookup checks for the report, table and view (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const cache = { enabled: true, status: 'hit', resultStatus: 'hit', configuredScopeMode: 'permissionOnly',
+      scope: 'per-user', reason: 'explicit_user_scope', lookupChecks: 2, lookupConfirmed: 2,
+      dependencies: { classes: 3, domains: 0, lookups: 2, extra: 'not_for_display' } };
+    const report = { ...ordinary, presentation: { lookupDisplay: { value: 'fullPath' } } };
+    await withViewer({ kind: 'dynamic', locale, viewport: { width: 390, height: 840 }, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [report, all], { cache });
+      return rowPage(query, ['Lookup ' + query.offset], { total: 2, viewId: 'index', pageCache: {
+        status: query.offset ? 'view' : 'built', scope: 'per-user',
+        ...(query.offset ? { lookupChecks: 5, lookupConfirmed: 5 } : {}),
+        reason: 'explicit_user_scope', dependencies: { classes: 4, domains: 1, lookups: 5 }
+      } });
+    } }, async (page, calls) => {
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      const pages = tooltip.locator('[data-runtime-table-cache-status]');
+      for (const offset of [0, 1]) {
+        if (offset) {
+          await page.keyboard.press('Escape');
+          await action(page, 'rows-next').click();
+        }
+        await page.getByText('Lookup ' + offset, { exact: true }).waitFor();
+        const baseline = calls.length;
+        await refresh.focus();
+        await assertVisibleInWidth(tooltip, 390);
+        const text = await tooltip.innerText();
+        const details = await pages.innerText();
+        assert.equal(text.split(ru ? 'Настройка шаблона: Только проверка прав' : 'Template setting: Permission checks only').length, 2);
+        assert.match(text, ru ? /Кэш готового результата: Персональный кэш/ : /Report result cache: Personal cache/);
+        assert.ok(text.includes(ru ? 'Зависимости: классов 3, доменов 0, справочников 2' : 'Dependencies: classes 3, domains 0, lookups 2'));
+        assert.ok(text.includes(ru ? 'Доступ к справочникам подтвержден: 2 из 2' : 'Lookup access confirmed: 2 of 2'));
+        assert.ok(details.includes(ru ? 'Зависимости: классов 4, доменов 1, справочников 5' : 'Dependencies: classes 4, domains 1, lookups 5'));
+        assert.match(details, ru ? /Персональный кэш.*Кэш явно ограничен текущим пользователем/ :
+          /Personal cache.*The cache is explicitly restricted to the current user/);
+        if (offset) {
+          assert.match(details, ru ? /Из подготовленной таблицы/ : /From the prepared table/);
+          assert.ok(details.includes(ru ? 'Доступ к справочникам подтвержден: 5 из 5' : 'Lookup access confirmed: 5 of 5'));
+        } else assert.doesNotMatch(details, /Доступ к справочникам подтвержден|Lookup access confirmed/);
+        assert.doesNotMatch(details, /Общий кэш|Shared cache/);
+        assert.doesNotMatch(text, /permissionOnly|privateUser|explicit_user_scope|not_for_display|fullPath/);
+        assert.equal(calls.length, baseline);
+      }
+    });
+  });
+
+  test(`Refresh tooltip localizes lookup bypass reasons without stale cache evidence (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const cache = { enabled: true, status: 'refresh', resultStatus: 'bypass', configuredScopeMode: 'visibilityHash',
+      reason: 'lookup_access_unconfirmed', dependencies: { classes: 1, domains: 0, lookups: 1 }, lookupChecks: 2, lookupConfirmed: 1 };
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [ordinary, all], { cache });
+      return rowPage(query, ['Record ' + query.offset], { total: 2, viewId: 'index', pageCache: {
+        status: query.offset ? 'view' : 'bypass', reason: 'lookup_incomplete',
+        dependencies: { classes: 1, domains: 0, lookups: 1 }, lookupChecks: 1, lookupConfirmed: 1
+      } });
+    } }, async (page) => {
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      const pages = tooltip.locator('[data-runtime-table-cache-status]');
+      await page.getByText('Record 0', { exact: true }).waitFor();
+      await refresh.focus();
+      await tooltip.waitFor({ state: 'visible' });
+      const text = await tooltip.innerText();
+      assert.match(text, ru ? /Почему: Не удалось подтвердить доступ к цепочке справочников/ :
+        /Why: Could not verify access to the lookup chain/);
+      assert.match(await pages.innerText(), ru ? /Кэш не использовался.*Иерархия справочника неполная/ :
+        /Cache not used.*The lookup hierarchy is incomplete/);
+      const misleading = /Общий кэш|Shared cache|Проверено:|Verified:|Зависимости:|Dependencies:|Доступ к справочникам подтвержден|Lookup access confirmed|lookup_/;
+      assert.doesNotMatch(text, misleading);
+      await page.keyboard.press('Escape');
+      await action(page, 'rows-next').click();
+      await page.getByText('Record 1', { exact: true }).waitFor();
+      await refresh.focus();
+      const next = await pages.innerText();
+      assert.match(next, ru ? /Из подготовленной таблицы.*Иерархия справочника неполная/ :
+        /From the prepared table.*The lookup hierarchy is incomplete/);
+      assert.doesNotMatch(next, misleading);
+    });
+  });
+
+  test(`Refresh tooltip never infers successful probes from a lookup count or a supplied path (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const dependencies = { classes: 2, domains: 1, lookups: 2 };
+    const scenarios = [
+      { status: 'hit', scope: 'per-user', reason: 'lookup_policy_disabled' },
+      { status: 'miss', resultStatus: 'built', scope: 'endpoint', dependencies, lookupChecks: 0, lookupConfirmed: 0 },
+      { status: 'hit', scope: 'endpoint', dependencies, lookupChecks: 1.5, lookupConfirmed: 1.5 },
+      { status: 'hit', scope: 'endpoint', dependencies, lookupChecks: 2, lookupConfirmed: '2' },
+      { status: 'refresh', resultStatus: 'bypass', reason: 'size', dependencies, lookupChecks: 2, lookupConfirmed: 2 },
+      { status: 'bypass', resultStatus: 'bypass', reason: 'lookup_supplied_unverified', dependencies, lookupChecks: 1, lookupConfirmed: 1 }
+    ];
+    let index = 0;
+    await withViewer({ kind: 'dynamic', locale, respond: () => shellPayload(undefined, [ordinary], {
+      cache: { enabled: true, configuredScopeMode: 'visibilityHash', ...scenarios[index] }
+    }) }, async (page) => {
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      for (; index < scenarios.length; index++) {
+        if (index) await page.reload();
+        await page.locator('[data-action="runtime-refresh"]').focus();
+        await assertVisibleInWidth(tooltip, 1280);
+        const text = await tooltip.innerText();
+        assert.doesNotMatch(text, /Доступ к справочникам подтвержден|Lookup access confirmed|lookup_|visibilityHash/);
+        if (!index) {
+          assert.match(text, ru ? /Персональный кэш/ : /Personal cache/);
+          assert.match(text, ru ? /Проверка по классам отключена/ : /Class-based checks are disabled/);
+        } else if (scenarios[index].reason === 'lookup_supplied_unverified') {
+          assert.ok(text.includes(ru ? 'Источник передал готовый путь без подтверждённой цепочки справочников. Результат не кэшируется.' :
+            'The source supplied a full path without a verified lookup chain. The result is not cached.'));
+          assert.doesNotMatch(text, /Зависимости:|Dependencies:/);
+        } else if (scenarios[index].scope === 'endpoint') {
+          assert.match(text, ru ? /Общий кэш/ : /Shared cache/);
+          assert.match(text, ru ? /Зависимости: классов 2, доменов 1, справочников 2/ : /Dependencies: classes 2, domains 1, lookups 2/);
+        }
+      }
     });
   });
 
@@ -1161,7 +1280,8 @@ for (const locale of ['ru', 'en']) {
   });
 
   test(`Viewer explains ambiguous domain direction without a cache mode and rejects invalid modes (${locale})`, async () => {
-    const issue = { kind: 'domain', domain: 'AssetSite', issue: 'domain_direction_ambiguous', sourceClass: 'Asset', targetClass: 'Site' };
+    const issue = { kind: 'domain', domain: 'AssetSite', issue: 'domain_direction_ambiguous', sourceClass: 'Asset',
+      targetClass: 'Site', stepAlias: 'internalRelation' };
     const detail = locale === 'ru' ? 'Домен AssetSite: Не удалось однозначно определить направление связи' :
       'Domain AssetSite: Could not determine the relationship direction unambiguously';
     const modes = [{}, { mode: 'unknown' }, { mode: null }, { mode: '' }];
@@ -1170,11 +1290,11 @@ for (const locale of ['ru', 'en']) {
       if (index < modes.length) return { status: 422, body: { reason: 'report_class_access_unconfirmed',
         diagnostics: { classAccess: { accessIssue: { ...issue, ...modes[index] } } } } };
       return shellPayload(undefined, [ordinary], { cache: { enabled: true, status: 'bypass', configuredScopeMode: 'permissionOnly',
-        reason: 'domain_endpoints_unconfirmed', accessIssue: issue } });
+        reason: 'domain_endpoints_unconfirmed', accessIssue: { ...issue, stepLabel: issue.stepAlias } } });
     } }, async (page) => {
       const alert = page.getByRole('alert');
       assert.ok((await alert.innerText()).includes(detail));
-      assert.doesNotMatch(await alert.innerText(), /Режим доступа:|Access mode:|domain_direction_ambiguous/);
+      assert.doesNotMatch(await alert.innerText(), /Режим доступа:|Access mode:|domain_direction_ambiguous|internalRelation|Шаг:|Step:/);
       while (++index < modes.length) {
         await page.reload();
         const text = await alert.innerText();
@@ -1186,17 +1306,17 @@ for (const locale of ['ru', 'en']) {
       await page.locator('[data-action="runtime-refresh"]').focus();
       const tooltip = await page.locator('[data-runtime-cache-tooltip]').innerText();
       assert.ok(tooltip.includes(detail));
-      assert.doesNotMatch(tooltip, /Режим доступа:|Access mode:|domain_direction_ambiguous/);
+      assert.doesNotMatch(tooltip, /Режим доступа:|Access mode:|domain_direction_ambiguous|internalRelation|Шаг:|Step:/);
     });
   });
 
   test(`Viewer explains ordinary report domain failures once on load and refresh (${locale})`, async () => {
     const ru = locale === 'ru';
-    const stepAlias = 'findSite' + 'X'.repeat(64);
+    const stepLabel = (ru ? 'Связанные площадки ' : 'Related sites ') + 'X'.repeat(64);
     const failure = { status: 422, body: { success: false, reason: 'report_class_access_unconfirmed',
       message: 'hidden server message', diagnostics: { classAccess: { reason: 'domain_endpoints_unconfirmed',
         accessIssue: { kind: 'domain', mode: 'permissionOnly', issue: 'domain_direction_mismatch',
-          domain: 'AssetSite', sourceClass: 'Asset', targetClass: 'Site', stepAlias } } } } };
+          domain: 'AssetSite', sourceClass: 'Asset', targetClass: 'Site', stepAlias: 'findSite', stepLabel } } } } };
     let failed = true;
     await withViewer({ kind: 'dynamic', locale, respond: ({ params }) => {
       if (params.refresh === '1') return failure;
@@ -1208,11 +1328,11 @@ for (const locale of ['ru', 'en']) {
         await assertVisibleInWidth(alert, 1280);
         const text = await alert.innerText();
         assert.match(text, ru ? /Домен AssetSite: Направление связи/ : /Domain AssetSite: The relationship direction/);
-        assert.match(text, ru ? /Исходный класс: Asset.*Целевой класс: Site.*Шаг: findSite/ :
-          /Source class: Asset.*Target class: Site.*Step: findSite/);
-        assert.ok(text.includes(stepAlias));
+        assert.match(text, ru ? /Исходный класс: Asset.*Целевой класс: Site.*Шаг: Связанные площадки/ :
+          /Source class: Asset.*Target class: Site.*Step: Related sites/);
+        assert.ok(text.includes(stepLabel));
         assert.equal(text.split(id).length, 2, text);
-        assert.doesNotMatch(text, /hidden|domain_|permissionOnly/);
+        assert.doesNotMatch(text, /hidden|domain_|permissionOnly|findSite/);
         await page.setViewportSize({ width: 390, height: 840 });
         await assertVisibleInWidth(alert, 390);
         assert.ok(await alert.evaluate((node) => node.scrollWidth <= node.clientWidth));
@@ -1246,7 +1366,8 @@ for (const locale of ['ru', 'en']) {
       ['domain_metadata_invalid', ru ? /некорректные метаданные/i : /invalid metadata/i]
     ];
     const context = { kind: 'domain', mode: 'permissionOnly', domain: 'AssetSite', sourceClass: 'Asset',
-      targetClass: 'Site', className: 'Office', stepAlias: 'Связи_1', side: 'destination', direction: 'source' };
+      targetClass: 'Site', className: 'Office', stepAlias: 'internalRelation', stepLabel: ru ? 'Связи офиса' : 'Office links',
+      side: 'destination', direction: 'source' };
     let attempt = 0;
     await withViewer({ kind: 'dynamic', locale, viewport: { width: 390, height: 840 }, respond: ({ query }) => {
       if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
@@ -1271,8 +1392,8 @@ for (const locale of ['ru', 'en']) {
         assert.match(text, ru ? /Домен AssetSite/ : /Domain AssetSite/);
         assert.match(text, ru ? /Исходный класс: Asset.*Целевой класс: Site/ : /Source class: Asset.*Target class: Site/);
         assert.match(text, /Office/);
-        assert.match(text, ru ? /Шаг: Связи_1/ : /Step: Связи_1/);
-        assert.doesNotMatch(text, /hidden|domain_|permissionOnly|destination/);
+        assert.match(text, ru ? /Шаг: Связи офиса/ : /Step: Office links/);
+        assert.doesNotMatch(text, /hidden|domain_|permissionOnly|destination|internalRelation/);
         if (!index) {
           await refresh.focus();
           await assertVisibleInWidth(tooltip, 390);
@@ -1284,12 +1405,13 @@ for (const locale of ['ru', 'en']) {
       await page.getByText('Record 0', { exact: true }).waitFor();
       await refresh.focus();
       assert.match(await tooltip.innerText(), issues[0][1]);
-      assert.doesNotMatch(await tooltip.innerText(), /page-6|domain_|hidden/);
+      assert.ok((await tooltip.innerText()).includes(context.stepLabel));
+      assert.doesNotMatch(await tooltip.innerText(), /page-6|domain_|hidden|internalRelation/);
       await page.keyboard.press('Escape');
       await action(page, 'rows-next').click();
       await page.getByText('Record 1', { exact: true }).waitFor();
       await refresh.focus();
-      assert.doesNotMatch(await tooltip.innerText(), /AssetSite|Office|Связи_1/);
+      assert.doesNotMatch(await tooltip.innerText(), /AssetSite|Office|Связи офиса|internalRelation/);
     });
   });
 
@@ -1304,7 +1426,7 @@ for (const locale of ['ru', 'en']) {
       if (denied) return { status: 403, body: { reason: 'data_access_denied' } };
       return { status: 422, headers: { 'X-Request-ID': 'child-page' }, body: { code: 'report_class_access_unconfirmed',
         diagnostics: { classAccess: { accessIssue: { mode: 'privateUser', kind: 'domain', issue: 'domain_metadata_invalid',
-          domain: 'hidden.path', className: '__hidden', stepAlias: '<b>hidden</b>', sourceClass: ['hidden'],
+          domain: 'hidden.path', className: '__hidden', stepAlias: 'hiddenAlias', stepLabel: '<b>hidden</b>', sourceClass: ['hidden'],
           targetClass: 'hidden'.repeat(22), direction: 'hidden', side: 'hidden' } } }
       } };
     } }, async (page, calls) => {
@@ -1451,7 +1573,8 @@ for (const locale of ['ru', 'en']) {
         reason: 'domain_endpoints_unconfirmed', accessIssue: { kind: 'domain', mode: 'permissionOnly',
           issue: 'domain_endpoint_disabled', domain: 'AssetInventoryToEquipmentCategory',
           className: 'InfrastructureEquipmentProductCategory', sourceClass: 'EnterpriseInventoryEquipmentClass',
-          targetClass: 'EnterpriseInventoryNetworkEquipmentCategory', stepAlias: 'ManagedServicesInventoryRelationshipCheck' }
+          targetClass: 'EnterpriseInventoryNetworkEquipmentCategory', stepAlias: 'internalRelation',
+          stepLabel: 'ManagedServicesInventoryRelationshipCheck' }
       } } } };
     } }, async (page, calls) => {
       await action(page, 'picker').click();
@@ -2802,6 +2925,31 @@ test('dynamic grouped view reuses its index when switching and aborts obsolete r
 });
 
 const expiredView = { status: 409, body: { reason: 'table_view_expired', recoverable: true } };
+
+test('automatic lookup expiry reopens the original report without requesting an unbound page', async () => {
+  let runs = 0;
+  const report = { ...all, autoPageThreshold: 1 };
+  await withViewer({ kind: 'dynamic', respond: ({ query }) => {
+    if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1, viewId: 'view-' + ++runs }, [report]);
+    if (!query.viewId) return { status: 404, body: { reason: 'table_not_available' } };
+    if (query.viewId === 'view-1' && query.offset) return expiredView;
+    return rowPage(query, [query.viewId === 'view-1' ? 'Old path' : 'Current path'], { viewId: query.viewId, total: 2 });
+  } }, async (page, calls) => {
+    await page.getByRole('cell', { name: 'Old path' }).waitFor();
+    await action(page, 'rows-next').press('Enter');
+    const reopen = action(page, 'reopen');
+    await assertVisibleInWidth(reopen, 1280);
+    assert.equal(await page.getByText('Old path').count(), 0);
+    assert.equal(runs, 1);
+    await reopen.press('Enter');
+    await assertVisibleInWidth(page.getByRole('cell', { name: 'Current path' }), 1280);
+    const shells = calls.filter(({ path }) => path.endsWith('/run'));
+    assert.equal(shells.length, 2);
+    assert.equal(shells[0].params.region, 'url-value');
+    assert.deepEqual(shells[1].params, shells[0].params);
+    assert.deepEqual(calls.filter(({ query }) => query).map(({ query }) => query.viewId), ['view-1', 'view-1', 'view-2']);
+  });
+});
 
 for (const rows of [false, true]) test('dynamic expiry restores the requested ' + (rows ? 'rows' : 'summary') + ' page once', async () => {
   const key = 'typed:&+/';

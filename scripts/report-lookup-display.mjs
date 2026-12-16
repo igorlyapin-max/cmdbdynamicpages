@@ -18,6 +18,25 @@ function label(...values) {
   return values.find((value) => typeof value === 'string' && value.trim())?.trim() || '';
 }
 
+function readable(item) {
+  return item && item._can_read !== false && item.permissions?._can_read !== false &&
+    item.canRead !== false && item.permissions?.canRead !== false && item.accessType !== 'none';
+}
+
+// With type-wide permissions a single, previously used value proves read
+// access. A missing sample is not a denial: its ID may have been retired.
+export async function checkLookupSample(request, type, id) {
+  if (!typeName(type) || typeof id !== 'string' || !lookupId(id)) return 'unconfirmed';
+  const response = await request('/cmdbuild/services/rest/v3/lookup_types/' + encodeURIComponent(type) +
+    '/values/' + id, { advisory: true });
+  if (response.statusCode === 404) return 'missing';
+  if (response.statusCode === 403) return 'denied';
+  const item = response.json?.data;
+  if (!response.ok || response.json?.success === false || !item || typeof item !== 'object' ||
+      lookupId(item) !== id || (item._type != null && item._type !== type)) return 'unconfirmed';
+  return readable(item) ? 'allowed' : 'denied';
+}
+
 // Only cache the label and the parent edge. A type may refer to a different
 // lookup type; parent ids alone are not a stable path across dictionaries.
 export async function readLookupValues(request, name) {
@@ -39,18 +58,33 @@ export async function readLookupValues(request, name) {
       const id = lookupId(item);
       if (!id || seen.has(id) || item._type && item._type !== name) return incomplete('lookup_incomplete');
       seen.add(id);
-      if (item._can_read === false || item.permissions?._can_read === false || item.accessType === 'none') continue;
+      if (!readable(item)) continue;
       const parentId = lookupId(item.parent_id ?? item.parent);
       rows.push({ id, label: label(item.description, item.code), translation: label(item._description_translation), parentId,
         parentType: parentId ? typeName(item.parent_type ?? item.parent?._type) : '' });
     }
     start += page.rows.length;
-    if (start === total || total == null && page.short) return { value: rows, savedRestCalls };
+    if (start === total || total == null && page.short) {
+      return rows.length === seen.size ? { value: rows, savedRestCalls } : incomplete('lookup_incomplete');
+    }
     if (!page.rows.length) return incomplete('lookup_incomplete');
   }
 }
 
-export function createLookupDisplay(load, warn) {
+function suppliedPath(value) {
+  const path = value?.fullPath;
+  if (typeof path === 'string') return path.trim();
+  if (Array.isArray(path) && path.length && path.every((part) => typeof part === 'string' && part.trim())) {
+    return path.join(PATH_SEPARATOR);
+  }
+  return '';
+}
+
+export function hasSuppliedLookupPath(value) {
+  return Array.isArray(value) ? value.some(hasSuppliedLookupPath) : Boolean(suppliedPath(value));
+}
+
+export function createLookupDisplay(load, warn, { samples, children } = {}) {
   const catalogs = new Map();
   const paths = new Map();
   const reported = new Set();
@@ -61,17 +95,22 @@ export function createLookupDisplay(load, warn) {
   }
   async function entry(type, id) {
     if (!catalogs.has(type)) {
-      const { value, reason } = await load(type);
+      const { value, reason } = await load(type, id);
       if (reason) report(reason);
       catalogs.set(type, new Map(value.map((item) => [item.id, item])));
     }
-    return catalogs.get(type).get(id);
+    const item = catalogs.get(type).get(id);
+    // The first row can reference a retired value. A later row in the same
+    // prepared view may still display a label from this dictionary.
+    if (item && samples && !samples.has(type)) samples.set(type, id);
+    return item;
   }
   async function resolve(type, raw, translation) {
-    const supplied = raw?.fullPath;
-    if (typeof supplied === 'string' && supplied.trim()) return supplied.trim();
-    if (Array.isArray(supplied) && supplied.length && supplied.every((part) => typeof part === 'string' && part.trim())) {
-      return supplied.join(PATH_SEPARATOR);
+    const supplied = suppliedPath(raw);
+    if (supplied) {
+      // Even a known leaf id does not prove the origin of preformatted parents.
+      if (samples) report('lookup_supplied_unverified');
+      return supplied;
     }
     let id = lookupId(raw);
     if (!typeName(type) || !id) {
@@ -85,6 +124,7 @@ export function createLookupDisplay(load, warn) {
     const visited = new Set();
     const parents = [];
     let leaf;
+    let child = '';
     while (id) {
       const key = type + ':' + id;
       if (visited.has(key)) {
@@ -92,6 +132,11 @@ export function createLookupDisplay(load, warn) {
         break;
       }
       visited.add(key);
+      if (children) {
+        if (!children.has(type)) children.set(type, new Set());
+        children.get(type).add(child);
+        child = type;
+      }
       const item = await entry(type, id);
       if (!item || (leaf && !item.translation && !item.label)) {
         report('lookup_value_unavailable');

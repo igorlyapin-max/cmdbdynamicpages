@@ -320,15 +320,31 @@ In Result Data, use Automatic, Always paginate, or By selected object. **By sele
 
 In a published snapshot, opening the filter shows its first 10 choices without typing. Search covers the whole snapshot index, returns choices 10 at a time, and does not query CMDBuild. Report rows are loaded after a choice is made.
 
-**Lookup display.** In **Visualization**, open the final table and choose **Value only** (default, e.g. `HP 4000`) or **Full hierarchy** (e.g. `Equipment \ Printer \ HP 4000`) for each lookup column under **Lookup display**. Save the template and republish static snapshots.
+<a id="lookup-display"></a>
+
+**Lookup display.** In **Visualization**, open the final table and choose **Value only** (default, e.g. `HP 4000`) or **Full hierarchy** (`fullPath`, e.g. `Equipment \ Printer \ HP 4000`) for each lookup column under **Lookup display**. If you change the display setting, save the template. Republish a static snapshot to apply the new display setting to it.
 
 This is independent of link formatting. Preview, published tables, row search, sorting and CSV use the selected label. Selection filters, matching, grouping keys, object selection and D2 diagrams are unchanged. Flat lookups show just the value.
 
 A common Union output offers this setting when both inputs are lookups. Each row uses its own branch's dictionary. If the dictionary lacks a translated leaf, the card translation is used. In a list, one missing value does not hide the other paths.
 
-Parent dictionaries are read under the executing user's permissions. If a parent is unavailable or a cycle is found, the accessible part of the path is shown. The backend logs `report.lookup_path_incomplete` and does not cache the incomplete dynamic result. Full hierarchy caches are scoped by user, permissions, tenant and language. Refresh the report to reread dictionary changes before cache expiry.
+**Shared result cache.** With `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=1` and either `permissionOnly` or `visibilityHash`, `fullPath` no longer forces a dynamic result into a private cache. Use shared results only if there are no restrictions on individual values within a lookup type. This applies to parent types too.
 
-**After upgrading.** No Redis flush is needed: result and dictionary keys are versioned. Existing static snapshots are not rewritten. For multi-table templates with `showOnly: false`, check the published table: an explicit publication marker takes priority, otherwise the Result Data projection is used. If an older snapshot includes unintended data, unpublish that snapshot, check the preview columns and republish.
+Before serving a shared result again, the BFF issues one `GET /cmdbuild/services/rest/v3/lookup_types/{type}/values/{id}` under the current user's permissions for each lookup type actually used, including parent types. It checks one specific item, not the entire list. Each type is checked once per HTTP request. For example, if all 100 rows use only the Model type and its parent Category, serving the result requires two successful checks.
+
+If any check cannot confirm access, the BFF withholds the shared result and recalculates the report as the current user. If a parent is unavailable or a cycle is found, only the accessible part of the path is shown. The BFF logs `report.lookup_path_incomplete` and does not cache dynamic results with incomplete paths. Refresh the report to reread dictionary changes before cache expiry.
+
+If a probe returns `404` for a retired value, the BFF reloads the affected lookup chain once within the request budget. Results that depend on replaced versions are rebuilt on their next use. A permission denial (`403`) does not evict other users' results. When a card supplies a ready-made `fullPath` without a verified chain of parents, the report keeps that path and bypasses result caching (`lookup_supplied_unverified`).
+
+Both `privateUser` and an explicit `"shareMode": "user"` in `spec.cache` keep results private. With `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=0`, results using `fullPath` remain isolated by user. If access varies by individual lookup value, select `privateUser` or `disabled`.
+
+**After the BFF upgrade.** Reopen existing paged reports with full lookup paths to obtain new `viewId` values. This change requires no template edits, Redis flush or republication of static snapshots.
+
+If permissions change while viewing the report, select the object again on `table_key_unavailable`. On `table_view_expired` for an automatically paginated table, reopen the report with its original parameters. Wait for the new table before downloading CSV. Rechecks for pages and CSV use the effective execution limits of the prepared table.
+
+The Refresh tooltip distinguishes result dependencies from checks made on the current request. In diagnostics, `dependencies.lookups` counts unique types across rows and selector options. Under `cacheDecisions`, `lookupChecks`, `lookupConfirmed` and `lookupCheckMs` give the probe count, successful checks and total duration in milliseconds. Loading dictionaries for the first time may require no separate probes.
+
+**Checking old snapshots.** For multi-table templates with `showOnly: false`, check the published table: an explicit publication marker takes priority, otherwise the Result Data projection is used. If an older snapshot includes unintended data, unpublish that snapshot, check the preview columns and republish.
 
 **CSV download.** In Designer, enable **Visualization → Runtime behavior → Allow CSV download** and save the template. Republish static snapshots. This option is off by default. All readers of an enabled report, including public snapshot readers, see **Download CSV** next to refresh. Diagram-only reports have no download button for CSV.
 

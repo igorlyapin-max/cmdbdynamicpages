@@ -42,6 +42,25 @@ test('report capture records only cache counters and known states, not keys or d
   }
 });
 
+test('lookup access evidence exposes counts and allowed failure categories but no catalog samples', () => {
+  for (const mode of ['Basic', 'Verbose']) {
+    const dependencies = { classes: 1, domains: 0, lookups: 2, samples: [['private-lookup', '85102']] };
+    const capture = { status: { mode }, phase: 'run', cacheDecisions: {
+      lookupChecks: 2, lookupConfirmed: 1, lookupCheckMs: 11, lookupFailure: 'denied', classAccess: { mode: 'permissionOnly', dependencies }
+    } };
+    const result = reportRefreshServerEvidence(capture, 200, { success: true, cache: {
+      resultStatus: 'bypass', reason: 'lookup_access_unconfirmed', dependencies
+    } });
+    assert.deepEqual(result.cacheDecisions, { lookupChecks: 2, lookupConfirmed: 1, lookupCheckMs: 11, lookupFailure: 'denied' });
+    assert.equal(result.classAccess.dependencies.lookups, 2);
+    assert.equal(result.resultCache.dependencies.lookups, 2);
+    assert.equal(result.resultCache.reason, 'lookup_access_unconfirmed');
+    assert.doesNotMatch(JSON.stringify(result), /private-lookup|85102/);
+    capture.cacheDecisions.lookupFailure = 'private-lookup';
+    assert.equal(reportRefreshServerEvidence(capture, 200, {}).cacheDecisions.lookupFailure, undefined);
+  }
+});
+
 const rest = '/cmdbuild/services/rest/v3';
 const root = 'Cst_QueryTool';
 const assetPath = `${rest}/classes/Asset`;

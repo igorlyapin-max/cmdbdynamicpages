@@ -45,7 +45,7 @@ import { createAssistantBindingHandles } from './assistant-binding-handles.mjs';
 import { assertInputCollections, normalizeInputCollectionLimits } from './input-collection-limits.mjs';
 import { aggregateDiagramEdges, normalizeEdgeAggregation, validateEdgeAggregation } from './diagram-edge-aggregation.mjs';
 import { reportCsvChunks, reportCsvFilename } from './report-csv.mjs';
-import { createLookupDisplay, readLookupValues } from './report-lookup-display.mjs';
+import { checkLookupSample, createLookupDisplay, hasSuppliedLookupPath, readLookupValues } from './report-lookup-display.mjs';
 import { executionPageCount, responseTotalCount, selectionPageEvidence } from './cmdbuild-pagination.mjs';
 import { buildLargeTableIndex, createReportCellComparator, encodeLargeTableKey, queryLargeTableExport, LARGE_TABLE_ROW_BUDGET as REPORT_TABLE_ROW_BUDGET,
   LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE,
@@ -11022,7 +11022,7 @@ function dynamicPagesClientScript() {
       cacheAllowManualRefresh: 'Allow manual refresh',
       cacheApply: 'Apply cache settings',
       cacheApplied: 'Cache settings applied to Spec JSON.',
-      cacheSharedAccessHelp: 'The cache is shared when access to the report’s classes, fields and domains matches, even if roles differ. With class-based checks, "{permissions}" lets an active field without a read flag inherit class access. "{visibility}" requires explicit field access.',
+      cacheSharedAccessHelp: 'The cache can be shared when access to the report’s classes, fields and domains matches, even if roles differ. Full lookup paths also require verified access to the lookup chain. With class-based checks, "{permissions}" lets an active field without a read flag inherit class access. "{visibility}" requires explicit field access.',
       cachePrivateUserHelp: 'A private cache keeps results separate for each CMDBuild user.',
       deleteTemplate: 'Delete',
       deleteTemplateConfirm: 'Delete template {code}?',
@@ -12091,6 +12091,8 @@ function dynamicPagesClientScript() {
       runtimeCacheReason: 'Why',
       runtimeCacheSharedResult: 'Shared cache',
       runtimeCachePrivateResult: 'Personal cache',
+      runtimeCacheDependencies: 'Dependencies: classes {classes}, domains {domains}, lookups {lookups}',
+      runtimeCacheLookupConfirmed: 'Lookup access confirmed: {confirmed} of {checks}',
       runtimeCacheNoResult: 'Not used',
       runtimeResultNotStored: 'Report completed. The result was not saved to the cache.',
       runtimeTableNotStored: 'Table ready. The result was not saved to the cache.',
@@ -12135,6 +12137,11 @@ function dynamicPagesClientScript() {
       pageCache_metadata_permission_unconfirmed: 'Access to class metadata could not be verified',
       pageCache_diagram_access_unconfirmed: 'Access to diagram data could not be verified',
       pageCache_domain_endpoints_unconfirmed: 'The classes linked by the domain could not be verified',
+      pageCache_lookup_access_unconfirmed: 'Could not verify access to the lookup chain',
+      pageCache_lookup_incomplete: 'The lookup hierarchy is incomplete',
+      pageCache_lookup_supplied_unverified: 'The source supplied a full path without a verified lookup chain. The result is not cached.',
+      pageCache_explicit_user_scope: 'The cache is explicitly restricted to the current user',
+      pageCache_lookup_policy_disabled: 'Class-based checks are disabled',
       pageCache_fields_unconfirmed: 'Access to the required fields could not be verified',
       pageCache_unsupported_mode: 'The selected mode does not support caching',
       pageCache_unsupported_plan: 'The report uses operations whose dependencies cannot be verified for caching',
@@ -12895,7 +12902,7 @@ function dynamicPagesClientScript() {
       cacheAllowManualRefresh: 'Разрешить ручное обновление',
       cacheApply: 'Применить настройки кэша',
       cacheApplied: 'Настройки кэша применены к Spec JSON.',
-      cacheSharedAccessHelp: 'При одинаковых правах на классы, поля и домены отчёта кэш общий независимо от роли. При проверке по классам в режиме «{permissions}» активное поле без признака чтения наследует право класса. В режиме «{visibility}» нужно явное разрешение на чтение поля.',
+      cacheSharedAccessHelp: 'При одинаковых правах на классы, поля и домены отчёта кэш может быть общим независимо от роли. Для полного пути в справочнике также нужно подтвердить доступ ко всей цепочке справочников. При проверке по классам в режиме «{permissions}» активное поле без признака чтения наследует право класса. В режиме «{visibility}» нужно явное разрешение на чтение поля.',
       cachePrivateUserHelp: 'Персональный кэш хранит результаты отдельно для каждого пользователя CMDBuild.',
       deleteTemplate: 'Удалить',
       deleteTemplateConfirm: 'Удалить шаблон {code}?',
@@ -13964,6 +13971,8 @@ function dynamicPagesClientScript() {
       runtimeCacheReason: 'Почему',
       runtimeCacheSharedResult: 'Общий кэш',
       runtimeCachePrivateResult: 'Персональный кэш',
+      runtimeCacheDependencies: 'Зависимости: классов {classes}, доменов {domains}, справочников {lookups}',
+      runtimeCacheLookupConfirmed: 'Доступ к справочникам подтвержден: {confirmed} из {checks}',
       runtimeCacheNoResult: 'Не используется',
       runtimeResultNotStored: 'Отчёт выполнен. Результат не сохранён в кэше.',
       runtimeTableNotStored: 'Таблица подготовлена. Результат не сохранён в кэше.',
@@ -14008,6 +14017,11 @@ function dynamicPagesClientScript() {
       pageCache_metadata_permission_unconfirmed: 'Не удалось подтвердить доступ к метаданным классов',
       pageCache_diagram_access_unconfirmed: 'Не удалось подтвердить доступ к данным диаграммы',
       pageCache_domain_endpoints_unconfirmed: 'Не удалось проверить классы, связанные доменом',
+      pageCache_lookup_access_unconfirmed: 'Не удалось подтвердить доступ к цепочке справочников',
+      pageCache_lookup_incomplete: 'Иерархия справочника неполная',
+      pageCache_lookup_supplied_unverified: 'Источник передал готовый путь без подтверждённой цепочки справочников. Результат не кэшируется.',
+      pageCache_explicit_user_scope: 'Кэш явно ограничен текущим пользователем',
+      pageCache_lookup_policy_disabled: 'Проверка по классам отключена',
       pageCache_fields_unconfirmed: 'Не удалось подтвердить доступ к необходимым полям',
       pageCache_unsupported_mode: 'Выбранный режим не поддерживает кэширование',
       pageCache_unsupported_plan: 'Для операций отчёта не удалось проверить все зависимости кэша',
@@ -30271,8 +30285,19 @@ function dynamicPagesClientScript() {
     return [label(status), reason && reason !== status ? label(reason) : ''].filter(Boolean).join('. ');
   }
 
-  function runtimeCacheScopeLabel(scope) {
-    return scope === 'endpoint' ? t('runtimeCacheSharedResult') : scope === 'per-user' ? t('runtimeCachePrivateResult') : '';
+  function runtimeCacheScopeLabel(info) {
+    if (info.scope === 'disabled' || info.scopeMode === 'disabled' || ['bypass', 'disabled'].includes(info.resultStatus || info.status)) {
+      return t('runtimeCacheNoResult');
+    }
+    if (info.scope === 'endpoint') return t('runtimeCacheSharedResult');
+    if (info.scope === 'per-user') return t('runtimeCachePrivateResult');
+    if (!info.scope && info.scopeMode === 'privateUser') return t('runtimeCachePrivateResult');
+    if (!info.scope && ['permissionOnly', 'visibilityHash'].includes(info.scopeMode)) return t('runtimeCacheSharedResult');
+    return '';
+  }
+
+  function runtimeCacheConfiguredLabel(mode) {
+    return mode === 'disabled' ? t('cacheDisabled') : runtimeCacheModeLabel(mode);
   }
 
   function runtimeCacheModeLabel(mode) {
@@ -30306,11 +30331,13 @@ function dynamicPagesClientScript() {
       var source = identifier(issue.sourceClass);
       var destination = identifier(issue.targetClass);
       var affected = identifier(issue.className);
-      var step = identifier(issue.stepAlias, true);
+      var step = typeof issue.stepLabel === 'string' ? issue.stepLabel.trim() : '';
       if (affected) details.push(t('class') + ': ' + affected);
       if (source) details.push(t('relationSourceClass') + ': ' + source);
       if (destination) details.push(t('relationTargetClass') + ': ' + destination);
-      if (step) details.push(t('traceStep') + ': ' + step);
+      if (step && step !== issue.stepAlias && step.length <= 128 && !/[<>\\x00-\\x1f\\x7f]/.test(step)) {
+        details.push(t('traceStep') + ': ' + step);
+      }
     }
     return (!mode || issue.mode === configuredMode ? '' : t('cacheScopeMode') + ': ' + mode + '. ') + details.join('. ');
   }
@@ -30344,6 +30371,27 @@ function dynamicPagesClientScript() {
     return volume.join('. ');
   }
 
+  function runtimeCacheDependencies(info) {
+    if (['lookup_access_unconfirmed', 'lookup_incomplete', 'lookup_supplied_unverified'].includes(info.reason)) return '';
+    var counts = info.dependencies;
+    if (!counts || ![counts.classes, counts.domains, counts.lookups].every(function (count) {
+      return Number.isSafeInteger(count) && count >= 0;
+    })) return '';
+    var dependencies = t('runtimeCacheDependencies', {
+      classes: counts.classes.toLocaleString(state.language),
+      domains: counts.domains.toLocaleString(state.language),
+      lookups: counts.lookups.toLocaleString(state.language)
+    });
+    // Dependencies describe the result. Only probes on this request confirm access.
+    if (!counts.lookups || ['bypass', 'disabled'].includes(info.resultStatus || info.status) ||
+        !Number.isSafeInteger(info.lookupChecks) || info.lookupChecks <= 0 ||
+        info.lookupConfirmed !== info.lookupChecks) return dependencies;
+    return dependencies + '. ' + t('runtimeCacheLookupConfirmed', {
+      confirmed: info.lookupConfirmed.toLocaleString(state.language),
+      checks: info.lookupChecks.toLocaleString(state.language)
+    });
+  }
+
   function updatePagedRuntimeCacheTiming(now) {
     var container = document.querySelector('[data-runtime-table-cache-timing]');
     if (!container) return;
@@ -30366,7 +30414,14 @@ function dynamicPagesClientScript() {
       if (item.retry.options) lines.push(optionsTitle + ': ' + item.retry.options.text);
       if (!page && (item.awaitingSelection || item.keyed && !item.selection)) return lines;
       if (!info) return page?.tableCache || lines.length ? lines : [title + ': ' + t('pageCache_unknown')];
-      var details = [cacheEvidenceText(info.status), runtimeCacheResultReason(info), runtimeCacheScopeLabel(info.scope), runtimeCacheVolume(info)];
+      var configured = runtimeCacheConfiguredLabel(info.configuredScopeMode);
+      var details = [cacheEvidenceText(info.status)];
+      if (configured && info.configuredScopeMode !== item.configuredScopeMode) {
+        details.push(t('runtimeCacheConfiguredMode') + ': ' + configured);
+      }
+      if (info.status !== 'bypass' && info.status !== 'disabled') details.push(runtimeCacheScopeLabel(info));
+      details.push(runtimeCacheResultReason(info, info.configuredScopeMode || item.configuredScopeMode),
+        runtimeCacheDependencies(info), runtimeCacheVolume(info));
       lines.push(prefix + ': ' + details.filter(Boolean).join('. '));
       var timing = runtimeSourceTiming(info.sourceCreatedAt, info.sourceExpiresAt, now);
       if (info.sourceStatus || info.sourceReason || timing) lines.push(t('pageCacheSources') + ': ' +
@@ -30402,11 +30457,9 @@ function dynamicPagesClientScript() {
   function runtimeCacheTooltipHtml(cache, refreshText, expiresText, ageText, now) {
     var generated = cache.generatedAt || cache.publishedAt;
     var html = [];
-    var configured = cache.configuredScopeMode === 'disabled' ? t('cacheDisabled') : runtimeCacheModeLabel(cache.configuredScopeMode);
+    var configured = runtimeCacheConfiguredLabel(cache.configuredScopeMode);
     var paged = cache.resultScopeReason === 'paged_viewer';
-    var resultMode = cache.scope === 'disabled' || cache.scopeMode === 'disabled' || (cache.resultStatus || cache.status) === 'bypass'
-      ? t('runtimeCacheNoResult')
-      : runtimeCacheScopeLabel(cache.scope) || (cache.scopeMode === 'privateUser' ? t('runtimeCachePrivateResult') : '');
+    var resultMode = runtimeCacheScopeLabel(cache);
     var reason = { configured_private: 'runtimeCacheReasonConfiguredPrivate', relation_visibility: 'runtimeCacheReasonRelation',
       shared_source_scope: 'runtimeCacheReasonSharedSource', visibility_unconfirmed: 'runtimeCacheReasonVisibility',
       verified_class_access: 'runtimeCacheReasonVerifiedClassAccess',
@@ -30425,6 +30478,8 @@ function dynamicPagesClientScript() {
       var status = runtimeCacheStatusLabel(cache);
       if (status) line('runtimeCacheResultStatus', [status, runtimeCacheVolume(cache)].filter(Boolean).join('. '));
     }
+    var dependencies = runtimeCacheDependencies(cache);
+    if (dependencies) html.push('<span>' + escapeHtml(dependencies) + '</span>');
     if (ageText) html.push('<span data-runtime-cache-live-age>' + escapeHtml(ageText) + '</span>');
     else if (generated) html.push('<span>' + escapeHtml(t('runtimeCacheGeneratedAt')) + ': ' + escapeHtml(generated) + '</span>');
     if (expiresText) html.push('<span data-runtime-cache-live-expires>' + escapeHtml(expiresText) + '</span>');
@@ -39761,7 +39816,8 @@ function dynamicPagesClientScript() {
 
   async function requestViewerTablePage(item, op, params, send) {
     var response = await send(params);
-    if (item.view.kind !== 'dynamic' || op !== 'rows' || !item.viewId || response.status !== 409 ||
+    // Automatic indexes can only be recreated by running the report again.
+    if (item.view.kind !== 'dynamic' || item.table.autoPageThreshold || op !== 'rows' || !item.viewId || response.status !== 409 ||
         response.json?.reason !== 'table_view_expired' || response.json.recoverable !== true ||
         runtimeViewerAccessInvalidated(response)) return response;
 
@@ -40233,6 +40289,7 @@ function dynamicPagesClientScript() {
       var selection = keyed && previous?.keyed ? previous.selection : null;
       return {
         table: table, presentation: presentation, view: view, keyed: keyed, grouped: grouped, pending: {}, retry: {},
+        configuredScopeMode: payload.cache?.configuredScopeMode,
         rowView: grouped && (view.kind !== 'dynamic' || refreshing) && previous?.rowView === 'rows' ? 'rows' : 'summary',
         viewId: keyed ? '' : view.viewId,
         selection: selection, selectionOrder: previous?.selectionOrder || 0, awaitingSelection: table.awaitingSelection === true,
@@ -45462,21 +45519,19 @@ function normalizeTemplateCacheConfig(spec, runtimeCacheConfig) {
   if (!scopeMode) scopeMode = source.enabled === false ? 'disabled' : 'permissionOnly';
   if (!['permissionOnly', 'visibilityHash', 'privateUser', 'disabled'].includes(scopeMode)) scopeMode = 'permissionOnly';
   const enabled = source.enabled !== false && scopeMode !== 'disabled';
-  // Class grants do not attest to the visibility of a lookup's parent labels.
+  // Only the verified execution path checks the lookup chain on cache hits.
   const hasLookupPaths = Array.isArray(spec?.result?.tables) && spec.result.tables.some((table) =>
     table && Object.values(runtimeTablePresentation(resultPresentationFromSpec(spec), table).presentation.lookupDisplay || {})
       .includes('fullPath'));
-  const shareMode = scopeMode === 'privateUser' || hasLookupPaths
-    ? 'user'
-    : String(source.shareMode || 'endpoint').trim() === 'user'
-      ? 'user'
-      : 'endpoint';
+  const explicitUser = String(source.shareMode || 'endpoint').trim() === 'user';
+  const shareMode = scopeMode === 'privateUser' || explicitUser || (hasLookupPaths && !REPORT_CLASS_ACCESS_CACHE)
+    ? 'user' : 'endpoint';
   return {
     enabled,
     scopeMode: enabled ? scopeMode : 'disabled',
     probeMode: 'usedFieldsOnly',
     shareMode,
-    ...(hasLookupPaths ? { hasLookupPaths } : {}),
+    ...(hasLookupPaths ? { hasLookupPaths, lookupPolicy: 2 } : {}),
     ttlSeconds: toPositiveInt(source.ttlSeconds, DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_SEC),
     allowManualRefresh: source.allowManualRefresh !== false
   };
@@ -45859,6 +45914,7 @@ function createReportSourceCache(authToken, root, template, sessionData, cacheCo
 }
 
 const VERIFIED_SOURCE_NAMESPACE = REDIS_KEY_PREFIX + ':verified';
+const LOOKUP_SOURCE = 'lookup-values-v4';
 const VERIFIED_ORDER_KEY = VERIFIED_SOURCE_NAMESPACE + ':order';
 const VERIFIED_SOURCE_RETENTION_MS = MAX_TEMPLATE_CACHE_TTL_SEC * 1000;
 
@@ -45886,7 +45942,7 @@ export function createVerifiedSourceCache(authToken, root, template, sessionData
     verified: {
       scope, refs, deadlineAt, refresh, refreshOrder,
       access, relationAccess, privateUser, perUser, confirmed: Boolean(confirmed),
-      lookupScope: hashJson(runtimeUserCacheScope(sessionData, true))
+      lookupScope: perUser ? hashJson(runtimeUserCacheScope(sessionData, true)) : 'type-access-v1'
     }
   };
 }
@@ -45918,16 +45974,22 @@ async function readVerifiedSource(request, state, identity, projection, load, ac
     const cache = verifiedSourceBypass(state, 'source_reference_limit');
     return { value: (await load(false)).value, cache };
   }
-  const result = await readSharedReportSource(state, key, key, load, accept);
+  const refresh = state.lookupRefresh;
+  const affected = refresh && (identity[0] === LOOKUP_SOURCE
+    ? refresh.types.has(identity[1])
+    : refresh.leaf && ['card', 'cards'].includes(identity[0]) &&
+      (!projection || projection.fields.some((field) => field[5] === refresh.missing)));
+  const result = await readSharedReportSource(state, key, key, load, accept, affected ? refresh.versions : null);
   request.assertAccess?.();
   assertExecutionDeadline(deadlineAt, DRAFT_PREVIEW_TIMEOUT_MS);
   recordPageSourceRead(state, result.cache);
   return result;
 }
 
-function verifiedCardReadable(card, className, projection) {
+function verifiedCardReadable(card, className, projection, lookupFields) {
   return card && !Array.isArray(card) && sourceFilterId(card._id) !== null &&
     card._can_read !== false && card.permissions?._can_read !== false &&
+    (!lookupFields?.size || !Object.values(card).some(hasSuppliedLookupPath)) &&
     (card._type == null || card._type === className) && (!projection || projection.accepts(card));
 }
 
@@ -46031,7 +46093,7 @@ async function sharedReportSourcesCurrent(refs, deadlineAt, namespace = REDIS_KE
   }
 }
 
-async function readSharedReportSource(state, identity, sourceKey, load, accept) {
+async function readSharedReportSource(state, identity, sourceKey, load, accept, staleVersions) {
   const shared = state.verified || state.shared;
   if (!state.verified && !state.sharedOnly && !state.unavailable) {
     const epoch = await state.epoch();
@@ -46048,7 +46110,9 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept) 
     markBypass();
     return { value, cache: { scope: shared.perUser ? 'per-user' : 'shared', status: 'bypass', reason, savedRestCalls: 0 } };
   };
-  let rejectedVersion;
+  // Reject only the version observed before the missing lookup. A concurrent
+  // worker may already have replaced it while we were waiting for the lease.
+  let rejectedVersion = staleVersions?.get(key);
   // Verified sources have a single Redis retention horizon. Each consumer
   // applies its own freshness window before Redis even loads the payload.
   const startedAfter = () => shared.refs.has(key) ? undefined : state.verified
@@ -46058,6 +46122,7 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept) 
     retainForMs: state.verified ? undefined : state.ttlMs, expectedVersion: version, startedAfter: startedAfter()
   });
   const use = (entry) => {
+    if (entry?.version && entry.version === rejectedVersion) return null;
     if (entry?.version && (!state.verified || entry.readOrder > shared.refreshOrder && entry.startedAt + state.ttlMs > Date.now()) &&
         accept(entry.value)) return acceptSharedReportSource(state, identity, key, entry, 'hit');
     if (shared.refs.has(key)) {
@@ -47054,7 +47119,7 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
       failure.accessIssue = { mode: config.scopeMode, kind: 'domain', issue: 'domain_access_denied' };
     } else if (!result.denied && ['metadata_permission_unconfirmed', 'domain_endpoints_unconfirmed'].includes(result.reason) &&
         diagnostics.accessIssue) {
-      failure.accessIssue = safeReportAccessIssue({ ...diagnostics.accessIssue, mode: config.scopeMode }, authToken);
+      failure.accessIssue = safeReportAccessIssue({ ...diagnostics.accessIssue, mode: config.scopeMode }, authToken, scoped);
     }
     return failure;
   };
@@ -47420,7 +47485,8 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
   let resultScopeReason = configuredScopeMode === 'privateUser' ? 'configured_private'
     : relationSensitive ? 'relation_visibility'
       : reportSourceCache?.shared ? 'shared_source_scope' : undefined;
-  const resultScopeMeta = () => ({ configuredScopeMode, ...(resultScopeReason ? { resultScopeReason } : {}) });
+  const resultScopeMeta = () => ({ configuredScopeMode, ...(resultScopeReason ? { resultScopeReason } : {}),
+    ...lookupScopeExplanation(templateCacheConfig) });
   let accessProbe;
   try {
     accessProbe = await probeTemplateAccess(authToken, executionSpec, params, executionOptions, dependencyMap,
@@ -63089,6 +63155,73 @@ function reportClassAccessEnabled(cacheConfig) {
   return REPORT_CLASS_ACCESS_CACHE && cacheConfig.enabled;
 }
 
+function lookupScopeExplanation(config) {
+  if (config.shareMode !== 'user' || config.scopeMode === 'privateUser') return {};
+  return { reason: config.hasLookupPaths && !REPORT_CLASS_ACCESS_CACHE ? 'lookup_policy_disabled' : 'explicit_user_scope' };
+}
+
+// Each HTTP request has its own access decisions. Only counters, never the
+// sample IDs or type names, are copied to diagnostics.
+async function confirmReportLookups(request, samples, onMissing) {
+  if (!Array.isArray(samples)) return 'unconfirmed';
+  const context = requestContext.getStore() || request;
+  const checks = context.lookupChecks ??= new Map();
+  for (const pair of samples) {
+    if (!Array.isArray(pair) || pair.length !== 2) return 'unconfirmed';
+    const [type, id] = pair;
+    if (!checks.has(type)) {
+      const started = Date.now();
+      let status;
+      try {
+        status = await checkLookupSample(request, type, id);
+      } catch (error) {
+        // A transport failure cannot prove access. Never turn an exhausted
+        // execution budget or a cancelled request into another data read.
+        request.assertAccess?.();
+        request.assertDeadline?.();
+        if (error.reportLimits || ['draft_preview_timeout', 'execution_cancelled'].includes(error.code)) throw error;
+        status = 'unconfirmed';
+      }
+      checks.set(type, status);
+      const counters = context.cacheDecisions;
+      if (counters) {
+        counters.lookupChecks = checks.size;
+        counters.lookupConfirmed = (counters.lookupConfirmed || 0) + Number(status === 'allowed');
+        counters.lookupCheckMs = (counters.lookupCheckMs || 0) + Date.now() - started;
+        if (status !== 'allowed') counters.lookupFailure = status;
+      }
+    }
+    if (checks.get(type) === 'missing') onMissing?.(type);
+    if (checks.get(type) !== 'allowed') return checks.get(type);
+  }
+  return 'allowed';
+}
+
+function recheckReportLookups(authToken, samples, options, onMissing) {
+  const request = createExecutionRequest(authToken, { maxRestCalls: executionRestCallBudget(options) }, {
+    deadlineAt: options.executionDeadlineAt, deadlineTimeoutMs: options.executionDeadlineTimeoutMs,
+    restBudget: options.restBudget, pageMetrics: options.pageMetrics, limitPhase: 'access'
+  });
+  return confirmReportLookups(request, samples, onMissing);
+}
+
+// A missing parent invalidates the child dictionaries that store the edge.
+// The empty child marks a value referenced directly by a card.
+function lookupRefreshPlan(missing, children, refs) {
+  const types = new Set([missing]);
+  for (const type of types) {
+    for (const child of children.get(type) || []) if (child) types.add(child);
+  }
+  return { missing, types, leaf: new Set(children.get(missing)).has(''), versions: new Map(refs) };
+}
+
+class MissingLookupSample extends Error {
+  constructor(type) {
+    super('A cached lookup sample has been retired.');
+    this.type = type;
+  }
+}
+
 function pagedViewerFenceKey({ root, template, cacheConfig, session, params }) {
   return hashJson(['paged-viewer-generation', REPORT_RUNTIME_RESULT_VERSION, root, template.id, template.code, template.specHash,
     applyTemplateParamDefaults(template.spec, params || {}),
@@ -63235,28 +63368,63 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
     if (viewer.templateEpoch !== null) await assertReportTableEpoch(root, template.code, viewer.templateEpoch,
       deadlineAt, options.executionDeadlineTimeoutMs);
   };
+  let lookupFailure;
+  let lookupRefresh;
+  const restBudget = options.restBudget || { calls: 0 };
+  const matchBudget = options.matchBudget || { checked: 0 };
   const read = async () => {
+    if (lookupFailure) return null;
     const endRead = startTablePageMetric(options.pageMetrics, 'cacheReadMs');
     try {
       const cached = await wait(cacheGetJson('runtime', key, runtimeResultCache));
       const entry = await wait(loadPageEntry({ ...storage, value: cached.value }));
       if (entry?.manifest?.shapeHash !== proof.shapeHash || !Array.isArray(entry.refs) ||
           !await verifiedSourceRefsCurrent(entry.refs, deadlineAt)) return null;
+      if (cacheConfig.hasLookupPaths) {
+        const status = await recheckReportLookups(authToken, entry.manifest.lookups, { ...options, restBudget },
+          (type) => { lookupRefresh = lookupRefreshPlan(type, new Map(entry.manifest.lookupChildren), entry.refs); });
+        if (status !== 'allowed') {
+          lookupFailure = status;
+          return null;
+        }
+      }
       await recheck(entry.refs);
       return entry.expiresAt > Date.now() ? { entry, status: 'hit' } : null;
     } finally { endRead?.(); }
   };
   const build = async (lease) => {
-    const sources = key && createVerifiedSourceCache(authToken, root, template, session, cacheConfig, {
+    const sources = key && (!lookupFailure || lookupRefresh) && createVerifiedSourceCache(authToken, root, template, session, cacheConfig, {
       deadlineAt, proof, refresh: viewer.refresh, templateEpoch: viewer.templateEpoch,
       refreshOrder: Number(generation.split(':')[2] || 0)
     });
     if (sources) sources.pageMetrics = options.pageMetrics;
     // A memory-only result still needs to veto storage when lookup paths are incomplete.
     const reportResultState = sources || { relationAccess: reportSourceAccess(proof) };
-    const prepared = await execute(proof.executionSpec || scope, {
-      ...options, strictDataReads: true, reportSourceCache: sources || null, reportResultState
-    });
+    if (cacheConfig.hasLookupPaths) {
+      reportResultState.lookupSamples = new Map();
+      reportResultState.lookupChildren = new Map();
+      reportResultState.lookupRefresh = lookupRefresh;
+      // A selector with a restricted label must not regain its parent via
+      // a list response on the separate rows request.
+      reportResultState.checkLookupReads = viewer.lookupReason === 'lookup_access_unconfirmed';
+    }
+    if (lookupFailure && lookupFailure !== 'missing') {
+      reportResultState.skipResultCache = true;
+      reportResultState.lookupReason = 'lookup_access_unconfirmed';
+    }
+    let prepared;
+    try {
+      prepared = await execute(proof.executionSpec || scope, {
+        ...options, restBudget, matchBudget, strictDataReads: true, reportSourceCache: sources || null, reportResultState,
+        ...(lookupRefresh ? { sourceReadMemo: { responses: new Map(), bytes: 0 } } : {})
+      });
+    } catch (error) {
+      // An index miss can still reuse an obsolete catalog. Rebuild once,
+      // retaining the original deadline, call budget and result lease.
+      if (!(error instanceof MissingLookupSample) || !sources || lookupRefresh) throw error;
+      lookupRefresh = lookupRefreshPlan(error.type, reportResultState.lookupChildren, sources.refs);
+      return build(lease);
+    }
     // The page index already holds every visible row and its link/group metadata.
     const value = part[0] === 'rows'
       ? { index: prepared.index, rendered: { truncated: Boolean(prepared.rendered.truncated) }, evidence: prepared.evidence }
@@ -63268,11 +63436,14 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
     const entry = { value, refs, createdAt, expiresAt, bytes: Buffer.byteLength(JSON.stringify(value)),
       ...(Number.isFinite(sources?.sourceCreatedAt) ? { sourceCreatedAt: new Date(sources.sourceCreatedAt).toISOString(),
         sourceExpiresAt: new Date(sources.expiresAt).toISOString() } : {}),
-      manifest: { shapeHash: proof.shapeHash, ...proof.dependencies, fields: proof.fields },
+      manifest: { shapeHash: proof.shapeHash, ...proof.dependencies, fields: proof.fields,
+        ...(reportResultState.lookupSamples ? { lookups: [...reportResultState.lookupSamples],
+          lookupChildren: Array.from(reportResultState.lookupChildren, ([type, children]) => [type, [...children]]) } : {}) },
       rows: value.index?.rows?.length ?? value.rendered?.rows?.length ?? value.rows?.length ?? countResultRows(value),
       ...(part[0] === 'report' ? { contentHash: runtimeResultContentHash(value) } : {}) };
-    let cacheReason = viewer.noCache ? 'disabled' : viewer.bypassResult || unconfirmed ? 'access' :
-      !key || sources?.skipResultCache ? 'unavailable' : 'incomplete';
+    const lookupReason = reportResultState.lookupReason || viewer.lookupReason;
+    let cacheReason = viewer.noCache ? 'disabled' : lookupReason ||
+      (viewer.bypassResult || unconfirmed ? 'access' : !key || sources?.skipResultCache ? 'unavailable' : 'incomplete');
     let stored = false;
     if (key && !reportResultState.skipResultCache && complete(value) && expiresAt > Date.now()) {
       stored = await wait(storePageEntry({ ...storage, entry, ttlMs: expiresAt - Date.now(),
@@ -63280,12 +63451,19 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
       cacheReason = entry.bytes >= 64 * 1024 * 1024 ? 'size' : 'unavailable';
       await assertPagedViewerGeneration({ ...access, verifiedRefs: refs }, options);
     }
-    return { entry, sources, status: stored ? 'miss' : 'bypass', cacheReason: stored ? undefined : cacheReason };
+    return { entry, sources, lookupReason, status: stored ? 'miss' : 'bypass', cacheReason: stored ? undefined : cacheReason };
   };
   const outcome = key ? await withCacheFlight({ ...storage, read, build }) : await build();
   const { entry, status } = outcome;
-  const dependencyCounts = reportDependencyCounts(proof);
-  return { ...outcome, ...entry, access: { ...access, verifiedRefs: entry.refs, expiresAt: entry.expiresAt }, keyParts, proof, dependencyCounts,
+  // Selector dependencies belong to this view, not to the reusable row index.
+  const lookups = viewer.optionLookups?.length
+    ? [...new Map([...viewer.optionLookups, ...(entry.manifest.lookups || [])])] : entry.manifest.lookups;
+  const dependencyCounts = { ...reportDependencyCounts(proof), ...(lookups ? { lookups: lookups.length } : {}) };
+  const decisions = requestContext.getStore()?.cacheDecisions;
+  if (lookups && decisions?.classAccess) decisions.classAccess.dependencies = dependencyCounts;
+  return { ...outcome, ...entry, access: { ...access, lookups, lookupReason: outcome.lookupReason,
+      verifiedRefs: entry.refs, expiresAt: entry.expiresAt }, keyParts, proof, dependencyCounts,
+    scopeReason: lookupScopeExplanation(cacheConfig).reason,
     tableCache: status !== 'bypass' ? pagedTableCacheTiming(entry) : undefined };
 }
 
@@ -63294,15 +63472,24 @@ function reportDependencyCounts(proof) {
 }
 
 function pageCacheMetadata(outcome) {
+  if (outcome.lookupReason) return { reason: outcome.lookupReason, dependencies: outcome.dependencyCounts };
   return outcome.keyParts ? { bytes: outcome.bytes, rows: outcome.rows, scope: outcome.keyParts.cacheScope,
+    ...(outcome.scopeReason ? { reason: outcome.scopeReason } : {}),
     dependencies: outcome.dependencyCounts, ...(outcome.sourceCreatedAt ? {
       sourceCreatedAt: outcome.sourceCreatedAt, sourceExpiresAt: outcome.sourceExpiresAt
     } : {}) } : {};
 }
 
+// Never persist the previous reader's checks in pageEvidence.
+function lookupCheckEvidence() {
+  const checks = requestContext.getStore()?.lookupChecks;
+  if (!checks?.size) return {};
+  return { lookupChecks: checks.size, lookupConfirmed: [...checks.values()].filter((value) => value === 'allowed').length };
+}
+
 function pageCacheEvidence(outcome, viewer, sources) {
   sources = outcome.sources || sources;
-  const metadata = pageCacheMetadata(outcome);
+  const metadata = { ...pageCacheMetadata(outcome), ...lookupCheckEvidence() };
   if (outcome.status === 'hit') return { ...metadata, status: 'hit', sourceStatus: 'not_read' };
   const reason = outcome.cacheReason || (viewer.noCache || !viewer.cacheConfig.enabled ? 'disabled' : 'source_only');
   const page = outcome.tableCache ? { status: 'built' } : { status: 'bypass', reason };
@@ -63461,12 +63648,20 @@ function reportTableOwner(authToken, session, root, template, params) {
   return hashJson(parts);
 }
 
-function putReportTableView(owner, indexes, { key = '', expiresAt, sharedSourceRefs, classAccess, optionEvidence, templateEpoch, tableCache, pageEvidence, resultFence }) {
+function putReportTableView(owner, indexes, executionOptions, {
+  key = '', expiresAt, sharedSourceRefs, classAccess, optionEvidence, templateEpoch, tableCache, pageEvidence, resultFence
+}) {
   const id = crypto.randomUUID();
+  // Each subsequent request starts a fresh budget with the original effective limits.
+  const executionLimits = { executionTimeoutMs: executionOptions.executionDeadlineTimeoutMs,
+    maxRestCalls: executionRestCallBudget(executionOptions) };
   const fence = ({ fenceKey, generation } = {}) => generation ? { fenceKey, generation } : undefined;
   const selectors = optionEvidence.map(({ owner, expiresAt, classAccess }) => ({ owner, expiresAt, fence: fence(classAccess) }));
   const verifiedRefs = [...(classAccess?.verifiedRefs || []), ...optionEvidence.flatMap((entry) => entry.classAccess?.verifiedRefs || [])];
-  storeReportTableView(id, { owner, indexes, key, sharedSourceRefs, templateEpoch, tableCache, pageEvidence, verifiedRefs, resultFence,
+  const lookups = new Map(optionEvidence.flatMap((entry) => entry.classAccess?.lookups || []));
+  for (const [type, sample] of classAccess?.lookups || []) lookups.set(type, sample);
+  storeReportTableView(id, { owner, indexes, key, executionLimits, sharedSourceRefs, templateEpoch, tableCache, pageEvidence, verifiedRefs, resultFence,
+    lookups: [...lookups],
     partial: classAccess?.partial === true, fence: fence(classAccess), selectors }, undefined, expiresAt, true);
   return id;
 }
@@ -63795,13 +63990,19 @@ function safeReportDiagnosticLabel(value, authToken) {
     .replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 128);
 }
 
-function safeReportAccessIssue({ mode, kind, issue, ...context }, authToken) {
+function safeReportAccessIssue({ mode, kind, issue, ...context }, authToken, spec) {
   const result = { mode, kind, issue };
   for (const key of ['className', 'domain', 'field', 'sourceClass', 'targetClass', 'stepAlias', 'direction', 'side']) {
     const name = context[key];
     if (typeof name === 'string' && /^[\p{L}_][\p{L}\p{N}_]{0,127}$/u.test(name) &&
         !name.startsWith('__') && name !== 'prototype' && !Object.hasOwn(Object.prototype, name) &&
         safeReportDiagnosticLabel(name, authToken) === name) result[key] = name;
+  }
+  if (kind === 'domain' && result.stepAlias) {
+    // Resolve in the originating report, before a callReport error reaches its caller.
+    const label = spec ? reportSavedResultLabels(spec).get(result.stepAlias) : context.stepLabel;
+    const stepLabel = safeReportDiagnosticLabel(label, authToken);
+    if (stepLabel && stepLabel !== result.stepAlias && !/[<>]/.test(stepLabel)) result.stepLabel = stepLabel;
   }
   return result;
 }
@@ -64001,6 +64202,13 @@ function includeReportOptionExpiry(evidence, option, table, selector) {
     refs: option.sharedSourceRefs || [], classAccess: option.classAccess });
 }
 
+function applyReportOptionCachePolicy(viewer, evidence) {
+  viewer.optionLookups = evidence.flatMap(({ classAccess }) => classAccess?.lookups || []);
+  viewer.lookupReason = evidence.find(({ classAccess }) => classAccess?.lookupReason)?.classAccess.lookupReason;
+  viewer.bypassResult = Boolean(viewer.lookupReason) || evidence.some(({ classAccess }) => !classAccess || classAccess.unverified);
+  viewer.dependencyExpiry = Math.min(Infinity, ...evidence.map(({ classAccess }) => classAccess?.expiresAt ?? Infinity));
+}
+
 async function assertReportViewerOptionAccess(authToken, spec, evidence, options) {
   for (const { owner, classAccess } of evidence) {
     if (!classAccess) continue;
@@ -64009,6 +64217,9 @@ async function assertReportViewerOptionAccess(authToken, spec, evidence, options
     if (!selector) throw createSelectorKeyExpiredError(owner);
     const scoped = pagedViewerExecutionSpec(reportTableOptionsSpec(spec, selector, table.name), options);
     try {
+      if (classAccess.lookups?.length && await recheckReportLookups(authToken, classAccess.lookups, options) !== 'allowed') {
+        throw createSelectorKeyExpiredError(owner);
+      }
       if (!classAccess.unverified) await assertSameReportClassAccess(authToken, scoped, classAccess.params, options, classAccess);
       await assertPagedViewerGeneration(classAccess, options);
     } catch (error) {
@@ -64304,24 +64515,36 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     const selections = parseViewerSelections(query.selections);
     const owner = selections.length ? hashJson([baseOwner, selections]) : baseOwner;
     if (query.viewId) {
-      // Session and saved revision identify the bounded view; paging never reprobes its data dependencies.
+      // The view is session-bound. Its stored labels may also reference parent
+      // dictionaries whose permissions changed since the first page.
       const view = reportTableViews.get(query.viewId);
+      const canRebuildPage = query.op === 'rows' && Boolean(table.presentation?.largeTable);
       if (!view?.indexes || view.expiresAt <= Date.now() || view.owner !== owner ||
         !Object.hasOwn(view.indexes, query.table) || view.key && view.key !== query.key) {
         throw Object.assign(snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409), {
-          recoverable: Boolean(table.presentation?.largeTable) && (!view || (view.expiresAt <= Date.now() && view.owner === owner)) &&
+          recoverable: canRebuildPage && (!view || (view.expiresAt <= Date.now() && view.owner === owner)) &&
             normalizePublishConfig(template.spec).mode !== 'staticSnapshot'
         });
       }
-      const timeoutMs = REPORT_EXECUTION_CAPS.executionTimeoutMs;
+      // Personal snapshot views have no dynamic execution budget or lookup probes.
+      limits = view.executionLimits ?? REPORT_EXECUTION_CAPS;
+      const timeoutMs = limits.executionTimeoutMs;
+      if (pageMetrics) pageMetrics.executionTimeoutMs = timeoutMs;
       deadlineAt = Date.now() + timeoutMs;
+      if (view.lookups?.length && await waitForExecutionDeadline(recheckReportLookups(authToken, view.lookups, {
+        executionDeadlineAt: deadlineAt, executionDeadlineTimeoutMs: timeoutMs, maxRestCalls: limits.maxRestCalls, pageMetrics
+      }), deadlineAt, timeoutMs) !== 'allowed') {
+        throw Object.assign(snapshotStoreError('table_view_expired', 'Lookup access changed. Reopen the table.', 409),
+          { recoverable: canRebuildPage });
+      }
       await assertPreparedTableViewCurrent(view, root, templateCode, deadlineAt, timeoutMs);
+      assertExecutionDeadline(deadlineAt, timeoutMs);
       if (query.op === 'exportCsv') {
         await sendReportCsv(res, view.indexes[query.table], query, template.description || templateCode);
         return;
       }
       sendJson(res, 200, { ...tablePageResult(view.indexes[query.table], query), viewId: query.viewId,
-        pageCache: { ...view.pageEvidence, status: 'view', sourceStatus: 'not_read' },
+        pageCache: { ...view.pageEvidence, ...lookupCheckEvidence(), status: 'view', sourceStatus: 'not_read' },
         ...(view.tableCache ? { tableCache: view.tableCache } : {}),
         ...(view.partial ? { reportAccess: { partial: true } } : {}) });
       return;
@@ -64397,8 +64620,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
       includeReportOptionExpiry(optionEvidence, available, table.name, config.selector);
     }
     const scopedParams = resolveViewerSelections(template.spec, baseOwner, params, selections, limits, optionEvidence, templateEpoch);
-    viewer.bypassResult = optionEvidence.some(({ classAccess }) => !classAccess || classAccess.unverified);
-    viewer.dependencyExpiry = Math.min(Infinity, ...optionEvidence.map((option) => option.classAccess?.expiresAt ?? Infinity));
+    applyReportOptionCachePolicy(viewer, optionEvidence);
     await assertReportViewerOptionAccess(authToken, template.spec, optionEvidence, options);
     await assertReportOptionFresh(optionEvidence, deadlineAt, limits.executionTimeoutMs);
     const optionRefs = optionEvidence.flatMap(({ refs }) => refs);
@@ -64409,7 +64631,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     const executionParams = selectedParam
       ? { ...scopedParams, [selectedParam]: reportTableParameterValue(template.spec, selectedParam, selectedValue) } : scopedParams;
     const outcome = await executePagedViewerPart(authToken, scoped, executionParams, options, viewer,
-      ['rows', table.name, query.key || '', hashJson(available.rows)],
+      ['rows', table.name, query.key || '', hashJson(available.optionLabels ? [available.rows, available.optionLabels] : available.rows)],
       (checkedSpec, checkedOptions) => buildReportTableIndex(authToken, template.spec, table, scopedParams, checkedOptions,
         available, query.key, selectedValue, pagedViewerExecutionSpec(checkedSpec, checkedOptions)),
       (value) => !value.rendered.truncated);
@@ -64423,7 +64645,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     await assertPagedViewerGeneration(outcome.access, options);
     await assertReportTableEpoch(root, templateCode, templateEpoch, deadlineAt, limits.executionTimeoutMs);
     if (expiresAt <= Date.now()) throw snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409);
-    const viewId = putReportTableView(owner, { [table.name]: prepared.index }, {
+    const viewId = putReportTableView(owner, { [table.name]: prepared.index }, options, {
       key: query.key, expiresAt, sharedSourceRefs, classAccess: outcome.access, optionEvidence, templateEpoch,
       tableCache: outcome.tableCache,
       pageEvidence: pageCacheMetadata(outcome)
@@ -69204,17 +69426,42 @@ function normalizedLookupResultValue(row, column, attributeName) {
 
 function reportLookupDisplay(request) {
   const state = request.reportSourceCache;
-  return createLookupDisplay(async (type) => {
-    const load = () => readLookupValues(request, type);
-    if (!state?.verified?.perUser) return load();
-    const projection = { shape: state.verified.lookupScope };
-    const { value, cache } = await readVerifiedSource(request, state, ['lookup-values-v2', type], projection, load,
-      (items) => Array.isArray(items) && items.length <= REPORT_SOURCE_CACHE_MAX_ROWS);
-    return { value, reason: cache.reason?.startsWith('lookup_') ? cache.reason : undefined };
+  const result = request.reportResultState;
+  const samples = result?.lookupSamples;
+  return createLookupDisplay(async (type, id) => {
+    if (result?.checkLookupReads && await confirmReportLookups(request, [[type, id]]) !== 'allowed') {
+      return { value: [], reason: 'lookup_unavailable' };
+    }
+    const load = () => (requestContext.getStore() || request).lookupChecks?.get(type) === 'denied'
+      ? { value: [], reason: 'lookup_unavailable' } : readLookupValues(request, type);
+    let catalog;
+    if (state?.verified && samples) {
+      const projection = { shape: state.verified.lookupScope };
+      const { value, cache } = await readVerifiedSource(request, state, [LOOKUP_SOURCE, type], projection, load,
+        (items) => Array.isArray(items) && items.length <= REPORT_SOURCE_CACHE_MAX_ROWS);
+      const status = cache.status === 'hit' ? await confirmReportLookups(request, [[type, id]]) : 'allowed';
+      if (!result.lookupRefresh && cache.status === 'hit' &&
+          (status === 'missing' || status === 'allowed' && !value.some((item) => item.id === id))) {
+        throw new MissingLookupSample(type);
+      }
+      if (status !== 'allowed') {
+        // Never use an unverified parent label, even on a miss of the result cache.
+        result.skipResultCache = true;
+        result.lookupReason = 'lookup_access_unconfirmed';
+        catalog = await load();
+      } else {
+        catalog = { value, reason: cache.reason?.startsWith('lookup_') ? cache.reason : undefined };
+      }
+    } else catalog = await load();
+    return catalog;
   }, (reason) => {
-    if (request.reportResultState) request.reportResultState.skipResultCache = true;
-    logWarn('report.lookup_path_incomplete', { reason });
-  });
+    if (result) {
+      result.skipResultCache = true;
+      result.lookupReason ??= reason === 'lookup_supplied_unverified' ? reason :
+        reason === 'lookup_unavailable' ? 'lookup_access_unconfirmed' : 'lookup_incomplete';
+    }
+    if (reason !== 'lookup_supplied_unverified') logWarn('report.lookup_path_incomplete', { reason });
+  }, { samples, children: result?.lookupChildren });
 }
 
 async function normalizeFinalTableRows(cmdbuildExecRequest, spec, table, rows, columns, pathCache, lookupDisplay) {
@@ -69881,7 +70128,7 @@ async function resolveCardPathValueEntries(cmdbuildExecRequest, pathCache, class
     const rest = domainMatch[3] || 'Code';
     const sourceId = card && card._id !== undefined && card._id !== null ? String(card._id) : '';
     if (!sourceId) return [];
-    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName, targetClass);
+    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName, targetClass, !lineage);
     const entries = [];
     for (const relation of relations) {
       if (relationDomainName(relation).toLowerCase() !== domainName.toLowerCase()) continue;
@@ -70382,20 +70629,25 @@ async function readVerifiedRelationPage(request, path, readStamp) {
   return { response, readStamp };
 }
 
-async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id, domainName, targetClass) {
+async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id, domainName, targetClass, atRoot) {
   const key = JSON.stringify([className, id, domainName, targetClass]);
   if (pathCache.relations.has(key)) return pathCache.relations.get(key);
   const rules = await executionDomainRules(cmdbuildExecRequest, [domainName]);
-  if (!executionRelationAccess(cmdbuildExecRequest)) {
-    const rule = rules.get(domainName.toLowerCase());
-    const target = domainClass(rule.catalog, targetClass);
-    if (!target) failExecutionDomain(cmdbuildExecRequest, domainName, { issue: 'domain_target_missing', targetClass });
-    const selection = cmdbuildExecRequest.selectionClasses?.get(cmdbuildExecRequest.activeStep?.()?.alias);
-    const drivers = selection?.has(className) ? selection : [className];
-    const { eligibleDrivers } = domainBranches(rule, drivers, [target], 'both', (failure) =>
+  const rule = rules.get(domainName.toLowerCase());
+  const target = domainClass(rule.catalog, targetClass);
+  if (!target) failExecutionDomain(cmdbuildExecRequest, domainName, { issue: 'domain_target_missing', targetClass });
+  // A nested hop starts at its explicit endpoint, not at the step's original branch.
+  const selection = atRoot && pathCache.selectionClasses?.has(className) ? pathCache.selectionClasses : null;
+  const branchKey = domainName + ':' + target;
+  let branch = selection && pathCache.domainDrivers?.get(branchKey);
+  // Dynamic selectCards can extend its declared set between driver rows.
+  if (!branch || branch.driverCount !== selection.size) {
+    const { eligibleDrivers } = domainBranches(rule, selection || [className], [target], 'both', (failure) =>
       failExecutionDomain(cmdbuildExecRequest, domainName, { direction: 'both', ...failure }));
-    if (!eligibleDrivers.has(className)) return [];
+    branch = { driverCount: selection?.size, eligibleDrivers };
+    if (selection) (pathCache.domainDrivers ??= new Map()).set(branchKey, branch);
   }
+  if (!branch.eligibleDrivers.has(className)) return [];
   const relationLimit = toPositiveInt(
     pathCache.maxRelationsPerCard,
     100,
@@ -70411,7 +70663,7 @@ async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, i
   return relations;
 }
 
-async function resolveCardPathValues(cmdbuildExecRequest, pathCache, className, card, path) {
+async function resolveCardPathValues(cmdbuildExecRequest, pathCache, className, card, path, atRoot = true) {
   const text = String(path || '').trim();
   if (!text) return [];
 
@@ -70422,7 +70674,7 @@ async function resolveCardPathValues(cmdbuildExecRequest, pathCache, className, 
     const rest = domainMatch[3] || 'Code';
     const sourceId = card && card._id !== undefined && card._id !== null ? String(card._id) : '';
     if (!sourceId) return [];
-    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName, targetClass);
+    const relations = await readRelationsForPath(cmdbuildExecRequest, pathCache, className, sourceId, domainName, targetClass, atRoot);
     const values = [];
     for (const relation of relations) {
       if (relationDomainName(relation).toLowerCase() !== domainName.toLowerCase()) continue;
@@ -70431,7 +70683,7 @@ async function resolveCardPathValues(cmdbuildExecRequest, pathCache, className, 
       if (chosen.relatedEndpoint.className.toLowerCase() !== targetClass.toLowerCase()) continue;
       const related = await readRelatedCard(cmdbuildExecRequest, pathCache.cards, chosen.relatedEndpoint.className, chosen.relatedEndpoint.id);
       if (related.card) {
-        values.push.apply(values, await resolveCardPathValues(cmdbuildExecRequest, pathCache, chosen.relatedEndpoint.className, related.card, rest));
+        values.push.apply(values, await resolveCardPathValues(cmdbuildExecRequest, pathCache, chosen.relatedEndpoint.className, related.card, rest, false));
       } else {
         values.push(displayCardValue(chosen.relatedEndpoint.code || chosen.relatedEndpoint.description || chosen.relatedEndpoint.id));
       }
@@ -70451,7 +70703,7 @@ async function resolveCardPathValues(cmdbuildExecRequest, pathCache, className, 
     if (!targetClass || !id) return [];
     const related = await readRelatedCard(cmdbuildExecRequest, pathCache.cards, targetClass, id);
     if (!related.card) return [];
-    return resolveCardPathValues(cmdbuildExecRequest, pathCache, targetClass, related.card, rest);
+    return resolveCardPathValues(cmdbuildExecRequest, pathCache, targetClass, related.card, rest, false);
   }
 
   if (text === 'Class') return [className];
@@ -70994,7 +71246,7 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
         return direct;
       },
       (entry) => Array.isArray(entry?.rows) && entry.rows.length <= Math.min(limit, REPORT_SOURCE_CACHE_MAX_ROWS) &&
-        entry.rows.every((row) => verifiedCardReadable(row, className, authorized)));
+        entry.rows.every((row) => verifiedCardReadable(row, className, authorized, request.lookupFields)));
     return { cards: cache.status === 'bypass' && direct ? direct.cards : { ok: true, statusCode: 200, json: { data: value.rows },
       truncated: false, total: value.rows.length, sourceComplete: true }, cache };
   }
@@ -71172,6 +71424,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   const classesCache = { loaded: false, classes: [], ok: false };
   const resolvedClassCache = new Map();
   const pathCache = {
+    selectionClasses: selectedClasses,
     attributes: new Map(),
     cards: new Map(),
     relations: new Map(),
@@ -71704,7 +71957,7 @@ async function readRelatedCard(cmdbuildExecRequest, cache, className, id) {
           data && typeof data === 'object' && !Array.isArray(data);
         const card = complete ? (projection ? projection.project(data) : data) : null;
         return { value: { card, statusCode: response.statusCode }, savedRestCalls: 1, reason: complete ? '' : 'incomplete_source' };
-      }, (entry) => entry?.statusCode === 200 && verifiedCardReadable(entry.card, className, projection) &&
+      }, (entry) => entry?.statusCode === 200 && verifiedCardReadable(entry.card, className, projection, cmdbuildExecRequest.lookupFields) &&
         String(entry.card._id) === String(id));
     cmdbuildExecRequest.recordSharedRelationEvidence?.(result.cache);
     cache.set(key, result.value);
@@ -71834,7 +72087,8 @@ async function executionDomainRules(request, domains) {
 }
 
 function failExecutionDomain(request, domain, details) {
-  const accessIssue = { kind: 'domain', domain, stepAlias: request.activeStep?.()?.alias, ...details };
+  const issue = { kind: 'domain', domain, stepAlias: request.activeStep?.()?.alias, ...details };
+  const accessIssue = request.safeAccessIssue ? request.safeAccessIssue(issue) : issue;
   throw reportClassAccessError({ reason: 'domain_endpoints_unconfirmed', accessIssue });
 }
 
@@ -71867,20 +72121,26 @@ async function executeExpandRelations(cmdbuildExecRequest, step, params, context
   }
   const rules = await executionDomainRules(cmdbuildExecRequest, domains);
   const allowedDrivers = new Set();
+  const relatedClasses = new Set();
   if (targets.size && rules.size) {
     const useSelection = !step.sourceClass && !step.sourceClassParam && !step.sourceClassColumn && !step.classColumn;
     const drivers = (useSelection && cmdbuildExecRequest.selectionClasses?.get(step.from)) ||
       new Set(driverRows.map((row) => resolveRelationSourceClass(step, params, row)).filter(Boolean));
     for (const rule of rules.values()) {
-      const { eligibleDrivers } = domainBranches(rule, drivers, targets, requestedDirection, (failure) =>
+      const { eligibleDrivers, resolved } = domainBranches(rule, drivers, targets, requestedDirection, (failure) =>
         failExecutionDomain(cmdbuildExecRequest, rule.name, { direction: domainDirection(requestedDirection), ...failure }));
       for (const name of eligibleDrivers) allowedDrivers.add(name);
+      for (const name of resolved) relatedClasses.add(name);
+    }
+    if (cmdbuildExecRequest.activeStep?.()?.type === 'expandRelations') {
+      (cmdbuildExecRequest.selectionClasses ??= new Map()).set(step.as, relatedClasses);
     }
   }
   const fetchRelated = step.fetchRelated !== false;
   const distinct = Boolean(step.distinct);
   const relatedCardCache = new Map();
   const pathCache = {
+    selectionClasses: relatedClasses,
     attributes: new Map(),
     cards: relatedCardCache,
     relations: new Map(),
@@ -71974,6 +72234,7 @@ async function executeEnrichRows(cmdbuildExecRequest, step, params, context, lim
   const classColumn = step.classColumn || 'Class';
   const idColumn = step.idColumn || '_id';
   const pathCache = {
+    selectionClasses: classColumn === 'Class' ? cmdbuildExecRequest?.selectionClasses?.get(step.from) : undefined,
     attributes: new Map(),
     cards: new Map(),
     relations: new Map(),
@@ -73773,6 +74034,7 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
     reportLimitContext: readLimits,
     activeStep: () => activeStep
   });
+  cmdbuildExecRequest.safeAccessIssue = (issue) => safeReportAccessIssue(issue, authToken, spec);
   cmdbuildExecRequest.lookupFields = reportLookupFields(spec);
   if (isCmdbBuildViewSpec(spec)) {
     const result = await executeCmdbBuildViewSpec(cmdbuildExecRequest, spec, effectiveParams, { limits });
@@ -73901,6 +74163,11 @@ async function executeTemplateSpec(authToken, spec, params, options = {}) {
         stage.rowLimit = limits.maxRows;
       }
       const output = context[step.as] || {};
+      // These steps retain the original card identities even if all rows of a subclass disappear.
+      if (['filterRows', 'semiJoinRows', 'existsRelatedRows', 'intersectRows', 'differenceRows', 'enrichRows'].includes(step.type)) {
+        const declared = cmdbuildExecRequest.selectionClasses?.get(step.from);
+        if (declared) cmdbuildExecRequest.selectionClasses.set(step.as, declared);
+      }
       if (['filterRows', 'semiJoinRows', 'existsRelatedRows'].includes(step.type)) {
         withSparseUnionColumns(output, context[step.from]?.[SPARSE_UNION_COLUMNS]);
       } else if (step.type === 'expandRelations') {
@@ -74629,11 +74896,14 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
     statusCode, outcome, code, cacheStatus, snapshotMode: capture.snapshotMode, snapshotOutcome };
   if (capture.cacheDecisions && Object.keys(capture.cacheDecisions).length) {
     metadata.cacheDecisions = assistantTraceCounts(capture.cacheDecisions,
-      ['accessConfirmed', 'accessDenied', 'accessUnconfirmed', 'generationsRotated', 'sourcesRetired']);
+      ['accessConfirmed', 'accessDenied', 'accessUnconfirmed', 'generationsRotated', 'sourcesRetired', 'lookupChecks', 'lookupConfirmed', 'lookupCheckMs']);
+    if (['denied', 'missing', 'unconfirmed'].includes(capture.cacheDecisions.lookupFailure)) {
+      metadata.cacheDecisions.lookupFailure = capture.cacheDecisions.lookupFailure;
+    }
     const access = capture.cacheDecisions.classAccess;
     if (access) {
       const { mode, reason, dependencies, accessIssue } = access;
-      metadata.classAccess = { mode, reason, dependencies: assistantTraceCounts(dependencies, ['classes', 'domains', 'fields']) };
+      metadata.classAccess = { mode, reason, dependencies: assistantTraceCounts(dependencies, ['classes', 'domains', 'fields', 'lookups']) };
       if (accessIssue) {
         const { kind, issue } = accessIssue;
         metadata.classAccess.accessIssue = capture.status.mode === 'Verbose' ? accessIssue : { kind, issue };
@@ -74644,10 +74914,11 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
     const { resultStatus, sourceStatus, scope, dependencies } = payload.cache;
     metadata.resultCache = {
       ...(['access', 'unsupported_plan', 'metadata_permission_unconfirmed', 'metadata_unconfirmed', 'disabled', 'incomplete',
-        'unavailable', 'size', 'composed', 'source_only', 'active_tenant_unconfirmed'].includes(payload.cache.reason)
+        'unavailable', 'size', 'composed', 'source_only', 'active_tenant_unconfirmed', 'lookup_access_unconfirmed',
+        'lookup_incomplete', 'lookup_supplied_unverified', 'explicit_user_scope', 'lookup_policy_disabled'].includes(payload.cache.reason)
         ? { reason: payload.cache.reason } : {}),
       ...assistantTraceCounts(payload.cache, ['bytes', 'rows', 'ageSec', 'ttlSec']),
-      dependencies: assistantTraceCounts(dependencies, ['classes', 'domains', 'fields']),
+      dependencies: assistantTraceCounts(dependencies, ['classes', 'domains', 'fields', 'lookups']),
       status: ['built', 'hit', 'bypass'].includes(resultStatus) ? resultStatus : undefined,
       sourceStatus: ['hit', 'miss', 'bypass', 'mixed', 'not_read'].includes(sourceStatus) ? sourceStatus : undefined,
       scope: ['endpoint', 'per-user'].includes(scope) ? scope : undefined
@@ -74751,7 +75022,10 @@ function finishReportRefreshCapture(res, statusCode, payload) {
   try {
     const evidence = reportRefreshServerEvidence(capture, statusCode, payload);
     if (capture.standalone) {
-      const recordAccess = evidence.classAccess && (evidence.classAccess.reason || capture.status.mode === 'Verbose');
+      const recordAccess = evidence.cacheDecisions?.lookupFailure ||
+        ['lookup_incomplete', 'lookup_access_unconfirmed', 'lookup_supplied_unverified'].includes(evidence.resultCache?.reason || evidence.pageCache?.reason) ||
+        (evidence.classAccess || evidence.cacheDecisions?.lookupChecks) &&
+          (evidence.classAccess?.reason || capture.status.mode === 'Verbose');
       if (!recordAccess && (capture.phase === 'access' || evidence.outcome === 'completed')) return;
       const save = () => queueReportRefreshRecord(capture, evidence, crypto.randomUUID());
       if (capture.verifySession) {
@@ -78967,8 +79241,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           const optionEvidence = [];
           const scopedParams = update ? resolveViewerSelections(template.spec,
             reportTableOwner(authToken, session.data, root, template, params), params, update.selections, executionLimits, optionEvidence, templateEpoch) : params;
-          viewerCache.bypassResult = optionEvidence.some(({ classAccess }) => !classAccess || classAccess.unverified);
-          viewerCache.dependencyExpiry = Math.min(Infinity, ...optionEvidence.map((option) => option.classAccess?.expiresAt ?? Infinity));
+          applyReportOptionCachePolicy(viewerCache, optionEvidence);
           if (!update) {
             const ack = !cacheDisabled && classAccessEnabled && refreshSource
               ? await acknowledgePagedViewerRefresh(viewerCache, executionOptions, forceRefreshRequested,
@@ -79087,7 +79360,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
             await assertPagedViewerGeneration(viewEvidence?.classAccess, executionOptions);
             await assertPinnedReportSources(viewEvidence?.sharedSourceRefs, executionDeadlineAt, executionDeadlineTimeoutMs, viewEvidence?.expiresAt);
             if (viewEvidence?.resultFence) await assertTableViewFence(viewEvidence.resultFence, executionDeadlineAt, executionDeadlineTimeoutMs);
-            automaticViewId = putReportTableView(owner, indexes, { ...viewEvidence, templateEpoch: epoch, optionEvidence: [] });
+            automaticViewId = putReportTableView(owner, indexes, executionOptions, { ...viewEvidence, templateEpoch: epoch, optionEvidence: [] });
           }
         }
       } catch (error) {

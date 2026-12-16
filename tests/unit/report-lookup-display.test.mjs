@@ -1,6 +1,34 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createLookupDisplay, readLookupValues } from '../../scripts/report-lookup-display.mjs';
+import { checkLookupSample, createLookupDisplay, readLookupValues } from '../../scripts/report-lookup-display.mjs';
+
+test('lookup sample checks require the right type, value and readable response', async () => {
+  const probe = (response) => checkLookupSample(async (path, options) => {
+    assert.equal(path, '/cmdbuild/services/rest/v3/lookup_types/Device%20types/values/42');
+    assert.equal(options.advisory, true);
+    return response;
+  }, 'Device types', '42');
+  for (const [data, expected] of [
+    [{ _id: 42, _type: 'Device types' }, 'allowed'], [{ id: '42' }, 'allowed'],
+    [{ _id: 42, _can_read: false }, 'denied'], [{ _id: 42, permissions: { canRead: false } }, 'denied'],
+    [{ _id: 42, _type: 'Other' }, 'unconfirmed'], [{ _id: 43 }, 'unconfirmed'], [null, 'unconfirmed']
+  ]) assert.equal(await probe({ ok: true, json: { data } }), expected);
+  assert.equal(await probe({ ok: true, json: { success: false, data: { _id: 42 } } }), 'unconfirmed');
+  for (const [statusCode, expected] of [[403, 'denied'], [404, 'missing'], [500, 'unconfirmed']]) {
+    assert.equal(await probe({ statusCode }), expected);
+  }
+  for (const [type, id] of [['..', '42'], ['A/B', '42'], ['A', '../42'], ['A', '0']]) {
+    assert.equal(await checkLookupSample(assert.fail, type, id), 'unconfirmed');
+  }
+});
+
+test('filtered lookup catalogs must not be stored as complete dictionaries', async () => {
+  const result = await readLookupValues(async () => ({ ok: true, json: { data: [
+    { _id: 7, description: 'Visible' }, { _id: 8, description: 'Private', _can_read: false }
+  ] } }), 'Models');
+  assert.equal(result.reason, 'lookup_incomplete');
+  assert.deepEqual(result.value.map(({ label }) => label), ['Visible']);
+});
 
 function hierarchy(catalogs) {
   const calls = [];
@@ -48,6 +76,28 @@ test('empty values and supplied paths do not read dictionaries', async () => {
   assert.equal(await display('Models', [], ''), '');
   assert.equal(await display('Models', { _id: 3, fullPath: ['Types', 'HP'] }, 'HP'), 'Types \\ HP');
   assert.deepEqual(calls, []);
+});
+
+test('supplied paths retain their labels without claiming a verified chain of parents', async () => {
+  const samples = new Map();
+  const warnings = [];
+  const display = createLookupDisplay(() => assert.fail('unexpected lookup'), (reason) => warnings.push(reason), { samples });
+  assert.equal(await display('Models', { fullPath: 'Supplied' }, 'Leaf'), 'Supplied');
+  assert.equal(await display('Models', { _id: 7, fullPath: ['Printer', 'Laser'] }, ''), 'Printer \\ Laser');
+  assert.equal(samples.size, 0);
+  assert.deepEqual(warnings, ['lookup_supplied_unverified']);
+});
+
+test('a prepared view records the first available value for each type even after a missing row', async () => {
+  const samples = new Map();
+  const warnings = [];
+  const catalogs = { Models: [{ id: '7', label: 'Laser', parentId: '4', parentType: 'Types' }],
+    Types: [{ id: '4', label: 'Printer' }] };
+  const display = createLookupDisplay(async (type) => ({ value: catalogs[type] }), (reason) => warnings.push(reason), { samples });
+  assert.equal(await display('Models', 8, 'Retired'), 'Retired');
+  assert.equal(await display('Models', { _id: 7 }, ''), 'Printer \\ Laser');
+  assert.deepEqual([...samples], [['Models', '7'], ['Types', '4']]);
+  assert.deepEqual(warnings, ['lookup_value_unavailable']);
 });
 
 test('paging follows the total and never reads a lookup by card ID', async () => {

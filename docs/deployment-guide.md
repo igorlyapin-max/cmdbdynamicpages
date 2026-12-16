@@ -262,6 +262,8 @@ The default is `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=1`. Keep this policy only 
 - `privateUser`: results are cached separately for each user. Fields do not inherit class access.
 - `disabled`: template caching is off.
 
+**Full hierarchy (`fullPath`).** With class-based checks enabled, `permissionOnly` and `visibilityHash` allow shared results even for full paths. Verify that permissions do not vary by individual value within any lookup type, including parent types. The BFF [checks one item per type used](runbook.md#lookup-display), so select `privateUser` or `disabled` if individual values are restricted. An explicit `"shareMode": "user"` keeps results private. With `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=0`, results using `fullPath` remain isolated by user.
+
 **If users can see different cards or relations**, complete both steps before allowing access:
 
 1. On all instances set `CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE=0` before startup and leave `CMDBDYNAMIC_SHARED_REPORT_SOURCE_CLASSES` empty. Turning off class-based checks does not by itself turn off result caching.
@@ -293,7 +295,8 @@ On failure, match the request ID (`X-Request-ID`) to backend logs or a Diagnosti
 | `data_access_denied` | Read access to source and related data, and to `Cst_QueryToolConfig` for strict settings checks. |
 | HTTP 403 `report_execution_limits_forbidden` / `Assistant diagnostics access denied.` | The current session privilege and, for diagnostics, an explicit configuration class read grant. |
 | `metadata_permission_unconfirmed` | Metadata availability, `active` and `_can_read`. This may explain a cache bypass even when the report succeeds. |
-| HTTP 422 `report_class_access_unconfirmed` with `domain_endpoints_unconfirmed` | Check the domain side, direction, inheritance and excluded subclasses in `diagnostics.classAccess.accessIssue`. This need not indicate a permission denial. |
+| HTTP 422 `report_class_access_unconfirmed` with `domain_endpoints_unconfirmed` | Check the step name (`stepLabel`, if set), domain side, direction and inheritance in `diagnostics.classAccess.accessIssue`. Superclass selections skip excluded subclasses before reading relations. An explicit traversal through an excluded class is invalid. |
+| Lookup dependencies but no probes | The first run can load dictionaries directly. On reuse, check `cacheDecisions.lookupChecks` and `lookupConfirmed`. The reason `lookup_supplied_unverified` indicates a preformatted path and a result cache bypass. |
 | HTTP 403 `template_update_forbidden` | The specific template card's `_can_update` flag, then the class flag if the card flag is absent. |
 
 ### Designer assistant settings
