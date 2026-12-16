@@ -5,6 +5,7 @@ import { chromium } from 'playwright';
 import { compileObjectFlowToSpec } from '../../scripts/assistant-object-flow.mjs';
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
 import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostics-ui.mjs';
+import { REPORT_CACHE_LIMITS } from '../../scripts/report-cache-policy.mjs';
 import { defaultRuntimeConfig, DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS, renderDynamicPagesShell } from '../../scripts/dev-proxy-server.mjs';
 import { coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { bindViewLargeExecutionHelpers } from '../fixtures/view-large-execution-helpers.mjs';
@@ -91,6 +92,9 @@ async function withClient(viewport, scenario) {
           return route.fulfill({ status: 204 });
         }
         if (url.pathname === '/cmdbuild/custom-api/assistant/diagnostics/status') return route.fulfill({ json: { success: true, status: { mode: 'Off' } } });
+        if (url.pathname === '/cmdbuild/custom-api/config' && url.searchParams.get('configScope') === 'cache') {
+          return route.fulfill({ json: { success: true, runtimeConfig: { cacheLimits: REPORT_CACHE_LIMITS }, revision: 'cache-1', cacheStats: null } });
+        }
       }
       unexpected.push(call);
       return route.abort('blockedbyclient');

@@ -42,6 +42,21 @@ test('report capture records only cache counters and known states, not keys or d
   }
 });
 
+test('cache evidence separates a stored result, a refused source, and LRU evictions without recording values', () => {
+  for (const mode of ['Basic', 'Verbose']) {
+    const sourceLimit = { unit: 'bytes', limitName: 'maxEntryMiB', observed: 1048577, limit: 1048576 };
+    const counters = { sourcesEvicted: 3, sourceWriteFailures: 1 };
+    const result = reportRefreshServerEvidence({ status: { mode }, phase: 'access', cacheDecisions: counters }, 200,
+      { success: true, cache: { resultStatus: 'built', sourceStatus: 'mixed', sourceReason: 'entry_too_large',
+        sourceLimit: { ...sourceLimit, key: 'private-key', data: 'private-payload' } } });
+    assert.equal(result.resultCache.status, 'built');
+    assert.equal(result.resultCache.sourceReason, 'entry_too_large');
+    assert.deepEqual(result.resultCache.sourceLimit, sourceLimit);
+    assert.deepEqual(result.cacheDecisions, counters);
+    assert.doesNotMatch(JSON.stringify(result), /private-/);
+  }
+});
+
 test('lookup access evidence exposes counts and allowed failure categories but no catalog samples', () => {
   for (const mode of ['Basic', 'Verbose']) {
     const dependencies = { classes: 1, domains: 0, lookups: 2, samples: [['private-lookup', '85102']] };

@@ -729,6 +729,10 @@ Designer shows hours (default and maximum: 600). Spec stores seconds in `ttlSeco
 
 `permissionOnly` shares compatible results after checking required classes, domains and fields. `visibilityHash` separates visible field sets, not card IDs. `privateUser` isolates caches per user/session; `disabled` turns runtime caching off.
 
+Hover over **Refresh** or focus it with Tab to see whether the result was reused, its age and remaining lifetime when available. Rebuilding after eviction is normal. An individual source can be too large to store while the finished report is still cached.
+
+The tooltip distinguishes a source quota refusal from a result quota refusal. Automatic eviction needs no action. For repeated refusals, send the report name and the measurements in the tooltip to your administrator. See [cache statistics and quotas](docs/runbook.md#dynamic-cache-quotas) in Designer.
+
 Designer uses a two-level navigation menu for templates, visual design, checks, settings, and help. The top of each Designer route has a sticky contextual action bar: page-level buttons such as apply, save, run, publish, diagnostics, and settings actions stay at the top instead of at the bottom of long forms. It does not show the CMDBuild session block, technical-schema bootstrap block, inline guide, or class-name probe on the main screen. If runtime URL parameters do not provide `className`, advanced JSON users can still store a fallback value in:
 
 ```json

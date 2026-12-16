@@ -10,7 +10,9 @@ const MAX_AGGREGATE_TEXT_BYTES = 16 * 1024 * 1024;
 const MODES = ['all', 'key'];
 const SOURCES = ['class', 'result'];
 const REDUCTIONS = ['unique', 'count', 'tuples'];
-const PAGE_OPERATIONS = ['options', 'rows', 'details'];
+const PAGE_OPERATIONS = ['options', 'rows', 'details', 'filterValues'];
+const QUERY_FIELDS = new Set(['op', 'table', 'viewId', 'snapshotRevision', 'selections', 'view', 'key', 'group',
+  'search', 'sort', 'direction', 'offset', 'limit', 'columnFilters', 'column', 'valueSearch', 'filtered']);
 const RESERVED_FIELDS = new Set(['__proto__', 'prototype', 'constructor', '__cmdpRowIndex']);
 const TABLE_TEXT_FIELDS = ['name', 'title', 'titleParam', 'label', 'mode', 'view', 'emptyText'];
 const PRESENTATION_FIELDS = [
@@ -394,6 +396,95 @@ export function createReportCellComparator() {
 
 const compare = createReportCellComparator();
 
+// Embedded verbatim in the Viewer. Only the caller knows how to render a cell.
+export function createViewerFilters() {
+  const order = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+  const fold = (value) => value.normalize('NFKC').toLowerCase();
+  function invalid(field) {
+    throw Object.assign(new TypeError('Invalid large table query: ' + field + '.'), { code: 'invalid_large_table_query' });
+  }
+  function needle(value = '', field) {
+    if (typeof value !== 'string' || value.length > 256) invalid(field);
+    return fold(field === 'search' ? value.trim() : value);
+  }
+  function predicate(columns, search, filters = [], text, omit) {
+    const term = needle(search, 'search');
+    if (!Array.isArray(filters) || filters.length > columns.length) invalid('columnFilters');
+    if (!filters.length && !term) return null;
+    const remaining = new Set(columns);
+    const seen = new Set();
+    const active = [];
+    let empty = false;
+    for (const filter of filters) {
+      if (!filter || typeof filter !== 'object' || Array.isArray(filter) ||
+          Object.keys(filter).some((key) => !['column', 'contains', 'values', 'exclude'].includes(key))) invalid('columnFilters');
+      const { column, contains, values, exclude } = filter;
+      if (typeof column !== 'string' || !column || column.length > 512 ||
+          !remaining.has(column) || seen.has(column)) invalid('columnFilters');
+      seen.add(column);
+      if (exclude !== undefined && exclude !== true) invalid('columnFilters');
+      if (values !== undefined && !Array.isArray(values)) invalid('columnFilters');
+      const substring = needle(contains, 'contains');
+      for (const value of values ?? []) if (typeof value !== 'string') invalid('columnFilters');
+      if (column === omit) continue;
+      if (!exclude && values?.length === 0) empty = true;
+      if (!substring && !values?.length) continue;
+      remaining.delete(column);
+      active.push({ column, substring, selected: values?.length ? new Set(values) : null, exclude: exclude === true });
+    }
+    if (empty) return () => false;
+    if (!active.length && !term) return null;
+    return (row) => {
+      let found = !term;
+      for (const { column, substring, selected, exclude } of active) {
+        const value = text(row, column);
+        if (selected && selected.has(value) === exclude) return false;
+        if (substring || !found) {
+          const normalized = fold(value);
+          if (substring && !normalized.includes(substring)) return false;
+          if (!found && normalized.includes(term)) found = true;
+        }
+      }
+      if (found) return true;
+      for (const column of remaining) if (fold(text(row, column)).includes(term)) return true;
+      return false;
+    };
+  }
+  function match(rows, columns, search, columnFilters, text) {
+    const accepts = predicate(columns, search, columnFilters, text);
+    return accepts ? rows.filter(accepts) : rows;
+  }
+  function facets(rows, columns, query, text) {
+    const { column, valueSearch, search, columnFilters, offset = 0, limit = 50 } = query;
+    if (typeof column !== 'string' || !column || column.length > 512 || !columns.includes(column)) invalid('column');
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1) invalid('pagination');
+    const size = Math.min(limit, 50);
+    const term = needle(valueSearch, 'valueSearch');
+    const accepts = predicate(columns, search, columnFilters, text, column);
+    const counts = new Map();
+    for (const row of rows) {
+      if (accepts && !accepts(row)) continue;
+      const value = text(row, column);
+      if (term && !fold(value).includes(term)) continue;
+      counts.set(value, (counts.get(value) || 0) + 1);
+    }
+    const items = offset >= counts.size ? [] : [...counts.keys()].sort(order.compare).slice(offset, offset + size)
+      .map((value) => ({ value, count: counts.get(value) }));
+    // Other filters can hide previously toggled values. They do not count toward the master checkbox.
+    const previous = !term && columnFilters?.find((filter) => filter.column === column)?.values;
+    const unavailable = previous ? [...new Set(previous)].filter((value) => !counts.has(value)).length : 0;
+    return { items, total: counts.size, offset, limit: size, ...(unavailable ? { unavailable } : {}) };
+  }
+  return { match, facets };
+}
+
+const viewerFilters = createViewerFilters();
+
+function viewerCellText(row, column) {
+  // Match rowColumnText and reportCsvChunks, including comma-separated array values.
+  return String(row.links?.[column]?.text ?? row.visible[column] ?? '');
+}
+
 function distinctSorted(values) {
   return [...new Map(values.map((value) => [JSON.stringify(value), value])).values()].sort(compare);
 }
@@ -475,6 +566,9 @@ function buildGroups(rows, indexes, columns, config, accountReduction, resolveCe
 
 function readTableQuery(query, operations) {
   const invalid = (field) => { throw contractError('invalid_large_table_query', `Invalid large table query: ${field}.`); };
+  if (!record(query)) invalid('query');
+  const fields = query instanceof URLSearchParams ? query.keys() : Object.keys(query);
+  for (const field of fields) if (!QUERY_FIELDS.has(field)) invalid('field');
   const pick = (field) => {
     if (!(query instanceof URLSearchParams)) return own(query, field);
     const values = query.getAll(field);
@@ -483,13 +577,13 @@ function readTableQuery(query, operations) {
   };
   const string = (field, max) => {
     const value = pick(field);
-    if (value == null) return '';
+    if (value === undefined) return '';
     if (typeof value !== 'string' || value.length > max) invalid(field);
     return value;
   };
   const integer = (field, fallback, minimum) => {
     const raw = pick(field);
-    if (raw == null || raw === '') return fallback;
+    if (raw === undefined || raw === '') return fallback;
     const value = typeof raw === 'string' && /^\d+$/u.test(raw) ? Number(raw) : raw;
     if (!Number.isSafeInteger(value) || value < minimum) invalid(field);
     return value;
@@ -499,15 +593,32 @@ function readTableQuery(query, operations) {
   const direction = string('direction', 4);
   const key = string('key', 45);
   const group = string('group', 45);
+  const filtered = pick('filtered');
+  const columnFilters = pick('columnFilters');
+  string('table', 256);
+  string('viewId', 2048);
+  string('snapshotRevision', 2048);
+  const selections = pick('selections');
+  if (selections !== undefined && !Array.isArray(selections)) invalid('selections');
   if (!operations.includes(op)) invalid('op');
-  if (view !== undefined && (!['rows', 'exportCsv'].includes(op) || (view !== 'summary' && view !== 'rows'))) invalid('view');
+  if (view !== undefined && (!['rows', 'filterValues', 'exportCsv'].includes(op) || (view !== 'summary' && view !== 'rows'))) invalid('view');
+  if (filtered !== undefined && (op !== 'exportCsv' || typeof filtered !== 'boolean')) invalid('filtered');
+  if (columnFilters !== undefined && (!['rows', 'filterValues', 'exportCsv'].includes(op) || !Array.isArray(columnFilters))) invalid('columnFilters');
+  if (op !== 'filterValues' && (pick('column') !== undefined || pick('valueSearch') !== undefined)) invalid('column');
   if (direction && direction !== 'asc' && direction !== 'desc') invalid('direction');
   if (key && !/^k_[A-Za-z0-9_-]{43}$/u.test(key)) invalid('key');
   if (group && !/^g_[A-Za-z0-9_-]{43}$/u.test(group)) invalid('group');
   const selection = { op, view: view ?? 'summary', key, group, direction, sort: string('sort', 512) };
+  if (op === 'exportCsv' && !filtered) return selection;
+  selection.search = string('search', 256);
+  selection.columnFilters = columnFilters;
   if (op === 'exportCsv') return selection;
+  if (op === 'filterValues') {
+    selection.column = string('column', 512);
+    selection.valueSearch = string('valueSearch', 256);
+  }
   return {
-    ...selection, search: searchText(string('search', 256).trim()),
+    ...selection,
     offset: integer('offset', 0, 0),
     limit: Math.min(integer('limit', LARGE_TABLE_DEFAULT_PAGE_SIZE, 1), LARGE_TABLE_MAX_PAGE_SIZE)
   };
@@ -517,7 +628,7 @@ function searchText(value) {
   return value.normalize('NFKC').toLowerCase();
 }
 
-function selectTableRows(index, { op, view, key, group, search, sort, direction }) {
+function tableViewRows(index, { op, view, key, group, sort }) {
   const { columns, presentation } = index.table;
   const config = presentation.largeTable;
   const grouped = config.groupKeys.length > 0;
@@ -531,7 +642,14 @@ function selectTableRows(index, { op, view, key, group, search, sort, direction 
   if (summary) rows = scopeGroups?.summaries ?? [];
   else if (op === 'details') rows = (own(scopeGroups?.membersByGroup, group) ?? []).map((rowIndex) => index.rows[rowIndex]);
   else rows = config.mode === 'all' ? index.rows : (own(index.byKey, key) ?? []).map((rowIndex) => index.rows[rowIndex]);
-  if (search) rows = rows.filter((row) => columns.some((column) => searchText(cellText(row.visible[column])).includes(search)));
+  return { rows, summary };
+}
+
+function selectTableRows(index, selection) {
+  const { columns, presentation } = index.table;
+  const { search, columnFilters, sort, direction } = selection;
+  const { rows: source, summary } = tableViewRows(index, selection);
+  let rows = viewerFilters.match(source, columns, search, columnFilters, viewerCellText);
   const order = sort || presentation.sortColumn;
   if (order) {
     const sign = (direction || presentation.sortDirection) === 'desc' ? -1 : 1;
@@ -539,7 +657,7 @@ function selectTableRows(index, { op, view, key, group, search, sort, direction 
     const value = (row) => useLabel ? row.links?.[order]?.text ?? String(row.visible[order] ?? '') : row.visible[order];
     rows = rows.slice().sort((a, b) => sign * compare(value(a), value(b)));
   }
-  return { rows, summary };
+  return { rows, summary, unfilteredTotal: source.length };
 }
 
 export function queryLargeTableExport(index, query) {
@@ -564,10 +682,15 @@ export function queryLargeTablePage(index, query = {}) {
   const { op, search, offset, limit } = selection;
   const incomplete = Boolean(index.table.truncated);
   if (op === 'options') {
-    const items = search ? index.options.filter(({ label }) => searchText(label).includes(search)) : index.options;
+    const term = searchText(search.trim());
+    const items = term ? index.options.filter(({ label }) => searchText(label).includes(term)) : index.options;
     return { items: items.slice(offset, offset + limit).map(({ key: itemKey, label }) => ({ key: itemKey, label })), total: items.length, offset, limit, incomplete };
   }
-  const { rows, summary } = selectTableRows(index, selection);
+  if (op === 'filterValues') {
+    const { rows } = tableViewRows(index, selection);
+    return viewerFilters.facets(rows, index.table.columns, selection, viewerCellText);
+  }
+  const { rows, summary, unfilteredTotal } = selectTableRows(index, selection);
   const selected = rows.slice(offset, offset + limit);
   // Metadata indexes are relative to the returned page, never to the source rows.
   const cellMeta = Object.fromEntries(selected.flatMap(({ meta }, position) => meta ? [[position, meta]] : []));
@@ -575,5 +698,6 @@ export function queryLargeTablePage(index, query = {}) {
     ? Object.fromEntries(selected.flatMap(({ links }, position) => links ? [[position, links]] : [])) : undefined;
   const table = { ...index.table, rows: selected.map(({ visible }) => visible), cellMeta,
     ...(cellLinks ? { cellLinks } : {}) };
-  return { table, total: rows.length, offset, limit, incomplete, ...(summary ? { groupIds: selected.map(({ group: id }) => id) } : {}) };
+  return { table, total: rows.length, ...(op === 'rows' ? { unfilteredTotal } : {}), offset, limit, incomplete,
+    ...(summary ? { groupIds: selected.map(({ group: id }) => id) } : {}) };
 }

@@ -88,15 +88,15 @@ async function redisFixture(t) {
           epoch ||= `0:${id}`;
           if (action !== '0') epochs.set(key, epoch);
           socket.write('*3\r\n' + bulk(epoch) + bulk(status) + ':' + wait + '\r\n');
-        } else if (command === 'EVAL' && key.includes(':verified:source-v1:')) {
+        } else if (command === 'EVAL' && key.includes(':verified-v2:source-v2:')) {
           const args = parts.slice(3 + Number(parts[2]));
           const entry = verifiedSources.get(args[0]);
-          if (key.includes(':lease:')) socket.write(':1\r\n');
+          if (key.includes(':lease:') || parts[1].includes('verified-v2:result')) socket.write(':1\r\n');
           else if (parts[1].includes('version ~= ARGV[i + 1]')) {
             const current = args.every((id, i) => i % 2 || verifiedSources.get(id)?.version === args[i + 1]);
             socket.write(current ? ':1\r\n' : ':0\r\n');
-          } else if (parts[2] === '2') {
-            verifiedSources.set(args[0], { ...JSON.parse(args[3]), retainUntil: Number(args[4]) });
+          } else if (parts[1].includes('verified-v2:put')) {
+            verifiedSources.set(args[0], { ...JSON.parse(args[11]), retainUntil: Number(args[2]) });
             socket.write(bulk('stored'));
           } else if (parts[1].includes('return version')) {
             socket.write(entry && entry.startedAt >= Number(args[1] || 0) ? bulk(entry.version) : '$-1\r\n');

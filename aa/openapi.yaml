@@ -452,6 +452,10 @@ paths:
         Устаревшие поля assistant.mcp (maxClasses, maxDomains, maxRelationDomains,
         maxCandidateClasses) в старых карточках игнорируются и не возвращаются.
       parameters:
+        - name: configScope
+          in: query
+          description: Только общие квоты и статистика кэша, без учёта root. Требуется admin_classes_modify.
+          schema: { type: string, enum: [cache] }
         - name: root
           in: query
           description: Корень технической схемы CMDBuild.
@@ -462,7 +466,11 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RuntimeConfigResponse"
+                oneOf:
+                  - $ref: "#/components/schemas/RuntimeConfigResponse"
+                  - $ref: "#/components/schemas/CachePolicyResponse"
+        "403":
+          description: Недостаточно прав на настройки кэша.
     put:
       x-flow-id: OAPI15
       tags: [config]
@@ -496,6 +504,12 @@ paths:
         Без scope сохранённая policy сохраняется, если assistant.diagnostics не передан;
         явно переданная policy обрабатывается как прежде.
       parameters:
+        - name: configScope
+          in: query
+          description: >
+            cache сохраняет только общие лимиты runtimeConfig.cacheLimits и требует revision из GET.
+            Несовместим со scope. Корень выбирает сервер. Требуются admin_classes_modify и запись конфигурации.
+          schema: { type: string, enum: [cache] }
         - name: root
           in: query
           description: Корень технической схемы CMDBuild, данные других корней не меняются.
@@ -516,9 +530,12 @@ paths:
             schema:
               type: object
               properties:
+                revision: { type: string, description: Обязательно при configScope=cache }
                 runtimeConfig:
                   type: object
                   properties:
+                    cacheLimits:
+                      $ref: "#/components/schemas/ReportCacheLimits"
                     executionLimits:
                       $ref: "#/components/schemas/ReportExecutionInput"
                     assistant:
@@ -564,13 +581,17 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RuntimeConfigResponse"
+                oneOf:
+                  - $ref: "#/components/schemas/RuntimeConfigResponse"
+                  - $ref: "#/components/schemas/CachePolicyResponse"
         "400":
           description: Недопустимый scope, корень diagnostics или тело запроса
         "401":
           description: Сессия CMDBuild недействительна либо истекла
         "403":
           description: Не пройдена проверка origin, CSRF-токена, права admin_classes_modify или доступа к карточке конфигурации
+        "409":
+          description: Ревизия настроек кэша устарела. Обновите настройки перед повторным сохранением.
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
         "422":
@@ -1473,11 +1494,12 @@ paths:
       - $ref: "#/components/parameters/TemplateCode"
       - $ref: "#/components/parameters/RuntimeRoot"
       - $ref: "#/components/parameters/RuntimeSnapshotParams"
-      - $ref: "#/components/parameters/RuntimeTableRequest"
       - $ref: "#/components/parameters/ReportRefreshId"
       - $ref: "#/components/parameters/PageTimeout"
     get:
       x-flow-id: OAPI60
+      parameters:
+        - $ref: "#/components/parameters/RuntimeTableRequest"
       tags: [runtime]
       summary: Искать варианты и читать страницу таблицы под текущей сессией
       description: >
@@ -1520,16 +1542,47 @@ paths:
           $ref: "#/components/responses/RuntimeTableBudgetExceeded"
         "429": { description: Заняты слоты выполнения }
         "504": { description: Превышен таймаут выполнения }
+    post:
+      x-flow-id: OAPI65
+      tags: [runtime]
+      summary: Читать отфильтрованные строки, варианты колонки или CSV под текущей сессией
+      description: >
+        Условия передаются в теле вместо cmdpTable. Действуют правила GET для viewId,
+        прав на отчёт и разрешения на CSV. filterValues и exportCsv требуют действующий
+        viewId и не запускают расчёт заново.
+      security:
+        - cmdbuildCookie: []
+          csrfHeader: []
+      requestBody:
+        $ref: "#/components/requestBodies/RuntimeFilteredTable"
+      responses:
+        "200":
+          $ref: "#/components/responses/RuntimeTablePage"
+        "400": { description: Некорректные параметры страницы или фильтра }
+        "401":
+          $ref: "#/components/responses/RuntimeSessionRequired"
+        "403":
+          $ref: "#/components/responses/RuntimeAccessDenied"
+        "404":
+          $ref: "#/components/responses/RuntimeViewerNotFound"
+        "409": { description: Требуется открыть таблицу заново }
+        "413": { description: Тело запроса больше 1 МиБ }
+        "415": { description: Требуется application/json }
+        "422":
+          $ref: "#/components/responses/RuntimeTableBudgetExceeded"
+        "429": { description: Заняты слоты выполнения }
+        "504": { description: Превышен таймаут выполнения }
   /cmdbuild/custom-api/public-snapshots/{code}/table-page:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
       - $ref: "#/components/parameters/RuntimeRoot"
       - $ref: "#/components/parameters/RuntimeSnapshotParams"
-      - $ref: "#/components/parameters/RuntimeTableRequest"
       - $ref: "#/components/parameters/ReportRefreshId"
       - $ref: "#/components/parameters/PageTimeout"
     get:
       x-flow-id: OAPI61
+      parameters:
+        - $ref: "#/components/parameters/RuntimeTableRequest"
       tags: [runtime]
       security: []
       summary: Искать варианты и читать страницу из опубликованного снимка
@@ -1548,6 +1601,29 @@ paths:
         "403": { description: Скачивание CSV не разрешено в этом снимке (csv_export_disabled) }
         "404": { description: Таблица или снимок не опубликованы }
         "409": { description: Снимок изменился, требуется перечитать отчёт }
+        "422": { description: Нельзя выгрузить неполный результат }
+        "503":
+          $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
+    post:
+      x-flow-id: OAPI66
+      tags: [runtime]
+      security: []
+      summary: Читать отфильтрованные строки, варианты колонки или CSV из снимка
+      description: >
+        Требуется same-origin Origin либо Referer. Тело заменяет cmdpTable.
+        Читается только опубликованная таблица указанной snapshotRevision,
+        разрешение на CSV берётся из этой же ревизии.
+      requestBody:
+        $ref: "#/components/requestBodies/RuntimeFilteredTable"
+      responses:
+        "200":
+          $ref: "#/components/responses/RuntimeTablePage"
+        "400": { description: Некорректные параметры страницы или фильтра }
+        "403": { description: Источник запроса или скачивание CSV не разрешены }
+        "404": { description: Таблица или снимок не опубликованы }
+        "409": { description: Снимок изменился, требуется перечитать отчёт }
+        "413": { description: Тело запроса больше 1 МиБ }
+        "415": { description: Требуется application/json }
         "422": { description: Нельзя выгрузить неполный результат }
         "503":
           $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
@@ -2850,6 +2926,7 @@ components:
             required: [total, offset, limit, incomplete]
             properties:
               total: { type: integer, minimum: 0 }
+              unfilteredTotal: { type: integer, minimum: 0, description: Для rows число строк текущего объекта и режима до поиска и фильтрации }
               offset: { type: integer, minimum: 0 }
               limit: { type: integer, minimum: 1, maximum: 100 }
               incomplete: { type: boolean }
@@ -2860,9 +2937,14 @@ components:
                 required: [status]
                 properties:
                   status: { type: string, enum: [built, hit, bypass, view, snapshot] }
-                  reason: { type: string, enum: [access, unsupported_plan, disabled, incomplete, unavailable, size, composed, source_only, metadata_permission_unconfirmed, metadata_unconfirmed] }
+                  resultStatus: { type: string, enum: [bypass], description: При status=view указывает на отказ кэширования исходного результата }
+                  reason: { type: string, description: Причина пропуска кэша результата или выбора его области видимости }
                   sourceStatus: { type: string, enum: [hit, miss, bypass, mixed, not_read] }
-                  sourceReason: { type: string, enum: [disabled, result_only, unavailable, no_source, source_restriction_policy, row_budget, incomplete_source, not_stored] }
+                  sourceReason: { type: string, enum: [access, disabled, result_only, unavailable, no_source, source_restriction_policy, row_budget, incomplete_source, not_stored, capacity_entries, capacity_bytes, entry_too_large, version_capacity, version_unconfirmed, source_reference_limit, expired, redis_unavailable, visibility_unconfirmed, policy_changed] }
+                  sourcesEvicted: { type: integer, minimum: 0, description: Число автоматически вытесненных источников при расчёте }
+                  sourceLimit: { $ref: "#/components/schemas/CacheLimitEvidence" }
+                  resultLimit: { $ref: "#/components/schemas/CacheLimitEvidence" }
+                  missReason: { type: string, enum: [version_unconfirmed] }
                   sourceCreatedAt: { type: string, format: date-time, description: Время чтения самого раннего из использованных источников L1 }
                   sourceExpiresAt: { type: string, format: date-time }
                   bytes: { type: integer, minimum: 0 }
@@ -2894,10 +2976,15 @@ components:
                 type: array
                 items:
                   type: object
-                  required: [key, label]
-                  properties:
-                    key: { type: string }
-                    label: { type: string }
+                  oneOf:
+                    - required: [key, label]
+                      properties:
+                        key: { type: string }
+                        label: { type: string }
+                    - required: [value, count]
+                      properties:
+                        value: { type: string }
+                        count: { type: integer, minimum: 1 }
               table:
                 type: object
                 properties:
@@ -3425,6 +3512,75 @@ components:
         minimum: 0
         default: 0
   requestBodies:
+    RuntimeFilteredTable:
+      required: true
+      x-max-body-bytes: 1048576
+      description: >
+        До 1 МиБ. Все условия и поиск применяются к текущему объекту и режиму до пагинации.
+        Для filterValues обязательна column; список учитывает другие фильтры и общий поиск,
+        не учитывает фильтр самой колонки, возвращает до 50 вариантов за запрос.
+        exportCsv игнорирует offset и limit, применяет search и columnFilters только при filtered=true.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [table, op]
+            oneOf:
+              - properties:
+                  op: { enum: [filterValues] }
+                required: [column]
+                not: { required: [filtered] }
+              - properties:
+                  op: { enum: [rows] }
+                not:
+                  anyOf: [{ required: [column] }, { required: [valueSearch] }, { required: [filtered] }]
+              - properties:
+                  op: { enum: [exportCsv] }
+                not:
+                  anyOf: [{ required: [column] }, { required: [valueSearch] }]
+            properties:
+              table: { type: string, maxLength: 256 }
+              op: { type: string, enum: [rows, filterValues, exportCsv] }
+              view: { type: string, enum: [summary, rows] }
+              viewId: { type: string }
+              snapshotRevision: { type: string }
+              key: { type: string }
+              selections:
+                type: array
+                x-input-collection-policy: viewer-query
+                maxItems: 32
+                items:
+                  type: array
+                  x-input-collection-policy: viewer-query
+                  minItems: 2
+                  maxItems: 2
+                  items: { type: string }
+              sort: { type: string }
+              direction: { type: string, enum: [asc, desc] }
+              offset: { type: integer, minimum: 0 }
+              limit: { type: integer, minimum: 1, maximum: 100 }
+              search: { type: string, maxLength: 256 }
+              column: { type: string, maxLength: 512 }
+              valueSearch: { type: string, maxLength: 256 }
+              filtered: { type: boolean }
+              columnFilters:
+                type: array
+                x-input-collection-policy: viewer-query
+                description: По одному условию на видимую колонку. Вхождение без учёта регистра и точный выбор по отображаемому тексту.
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [column]
+                  properties:
+                    column: { type: string, maxLength: 512 }
+                    contains: { type: string, maxLength: 256 }
+                    values:
+                      type: array
+                      x-input-collection-policy: viewer-query
+                      description: Пустая строка соответствует пустой ячейке. Пустой массив не выбирает ни одной строки.
+                      items: { type: string }
+                    exclude: { type: boolean, enum: [true], description: Выбрать все значения кроме перечисленных }
     RunParams:
       required: false
       content:
@@ -3966,6 +4122,72 @@ components:
         maxTraversalDepthDefault: { type: integer, minimum: 1, maximum: 5, default: 1 }
         maxTraversalDepthMax: { type: integer, minimum: 1, maximum: 5, default: 5 }
       additionalProperties: true
+    ReportCacheLimits:
+      type: object
+      additionalProperties: false
+      required: [maxSourceMiB, maxEntries, maxEntryMiB, maxDependencies, maxResultMiB]
+      properties:
+        maxSourceMiB: { type: integer, minimum: 16, maximum: 4096, default: 256 }
+        maxEntries: { type: integer, minimum: 100, maximum: 500000, default: 50000 }
+        maxEntryMiB: { type: integer, minimum: 1, maximum: 256, default: 16, description: Не больше maxSourceMiB }
+        maxDependencies: { type: integer, minimum: 100, maximum: 100000, default: 10000 }
+        maxResultMiB: { type: integer, minimum: 1, maximum: 512, default: 64 }
+    CachePolicyResponse:
+      type: object
+      required: [success, runtimeConfig, revision, cacheStats]
+      properties:
+        warning: { type: string, enum: [cache_policy_sync_pending], description: Повторите GET для синхронизации лимитов CMDBuild с Redis }
+        success: { type: boolean, enum: [true] }
+        revision: { type: string }
+        runtimeConfig:
+          type: object
+          required: [cacheLimits]
+          properties:
+            cacheLimits: { $ref: "#/components/schemas/ReportCacheLimits" }
+        cacheStats:
+          type: object
+          nullable: true
+          required: [bytes, entries, versions, evictions, writeFailures, hits, misses, resultHits, resultMisses]
+          additionalProperties: { type: integer, minimum: 0 }
+          properties:
+            hour:
+              type: object
+              description: Текущая и предыдущие 59 минут по часам Redis. При недоступности истории поле отсутствует.
+              required: [minutes, hits, misses, resultHits, resultMisses, evictions, expired, removals, rebuilds, refreshes, writeFailures, failures, templates]
+              additionalProperties: { type: integer, minimum: 0 }
+              properties:
+                minutes: { type: integer, enum: [60] }
+                evictions: { type: integer, minimum: 0, description: Вытеснения LRU }
+                expired: { type: integer, minimum: 0, description: Истечение TTL источников }
+                removals: { type: integer, minimum: 0, description: Прочие удаления при изменении квот }
+                rebuilds: { type: integer, minimum: 0, description: Сборки результатов с учётом принудительных обновлений }
+                refreshes: { type: integer, minimum: 0, description: Принудительные сборки вне промахов }
+                failures:
+                  type: object
+                  description: Количество отказов записи источника или результата по причинам
+                  additionalProperties: { type: integer, minimum: 0 }
+                templates:
+                  type: array
+                  maxItems: 20
+                  description: По убыванию суммы байтов сформированных результатов. Повторное чтение не увеличивает объём.
+                  items:
+                    type: object
+                    required: [root, templateCode, runs, hits, misses, bytes, writeFailures]
+                    properties:
+                      root: { type: string }
+                      templateCode: { type: string }
+                      runs: { type: integer, minimum: 0, description: Обращения к результатам с учётом обновлений }
+                      hits: { type: integer, minimum: 0 }
+                      misses: { type: integer, minimum: 0 }
+                      bytes: { type: integer, minimum: 0 }
+                      writeFailures: { type: integer, minimum: 0 }
+    CacheLimitEvidence:
+      type: object
+      properties:
+        limitName: { type: string }
+        unit: { type: string, enum: [bytes, entries, versions, ms] }
+        limit: { type: integer, minimum: 0 }
+        observed: { type: integer, minimum: 0 }
     RuntimeConfigResponse:
       type: object
       required: [success, config, diagnostics, warnings, effectiveAssistantDiagnostics]

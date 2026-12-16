@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostics-ui.mjs';
-import { buildLargeTableIndex, LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE, queryLargeTablePage } from '../../scripts/report-table-pages.mjs';
+import { buildLargeTableIndex, LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE, queryLargeTableExport, queryLargeTablePage } from '../../scripts/report-table-pages.mjs';
 import { coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
 import { REPORT_EXECUTION_CAPS, tablePageResult } from '../../scripts/dev-proxy-server.mjs';
@@ -54,12 +54,13 @@ const collection = (kind) => kind === 'public' ? 'public-snapshots' : 'templates
 const shellPayload = (tableView, tables = [keyed], other = {}) => ({ success: true, template: { code: 'Report' }, tableView,
   result: { tables, diagrams: [diagram] }, ...other });
 const rowPage = (q, values, other = {}) => ({ table: { ...table(q.table), rows: values.map((value) => ({ value })) },
-  total: values.length, offset: q.offset, limit: q.limit, ...other });
+  total: values.length, unfilteredTotal: other.total ?? values.length, offset: q.offset, limit: q.limit, ...other });
 const action = (root, name) => root.locator('[data-large-action="' + name + '"]');
 const viewGroup = (root, name = 'Table view') => root.getByRole('group', { name, exact: true }).and(root.locator('[data-large-view-control]'));
 const viewButton = (group, view, name) => group.getByRole('button', { name, exact: true })
   .and(action(group, 'table-view')).and(group.locator('[data-large-view="' + view + '"]'));
-const tableQuery = (request) => JSON.parse(new URL(request.url()).searchParams.get('cmdpTable'));
+const tableQuery = (request) => request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/table-page')
+  ? request.postDataJSON() : JSON.parse(new URL(request.url()).searchParams.get('cmdpTable'));
 const refreshReceiptPath = api + '/templates/Report/refresh-diagnostics';
 const capturedRefreshHeaders = { 'X-CMDP-Refresh-Captured': '1' };
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -121,12 +122,11 @@ async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresen
         templateCode: 'Report', root: 'Root_A', publicRuntime: kind === 'public', snapshotRefreshSessionPresent
       }) });
       if (url.pathname === api + '/client-log') return route.fulfill({ status: 204 });
-      const wire = url.searchParams.get('cmdpTable');
       const headers = route.request().headers();
       const call = { path: url.pathname, method: route.request().method(), params: Object.fromEntries(url.searchParams),
         refreshId: headers['x-cmdp-refresh-id'], requestId: headers['x-request-id'], csrf: headers['x-cmdbdynamicpages-csrf'],
         pageTimeoutMs: headers['x-cmdp-page-timeout-ms'],
-        query: wire === null ? null : JSON.parse(wire), body: route.request().postData() ? route.request().postDataJSON() : null };
+        query: tableQuery(route.request()), body: route.request().postData() ? route.request().postDataJSON() : null };
       calls.push(call);
       if (call.path.endsWith('/csrf')) return route.fulfill({ json: { success: true, token: 'fixture' } });
       if (call.path === refreshReceiptPath) return route.fulfill({ status: 202, json: { success: true } });
@@ -170,21 +170,78 @@ async function readCsvDownload(page, button) {
   return readFileSync(await download.path(), 'utf8');
 }
 
+test('Viewer array display, exact values, copied search and filtered CSV agree', async () => {
+  const report = { ...ordinary, rows: [{ value: ['A', 'B'] }, { value: 'C' }] };
+  await withViewer({ kind: 'dynamic',
+    respond: () => shellPayload(undefined, [], { result: { presentation: { csvExport: true }, tables: [report] } })
+  }, async (page) => {
+    const text = await page.getByRole('cell', { name: 'A,B', exact: true }).innerText();
+    await page.locator('[data-viewer-column-filter]').click();
+    const master = page.locator('[data-filter-all]');
+    const state = () => master.evaluate((el) => [el.checked, el.indeterminate]);
+    const first = page.locator('[data-filter-option][value="A,B"]');
+    const second = page.locator('[data-filter-option][value="C"]');
+    await first.uncheck();
+    assert.deepEqual(await state(), [false, true]);
+    await second.uncheck();
+    assert.deepEqual(await state(), [false, false]);
+    await master.check();
+    await master.uncheck();
+    await first.check();
+    await second.check();
+    assert.deepEqual(await state(), [true, false]);
+    await second.uncheck();
+    await page.locator('[data-filter-apply]').click();
+    await page.locator('[data-result-filter]').fill(text);
+    assert.deepEqual(await page.getByRole('cell').allTextContents(), [text]);
+    await page.locator('[data-viewer-csv]').click();
+    assert.equal(await readCsvDownload(page, page.locator('[data-csv-choice="filtered"]')), '\ufeff"Value"\r\n"A,B"\r\n');
+  });
+});
+
+test('Viewer facet pager keeps keyboard focus at the last page and Escape returns to the header', async () => {
+  const report = { ...ordinary, rows: Array.from({ length: 51 }, (_, value) => ({ value })) };
+  await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [report]) }, async (page) => {
+    const trigger = page.locator('[data-viewer-column-filter]');
+    await trigger.click();
+    await page.locator('[data-next]').press('Enter');
+    await page.locator('[data-filter-option][value="50"]').waitFor();
+    assert.ok(await page.locator('[data-prev]').evaluate((el) => el === document.activeElement));
+    await page.keyboard.press('Escape');
+    assert.ok(await trigger.evaluate((el) => el === document.activeElement));
+  });
+});
+
 for (const paged of [false, true]) {
-  test('Viewer CSV retains ordinary sort and hidden group projection before search; autoPage=' + paged, async () => {
+  test('Viewer CSV retains ordinary sort and hidden group projection for either export; autoPage=' + paged, async () => {
     const report = { ...ordinary, presentation: { splitSubtables: true, groupBy: 'source', hideGroupColumn: true },
-      columns: ['source', 'value'], rows: ['Alpha', 'Beta', '=Formula'].map((value) => ({ source: 'Group', value, secret: 'hidden' })),
+      columns: ['source', 'value'], rows: ['Alpha', 'Beta', '=Formula', 'Zed'].map((value) => ({ source: 'Group', value, secret: 'hidden' })),
       ...(paged ? { autoPageSize: 1 } : {}) };
     await withViewer({ kind: 'dynamic', locale: 'ru', viewport: { width: 390, height: 840 },
       respond: () => shellPayload(undefined, [], { result: { presentation: { csvExport: true }, tables: [report] } })
     }, async (page, calls) => {
       const button = page.getByRole('button', { name: 'Скачать CSV', exact: true });
       await assertVisibleInWidth(button, 390);
+      await page.locator('[data-result-filter]').fill('a');
+      await page.locator('[data-viewer-column-filter="value"]').click();
+      await page.locator('[data-filter-option][value="=Formula"]').uncheck();
+      await page.locator('[data-filter-apply]').click();
       await page.locator('[data-result-sort]').first().click();
-      await page.locator('[data-result-filter]').fill('Alpha');
+      await page.getByRole('cell', { name: 'Beta' }).waitFor();
+      await page.getByText('Показано 2 из 4', { exact: true }).waitFor();
+      if (paged) await action(page, 'rows-next').click();
       await page.getByRole('cell', { name: 'Alpha' }).waitFor();
-      const csv = await readCsvDownload(page, button);
-      assert.equal(csv, '\ufeff"Value"\r\n"Beta"\r\n"Alpha"\r\n"\'=Formula"\r\n');
+      await button.click();
+      const filtered = page.locator('[data-csv-choice="filtered"]');
+      await assertVisibleInWidth(filtered, 390);
+      assert.equal(await readCsvDownload(page, filtered), '\ufeff"Value"\r\n"Beta"\r\n"Alpha"\r\n');
+      await button.click();
+      const csv = await readCsvDownload(page, page.locator('[data-csv-choice="all"]'));
+      assert.equal(csv, '\ufeff"Value"\r\n"Zed"\r\n"Beta"\r\n"Alpha"\r\n"\'=Formula"\r\n');
+      await page.locator('[data-result-filter]').fill('missing');
+      await button.click();
+      assert.equal(await filtered.isDisabled(), true);
+      assert.equal(await page.locator('[data-csv-choice="all"]').isEnabled(), true);
       assert.equal(calls.filter(({ query }) => query).length, 0);
     });
   });
@@ -214,7 +271,8 @@ test('Viewer CSV downloads all selected rows in current order and refuses to rec
     await page.getByRole('cell', { name: 'sorted' }).waitFor();
     await page.locator('[data-large-row-search]').fill('A');
     await page.getByRole('cell', { name: 'filtered' }).waitFor();
-    assert.equal(await readCsvDownload(page, button), csv);
+    await button.click();
+    assert.equal(await readCsvDownload(page, page.locator('[data-csv-choice="all"]')), csv);
     const exported = calls.find(({ query }) => query?.op === 'exportCsv');
     assert.equal(exported.params.region, 'url-value');
     assert.deepEqual(exported.query, { table: keyed.name, key, op: 'exportCsv', viewId: 'current',
@@ -222,9 +280,124 @@ test('Viewer CSV downloads all selected rows in current order and refuses to rec
     expired = true;
     const count = calls.length;
     await button.click();
+    await page.locator('[data-csv-choice="all"]').click();
     await action(page, 'reopen').waitFor();
     assert.equal(calls.length, count + 1);
     assert.ok(await button.isDisabled());
+  });
+});
+
+for (const kind of ['dynamic', 'public']) {
+  test('Viewer column facets find the last of 15000 rows and export the entire selection: ' + kind, async () => {
+    const report = { ...all, columns: ['value', 'team'], columnLabels: { value: 'Name', team: 'Team' } };
+    const rows = Array.from({ length: 15000 }, (_, i) => ({ value: 'item ' + i, team: i >= 14997 ? 'Target' : 'Other' }));
+    const index = buildLargeTableIndex({ ...report, rows }, [], { maxRows: rows.length });
+    const snapshot = kind === 'public';
+    const viewport = snapshot ? { width: 390, height: 840 } : { width: 1280, height: 900 };
+    const scope = snapshot ? { snapshotRevision: 'rev' } : { viewId: 'view' };
+    await withViewer({ kind, viewport, locale: snapshot ? 'ru' : 'en', respond: ({ query }) => {
+      if (!query) return shellPayload({ kind, pageSize: 2, ...scope }, [], {
+        ...(snapshot ? { snapshotFound: true, cache: { scope: 'staticSnapshot', ...scope } } : {}),
+        result: { presentation: { csvExport: true }, tables: [report] }
+      });
+      if (query.op === 'exportCsv') return { csv: queryLargeTableExport(index, query).rows.map((r) => r.value).join(';') };
+      return { ...queryLargeTablePage(index, query), ...scope };
+    } }, async (page, calls) => {
+      const name = page.locator('[data-viewer-column-filter="value"]');
+      const team = page.locator('[data-viewer-column-filter="team"]');
+      const menu = page.locator('.viewer-filter-menu');
+      const csv = page.locator('[data-viewer-csv]');
+      const filtered = page.locator('[data-csv-choice="filtered"]');
+      const allRows = page.locator('[data-csv-choice="all"]');
+      await name.click();
+      await menu.locator('[data-filter-option]').last().waitFor();
+      assert.equal(await menu.locator('[data-filter-option]').count(), 50);
+      await menu.locator('[data-next]').press('Enter');
+      await menu.locator('[data-filter-option][value="item 50"]').waitFor();
+      assert.ok(await menu.locator('[data-next]').evaluate((el) => el === document.activeElement));
+      await menu.locator('[data-filter-values-search]').fill('ITEM 14999');
+      await menu.locator('[data-filter-option][value="item 14999"]').waitFor();
+      assert.equal(await menu.locator('[data-filter-option]').count(), 1);
+      await page.keyboard.press('Escape');
+      assert.ok(await name.evaluate((el) => el === document.activeElement));
+      await team.click();
+      await assertVisibleInWidth(menu, viewport.width);
+      await menu.locator('[data-filter-all]').uncheck();
+      await menu.locator('[data-filter-option][value="Target"]').check();
+      if (process.env.CMDP_VIEWER_SCREENSHOTS) await page.screenshot({ path: '/tmp/cmdp-filter-' + kind + '.png' });
+      await menu.locator('[data-filter-apply]').click();
+      await page.getByRole('cell', { name: 'item 14997' }).waitFor();
+      assert.equal(await team.getAttribute('aria-pressed'), 'true');
+      assert.ok(await team.evaluate((el) => el === document.activeElement));
+      assert.match((await page.locator('[data-filter-summary]').innerText()).replace(/[^0-9]/g, ''), /^315000$/);
+      await action(page, 'rows-next').click();
+      await page.getByRole('cell', { name: 'item 14999' }).waitFor();
+      await csv.click();
+      await assertVisibleInWidth(menu, viewport.width);
+      assert.match(await filtered.innerText(), /3/);
+      assert.match((await allRows.innerText()).replace(/[^0-9]/g, ''), /^15000$/);
+      if (process.env.CMDP_VIEWER_SCREENSHOTS) await page.screenshot({ path: '/tmp/cmdp-csv-' + kind + '.png' });
+      assert.equal(await readCsvDownload(page, filtered), 'item 14997;item 14998;item 14999');
+      const filteredCalls = calls.filter(({ query }) => query?.op === 'filterValues' || query?.columnFilters);
+      assert.ok(filteredCalls.length >= 7);
+      for (const call of filteredCalls) {
+        assert.equal(call.method, 'POST');
+        assert.equal(call.params.cmdpTable, undefined);
+        assert.equal(call.csrf, snapshot ? undefined : 'fixture');
+        assert.equal(call.query[snapshot ? 'snapshotRevision' : 'viewId'], snapshot ? 'rev' : 'view');
+      }
+      await name.click();
+      await menu.locator('[data-filter-contains]').fill('absent');
+      await menu.locator('[data-filter-apply]').click();
+      await page.locator('[data-viewer-column-filter="value"][data-active]').waitFor();
+      assert.equal(await page.getByRole('cell').count(), 0);
+      await csv.click();
+      assert.ok(await filtered.isDisabled());
+      assert.equal((await readCsvDownload(page, allRows)).split(';').length, 15000);
+      await page.locator('[data-filter-list]').click();
+      await menu.locator('[data-remove="1"]').click();
+      await page.getByRole('cell', { name: 'item 14997' }).waitFor();
+      await page.locator('[data-filter-clear]').click();
+      await page.getByRole('cell', { name: 'item 0', exact: true }).waitFor();
+      assert.equal(calls.filter(({ query, path }) => !query && !path.endsWith('/csrf')).length, 1);
+    });
+  });
+}
+
+test('Viewer keeps column filters on refresh, resets on a change of view, and never silently rebuilds a filtered index', async () => {
+  let version = 1;
+  let expired = false;
+  await withViewer({ kind: 'dynamic', respond({ query, params }) {
+    if (!query) {
+      if (params.refresh === '1') version++;
+      return shellPayload({ kind: 'dynamic', viewId: 'v' + version }, [grouped(all)], {
+        cache: { enabled: true, status: version > 1 ? 'refresh' : 'ready' }
+      });
+    }
+    if (query.op === 'filterValues') return { items: [], total: 0, limit: 50, offset: 0 };
+    if (expired) return expiredView;
+    const filtered = query.columnFilters?.[0]?.contains;
+    return rowPage(query, [(query.view || 'summary') + ' v' + version + ' ' + (filtered || 'all')], { viewId: 'v' + version });
+  } }, async (page, calls) => {
+    const apply = async () => {
+      await page.locator('[data-viewer-column-filter]').click();
+      await page.locator('[data-filter-contains]').fill('chosen');
+      await page.locator('[data-filter-apply]').click();
+    };
+    await apply();
+    await page.getByRole('cell', { name: 'summary v1 chosen' }).waitFor();
+    await page.locator('[data-action="runtime-refresh"]').click();
+    await page.getByRole('cell', { name: 'summary v2 chosen' }).waitFor();
+    await viewButton(viewGroup(page), 'rows', 'Rows').click();
+    await page.getByRole('cell', { name: 'rows v2 all' }).waitFor();
+    assert.equal(await page.locator('[data-filter-list]').isVisible(), false);
+    expired = true;
+    const before = calls.length;
+    await apply();
+    await action(page, 'reopen').waitFor();
+    assert.deepEqual(calls.slice(before).filter((call) => call.query).map((call) => call.query.viewId), ['v2', 'v2']);
+    await page.locator('[data-filter-clear]').click();
+    assert.ok(await action(page, 'reopen').isVisible());
   });
 });
 
@@ -796,7 +969,9 @@ test('a cold mixed Viewer loads independent results and fences rapid selections 
   const dependent = { ...table('Dependent table'), published: true, ...metadata('table-1') };
   const dependentDiagram = { ...diagram, name: 'Dependent diagram', ...metadata('diagram-1') };
   const independentDiagram = { ...diagram, name: 'Independent diagram', nodes: [{ id: 'independent', label: 'Independent node' }] };
-  const first = shellPayload({ kind: 'dynamic' }, [keyed, { ...dependent, awaitingSelection: true }]);
+  const first = shellPayload({ kind: 'dynamic' }, [keyed, { ...dependent, awaitingSelection: true }], {
+    cache: { enabled: true, status: 'hit', scope: 'endpoint' }
+  });
   first.result.presentation = { csvExport: true };
   first.result.diagrams = [independentDiagram, { ...dependentDiagram, nodes: [], awaitingSelection: true }];
   try {
@@ -808,6 +983,8 @@ test('a cold mixed Viewer loads independent results and fences rapid selections 
       const suffix = key === keyA ? 'A' : 'B';
       if (q.op === 'rows') return rowPage(q, ['Keyed ' + suffix], { viewId: 'view-' + suffix });
       const changed = shellPayload({ kind: 'dynamic' }, [{ ...dependent, rows: [{ value: 'Table ' + suffix }] }]);
+      changed.cache = key === keyA ? { enabled: true, status: 'bypass', reason: 'redis_unavailable' } :
+        { enabled: true, status: 'built', scope: 'per-user' };
       changed.result.diagrams = [{ ...dependentDiagram, nodes: [{ id: suffix, label: 'Diagram ' + suffix }] }];
       return changed;
     } }, async (page, calls) => {
@@ -842,6 +1019,14 @@ test('a cold mixed Viewer loads independent results and fences rapid selections 
       ]);
       assert.deepEqual(updates.map(({ params }) => params.snapshotParams), [typed, typed]);
       assert.equal(await page.getByText(/^(Table|Keyed|Diagram) A$/).count(), 0);
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      await assertVisibleInWidth(tooltip, width);
+      const text = await tooltip.innerText();
+      assert.match(text, /Diagram: Loaded from cache/);
+      assert.match(text, /Diagram \(Dependent diagram\): The result was generated again and saved to the cache.*Personal cache/);
+      assert.match(text, /Table \(Dependent table\): The result was generated again and saved to the cache.*Personal cache/);
+      assert.doesNotMatch(text, /Redis|redis_unavailable/);
     });
   } finally { late.resolve(); }
 });
@@ -908,7 +1093,7 @@ const cacheTooltipCases = [
   { name: 'verified class access', scope: 'endpoint', scopeMode: 'visibilityHash', configured: 'visibilityHash',
     resultScopeReason: 'verified_class_access', result: sharedCacheLabel, why: /дополнительно подтверждены текущие права на классы/iu },
   { name: 'bypass', status: 'bypass', scope: 'disabled', scopeMode: 'disabled',
-    reason: 'source_restriction_policy', result: /^\s*Не используется\s*$/u, why: /ограничен|фильтр/iu },
+    reason: 'source_restriction_policy', why: /ограничен|фильтр/iu },
   { name: 'ready paged viewer (ru)', status: 'ready', resultScopeReason: 'paged_viewer',
     pagedText: 'Страницы берутся из подготовленной таблицы без повторного чтения карточек. При открытии отчёта таблица может быть загружена из кэша.' },
   { name: 'ready paged viewer (en)', locale: 'en', status: 'ready', resultScopeReason: 'paged_viewer',
@@ -950,16 +1135,18 @@ for (const scenario of cacheTooltipCases) {
         const bounds = await tooltip.boundingBox();
         assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= 390 && bounds.y >= 0 && bounds.y + bounds.height <= 840);
       } else {
-        const parts = text.split(/Настройка шаблона\s*:?|Кэш готового результата\s*:?|Почему\s*:?/u);
-        assert.match(text, /Настройка шаблона/u);
-        assert.match(text, /Кэш готового результата/u);
-        assert.match(parts[1] || '', configured === 'privateUser' ? privateCacheLabel : /прав|доступ|видимост/iu);
-        assert.match(parts[2] || '', scenario.result);
+        const line = (prefix) => text.split('\n').find((value) => value.startsWith(prefix + ':')) || '';
+        assert.match(line('Настройка шаблона'), configured === 'privateUser' ? privateCacheLabel : /прав|доступ|видимост/iu);
+        if (status === 'bypass') {
+          assert.match(text, /Результат не сохранён в кэше/u);
+          assert.doesNotMatch(text, /Общий кэш|Персональный кэш|сформирован заново/u);
+        } else {
+          assert.match(line('Кэш готового результата'), scenario.result);
+          assert.match(text, /Загружено из кэша/u);
+        }
         if (scenario.why) {
-          assert.match(text, /Почему/u);
-          assert.match(parts[3] || '', scenario.why);
+          assert.match(line('Почему'), scenario.why);
         } else assert.doesNotMatch(text, /Почему/u);
-        if (status === 'bypass') assert.match(text, /рассчитан заново/iu);
       }
       for (const token of [configured, scopeMode, resultScopeReason, reason].filter(Boolean)) {
         assert.ok(!text.includes(token), `technical cache token ${token} must not be shown as a label`);
@@ -992,7 +1179,7 @@ for (const locale of ['ru', 'en']) {
     });
   });
 
-  test(`Refresh tooltip distinguishes lookup checks for the report, table and view (${locale})`, async () => {
+  test(`Refresh tooltip keeps access scope but hides lookup counters for report, table and view (${locale})`, async () => {
     const ru = locale === 'ru';
     const cache = { enabled: true, status: 'hit', resultStatus: 'hit', configuredScopeMode: 'permissionOnly',
       scope: 'per-user', reason: 'explicit_user_scope', lookupChecks: 2, lookupConfirmed: 2,
@@ -1022,18 +1209,175 @@ for (const locale of ['ru', 'en']) {
         const details = await pages.innerText();
         assert.equal(text.split(ru ? 'Настройка шаблона: Только проверка прав' : 'Template setting: Permission checks only').length, 2);
         assert.match(text, ru ? /Кэш готового результата: Персональный кэш/ : /Report result cache: Personal cache/);
-        assert.ok(text.includes(ru ? 'Зависимости: классов 3, доменов 0, справочников 2' : 'Dependencies: classes 3, domains 0, lookups 2'));
-        assert.ok(text.includes(ru ? 'Доступ к справочникам подтвержден: 2 из 2' : 'Lookup access confirmed: 2 of 2'));
-        assert.ok(details.includes(ru ? 'Зависимости: классов 4, доменов 1, справочников 5' : 'Dependencies: classes 4, domains 1, lookups 5'));
-        assert.match(details, ru ? /Персональный кэш.*Кэш явно ограничен текущим пользователем/ :
-          /Personal cache.*The cache is explicitly restricted to the current user/);
+        assert.doesNotMatch(text, /Зависимости:|Dependencies:|Доступ к справочникам подтвержден|Lookup access confirmed|\d/);
+        assert.match(details, ru ? /Кэш явно ограничен текущим пользователем/ :
+          /The cache is explicitly restricted to the current user/);
         if (offset) {
           assert.match(details, ru ? /Из подготовленной таблицы/ : /From the prepared table/);
-          assert.ok(details.includes(ru ? 'Доступ к справочникам подтвержден: 5 из 5' : 'Lookup access confirmed: 5 of 5'));
-        } else assert.doesNotMatch(details, /Доступ к справочникам подтвержден|Lookup access confirmed/);
+        } else assert.match(details, ru ? /Персональный кэш/ : /Personal cache/);
         assert.doesNotMatch(details, /Общий кэш|Shared cache/);
         assert.doesNotMatch(text, /permissionOnly|privateUser|explicit_user_scope|not_for_display|fullPath/);
         assert.equal(calls.length, baseline);
+      }
+    });
+  });
+
+  test(`Refresh tooltip separates a source quota refusal from a stored result (${locale})`, async () => {
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
+        cache: { enabled: true, status: 'read', resultScopeReason: 'paged_viewer' } });
+      return rowPage(query, ['Quota record'], { total: 1, pageCache: { status: 'built', scope: 'endpoint',
+        sourceStatus: 'bypass', sourceReason: 'entry_too_large', sourceLimit: {
+          limitName: 'maxEntryMiB', unit: 'bytes', observed: 2097152, limit: 1048576 } } });
+    } }, async (page) => {
+      await page.getByText('Quota record', { exact: true }).waitFor();
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      await tooltip.waitFor({ state: 'visible' });
+      const text = await tooltip.innerText();
+      assert.match(text, locale === 'ru' ? /Результат сформирован заново и сохранён в кэше.*Общий кэш/ :
+        /The result was generated again and saved to the cache.*Shared cache/);
+      assert.match(text, locale === 'ru' ? /Исходные данные.*Фактически: 2 МиБ.*Лимит: 1 МиБ/ :
+        /Source data.*Actual: 2 MiB.*Limit: 1 MiB/);
+      assert.doesNotMatch(text, /entry_too_large|maxEntryMiB|Designer/i);
+    });
+  });
+
+  test(`Refresh tooltip shows the diagram cache lifetime only for stored results (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const now = Date.now();
+    const cache = {
+      enabled: true, status: 'hit', scope: 'endpoint', generatedAt: new Date(now - 7200000).toISOString(),
+      expiresAt: new Date(now + 3600000).toISOString(), key: 'internal_key', backend: 'redis',
+      sourceStatus: 'bypass', sourceReason: 'redis_unavailable', sourceExpiresAt: new Date(now + 86400000).toISOString()
+    };
+    await withViewer({ kind: 'dynamic', locale, fixedTime: now, viewport: { width: 390, height: 640 },
+      respond: () => shellPayload(undefined, [], { cache, result: { outputMode: 'diagrams', diagrams: [diagram] } })
+    }, async (page, calls) => {
+      const tooltip = page.getByRole('tooltip');
+      async function inspect() {
+        await assertVisibleInWidth(page.locator('[data-result-diagram]'), 390);
+        const before = calls.length;
+        await page.locator('[data-action="runtime-refresh"]').focus();
+        await assertVisibleInWidth(tooltip, 390);
+        const bounds = await tooltip.boundingBox();
+        assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 640);
+        const text = await tooltip.innerText();
+        assert.doesNotMatch(text, /internal_key|redis_unavailable|L[12]|Designer|sourceStatus|resultStatus/);
+        assert.equal(calls.length, before);
+        return text;
+      }
+      const hit = await inspect();
+      assert.match(hit, ru ? /Диаграмма: Загружено из кэша.*Общий кэш/s : /Diagram: Loaded from cache.*Shared cache/s);
+      assert.match(hit, ru ? /Данные закэшированы 2.*назад.*Кэш истекает через 1/s : /Data cached 2.*ago.*Cache expires in 1/s);
+      assert.doesNotMatch(hit, /redis|источник|source/i);
+      Object.assign(cache, { status: 'refresh', resultStatus: 'bypass', sourceReason: 'entry_too_large',
+        sourceLimit: { limitName: 'maxEntryMiB', unit: 'bytes', observed: 2097152, limit: 1048576 } });
+      for (const reason of ['redis_unavailable', 'unavailable', 'internal_failure']) {
+        cache.reason = reason;
+        await page.reload();
+        const text = await inspect();
+        assert.match(text, ru ? /Диаграмма: Результат не сохранён в кэше/ : /Diagram: The result was not saved to the cache/);
+        if (reason === 'redis_unavailable') assert.match(text, ru ? /Redis недоступен\. Данные получены заново/ :
+          /Redis is unavailable\. The data was fetched again/);
+        else {
+          assert.match(text, ru ? /неизвестная ошибка/ : /unknown error/);
+          assert.doesNotMatch(text, /Redis/i);
+        }
+        assert.doesNotMatch(text, /internal_failure|Общий кэш|Shared cache|истекает|expires|назад|ago/);
+        assert.match(text, ru ? /Исходные данные.*2 МиБ.*1 МиБ/ : /Source data.*2 MiB.*1 MiB/);
+        assert.doesNotMatch(text, /entry_too_large|maxEntryMiB/i);
+      }
+    });
+  });
+
+  test(`Refresh tooltip explains only the applicable refusal limit for reports and pages (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const admin = ru ? 'Для изменения ограничения обратитесь к администратору.' : 'Contact your administrator to change this limit.';
+    const createdAt = '2026-01-01T00:00:00Z';
+    const expiresAt = '2026-01-01T00:20:00Z';
+    const cache = { enabled: true, status: 'refresh', resultStatus: 'bypass', reason: 'result_too_large',
+      generatedAt: createdAt, expiresAt, sourceCreatedAt: createdAt, sourceExpiresAt: expiresAt,
+      resultLimit: { limitName: 'maxResultMiB', unit: 'bytes', observed: 2097152, limit: 1048576 },
+      sourceReason: 'capacity_entries', sourceLimit: { limitName: 'maxEntries', unit: 'entries', observed: 345, limit: 344 } };
+    const cases = {
+      Sources: { reason: 'source_reference_limit', sourceLimit: { limitName: 'maxDependencies', unit: 'entries', observed: 75, limit: 74 } },
+      Versions: { reason: 'version_capacity', sourceLimit: { limitName: 'maxVersions', unit: 'versions', limit: 81 } },
+      Size: { reason: 'result_too_large', resultLimit: { ...cache.resultLimit, observed: 1048577 } },
+      Entries: { reason: 'capacity_entries', sourceLimit: { observed: 'internal', limit: -15 } }
+    };
+    const tables = Object.keys(cases).map((name) => table(name, 'all'));
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic' }, [], { cache, result: { tables: [ordinary, ...tables] } });
+      return rowPage(query, ['Row ' + query.table], { tableCache: { createdAt, expiresAt },
+        pageCache: { status: 'bypass', scope: 'endpoint', ...cases[query.table] } });
+    } }, async (page) => {
+      for (const item of tables) await page.getByText('Row ' + item.name, { exact: true }).waitFor();
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      await assertVisibleInWidth(tooltip, 1280);
+      const text = await tooltip.innerText();
+      assert.match(text, ru ? /Отчёт: Результат не сохранён в кэше/ : /Report: The result was not saved to the cache/);
+      assert.match(text, ru ? /Превышен размер готового результата\. Фактически: 2 МиБ\. Лимит: 1 МиБ/ :
+        /The prepared result is larger than its cache limit\. Actual: 2 MiB\. Limit: 1 MiB/);
+      assert.match(text, ru ? /Sources: .*число источников.*Фактически: 75\. Лимит: 74/ : /Sources: .*too many data sources.*Actual: 75\. Limit: 74/);
+      assert.match(text, ru ? /Versions: .*Лимит: 81/ : /Versions: .*Limit: 81/);
+      assert.match(text, ru ? /Size: .*1\s048\s577 Б.*1\s048\s576 Б/ : /Size: .*1,048,577 bytes.*1,048,576 bytes/);
+      assert.match(text, ru ? /Entries: .*предел количества записей/ : /Entries: .*Source entry limit reached/);
+      assert.equal(text.split(admin).length - 1, 5);
+      assert.doesNotMatch(text, /345|344|-15|internal|Designer|L[12]|max[A-Z]|_limit|_large|зависимост|dependencies|Общий кэш|Shared cache/i);
+      assert.doesNotMatch(text, /2026|закэшированы|истекает|истёк|Data cached|expires|expired/);
+      assert.equal(await tooltip.locator('[data-runtime-table-cache-timing]').textContent(), '');
+    });
+  });
+
+  test(`Refresh tooltip keeps the result refusal on subsequent prepared pages (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const cases = [
+      { reason: 'result_too_large', resultLimit: { limitName: 'maxResultMiB', unit: 'bytes', observed: 2097152, limit: 1048576 },
+        expected: ru ? /Превышен размер готового результата.*2 МиБ.*1 МиБ/ : /prepared result is larger.*2 MiB.*1 MiB/ },
+      { reason: 'source_reference_limit', sourceLimit: { limitName: 'maxDependencies', unit: 'entries', observed: 95, limit: 94 },
+        expected: ru ? /число источников.*95.*94/ : /too many data sources.*95.*94/ },
+      { reason: 'version_capacity', sourceLimit: { limitName: 'maxVersions', unit: 'versions', observed: 91, limit: 90 },
+        expected: ru ? /лимит сохранённых версий.*91.*90/ : /limit on saved data versions.*91.*90/ }
+    ];
+    let index = 0;
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
+        cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer' }
+      });
+      const { expected, ...refusal } = cases[index];
+      const pageCache = query.search ? { status: 'hit', scope: 'per-user' } : {
+        ...refusal, ...(query.offset ? { status: 'view', resultStatus: 'bypass' } : { status: 'bypass' })
+      };
+      return rowPage(query, [query.search ? 'Recovered' : 'Row ' + query.offset], {
+        total: 2, viewId: query.search ? 'another-view' : 'same-view', pageCache
+      });
+    } }, async (page, calls) => {
+      const details = page.locator('[data-runtime-table-cache-status]');
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      for (; index < cases.length; index++) {
+        if (index) await page.reload();
+        for (const offset of [0, 1]) {
+          if (offset) await action(page, 'rows-next').click();
+          await page.getByText('Row ' + offset, { exact: true }).waitFor();
+          if (offset) assert.equal(calls.at(-1).query.viewId, 'same-view');
+          await refresh.focus();
+          await assertVisibleInWidth(details, 1280);
+          const text = await details.innerText();
+          if (offset) assert.match(text, ru ? /Из подготовленной таблицы/ : /From the prepared table/);
+          assert.match(text, ru ? /Результат не сохранён в кэше/ : /The result was not saved to the cache/);
+          assert.match(text, cases[index].expected);
+          assert.match(text, ru ? /Для изменения ограничения обратитесь к администратору/ : /Contact your administrator/);
+          assert.doesNotMatch(text, /max[A-Z]|_limit|_capacity|_large|Загружено из кэша|Loaded from cache/);
+          assert.equal(await page.locator('[data-runtime-table-cache-timing]').textContent(), '');
+          await page.keyboard.press('Escape');
+        }
+        await page.locator('[data-large-row-search]').fill('recovered');
+        await page.getByText('Recovered', { exact: true }).waitFor();
+        await refresh.focus();
+        assert.match(await details.innerText(), ru ? /Загружено из кэша.*Персональный кэш/ : /Loaded from cache.*Personal cache/);
+        assert.doesNotMatch(await details.innerText(), /администратор|administrator|\d/);
       }
     });
   });
@@ -1058,8 +1402,8 @@ for (const locale of ['ru', 'en']) {
       const text = await tooltip.innerText();
       assert.match(text, ru ? /Почему: Не удалось подтвердить доступ к цепочке справочников/ :
         /Why: Could not verify access to the lookup chain/);
-      assert.match(await pages.innerText(), ru ? /Кэш не использовался.*Иерархия справочника неполная/ :
-        /Cache not used.*The lookup hierarchy is incomplete/);
+      assert.match(await pages.innerText(), ru ? /Результат не сохранён в кэше.*Иерархия справочника неполная/ :
+        /The result was not saved to the cache.*The lookup hierarchy is incomplete/);
       const misleading = /Общий кэш|Shared cache|Проверено:|Verified:|Зависимости:|Dependencies:|Доступ к справочникам подтвержден|Lookup access confirmed|lookup_/;
       assert.doesNotMatch(text, misleading);
       await page.keyboard.press('Escape');
@@ -1104,18 +1448,19 @@ for (const locale of ['ru', 'en']) {
           assert.doesNotMatch(text, /Зависимости:|Dependencies:/);
         } else if (scenarios[index].scope === 'endpoint') {
           assert.match(text, ru ? /Общий кэш/ : /Shared cache/);
-          assert.match(text, ru ? /Зависимости: классов 2, доменов 1, справочников 2/ : /Dependencies: classes 2, domains 1, lookups 2/);
+          assert.doesNotMatch(text, /Зависимости:|Dependencies:/);
         }
       }
     });
   });
 
-  test(`Refresh tooltip separates result, sources and table cache evidence (${locale})`, async () => {
+  test(`Refresh tooltip separates source decisions from result lifetime (${locale})`, async () => {
     const now = Date.now();
     const hours = (count) => new Date(now + count * 3600000).toISOString();
     const ru = locale === 'ru';
     const cache = { enabled: true, status: 'refresh', resultStatus: 'built', rows: 4, bytes: 312,
-      configuredScopeMode: 'permissionOnly', scope: 'endpoint',
+      configuredScopeMode: 'permissionOnly', scope: 'endpoint', key: 'internal_key', backend: 'internal_storage',
+      missReason: 'version_unconfirmed', sourcesEvicted: 134,
       generatedAt: hours(-1), expiresAt: hours(4), sourceStatus: 'mixed', sourceReason: 'row_budget',
       sourceCreatedAt: hours(-3), sourceExpiresAt: hours(1) };
     await withViewer({ kind: 'dynamic', locale, fixedTime: now, viewport: { width: 390, height: 840 }, respond: ({ query: q }) => {
@@ -1138,36 +1483,35 @@ for (const locale of ['ru', 'en']) {
       assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= 840);
       const text = await tooltip.innerText();
       assert.match(text, ru ? /Кэш готового результата: Общий кэш/u : /Report result cache: Shared cache/u);
-      assert.match(text, ru ? /Готовый результат: Рассчитано заново и сохранено в кэше.*Строк: 4.*Байт: 312/u :
-        /Report result: Recalculated and cached.*Rows: 4.*Bytes: 312/u);
-      assert.match(text, ru ? /Источники отчёта: Источники использовали разные режимы.*Превышен лимит строк/u :
-        /Report sources: Different sources used different cache modes.*Source row limit exceeded/u);
+      assert.match(text, ru ? /Таблицы и диаграммы: Результат сформирован заново и сохранён в кэше/u :
+        /Tables and diagrams: The result was generated again and saved to the cache/u);
+      assert.doesNotMatch(text, /Строк:|Rows:|Байт:|Bytes:|134|312|internal_|верси|version|вытеснен|evict|лимит|limit/i);
+      assert.match(text, ru ? /Место в кэше освобождено автоматически/ : /Cache space was freed automatically/);
       const expires = (n) => new RegExp((ru ? 'Кэш истекает через ' : 'Cache expires in ') + n);
       const age = (n) => new RegExp((ru ? 'Данные закэшированы ' : 'Data cached ') + n);
       assert.match(await tooltip.locator('[data-runtime-cache-live-age]').innerText(), age(1));
-      assert.match(await tooltip.locator('[data-runtime-cache-live-source]').innerText(), age(3));
       assert.match(await tooltip.locator('[data-runtime-cache-live-expires]').innerText(), expires(4));
-      assert.match(await tooltip.locator('[data-runtime-cache-live-source]').innerText(), expires(1));
-      assert.match(await tooltip.locator('[data-runtime-table-cache-timing]').innerText(), expires(3));
+      const timing = tooltip.locator('[data-runtime-table-cache-timing]');
+      assert.match(await timing.innerText(), expires(3));
+      assert.match(await timing.innerText(), age(1));
       const status = await pages.innerText();
-      assert.match(status, ru ? /Таблица: Рассчитано заново.*Персональный кэш.*Строк: 27.*Байт: 8\s?192/u :
-        /Table: Recalculated and cached.*Personal cache.*Rows: 27.*Bytes: 8,192/u);
-      assert.match(status, ru ? /Исходные данные: Загружено из кэша/u : /Source data: Loaded from cache/u);
-      assert.match(status, expires(2));
-      assert.match(status, age(5));
+      assert.match(status, ru ? /Таблица: Результат сформирован заново.*Персональный кэш/u :
+        /Table: The result was generated again and saved to the cache.*Personal cache/u);
+      assert.match(status, ru ? /Исходные данные получены из кэша/ : /Source data loaded from cache/);
+      assert.doesNotMatch(status, /\d/u);
       assert.doesNotMatch(text, /per-user|endpoint|mixed|row_budget|permissionOnly/);
       await page.clock.setFixedTime(new Date(hours(1)));
-      await tooltip.locator('[data-runtime-cache-live-source]').filter({ hasText: ru ? /Срок действия кэша истёк/u : /Cache has expired/u }).waitFor();
-      assert.match(await pages.innerText(), expires(1));
-      assert.match(await pages.innerText(), age(6));
-      assert.match(await tooltip.locator('[data-runtime-cache-live-source]').innerText(), age(4));
+      await timing.filter({ hasText: expires(2) }).waitFor();
+      assert.match(await timing.innerText(), age(2));
+      assert.match(await tooltip.locator('[data-runtime-cache-live-age]').innerText(), age(2));
+      assert.match(await tooltip.locator('[data-runtime-cache-live-expires]').innerText(), expires(3));
       assert.equal(calls.length, baseline);
       await page.keyboard.press('Escape');
       await action(page, 'rows-next').click();
       await page.getByText('Table row 1', { exact: true }).waitFor();
       await refresh.focus();
-      assert.match(await pages.innerText(), ru ? /Общий кэш.*Строк: 0.*Байт: 0/u : /Shared cache.*Rows: 0.*Bytes: 0/u);
-      assert.doesNotMatch(await pages.innerText(), /27|192/u);
+      assert.match(await pages.innerText(), ru ? /Из подготовленной таблицы.*Общий кэш/u : /From the prepared table.*Shared cache/u);
+      assert.doesNotMatch(await pages.innerText(), /\d|Персональный кэш|Personal cache/u);
     });
   });
 
@@ -1189,18 +1533,41 @@ for (const locale of ['ru', 'en']) {
       await assertVisibleInWidth(tooltip, 1280);
       const text = await tooltip.innerText();
       assert.equal(text.split(ru ? 'Только проверка прав' : 'Permission checks only').length, 2);
-      assert.match(text, ru ? /Почему: Атрибут Asset\.Site_Code: CMDBuild не передал _can_read/ :
-        /Why: Attribute Asset\.Site_Code: CMDBuild did not provide _can_read/);
-      assert.match(text, ru ? /Готовый результат: Кэш не использовался/ : /Report result: Cache not used/);
-      assert.match(text, ru ? /Источники отчёта: Кэш не использовался\. Не подтверждены условия общего доступа/ :
-        /Report sources: Cache not used\. Shared cache scope not confirmed/);
-      assert.doesNotMatch(text, /метаданным классов|class metadata|not_for_display|permissionOnly|missing_read/);
+      assert.match(text, ru ? /Почему: Атрибут Asset\.Site_Code: CMDBuild не подтвердил право на чтение/ :
+        /Why: Attribute Asset\.Site_Code: CMDBuild did not confirm read access/);
+      assert.match(text, ru ? /Результат не сохранён в кэше/ : /The result was not saved to the cache/);
+      assert.doesNotMatch(text, /метаданным классов|class metadata|not_for_display|permissionOnly|missing_read|_can_read|Источники отчёта|Report sources/);
       await refresh.press('Enter');
       await page.getByText('New row', { exact: true }).waitFor();
       await refresh.focus();
       const updated = await tooltip.innerText();
-      assert.match(updated, ru ? /Источники отчёта: Загружено из кэша/ : /Report sources: Loaded from cache/);
+      assert.match(updated, ru ? /сформирован заново и сохранён в кэше/ : /generated again and saved to the cache/);
       assert.doesNotMatch(updated, /Почему:|Why:|Site_Code|_can_read/);
+    });
+  });
+
+  test(`Refresh tooltip explains a missing domain sample and clears it after verification (${locale})`, async () => {
+    const ru = locale === 'ru';
+    await withViewer({ kind: 'dynamic', locale, viewport: { width: 390, height: 840 }, respond: ({ params }) => {
+      const refreshed = params.refresh === '1';
+      return shellPayload(undefined, [{ ...ordinary, rows: [{ value: refreshed ? 'Verified row' : 'Fresh row' }] }], {
+        cache: { enabled: true, configuredScopeMode: 'permissionOnly', status: refreshed ? 'refresh' : 'bypass',
+          resultStatus: refreshed ? 'built' : 'bypass', ...(!refreshed && { reason: 'metadata_permission_unconfirmed',
+            accessIssue: { mode: 'permissionOnly', kind: 'domain', domain: 'Owns', issue: 'domain_sample_missing' } }) }
+      });
+    } }, async (page) => {
+      const refresh = page.locator('[data-action="runtime-refresh"]');
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      await refresh.focus();
+      await assertVisibleInWidth(tooltip, 390);
+      const text = await tooltip.innerText();
+      assert.match(text, ru ? /Домен Owns: Пока нет контрольной связи.*при следующем запуске/ :
+        /Domain Owns: No relation is available yet.*the next run/);
+      assert.doesNotMatch(text, /_can_read|domain_sample_missing/);
+      await refresh.press('Enter');
+      await page.getByText('Verified row', { exact: true }).waitFor();
+      await refresh.focus();
+      assert.doesNotMatch(await tooltip.innerText(), /Owns|_can_read/);
     });
   });
 
@@ -1225,18 +1592,17 @@ for (const locale of ['ru', 'en']) {
       await refresh.focus();
       await assertVisibleInWidth(evidence, 390);
       const options = await evidence.innerText();
-      assert.match(options, ru ? /Варианты: Кэш не использовался.*Проверка видимости полей.*Класс Site: CMDBuild не передал active/ :
-        /Options: Cache not used.*Check field visibility.*Class Site: CMDBuild did not provide active/);
+      assert.match(options, ru ? /Варианты: Результат не сохранён в кэше.*Проверка видимости полей.*Класс Site: CMDBuild не подтвердил, активен/ :
+        /Options: The result was not saved to the cache.*Check field visibility.*Class Site: CMDBuild did not confirm whether this item is active/);
       await page.keyboard.press('Escape');
       await action(page, 'picker').click();
       await action(page, 'option').click();
       await page.getByText('Record 0', { exact: true }).waitFor();
       await refresh.focus();
       const rows = await evidence.innerText();
-      assert.match(rows, ru ? /Таблица: Кэш не использовался.*Персонально на пользователя.*Домен AssetSite: CMDBuild передал некорректное значение _can_read/ :
-        /Table: Cache not used.*Private per user.*Domain AssetSite: CMDBuild returned an invalid value for _can_read/);
-      assert.match(rows, ru ? /Исходные данные: Загружено из кэша/ : /Source data: Loaded from cache/);
-      assert.doesNotMatch(rows, /Варианты:|Options:/);
+      assert.match(rows, ru ? /Таблица: Результат не сохранён в кэше.*Персонально на пользователя.*Домен AssetSite: CMDBuild передал некорректные сведения о праве на чтение/ :
+        /Table: The result was not saved to the cache.*Private per user.*Domain AssetSite: CMDBuild returned invalid read access information/);
+      assert.doesNotMatch(rows, /Исходные данные:|Source data:|Варианты:|Options:|_can_read/);
       assert.doesNotMatch(options + rows, /метаданным классов|class metadata|visibilityHash|privateUser|missing_active|invalid_read/);
       await page.keyboard.press('Escape');
       await action(page, 'rows-next').click();
@@ -1269,10 +1635,10 @@ for (const locale of ['ru', 'en']) {
       const evidence = page.locator('[data-runtime-table-cache-status]');
       await assertVisibleInWidth(evidence, 1280);
       const text = await evidence.innerText();
-      assert.match(text, ru ? /Класс: CMDBuild передал некорректное значение active/ : /Class: CMDBuild returned an invalid value for active/);
-      assert.match(text, ru ? /Атрибут: CMDBuild передал некорректный объект permissions/ : /Attribute: CMDBuild returned an invalid permissions object/);
+      assert.match(text, ru ? /Класс: CMDBuild передал некорректные сведения об активности/ : /Class: CMDBuild returned an invalid activity status/);
+      assert.match(text, ru ? /Атрибут: CMDBuild передал некорректные сведения о правах/ : /Attribute: CMDBuild returned invalid access information/);
       assert.match(text, ru ? /Домен: CMDBuild/ : /Domain: CMDBuild/);
-      assert.match(text, ru ? /Таблица превышает допустимый размер записи в кэше/ : /Table exceeds the cache entry size limit/);
+      assert.match(text, ru ? /Размер результата превышает лимит кэша/ : /The result exceeds the cache size limit/);
       assert.equal(text.match(ru ? /Не удалось подтвердить доступ к метаданным классов/g :
         /Access to class metadata could not be verified/g)?.length, 3);
       assert.doesNotMatch(text, /hidden|invalid_active|invalid_permissions/);
@@ -1644,7 +2010,7 @@ for (const locale of ['ru', 'en']) {
       const text = await timing.innerText();
       const cacheStatus = await page.locator('[data-runtime-table-cache-status]').innerText();
       assert.match(cacheStatus, locale === 'ru' ? /Загружено из кэша/u : /Loaded from cache/u);
-      assert.match(cacheStatus, locale === 'ru' ? /Повторного чтения не было/u : /No new source read/u);
+      assert.doesNotMatch(cacheStatus, /Повторного чтения не было|No new source read|not_read/u);
       assert.match(cacheStatus, locale === 'ru' ? /Состояние кэша не получено/u : /Cache status not received/u);
       assert.match(text, locale === 'ru' ? /Данные закэшированы 2.*назад.*Кэш истекает через 3\s*ч/u :
         /Data cached 2.*ago.*Cache expires in 3\s*hr/u);
@@ -1781,7 +2147,7 @@ for (const locale of ['en', 'ru']) {
         await assertVisibleInWidth(notice, 1280);
         assert.equal(await button.isEnabled(), true);
         await button.focus();
-        assert.match(await tooltip.innerText(), ru ? /проверить все зависимости/ : /dependencies cannot be verified/);
+        assert.match(await tooltip.innerText(), ru ? /операции отчёта не поддерживают кэширование/ : /operations in this report do not support caching/);
         await Promise.all([page.waitForRequest((request) => new URL(request.url()).searchParams.get('refresh') === '1'),
           button.press('Enter')]);
         assert.equal(await button.isDisabled(), true);
@@ -1818,10 +2184,9 @@ test('Refresh tooltip explains a bypassed result without offering a disabled ref
     const tooltip = page.getByRole('tooltip');
     await assertVisibleInWidth(tooltip, 1280);
     const text = await tooltip.innerText();
-    assert.match(text, /Report result cache: Not used/);
-    assert.match(text, /Why: Cache unavailable or write not confirmed/);
-    assert.match(text, /Report result: Cache not used/);
-    assert.match(text, /Report sources: Cache not used\. Caching is configured for the result/);
+    assert.match(text, /Why: An unknown error occurred while saving the result/);
+    assert.match(text, /The result was not saved to the cache/);
+    assert.doesNotMatch(text, /Redis|Report sources:|result_only/);
     assert.match(text, /Manual refresh is disabled/);
     assert.doesNotMatch(text, /Shared cache|Refresh is available|Recalculated/);
     assert.equal(await refresh.getAttribute('aria-disabled'), 'true');
@@ -1845,7 +2210,7 @@ test('Refresh tooltip localizes a recalculated personal result and Escape keeps 
     assert.match(text, /Template setting: Permission/iu);
     assert.match(text, /Report result cache: Personal cache/u);
     assert.match(text, /Why: This report reads relations/u);
-    assert.match(text, /Recalculated/u);
+    assert.match(text, /The result was generated again and saved to the cache/u);
     assert.doesNotMatch(text, /Cached result/u);
     await page.keyboard.press('Escape');
     await tooltip.waitFor({ state: 'hidden' });
@@ -2511,7 +2876,7 @@ test('Viewer presentation: hideTitle keeps ordinary and paged regions named and 
     await assertVisibleInWidth(local.getByText('Ordinary row'), 1280);
     assert.equal(await local.getAttribute('tabindex'), '0');
     await assertVisibleInWidth(page.locator('[data-result-filter]'), 1280);
-    await assertVisibleInWidth(local.getByRole('button', { name: /Value/ }), 1280);
+    await assertVisibleInWidth(local.getByRole('button', { name: /^Value/ }), 1280);
     await assertVisibleInWidth(rows.getByText('Paged row'), 1280);
     assert.equal(await rows.getAttribute('tabindex'), '0');
     await assertVisibleInWidth(viewGroup(remote), 1280);
@@ -2523,6 +2888,156 @@ test('Viewer presentation: hideTitle keeps ordinary and paged regions named and 
     const visibleTitles = await titles.filter({ visible: true }).evaluateAll((nodes) =>
       nodes.filter((node) => node.offsetWidth > 1 && node.offsetHeight > 1).map((node) => node.textContent));
     assert.deepEqual(visibleTitles, []);
+  });
+});
+
+for (const paged of [false, true]) {
+  test('Viewer local filters combine full-model facets, exact and empty values; autoPage=' + paged, async () => {
+    const report = { ...ordinary, columns: ['site', 'Code', 'value'], ...(paged ? { autoPageSize: 2 } : {}),
+      presentation: { splitSubtables: true, groupBy: 'site', hideGroupColumn: true, sortable: false },
+      rows: [
+        { site: 'West', Code: 'A', value: 'Alpha' }, { site: 'West', Code: 'A', value: 'Beta' },
+        { site: 'West', Code: 'a', value: 'Beta' }, { site: 'West', Code: null, value: 'Blank' },
+        { site: 'West', Code: 'B', value: 'Gamma' }, { site: 'East', Code: 'C', value: 'Beta' }
+      ] };
+    await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [report]) }, async (page, calls) => {
+      const search = page.locator('[data-result-filter]');
+      const summary = page.locator('[data-filter-summary]');
+      const code = page.locator('[data-viewer-column-filter="Code"]:visible').first();
+      const options = page.locator('[data-filter-option]');
+      const apply = page.locator('[data-filter-apply]');
+      const cells = () => page.getByRole('cell').allTextContents();
+      await search.fill('\uff37EST');
+      assert.equal(await summary.textContent(), 'Showing 5 of 6');
+      assert.equal(await page.locator('[data-viewer-column-filter="site"], [data-result-sort]').count(), 0);
+      if (paged) await action(page, 'rows-next').click();
+      await code.click();
+      await options.first().waitFor();
+      assert.deepEqual(await options.evaluateAll((nodes) => nodes.map((node) =>
+        [node.value, node.checked, node.parentElement.querySelector('small').textContent])), [
+        ['', true, '1'], ['A', true, '2'], ['a', true, '1'], ['B', true, '1']
+      ]);
+      await page.locator('[data-filter-all]').uncheck();
+      await page.locator('[data-filter-option][value="a"]').check();
+      await apply.click();
+      assert.deepEqual(await cells(), ['a', 'Beta']);
+      assert.equal(await summary.textContent(), 'Showing 1 of 6');
+      assert.equal(await code.getAttribute('aria-pressed'), 'true');
+      if (paged) assert.equal(await action(page, 'rows-prev').isDisabled(), true);
+      await page.locator('[data-viewer-column-filter="value"]:visible').click();
+      await page.locator('[data-filter-contains]').fill('\uff22ET');
+      await apply.click();
+      await code.click();
+      await options.first().waitFor();
+      assert.deepEqual(await options.evaluateAll((nodes) => nodes.map((node) => [node.value, node.checked])), [['A', false], ['a', true]]);
+      await page.locator('[data-filter-option][value="a"]').uncheck();
+      await apply.click();
+      assert.deepEqual(await cells(), []);
+      assert.equal(await summary.textContent(), 'Showing 0 of 6');
+      await page.getByText('No matching rows.', { exact: true }).waitFor();
+      assert.equal(await code.evaluate((button) => button === document.activeElement), true);
+      assert.equal(await page.locator('.result-subtitle:visible').count(), 0);
+      await page.locator('[data-filter-clear]').click();
+      assert.equal(await search.inputValue(), '');
+      assert.equal(await summary.textContent(), 'Showing 6 of 6');
+      await code.click();
+      await page.locator('[data-filter-all]').uncheck();
+      await page.locator('[data-filter-option][value=""]').check();
+      await apply.click();
+      assert.deepEqual(await cells(), ['', 'Blank']);
+      await code.click();
+      await page.locator('[data-filter-values-search]').fill('\uff23');
+      await page.locator('[data-filter-option][value="C"]').waitFor();
+      assert.equal(await options.count(), 1);
+      await page.keyboard.press('Escape');
+      await search.fill('x'.repeat(257));
+      assert.equal((await search.inputValue()).length, 256);
+      assert.equal(await summary.textContent(), 'Showing 0 of 6');
+      assert.ok(calls.every((call) => !call.query));
+    });
+  });
+}
+
+test('Viewer local refresh reapplies search, column filters and sort to new rows until filtering is disabled', async () => {
+  let refresh = 0;
+  await withViewer({ kind: 'dynamic', respond({ params }) {
+    if (params.refresh === '1') refresh++;
+    const values = ['Asset 1', 'Asset 2', 'Other 2', 'Asset 12'];
+    const report = { ...ordinary, rows: values.map((value) => ({ value: value + ' v' + refresh })),
+      ...(refresh === 1 ? { autoPageSize: 1 } : {}), presentation: { filters: refresh < 2 } };
+    return shellPayload(undefined, [report], { cache: { enabled: true, status: refresh ? 'refresh' : 'ready' } });
+  } }, async (page) => {
+    const search = page.locator('[data-result-filter]');
+    const reload = page.locator('[data-action="runtime-refresh"]');
+    await search.fill('Asset');
+    await page.locator('[data-viewer-column-filter="value"]').click();
+    await page.locator('[data-filter-contains]').fill('2');
+    await page.locator('[data-filter-apply]').click();
+    await page.locator('[data-result-sort]').click();
+    assert.deepEqual(await page.getByRole('cell').allTextContents(), ['Asset 12 v0', 'Asset 2 v0']);
+    await reload.click();
+    await page.getByRole('cell', { name: 'Asset 12 v1' }).waitFor();
+    assert.equal(await search.inputValue(), 'Asset');
+    assert.equal(await page.locator('[data-filter-summary]').textContent(), 'Showing 2 of 4');
+    assert.equal(await page.locator('th').getAttribute('aria-sort'), 'descending');
+    await action(page, 'rows-next').click();
+    assert.deepEqual(await page.getByRole('cell').allTextContents(), ['Asset 2 v1']);
+    await reload.click();
+    await page.getByRole('cell', { name: 'Other 2 v2' }).waitFor();
+    assert.equal(await page.getByRole('cell').count(), 4);
+    assert.equal(await page.locator('[data-result-filter], [data-viewer-column-filter], [data-filter-summary]').count(), 0);
+  });
+});
+
+test('Viewer local and paged dependent filters survive refresh for the same object but reset for a new selection', async () => {
+  const items = ['A', 'B'].map((id) => ({ key: 'k_' + id.repeat(43), label: 'Object ' + id }));
+  const dependent = { ...ordinary, viewerBlock: 'table-1', viewerSelectors: [keyed.name] };
+  const remote = { ...all, viewerBlock: 'table-2', viewerSelectors: [keyed.name] };
+  let generation = 0;
+  await withViewer({ kind: 'dynamic', respond({ query, params }) {
+    if (!query) return shellPayload({ kind: 'dynamic' }, [keyed, { ...dependent, awaitingSelection: true }, { ...remote, awaitingSelection: true }], {
+      cache: { enabled: true, status: params.refresh === '1' ? 'refresh' : 'ready' }
+    });
+    if (query.op === 'options') return { items, total: items.length, offset: 0, limit: query.limit };
+    if (query.op === 'dependents') {
+      const label = query.selections[0][1] === items[0].key ? 'A' : 'B';
+      const rows = [{ value: label + ' visible ' + (++generation) }, { value: label + ' other' }];
+      return shellPayload({ kind: 'dynamic' }, [{ ...dependent, rows }, remote]);
+    }
+    if (query.op === 'filterValues') return { items: [], total: 0, offset: 0, limit: 50 };
+    if (query.table === remote.name) return rowPage(query, ['Page ' + generation + (query.columnFilters ? ' filtered' : ' all')], { viewId: 'remote' });
+    return rowPage(query, ['Owner row'], { viewId: 'keyed' });
+  } }, async (page) => {
+    const owner = page.getByRole('region', { name: keyed.name });
+    const grid = page.getByRole('region', { name: remote.name });
+    const block = page.locator('[data-viewer-block="table-1"]');
+    const search = block.locator('[data-result-filter]');
+    const column = block.locator('[data-viewer-column-filter="value"]');
+    async function select(label) {
+      await action(owner, 'picker').click();
+      await owner.getByRole('button', { name: label, exact: true }).and(action(owner, 'option')).click();
+    }
+    await select('Object A');
+    await grid.locator('[data-viewer-column-filter]').click();
+    await page.locator('[data-filter-contains]').fill('Page');
+    await page.locator('[data-filter-apply]').click();
+    await grid.getByText('Page 1 filtered').waitFor();
+    await search.fill('A');
+    await column.click();
+    await page.locator('[data-filter-contains]').fill('visible');
+    await page.locator('[data-filter-apply]').click();
+    await page.locator('[data-action="runtime-refresh"]').click();
+    await block.getByText('A visible 2', { exact: true }).waitFor();
+    await grid.getByText('Page 2 filtered').waitFor();
+    assert.equal(await search.inputValue(), 'A');
+    assert.equal(await column.getAttribute('aria-pressed'), 'true');
+    assert.equal(await block.getByRole('cell').count(), 1);
+    await select('Object B');
+    await block.getByText('B other', { exact: true }).waitFor();
+    await grid.getByText('Page 3 all').waitFor();
+    assert.equal(await search.inputValue(), '');
+    assert.equal(await column.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(await block.getByRole('cell').allTextContents(), ['B visible 3', 'B other']);
   });
 });
 
@@ -2540,7 +3055,7 @@ test('Viewer presentation: hideGroupColumn keeps subtitles, row links, sorting a
     assert.deepEqual(await groups.locator('th').allTextContents(), ['Value', 'Rank', 'Value', 'Rank']);
     assert.deepEqual(await groups.locator('td').allTextContents(), ['Bravo', '1', 'Alpha', '2', 'Charlie', '3']);
     assert.equal(await west.getByRole('link', { name: 'Alpha' }).getAttribute('href'), '/inventory/West/Alpha');
-    const rank = west.getByRole('button', { name: /Rank/ });
+    const rank = west.getByRole('button', { name: /^Rank/ });
     assert.equal(await rank.getAttribute('data-column-index'), '1');
     await rank.click();
     assert.deepEqual(await west.getByRole('link').allTextContents(), ['Alpha', 'Bravo']);
@@ -2583,7 +3098,7 @@ test('Auto paging: Viewer searches and sorts entire split tables without losing 
     assert.equal(await grid.getByRole('link', { name: 'Charlie' }).getAttribute('href'), '/cards/3');
     assert.equal(await grid.getByRole('link', { name: '4' }).getAttribute('href'), '/rank/East/1');
     assert.equal(await next.evaluate((button) => button === document.activeElement), true);
-    await grid.getByRole('button', { name: 'Rank' }).first().click();
+    await grid.getByRole('button', { name: /^Rank/ }).first().click();
     assert.deepEqual(await values(), ['Charlie', 'Bravo']);
     assert.equal(await prev.isDisabled(), true);
     await next.click();
@@ -2601,9 +3116,15 @@ test('Auto paging: Viewer searches and sorts entire split tables without losing 
     assert.equal(await next.count(), 0);
     await filter.fill('');
     assert.deepEqual(await values(), ['Charlie', 'Bravo']);
-    await grid.getByRole('button', { name: 'Rank' }).click();
+    await grid.getByRole('button', { name: /^Rank/ }).click();
     assert.deepEqual(await values(), ['Alpha', 'Bravo']);
     assert.equal(await grid.getByRole('link', { name: 'Bravo' }).getAttribute('href'), '/cards/2');
+    await grid.locator('[data-viewer-column-filter="rank"]').click();
+    await page.locator('[data-filter-all]').uncheck();
+    await page.locator('[data-filter-option][value="2"]').check();
+    await page.locator('[data-filter-apply]').click();
+    assert.deepEqual(await values(), ['Bravo']);
+    assert.equal(await grid.getByRole('link', { name: '2' }).getAttribute('href'), '/rank/West/2');
     assert.ok(calls.every((call) => !call.query));
   });
 });
@@ -2652,7 +3173,7 @@ test('Auto paging: merged rows restart on each page and keep grouping controls d
   await withViewer({ kind: 'dynamic', respond: () => shellPayload(undefined, [report]) }, async (page) => {
     const grid = page.locator('[data-viewer-rows]');
     await grid.getByText('West').waitFor();
-    assert.equal(await page.locator('[data-result-filter], [data-result-sort]').count(), 0);
+    assert.equal(await page.locator('[data-result-filter], [data-result-sort], [data-viewer-column-filter], [data-filter-summary]').count(), 0);
     const spans = () => grid.locator('[rowspan]').evaluateAll((cells) => cells.map((cell) => [cell.textContent, cell.rowSpan]));
     assert.deepEqual(await spans(), [['West', 2], ['a', 2]]);
     await page.getByRole('button', { name: 'Next page' }).click();
@@ -2668,6 +3189,7 @@ test('Auto paging: keyValue keeps absolute record numbers and metadata on later 
     await page.getByRole('button', { name: 'Next page' }).click();
     const grid = page.locator('[data-viewer-rows]');
     await assertVisibleInWidth(grid.getByRole('heading', { name: '#2' }), 1280);
+    assert.equal(await page.locator('[data-result-filter], [data-viewer-column-filter], [data-filter-summary]').count(), 0);
     assert.deepEqual(await grid.locator('td').allTextContents(), ['Last']);
     assert.equal(await grid.getByRole('link', { name: 'Last' }).getAttribute('href'), '/asset/2');
   });
@@ -2730,7 +3252,7 @@ test('Auto paging: Designer Run and Extraction page the full draft even with exp
       const cells = result.locator('table tbody td');
       // Extraction shows the raw source order, Run applies presentation settings.
       assert.deepEqual(await cells.allTextContents(), [section === 'extraction' ? 'A10' : 'A2']);
-      assert.equal(await result.locator('[data-viewer-rows]').count(), 0);
+      assert.equal(await result.locator('[data-viewer-rows], [data-viewer-column-filter], [data-filter-summary]').count(), 0);
       await next.click();
       await next.click();
       assert.deepEqual(await cells.allTextContents(), [section === 'extraction' ? 'A2' : 'A10']);

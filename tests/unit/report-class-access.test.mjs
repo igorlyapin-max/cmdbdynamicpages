@@ -41,7 +41,7 @@ function fixture({ classes, attrs = {}, domains = {}, override = () => undefined
     assert.ok(paths.every((path) => !/\/cards(?:\/|\?|$)/.test(path)), JSON.stringify(paths));
     return result;
   };
-  return { run, paths };
+  return { run, paths, request };
 }
 
 const call = {
@@ -731,6 +731,44 @@ test('references and relations still require readable classes and domains when a
   assert.deepEqual(diagnostics.accessIssue, { mode: 'permissionOnly', kind: 'domain', domain: 'At', issue: 'missing_read' });
   domains.At._can_read = false;
   assert.equal((await fixture({ attrs, domains }).run(relation)).denied, true);
+});
+
+test('domain samples prove only missing permissionOnly grants after all other dependencies pass', async () => {
+  const domain = (name) => ({ name, active: true, source: 'Asset', destination: 'Site' });
+  const domains = { At: domain('At'), Owns: domain('Owns') };
+  const classes = [entry('Asset'), entry('Site')];
+  const attrs = { Site: [field('Code')] };
+  const { request } = fixture({ domains, classes, attrs });
+  const template = spec([select, { type: 'expandRelations', as: 'linked', from: 'items',
+    domain: ['At', 'Owns'], targetClass: 'Site' }], { name: 'linked', columns: ['Code'] });
+  const checks = [];
+  let second = 'unconfirmed';
+  const prove = (options = {}) => prepareReportClassAccess({
+    spec: template, request, mode: 'permissionOnly', ...options,
+    confirmDomainRead(name, used) {
+      checks.push([name, [...used.source], [...used.destination]]);
+      return name === 'At' ? 'allowed' : second;
+    }
+  });
+  assert.equal((await prove()).reason, 'metadata_permission_unconfirmed');
+  assert.deepEqual(checks, [['At', ['Asset'], ['Site']], ['Owns', ['Asset'], ['Site']]]);
+  second = 'allowed';
+  assert.equal((await prove()).ok, true);
+  second = 'denied';
+  assert.equal((await prove()).denied, true);
+  checks.length = 0;
+  for (const options of [{ mode: 'visibilityHash' }, { requireExplicitFieldRead: true }]) {
+    assert.equal((await prove(options)).reason, 'metadata_permission_unconfirmed');
+  }
+  for (const [object, value] of [[classes[1], undefined], [attrs.Site[0], 'true'], [domains.Owns, 'true']]) {
+    const before = object._can_read;
+    object._can_read = value;
+    assert.equal((await prove()).reason, 'metadata_permission_unconfirmed');
+    object._can_read = before;
+  }
+  domains.Owns.permissions = { _can_read: false };
+  assert.equal((await prove()).denied, true);
+  assert.deepEqual(checks, []);
 });
 
 test('permissionOnly never inherits malformed, inactive or explicitly denied field metadata', async () => {

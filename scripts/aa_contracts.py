@@ -191,6 +191,20 @@ def validate_input_contracts(document: dict, limits: dict | None = None) -> int:
                 raise ValueError(f"{location}: opaque spec missing x-input-collection-policy: full-spec")
         if schema.get("type") != "array" or policy == "output-data":
             continue
+        if policy == "viewer-query":
+            # Read-only Viewer queries use a byte budget, not the template authoring collection guard.
+            fields = {"selections": 32, "selections/items": 2, "columnFilters": None,
+                      "columnFilters/items/properties/values": None}
+            field = location.removeprefix(f"POST {path}/application/json/properties/")
+            operation = document["paths"][path][method]
+            body = "#/components/requestBodies/RuntimeFilteredTable"
+            if (operation.get("x-flow-id") not in ("OAPI65", "OAPI66") or not path.endswith("/table-page")
+                    or operation["requestBody"].get("$ref") != body or field not in fields
+                    or schema.get("maxItems") != fields[field] or "413" not in operation["responses"]
+                    or local_reference(body, document).get("x-max-body-bytes") != 1_048_576):
+                raise ValueError(f"{location}: invalid viewer-query limit contract")
+            arrays.add(location)
+            continue
         if policy not in (None, "collection", "d2", "business-blocks", "block-uses", "edge-aggregation-group-by"):
             raise ValueError(f"{location}: unknown input collection policy: {policy}")
         if policy == "edge-aggregation-group-by" and location != "#/components/schemas/DiagramEdgeAggregation/properties/groupBy":

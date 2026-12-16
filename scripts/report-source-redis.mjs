@@ -1,9 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { CACHE_LIMIT_RANGES } from './report-cache-policy.mjs';
+import {
+  VERIFIED_CHECK, VERIFIED_GET, VERIFIED_HOUR, VERIFIED_MAX_PASSES, VERIFIED_PUT, VERIFIED_RESULT, VERIFIED_STATS, VERIFIED_VERSION,
+  verifiedKeys, verifiedLimits
+} from './report-source-redis-v2.mjs';
 
 const MAX_ENTRY_BYTES = 8 * 1024 * 1024;
 const MAX_NAMESPACE_BYTES = 64 * 1024 * 1024;
 const MAX_ENTRIES = 1024;
 const PUT_RESULTS = new Set(['stored', 'entry_too_large', 'capacity', 'superseded', 'expired']);
+const VERIFIED_PUT_RESULTS = new Set(['stored', 'entry_too_large', 'capacity_bytes', 'capacity_entries',
+  'version_capacity', 'superseded', 'expired', 'policy_changed']);
+const VERIFIED_STATS_FIELDS = ['bytes', 'entries', 'versions', 'evictions', 'writeFailures', 'hits', 'misses',
+  'resultHits', 'resultMisses'];
 const SOURCE_VERSION = /^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i;
 
 const REDIS_TIME = `
@@ -191,9 +200,13 @@ function isSourceVersion(value) {
   return typeof value === 'string' && SOURCE_VERSION.test(value);
 }
 
+function verifiedV2(namespace) {
+  return typeof namespace === 'string' && namespace.endsWith(':verified-v2');
+}
+
 function sourceHash(namespace) {
   if (!isNonEmptyString(namespace)) throw new TypeError('Report source namespace must be a non-empty string.');
-  return `${namespace}:source-v1:{${digest(namespace)}}`;
+  return `${namespace}:source-${verifiedV2(namespace) ? 'v2' : 'v1'}:{${digest(namespace)}}`;
 }
 
 function sourceAddress(namespace, key) {
@@ -208,10 +221,12 @@ export async function getReportSource(redisCommand, namespace, key, { retainForM
   }
   if (expectedVersion !== undefined && !isSourceVersion(expectedVersion)) throw new TypeError('Report source version must be a UUID.');
   if (startedAfter !== undefined && !isTimestamp(startedAfter)) throw new TypeError('Invalid report source start boundary.');
-  const args = ['EVAL', GET_SOURCE, 1, hash, id];
-  if (retainForMs !== undefined || expectedVersion !== undefined || startedAfter !== undefined) args.push(retainForMs ?? '');
-  if (expectedVersion !== undefined || startedAfter !== undefined) args.push(expectedVersion ?? '');
-  if (startedAfter !== undefined) args.push(startedAfter);
+  const verified = verifiedV2(namespace);
+  const keys = verified ? verifiedKeys(hash) : [hash];
+  const args = ['EVAL', verified ? VERIFIED_GET : GET_SOURCE, keys.length, ...keys, id];
+  if (verified || retainForMs !== undefined || expectedVersion !== undefined || startedAfter !== undefined) args.push(retainForMs ?? '');
+  if (verified || expectedVersion !== undefined || startedAfter !== undefined) args.push(expectedVersion ?? '');
+  if (verified || startedAfter !== undefined) args.push(startedAfter ?? '');
   const reply = await redisCommand(args);
   if (reply === null) return null;
   const payload = Array.isArray(reply) ? reply[0] : reply;
@@ -219,11 +234,15 @@ export async function getReportSource(redisCommand, namespace, key, { retainForM
     try {
       const entry = JSON.parse(payload);
       if (isTimestamp(entry?.startedAt) && isTimestamp(entry.expiresAt)) {
-        if (typeof reply === 'string') return entry;
+        if (typeof reply === 'string' && !verified) return entry;
         const retainUntil = reply[1];
         if (reply.length === 2 && entry.freshUntil === entry.expiresAt && isSourceVersion(entry.version) &&
             isTimestamp(entry.retentionCap) && isTimestamp(retainUntil) &&
             entry.freshUntil <= retainUntil && retainUntil <= entry.retentionCap) {
+          if (verified) {
+            if (expectedVersion && expectedVersion !== entry.version) return null;
+            return { ...entry, freshUntil: retainUntil, expiresAt: retainUntil, retainUntil };
+          }
           return { ...entry, retainUntil };
         }
       }
@@ -234,6 +253,145 @@ export async function getReportSource(redisCommand, namespace, key, { retainForM
   throw new Error('Invalid Redis report source entry.');
 }
 
+async function putVerifiedSource(redisCommand, hash, id, record, freshUntil, retention) {
+  const { versionUntil, version = randomUUID(), leaseToken, limits, retainUntil = freshUntil } = retention ?? {};
+  const [maxBytes, maxEntries, maxEntry] = verifiedLimits(limits);
+  if (retainUntil !== freshUntil || !isTimestamp(versionUntil) || versionUntil < freshUntil) {
+    throw new TypeError('Verified source requires freshUntil = retainUntil <= versionUntil.');
+  }
+  if (!isSourceVersion(version)) throw new TypeError('Report source version must be a UUID.');
+  if (leaseToken !== undefined && !isNonEmptyString(leaseToken)) throw new TypeError('Report source lease requires a token.');
+  if (record.readOrder !== undefined && (!Number.isSafeInteger(record.readOrder) || record.readOrder <= 0)) {
+    throw new TypeError('Invalid verified source read order.');
+  }
+  Object.assign(record, { version, freshUntil, retentionCap: versionUntil });
+  delete record.retainUntil;
+  // VERIFIED_GET compares this exact prefix with the registry before extending the TTL.
+  const payload = JSON.stringify({ version, ...record });
+  const size = Buffer.byteLength(payload);
+  const keys = verifiedKeys(hash, sourceLeaseKey(hash, id));
+  const { policyKey, policyRevision } = retention;
+  if (policyKey !== undefined) {
+    if (!isNonEmptyString(policyKey)) throw new TypeError('Invalid verified cache policy fence.');
+    keys.push(policyKey);
+  }
+  // A metadata-only write still fences the previous UUID under the same lease.
+  const args = ['EVAL', VERIFIED_PUT, keys.length, ...keys, id, record.startedAt,
+    freshUntil, versionUntil, version, leaseToken ?? '', record.readOrder ?? 0, maxBytes, maxEntries,
+    maxEntry, size, size > Math.min(maxBytes, maxEntry) ? '' : payload];
+  if (policyKey !== undefined) args.push(String(policyRevision ?? ''));
+  let reply;
+  for (let pass = 0; pass < VERIFIED_MAX_PASSES; pass++) {
+    reply = await redisCommand(args);
+    if (!Array.isArray(reply) || reply[0] !== 'more') break;
+    if (!isTimestamp(reply[1])) throw new Error('Invalid Redis verified maintenance result.');
+    if (reply[1]) retention.onEvict?.(reply[1]);
+    if (pass + 1 === VERIFIED_MAX_PASSES) throw new Error('Redis verified cache maintenance did not converge.');
+  }
+  const [reason, evictions = 0, limit, observed, unit] = Array.isArray(reply) ? reply : [reply];
+  if (!VERIFIED_PUT_RESULTS.has(reason) || !isTimestamp(evictions) ||
+      (limit !== undefined && (!isTimestamp(limit) || !isTimestamp(observed) ||
+        !['bytes', 'entries', 'versions', 'ms'].includes(unit)))) {
+    throw new Error('Invalid Redis verified source write result.');
+  }
+  if (evictions) retention.onEvict?.(evictions);
+  if (limit !== undefined) retention.onDecision?.({ reason, limit, observed, unit });
+  return reason;
+}
+
+const WRITE_REASONS = new Set(['capacity_entries', 'capacity_bytes', 'entry_too_large', 'version_capacity',
+  'version_unconfirmed', 'source_reference_limit', 'result_too_large', 'expired', 'redis_unavailable', 'unavailable']);
+
+function validTemplateLabel(value) {
+  return isNonEmptyString(value) && value.length <= 256 && !/\p{Cc}/u.test(value);
+}
+
+export async function countVerifiedResult(redisCommand, namespace, hit, detail) {
+  if (!verifiedV2(namespace) || typeof hit !== 'boolean') throw new TypeError('Invalid verified cache result counter.');
+  const stats = sourceHash(namespace) + ':stats';
+  const args = ['EVAL', VERIFIED_RESULT, 1, stats, hit ? 'resultHits' : 'resultMisses'];
+  if (detail) {
+    const { root, templateCode, bytes, failure, sourceFailures } = detail;
+    const label = validTemplateLabel(root) && validTemplateLabel(templateCode) ? JSON.stringify([root, templateCode]) : '';
+    const reason = !hit && failure ? (WRITE_REASONS.has(failure) ? failure : 'other') : '';
+    args.push(label, !hit && isTimestamp(bytes) ? bytes : 0, reason,
+      (reason ? 1 : 0) + (!hit && isTimestamp(sourceFailures) ? sourceFailures : 0),
+      detail.refresh && !hit ? 'refresh' : '');
+  }
+  const count = await redisCommand(args);
+  if (!isTimestamp(count)) throw new Error('Invalid Redis verified result count.');
+  return count;
+}
+
+// HSCAN may yield a field twice as the hash changes. Deduplicate before
+// aggregating and use the minute of the last page for the rolling window.
+export async function getVerifiedCacheHour(redisCommand, namespace) {
+  if (!verifiedV2(namespace)) throw new TypeError('Cache history requires a verified-v2 namespace.');
+  const stats = sourceHash(namespace) + ':stats';
+  const fields = new Map();
+  let cursor = '0';
+  let minute;
+  do {
+    const reply = await redisCommand(['EVAL', VERIFIED_HOUR, 1, stats, cursor]);
+    if (!Array.isArray(reply) || !isTimestamp(reply[0]) || typeof reply[1] !== 'string' ||
+        !/^\d+$/.test(reply[1]) || !Array.isArray(reply[2]) || reply[2].length % 2) {
+      throw new Error('Invalid Redis cache history.');
+    }
+    [minute, cursor] = reply;
+    const page = reply[2];
+    for (let i = 0; i < page.length; i += 2) fields.set(page[i], Number(page[i + 1]));
+  } while (cursor !== '0');
+
+  const hour = { minutes: 60, hits: 0, misses: 0, resultHits: 0, resultMisses: 0, evictions: 0,
+    expired: 0, removals: 0, rebuilds: 0, refreshes: 0, writeFailures: 0, failures: {} };
+  const templates = new Map();
+  for (const [field, value] of fields) {
+    const match = /^m:(\d+):(\w+)(?::(.+))?$/su.exec(field);
+    if (!match || !isTimestamp(value) || +match[1] > minute || +match[1] <= minute - hour.minutes) continue;
+    const [, , name, label] = match;
+    if (!label) {
+      if (['hits', 'misses', 'resultHits', 'resultMisses', 'evictions', 'expired', 'removals', 'rebuilds', 'refreshes'].includes(name)) {
+        hour[name] += value;
+      }
+    } else if (name === 'failure') {
+      const reason = WRITE_REASONS.has(label) ? label : 'other';
+      hour.failures[reason] = (hour.failures[reason] ?? 0) + value;
+      hour.writeFailures += value;
+    } else if (['resultHits', 'resultMisses', 'refreshes', 'bytes', 'writeFailures'].includes(name)) {
+      if (!templates.has(label)) {
+        const pair = JSON.parse(label);
+        if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(validTemplateLabel)) continue;
+        templates.set(label, { root: pair[0], templateCode: pair[1], runs: 0, hits: 0, misses: 0, bytes: 0, writeFailures: 0 });
+      }
+      const row = templates.get(label);
+      if (name === 'refreshes') row.runs += value;
+      else if (name === 'resultHits' || name === 'resultMisses') {
+        row.runs += value;
+        row[name === 'resultHits' ? 'hits' : 'misses'] += value;
+      } else row[name] += value;
+    }
+  }
+  hour.templates = [...templates.values()].sort((a, b) => b.bytes - a.bytes || b.writeFailures - a.writeFailures ||
+    a.root.localeCompare(b.root) || a.templateCode.localeCompare(b.templateCode)).slice(0, 20);
+  return hour;
+}
+
+export async function getVerifiedCacheStats(redisCommand, namespace, limits) {
+  if (!verifiedV2(namespace)) throw new TypeError('Verified cache statistics require a verified-v2 namespace.');
+  const keys = verifiedKeys(sourceHash(namespace));
+  const args = ['EVAL', VERIFIED_STATS, keys.length, ...keys, ...verifiedLimits(limits)];
+  // Each pass releases the Redis event loop before continuing a large quota reduction.
+  for (let pass = 0; pass < VERIFIED_MAX_PASSES; pass++) {
+    const reply = await redisCommand(args);
+    if (reply === 'more') continue;
+    if (!Array.isArray(reply) || reply.length !== VERIFIED_STATS_FIELDS.length || !reply.every(isTimestamp)) {
+      throw new Error('Invalid Redis verified cache statistics.');
+    }
+    return Object.fromEntries(VERIFIED_STATS_FIELDS.map((name, i) => [name, reply[i]]));
+  }
+  throw new Error('Redis verified cache maintenance did not converge.');
+}
+
 export async function putReportSource(redisCommand, namespace, key, entry, freshUntil, retention) {
   const [hash, id] = sourceAddress(namespace, key);
   const startedAt = entry?.startedAt;
@@ -241,6 +399,7 @@ export async function putReportSource(redisCommand, namespace, key, entry, fresh
     throw new TypeError('Report source timestamps must be integer Unix milliseconds.');
   }
   const record = { ...entry, startedAt, expiresAt: freshUntil };
+  if (verifiedV2(namespace)) return putVerifiedSource(redisCommand, hash, id, record, freshUntil, retention);
   const args = [];
   const keys = [hash];
   if (retention !== undefined) {
@@ -271,7 +430,7 @@ export async function putReportSource(redisCommand, namespace, key, entry, fresh
 export async function getReportSourceVersion(redisCommand, namespace, key, { startedAfter } = {}) {
   const [hash, id] = sourceAddress(namespace, key);
   if (startedAfter !== undefined && !isTimestamp(startedAfter)) throw new TypeError('Invalid report source start boundary.');
-  const args = ['EVAL', GET_SOURCE_VERSION, 1, hash, id];
+  const args = ['EVAL', verifiedV2(namespace) ? VERIFIED_VERSION : GET_SOURCE_VERSION, 1, hash, id];
   if (startedAfter !== undefined) args.push(startedAfter);
   const result = await redisCommand(args);
   if (result === null || isSourceVersion(result)) return result;
@@ -279,8 +438,9 @@ export async function getReportSourceVersion(redisCommand, namespace, key, { sta
 }
 
 export function reportSourceVersionCheckArgs(namespace, refs) {
-  if (!Array.isArray(refs) || refs.length > MAX_ENTRIES) {
-    throw new TypeError('Report source version checks require an array of at most 1024 references.');
+  const maximum = verifiedV2(namespace) ? CACHE_LIMIT_RANGES.maxDependencies[1] : MAX_ENTRIES;
+  if (!Array.isArray(refs) || refs.length > maximum) {
+    throw new TypeError(`Report source version checks require an array of at most ${maximum} references.`);
   }
   const hash = sourceHash(namespace);
   const args = [];
@@ -296,7 +456,9 @@ export function reportSourceVersionCheckArgs(namespace, refs) {
 export async function areReportSourceVersionsCurrent(redisCommand, namespace, refs) {
   const { hash, args } = reportSourceVersionCheckArgs(namespace, refs);
   if (args.length === 0) return true;
-  const result = await redisCommand(['EVAL', CHECK_SOURCE_VERSIONS, 1, hash, ...args]);
+  const result = await redisCommand(verifiedV2(namespace)
+    ? ['EVAL', VERIFIED_CHECK, 2, hash, hash + ':version-lru', ...args]
+    : ['EVAL', CHECK_SOURCE_VERSIONS, 1, hash, ...args]);
   if (result === 0 || result === 1) return result === 1;
   throw new Error('Invalid Redis report source version check result.');
 }

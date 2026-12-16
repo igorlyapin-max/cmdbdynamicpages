@@ -50,6 +50,25 @@ class InputContractTests(unittest.TestCase):
                     self.assertEqual(validator.is_valid({**payload, "view": view}), op == "rows")
         self.assertFalse(validator.is_valid({"table": "report", "op": "rows", "view": "raw"}))
 
+    def test_viewer_query_body_is_bounded_and_distinct_from_authoring(self):
+        body = self.spec["components"]["requestBodies"]["RuntimeFilteredTable"]
+        validator = Draft4Validator(body["content"]["application/json"]["schema"])
+        query = {"table": "result", "op": "filterValues", "column": "code",
+                 "columnFilters": [{"column": "type", "values": ["", "A"]}]}
+        self.assertTrue(validator.is_valid(query))
+        self.assertFalse(validator.is_valid({**query, "op": "rows"}))
+        self.assertFalse(validator.is_valid({**query, "filtered": True}))
+        self.assertFalse(validator.is_valid({**query, "selections": [["key", "value"]] * 33}))
+        del body["x-max-body-bytes"]
+        with self.assertRaisesRegex(ValueError, "viewer-query"):
+            self.check_contracts()
+
+    def test_viewer_query_policy_cannot_override_template_limits(self):
+        rules = self.schemas["ObjectFlowSelectionStage"]["properties"]["rules"]
+        rules["x-input-collection-policy"] = "viewer-query"
+        with self.assertRaisesRegex(ValueError, "viewer-query"):
+            self.check_contracts()
+
     def test_missing_max_items_in_request_ref_is_detected(self):
         del self.schemas["ObjectFlowSelectionStage"]["properties"]["rules"]["maxItems"]
         with self.assertRaisesRegex(ValueError, "ObjectFlowSelectionStage.*rules: maxItems"):

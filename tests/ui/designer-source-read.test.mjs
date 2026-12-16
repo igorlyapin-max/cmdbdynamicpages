@@ -1720,6 +1720,7 @@ test('Designer materializes a preserved relation source path on the original car
     assert.equal(step('rooms').distinct, false);
 
     const cards = {
+      '/domains/AssetRoom': domains[0],
       '/classes/Asset/cards': [{ _id: 1, Code: 'asset', Hub: 10 }],
       '/classes/Target/cards': [{ _id: 2, Code: 'target', Tag: 'source-tag' }],
       '/classes/Asset/cards/1/relations': [{ _id: 5, _sourceType: 'Asset', _sourceId: 1, _destinationType: 'Room', _destinationId: 3, _domain: 'AssetRoom' }],

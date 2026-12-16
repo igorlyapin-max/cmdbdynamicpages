@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { renderCellTemplate, renderDynamicPagesShell, tablePageResult } from '../../scripts/dev-proxy-server.mjs';
+import { reportCsvChunks } from '../../scripts/report-csv.mjs';
 import {
   LARGE_TABLE_DEFAULT_PAGE_SIZE,
   LARGE_TABLE_MAX_PAGE_SIZE,
@@ -11,6 +12,7 @@ import {
   validateLargeTablePresentation,
   buildLargeTableIndex,
   createReportCellComparator,
+  createViewerFilters,
   encodeLargeTableKey,
   resolveLargeTableKey,
   queryLargeTableExport,
@@ -121,6 +123,140 @@ test('pages 6,000 rows after global numeric sorting and visible search, with det
   const typed = buildLargeTableIndex(table(allConfig, ['Value'], values.map((Value) => ({ Value }))));
   assert.deepEqual(queryLargeTablePage(typed, { sort: 'Value' }).table.rows.map((row) => row.Value),
     [false, true, 2, 10, '-10', '-2', '1.10', '1.2', '2', '10', null]);
+});
+
+test('Viewer filters run standalone and distinguish exact values, blanks and normalized substrings', () => {
+  const { match, facets } = Function('return (' + createViewerFilters.toString() + ')();')();
+  const columns = ['Name', 'State'];
+  const rows = ['Alpha', 'Ａlpha', 'alpha', ' Alpha ', '', null, 'Alpha'].map((Name, i) =>
+    ({ Name, State: i === 6 ? 'closed' : 'Open', Hidden: 'private' }));
+  const text = (row, column) => String(row[column] ?? '');
+  const select = (filter) => match(rows, columns, '', [{ column: 'Name', ...filter }], text);
+  assert.deepEqual(select({}), rows);
+  assert.deepEqual(select({ values: [] }), []);
+  assert.deepEqual(select({ values: [], exclude: true }), rows);
+  assert.deepEqual(select({ values: [''] }), rows.slice(4, 6));
+  assert.deepEqual(select({ values: ['Alpha', 'Alpha'] }), [rows[0], rows[6]]);
+  assert.deepEqual(select({ contains: 'ＡLP', values: ['Alpha', ' Alpha '], exclude: true }), rows.slice(1, 3));
+  assert.deepEqual(match(rows, columns, 'private', [], text), []);
+  const columnFilters = [{ column: 'Name', values: [], contains: 'missing' }, { column: 'State', contains: 'ＰＥＮ' }];
+  const query = { column: 'Name', search: 'Ｏpen', columnFilters, valueSearch: 'ALP' };
+  const result = facets(rows, columns, query, text);
+  assert.equal(result.total, 4);
+  assert.deepEqual(new Set(result.items.map(({ value }) => value)), new Set(rows.slice(0, 4).map(({ Name }) => Name)));
+  assert.ok(result.items.every(({ count }) => count === 1));
+  assert.deepEqual(facets(rows, columns, { ...query, column: 'State', valueSearch: '' }, text).items, []);
+  assert.equal(facets(rows, columns, { column: 'Name', search: 'alpha' }, text).total, 4);
+  const reads = [];
+  const read = (row, column) => {
+    reads.push(column);
+    return text(row, column);
+  };
+  assert.deepEqual(match(rows, columns, 'open', columnFilters, read), []);
+  assert.deepEqual(reads, []);
+  assert.deepEqual(match([rows[0]], columns, 'open', [{ column: 'Name', contains: 'a' }], read), [rows[0]]);
+  assert.deepEqual(reads, ['Name', 'State']);
+});
+
+test('filterValues counts the selected display values before pagination without filtering its own column', () => {
+  const rows = Array.from({ length: 120 }, (_, i) => ({ Item: 'Item ' + (i % 60), State: 'open' }));
+  rows.push({ Item: 'Item 2', State: 'closed' }, { Item: 'extra', State: 'closed' });
+  const index = buildLargeTableIndex(table(allConfig, ['Item', 'State'], rows));
+  const query = { op: 'filterValues', column: 'Item', valueSearch: 'ＩＴＥＭ', search: 'open',
+    columnFilters: [{ column: 'Item', values: ['Item 1'] }, { column: 'State', values: ['closed'], exclude: true }] };
+  const items = Array.from({ length: 60 }, (_, i) => ({ value: 'Item ' + i, count: 2 }));
+  for (const offset of [0, 50, 100]) {
+    assert.deepEqual(queryLargeTablePage(index, { ...query, offset }), {
+      items: items.slice(offset, offset + 50), total: 60, offset, limit: 50
+    });
+  }
+  const typed = buildLargeTableIndex(table(allConfig, ['Value'], [false, 0, '0', null, '', [], ['a', 'b'], '__proto__']
+    .map((Value) => ({ Value }))));
+  const values = queryLargeTablePage(typed, { op: 'filterValues', column: 'Value' });
+  assert.deepEqual(Object.fromEntries(values.items.map(({ value, count }) => [value, count])),
+    { '': 3, false: 1, 0: 2, 'a,b': 1, ['__proto__']: 1 });
+  const arrayQuery = { search: 'a,b', columnFilters: [{ column: 'Value', values: ['a,b'] }] };
+  assert.deepEqual(queryLargeTablePage(typed, arrayQuery).table.rows, [{ Value: ['a', 'b'] }]);
+  const csv = queryLargeTableExport(typed, { ...arrayQuery, op: 'exportCsv', filtered: true });
+  assert.equal([...reportCsvChunks(csv)].join(''), '\ufeff"Value"\r\n"a,b"\r\n');
+  const narrowed = queryLargeTablePage(typed, { ...arrayQuery, op: 'filterValues', column: 'Value',
+    columnFilters: [{ column: 'Value', values: ['a,b', '0', '0'] }] });
+  assert.equal(narrowed.total, 1);
+  assert.equal(narrowed.unavailable, 1);
+});
+
+test('Viewer filters use resolved link text while CSV keeps original typed values and all matching pages', () => {
+  const source = table(allConfig, ['Value'], [{ Value: -23 }, { Value: '-23' }, { Value: 15 }]);
+  source.presentation.columnLinks = { Value: { mode: 'link', textTemplate: 'custom', urlTemplate: '/item' } };
+  source.cellMeta = { 1: { Value: { attribute: 'Second' } } };
+  const index = buildLargeTableIndex(source, [], {
+    resolveCellLinks: (_, i) => ({ Value: { href: '/internal/' + i, text: i === 2 ? 'Other' : 'Shown' } })
+  });
+  for (const search of ['internal', 'Second', '-23']) assert.equal(queryLargeTablePage(index, { search }).total, 0);
+  const query = { search: 'ＳＨＯＷ', columnFilters: [{ column: 'Value', values: ['Shown'] }], offset: 1, limit: 1 };
+  const page = queryLargeTablePage(index, query);
+  assert.equal(page.unfilteredTotal, 3);
+  assert.equal(page.total, 2);
+  assert.deepEqual(page.table.rows, [{ Value: '-23' }]);
+  assert.equal(page.table.cellLinks[0].Value.text, 'Shown');
+  assert.equal(page.table.cellMeta[0].Value.attribute, 'Second');
+  assert.deepEqual(queryLargeTablePage(index, { op: 'filterValues', column: 'Value', search: 'show' }).items,
+    [{ value: 'Shown', count: 2 }]);
+  const csv = { ...query, op: 'exportCsv' };
+  for (const options of [csv, { ...csv, filtered: false }]) {
+    assert.deepEqual(queryLargeTableExport(index, options).rows, source.rows);
+  }
+  const filtered = queryLargeTableExport(index, { ...csv, filtered: true });
+  assert.deepEqual(filtered.rows, source.rows.slice(0, 2));
+  assert.equal([...reportCsvChunks(filtered)].join(''), '\uFEFF"Value"\r\n"-23"\r\n"\'-23"\r\n');
+  assert.deepEqual(queryLargeTableExport(index, { ...csv, filtered: true, search: '',
+    columnFilters: [{ column: 'Value', values: [] }] }).rows, []);
+});
+
+test('Viewer filters scope summaries, raw rows, counts and sorted CSV to the same selected key', () => {
+  const config = { ...keyConfig, groupKeys: ['Group'], reductions: [{ column: 'Count', kind: 'count' }] };
+  const rows = [
+    { Group: 'A', Count: 8, Parent: 1 }, { Group: 'B', Count: 3, Parent: 1 },
+    { Group: 'A', Count: 1, Parent: 1 }, { Group: 'A', Count: 20, Parent: 2 }
+  ];
+  const index = buildLargeTableIndex(table(config, ['Group', 'Count'], rows), [{ identity: 1 }, { identity: 2 }]);
+  const key = encodeLargeTableKey(1);
+  const query = { key, columnFilters: [{ column: 'Count', values: ['2'] }], sort: 'Count' };
+  const summary = queryLargeTablePage(index, query);
+  assert.equal(summary.unfilteredTotal, 2);
+  assert.equal(summary.total, 1);
+  assert.deepEqual(summary.table.rows, [{ Group: 'A', Count: 2 }]);
+  assert.equal(queryLargeTablePage(index, { key, op: 'details', group: summary.groupIds[0] }).total, 2);
+  assert.deepEqual(queryLargeTableExport(index, { ...query, op: 'exportCsv', filtered: true }).rows, summary.table.rows);
+  const facets = { ...query, op: 'filterValues', column: 'Count' };
+  assert.deepEqual(queryLargeTablePage(index, facets).items, [{ value: '1', count: 1 }, { value: '2', count: 1 }]);
+  assert.deepEqual(queryLargeTablePage(index, { ...facets, view: 'rows' }).items,
+    ['1', '3', '8'].map((value) => ({ value, count: 1 })));
+  const raw = { key, view: 'rows', columnFilters: [{ column: 'Group', values: ['A'] }], sort: 'Count', limit: 1 };
+  const page = queryLargeTablePage(index, raw);
+  assert.equal(page.unfilteredTotal, 3);
+  assert.equal(page.total, 2);
+  assert.deepEqual(page.table.rows, [{ Group: 'A', Count: 1 }]);
+  assert.deepEqual(queryLargeTableExport(index, { ...raw, op: 'exportCsv', filtered: true }).rows,
+    [{ Group: 'A', Count: 1 }, { Group: 'A', Count: 8 }]);
+});
+
+test('Viewer rejects unknown, hidden, duplicate or malformed filters even on empty scopes', () => {
+  const index = buildLargeTableIndex(table(allConfig, ['Name', 'Other'], []));
+  const values = { op: 'filterValues', column: 'Name' };
+  const invalid = { code: 'invalid_large_table_query' };
+  for (const columnFilters of [null, {}, '[]', [null], [{}], [{ column: 'Hidden' }], [{ column: 0 }],
+    [{ column: 'Name', unknown: true }], [{ column: 'Name', contains: null }], [{ column: 'Name', values: 'A' }],
+    [{ column: 'Name', values: [0] }], [{ column: 'Name', exclude: false }], [{ column: 'Name' }, { column: 'Name' }]]) {
+    for (const query of [{}, values]) assert.throws(() => queryLargeTablePage(index, { ...query, columnFilters }), invalid);
+    assert.throws(() => queryLargeTableExport(index, { op: 'exportCsv', filtered: true, columnFilters }), invalid);
+  }
+  for (const query of [{ unknown: 1 }, { op: 'filterValues' }, { ...values, column: 'Hidden' }, { ...values, column: 1 },
+    { ...values, valueSearch: false }, { ...values, view: 'rows' }, { op: 'options', columnFilters: [] },
+    { column: 'Name' }, { filtered: true }, { search: null }, { viewId: 1 }, { selections: 'invalid' }]) {
+    assert.throws(() => queryLargeTablePage(index, query), invalid);
+  }
+  assert.throws(() => queryLargeTableExport(index, { op: 'exportCsv', filtered: 'true' }), invalid);
 });
 
 test('presentation and interactive sorts use the same stable natural order before page slicing', () => {

@@ -54,6 +54,8 @@ async function fixture(t, options = {}) {
         const read = (key) => { const entry = strings.get(key); return entry && entry.until > Date.now() ? entry.value : null; };
         if (op === 'PING') result = 'PONG';
         else if (op === 'GET') result = read(args[0]);
+        else if (op === 'MGET' && args.length === 2 && args[0].includes(':cache-policy-v3:') &&
+          args[1].includes(':cache-policy-revision:')) result = args.map(read);
         else if (op === 'MGET' && args.every((key) => key.includes(':model-catalog:v3:'))) result = args.map(read);
         else if (op === 'INCR' && args[0].includes(':model-catalog:v3:')) {
           result = Number(read(args[0]) || 0) + 1;
@@ -70,6 +72,11 @@ async function fixture(t, options = {}) {
           const n = Number(args[1]);
           const keys = args.slice(2, 2 + n);
           const argv = args.slice(2 + n);
+          if (keys[0].includes(':source-v1:')) {
+            if (options.sourceUnavailable?.()) socket.write('-ERR unavailable\r\n');
+            else socket.write(resp(argv.length === 4 ? 'stored' : null));
+            continue;
+          }
           if (keys[0].includes(':model-catalog:v3:')) {
             const [mode, generation, value, ttl, fenceTtl] = argv;
             const published = read(keys[1]) || '0';
@@ -193,6 +200,8 @@ async function fixture(t, options = {}) {
     else if (path.endsWith('/classes/Asset')) data = { name: 'Asset', description: 'Asset', _can_read: true, active: true };
     else if (path.endsWith('/classes/Asset/attributes') && options.assetAttributes) data = options.assetAttributes;
     else if (path.endsWith('/domains/Related') && options.domain) data = options.domain;
+    else if (options.relation && path.endsWith('/domains/Related/relations/' + options.relation._id)) data = options.relation;
+    else if (options.relation && path.endsWith('/classes/Asset/cards/' + options.relation._sourceId + '/relations')) data = [options.relation];
     else if (path.endsWith('/classes/Asset/cards')) {
       await options.assetReadWait?.();
       data = options.assetCards || [];
@@ -504,6 +513,57 @@ test('capture explains HTTP 200 cache bypass on initial run and page load, with 
   }
 });
 
+test('domain sample capture counts successful checks in Basic and adds only names and time in Verbose', async (t) => {
+  const relation = { _id: 612345671, _domain: 'Related', _sourceType: 'Asset', _sourceId: 612345672,
+    _destinationType: 'Asset', _destinationId: 612345673, _direction: 'direct', _destinationCode: 'PrivateCode' };
+  const spec = {
+    version: 1, cache: { scopeMode: 'permissionOnly' },
+    steps: [{ type: 'selectCards', className: 'Asset', as: 'items' },
+      { type: 'expandRelations', as: 'linked', from: 'items', domain: 'Related',
+        direction: 'direct', targetClass: 'Asset', fetchRelated: false }],
+    result: { tables: [{ name: 'linked', columns: ['Code'] }] }
+  };
+  const f = await fixture(t, { classAccess: true, relation,
+    domain: { name: 'Related', active: true, source: 'Asset', destination: 'Asset' },
+    templates: [{ _id: 1, Code: 'SampleTrace', Active: true, SpecJson: JSON.stringify(spec) }],
+    assetCards: [{ _id: relation._sourceId, Code: 'driver' }],
+    assetAttributes: ['Code', 'Description'].map((name) => ({ name, active: true, type: 'string', _can_read: true })) });
+  for (const [mode, cold] of [['Basic', true], ['Basic', false], ['Verbose', false]]) {
+    const control = await f.request('/assistant/diagnostics/capture', {
+      method: 'POST', body: { mode, confirmed: true, durationSec: 60 }
+    });
+    assert.equal(control.status, 200);
+    const id = randomUUID();
+    const result = await f.request('/templates/SampleTrace/run?json=1&noCache=1', { headers: { 'X-Request-ID': id } });
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    assert.deepEqual(result.json.tables[0].rows, [{ Code: 'PrivateCode' }]);
+    let summary;
+    await waitUntil(async () => {
+      summary = (await f.request('/assistant/diagnostics/traces?requestId=' + id)).json.traces[0];
+      return Boolean(summary);
+    }, 'Expected standalone domain sample evidence');
+    const { trace } = (await f.request('/assistant/diagnostics/traces/' + summary.id + '/export')).json;
+    const { classAccess, cacheDecisions } = trace.spans[0].metadata;
+    assert.equal(classAccess.mode, 'permissionOnly');
+    assert.equal(cacheDecisions.domainSampleMisses, Number(cold));
+    if (cold) {
+      assert.equal(cacheDecisions.domainSamplesLearned, 1);
+      assert.equal(classAccess.accessIssue.issue, 'domain_sample_missing');
+    } else {
+      assert.ok(cacheDecisions.domainChecks > 0);
+      assert.equal(cacheDecisions.domainConfirmed, cacheDecisions.domainChecks);
+    }
+    if (mode === 'Verbose') {
+      assert.deepEqual(classAccess.confirmedDomains, ['Related']);
+      assert.ok(Number.isSafeInteger(cacheDecisions.domainCheckMs));
+    } else {
+      assert.equal(cacheDecisions.domainCheckMs, undefined);
+      assert.doesNotMatch(JSON.stringify(trace), /Related|Asset/);
+    }
+    assert.doesNotMatch(JSON.stringify(trace), /61234567[123]|PrivateCode|admin-test-session/);
+  }
+});
+
 test('page capture distinguishes a disabled endpoint from a denied domain without exposing names in Basic', async (t) => {
   const domain = { name: 'Related', active: true, _can_read: true, source: 'Asset', destination: 'Asset',
     disabledDestinationDescendants: ['Asset'] };
@@ -559,6 +619,7 @@ test('report refresh capture groups only admitted server requests and the browse
   const parameter = 'PrivateRefreshParameter';
   const forbidden = 'PrivateRefreshReceiptBody';
   let sessionExpired = false;
+  let sourceUnavailable = false;
   const spec = {
     version: 1, params: { chosen: { type: 'string', default: cardCode }, note: { type: 'string', default: parameter } },
     steps: [{ type: 'selectCards', className: 'Asset', as: 'assets',
@@ -568,6 +629,7 @@ test('report refresh capture groups only admitted server requests and the browse
     } } }] }
   };
   const f = await fixture(t, {
+    sourceUnavailable: () => sourceUnavailable,
     sessionExpired: (auth) => sessionExpired && auth === browserSession,
     templates: [{ _id: 1, Code: templateCode, Active: true, SpecJson: JSON.stringify(spec) },
       { _id: 2, Code: 'StaticRefreshDiagnostics', Active: true, SpecJson: JSON.stringify({
@@ -715,12 +777,23 @@ test('report refresh capture groups only admitted server requests and the browse
       root, note: parameter, cmdpTable: JSON.stringify({ op: 'options', table, offset: 30, limit: 10, search: forbidden })
     }), { session: browserSession, headers: { 'X-Request-ID': requestId, 'X-CMDP-Page-Timeout-Ms': '65000' } });
     const successId = randomUUID(), errorId = randomUUID();
-    assert.equal((await standalone(successId, 'assets')).status, 200);
+    const standaloneResponse = await standalone(successId, 'assets');
+    assert.equal(standaloneResponse.status, 200);
     assert.equal((await standalone(errorId, missingTable)).status, 404);
     let failure;
     await waitUntil(async () => ([failure] = await list(errorId)).length, 'Missing standalone page error');
     assert.equal(failure.action, 'report-page.options');
-    assert.deepEqual(await list(successId), []);
+    assert.deepEqual(await list(successId), [], JSON.stringify(standaloneResponse.json.pageCache));
+    const degradedId = randomUUID();
+    sourceUnavailable = true;
+    const degraded = await standalone(degradedId, 'assets');
+    sourceUnavailable = false;
+    assert.equal(degraded.status, 200);
+    assert.equal(degraded.json.pageCache.sourceReason, 'redis_unavailable');
+    let recorded;
+    await waitUntil(async () => ([recorded] = await list(degradedId)).length, 'Missing source refusal on HTTP 200');
+    const degradedTrace = await f.request('/assistant/diagnostics/traces/' + recorded.id + '/export?root=' + root);
+    assert.equal(degradedTrace.json.trace.spans[0].metadata.pageCache.sourceReason, 'redis_unavailable');
     assert.deepEqual(await list(errorId, otherRoot), []);
     const detail = await f.request('/assistant/diagnostics/traces/' + failure.id + '/export?root=' + root);
     const meta = detail.json.trace.spans[0].metadata;

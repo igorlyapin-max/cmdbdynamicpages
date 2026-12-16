@@ -1,7 +1,9 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { CACHE_LIMIT_RANGES, REPORT_CACHE_LIMITS } from './report-cache-policy.mjs';
 
-const MAX_ENTRY_BYTES = 64 * 1024 * 1024;
+const MAX_ENTRY_BYTES = REPORT_CACHE_LIMITS.maxResultMiB * 1024 * 1024;
+const ABSOLUTE_BYTES = CACHE_LIMIT_RANGES.maxResultMiB[1] * 1024 * 1024;
 const INLINE_BYTES = 32 * 1024 * 1024;
 const PART_BYTES = 1024 * 1024;
 
@@ -17,13 +19,17 @@ function fresh(entry) {
   return Number.isSafeInteger(entry?.expiresAt) && entry.expiresAt > Date.now();
 }
 
-export async function storePageEntry({ key, entry, ttlMs, publish, redis, namespace }) {
+export async function storePageEntry({ key, entry, ttlMs, publish, redis, namespace, maxBytes = MAX_ENTRY_BYTES, onOversize, onSize }) {
   if (!fresh(entry) || !Number.isSafeInteger(ttlMs) || ttlMs <= 0) return false;
   const expiresAt = Math.min(entry.expiresAt, Date.now() + ttlMs);
   const record = expiresAt === entry.expiresAt ? entry : { ...entry, expiresAt };
   const json = JSON.stringify(record);
   const bytes = Buffer.byteLength(json);
-  if (bytes > MAX_ENTRY_BYTES) return false;
+  onSize?.(bytes);
+  if (bytes > maxBytes || bytes > ABSOLUTE_BYTES) {
+    onOversize?.(bytes);
+    return false;
+  }
 
   // Only publish through the caller's generation fence, with the remaining lifetime.
   const commit = async (value) => {
@@ -60,13 +66,17 @@ export async function storePageEntry({ key, entry, ttlMs, publish, redis, namesp
   }
 }
 
-export async function loadPageEntry({ key, value, redis, namespace }) {
+export async function loadPageEntry({ key, value, redis, namespace, maxBytes = MAX_ENTRY_BYTES }) {
   if (!fresh(value)) return null;
-  if (!Object.hasOwn(value, 'pageChunks')) return value;
+  if (!Object.hasOwn(value, 'pageChunks')) {
+    // Memory entries never use chunks, even above the Redis inline threshold.
+    if ((!redis || maxBytes < INLINE_BYTES) && Buffer.byteLength(JSON.stringify(value)) > maxBytes) return null;
+    return value;
+  }
   const { id, bytes, count, sha256, expiresAt } = value;
   if (!redis || value.pageChunks !== 1 || typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id) ||
       typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256) ||
-      !Number.isSafeInteger(bytes) || bytes <= INLINE_BYTES || bytes > MAX_ENTRY_BYTES ||
+      !Number.isSafeInteger(bytes) || bytes <= INLINE_BYTES || bytes > maxBytes || bytes > ABSOLUTE_BYTES ||
       !Number.isSafeInteger(count) || count < Math.ceil(bytes / PART_BYTES) ||
       count > Math.ceil(bytes / (PART_BYTES - 3))) return null;
 

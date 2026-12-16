@@ -30,21 +30,25 @@ function sourceStore() {
     assert.equal(op, 'EVAL');
     if (key.includes(':lease:')) return Number(leases.get(key) === args[0] && leases.delete(key));
     if (script.includes('version ~= ARGV[i + 1]')) {
+      args = args.slice(count - 1);
       return Number(args.every((id, i) => i % 2 || entries.get(id)?.version === args[i + 1]));
     }
-    if (count === 2) {
-      const [lease, id, , , payload, , , token] = args;
+    if (script.includes('verified-v2:put')) {
+      const lease = args.slice(0, count - 1).find((name) => name.includes(':lease:'));
+      const [id, , , , , token, , , , , , payload] = args.slice(count - 1);
       assert.equal(leases.get(lease), token);
       const data = JSON.parse(payload);
       if (entries.get(id)?.readOrder >= data.readOrder) return 'superseded';
       entries.set(id, data);
       return 'stored';
     }
+    args = args.slice(count - 1);
     const entry = entries.get(args[0]);
     if (!entry || entry.freshUntil <= Date.now()) return null;
     if (script.includes('return version')) return entry.startedAt < args[1] ? null : entry.version;
     if (args[2] && args[2] !== entry.version || entry.startedAt < args[3]) return null;
-    return [JSON.stringify(entry), entry.retentionCap];
+    entry.freshUntil = entry.expiresAt = Math.max(entry.freshUntil, Math.min(entry.retentionCap, entry.startedAt + Number(args[1])));
+    return [JSON.stringify(entry), entry.freshUntil];
   };
   return { command, entries };
 }
@@ -96,6 +100,20 @@ function fixture() {
   return { create, data, reads, store };
 }
 
+test('a verified build reuses the pinned source after eviction, without losing the UUID fence', async () => {
+  const { create, reads, store } = fixture();
+  const run = await create();
+  await run.select();
+  const initial = reads.lists;
+  const [key, record] = [...store.entries][0];
+  store.entries.delete(key);
+  assert.equal((await run.select()).rows[0].Code, 'first');
+  assert.equal(reads.lists, initial);
+  assert.equal(run.state.refs.size, 1);
+  store.entries.set(key, { ...record, version: randomUUID() });
+  assert.equal(await areReportSourceVersionsCurrent(store.command, run.state.namespace, [...run.state.refs]), false);
+});
+
 test('verified lists share across reports, policies and roles but not across permissions, filters or tenants', async () => {
   const { create, data, reads, store } = fixture();
   data.list.json.data[0].NotInSchema = 'unproved';
@@ -139,11 +157,13 @@ test('the consumer TTL is measured from the scan, not from a hit; generation and
   const start = Date.now();
   await (await create({ ttlSeconds: 1 })).select();
   assert.equal([...store.entries.values()][0].retentionCap, start + 600 * 3600_000);
-  t.mock.timers.tick(1100);
+  assert.equal([...store.entries.values()][0].freshUntil, start + 1000);
+  t.mock.timers.tick(900);
   const longer = await create({ ttlSeconds: 10 });
   await longer.select();
   assert.equal(longer.state.expiresAt, start + 10_000);
   assert.equal(reads.lists, 1);
+  t.mock.timers.tick(200);
   await (await create({ ttlSeconds: 1 })).select();
   const refreshOrder = await store.command(['INCR']);
   // All reads on either side of this fence share a wall-clock millisecond.
@@ -275,13 +295,16 @@ test('absent proof, partial or conflicting reads, and Redis failure do not publi
 test('a full version budget does not fail execution or issue a check larger than Redis accepts', async () => {
   const { create } = fixture();
   const { state, select } = await create();
+  assert.equal(state.limits.maxDependencies, 10000);
+  state.limits = { ...state.limits, maxDependencies: 1024 };
   for (let i = 0; i < 1024; i++) state.refs.set(String(i).padStart(64, '0'), randomUUID());
   assert.equal((await select()).rows[0].Code, 'first');
   assert.equal(state.refs.size, 1024);
   assert.equal(state.skipResultCache, true);
   assert.equal(await verifiedSourceRefsCurrent([], Date.now() + 1000), true);
   assert.equal(await verifiedSourceRefsCurrent([...state.refs], Date.now() - 1), false);
-  assert.equal(await verifiedSourceRefsCurrent([...state.refs, ['f'.repeat(64), randomUUID()]]), false);
+  assert.deepEqual(state.sourceLimit, { limitName: 'maxDependencies', unit: 'entries', observed: 1025, limit: 1024 });
+  assert.equal(await verifiedSourceRefsCurrent(Array(100001).fill(['f'.repeat(64), randomUUID()])), false);
   assert.equal(await verifiedSourceRefsCurrent([...state.refs, ['0'.repeat(64), randomUUID()]]), false);
   assert.equal(await verifiedSourceRefsCurrent([['non-opaque-key', randomUUID()]]), false);
 });

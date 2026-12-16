@@ -45,9 +45,10 @@ import { createAssistantBindingHandles } from './assistant-binding-handles.mjs';
 import { assertInputCollections, normalizeInputCollectionLimits } from './input-collection-limits.mjs';
 import { aggregateDiagramEdges, normalizeEdgeAggregation, validateEdgeAggregation } from './diagram-edge-aggregation.mjs';
 import { reportCsvChunks, reportCsvFilename } from './report-csv.mjs';
+import { createViewerFilterControls, viewerFilterStyles } from './viewer-filter-controls.mjs';
 import { checkLookupSample, createLookupDisplay, hasSuppliedLookupPath, readLookupValues } from './report-lookup-display.mjs';
 import { executionPageCount, responseTotalCount, selectionPageEvidence } from './cmdbuild-pagination.mjs';
-import { buildLargeTableIndex, createReportCellComparator, encodeLargeTableKey, queryLargeTableExport, LARGE_TABLE_ROW_BUDGET as REPORT_TABLE_ROW_BUDGET,
+import { buildLargeTableIndex, createReportCellComparator, createViewerFilters, encodeLargeTableKey, queryLargeTableExport, LARGE_TABLE_ROW_BUDGET as REPORT_TABLE_ROW_BUDGET,
   LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE,
   normalizeLargeTablePresentation as normalizeLargeTable, queryLargeTablePage as readLargeTablePage,
   validateLargeTablePresentation as validateLargeTable } from './report-table-pages.mjs';
@@ -66,9 +67,10 @@ import { storePageEntry, loadPageEntry, withCacheFlight } from './report-page-st
 import { runtimeRowIdentity, runtimeRowValue, runtimeSemanticKey, setRuntimeRowSemantics, setRuntimeRowValue,
   runtimeFieldDisplay, setRuntimeFieldDisplay,
   inheritRuntimeRowSemantics, mergeRuntimeRowSemantics, deriveRuntimeRowSemantics } from './runtime-row-semantics.mjs';
-import { areReportSourceVersionsCurrent, getReportSource, getReportSourceVersion, putReportSource, releaseReportSourceLease,
+import { areReportSourceVersionsCurrent, countVerifiedResult, getVerifiedCacheHour, getVerifiedCacheStats, getReportSource, getReportSourceVersion, putReportSource, releaseReportSourceLease,
   reportSnapshotCommitScript, reportSourceVersionCheckArgs, takeReportSourceLease } from './report-source-redis.mjs';
 import { relationSourceAccess, reportSourceAccess } from './report-source-cache.mjs';
+import { CACHE_LIMIT_RANGES, REPORT_CACHE_LIMITS, validateCacheLimits } from './report-cache-policy.mjs';
 
 const APPLICATION_BUILD_IDENTITY = readApplicationBuildIdentity();
 const APPLICATION_BUILD = publicApplicationBuildIdentity(APPLICATION_BUILD_IDENTITY);
@@ -636,7 +638,9 @@ function sanitizeRequestPath(requestUrl) {
     params.append(name, truncateText(redacted, 200));
   });
   const query = params.toString();
-  return truncateText(`${requestUrl.pathname}${query ? `?${query}` : ''}`, 1000);
+  let pathname = requestUrl.pathname.replace(/(\/rest\/v3\/(?:domains\/[^/]+\/relations|classes\/[^/]+\/cards)\/)\d+(?=\/|$)/, '$1[REDACTED]');
+  if (!diagnosticModeAllows('Verbose')) pathname = pathname.replace(/(\/rest\/v3\/domains\/)[^/]+/, '$1[REDACTED]');
+  return truncateText(`${pathname}${query ? `?${query}` : ''}`, 1000);
 }
 
 function sanitizeReqUrl(req) {
@@ -9392,7 +9396,7 @@ async function clearTemplateRuntimeEpoch(root, code, expected, deadlineAt) {
   throw runtimeRelationCacheUnavailable();
 }
 
-async function withTemplateCacheMutationGuard(res, root, codes, operation, deadlineAt) {
+async function withTemplateCacheMutationGuard(res, root, codes, operation, deadlineAt, { config = false, onUnavailable } = {}) {
   if (!REDIS_ENABLED) return operation();
   const namespace = 'template-cache-mutation';
   const keys = [...new Set(codes.map((code) => templateCacheEpochKey(root, code)))].sort();
@@ -9409,10 +9413,12 @@ async function withTemplateCacheMutationGuard(res, root, codes, operation, deadl
         acquired = undefined;
       }
       if (acquired !== 'OK') {
+        if (onUnavailable) return onUnavailable();
         const busy = acquired === null;
-        const reason = busy ? 'template_cache_mutation_busy' : 'runtime_cache_unavailable';
+        const reason = busy ? (config ? 'runtime_config_busy' : 'template_cache_mutation_busy') : 'runtime_cache_unavailable';
         sendJson(res, busy ? 409 : 503, { success: false, code: reason, reason,
-          message: busy ? 'Another request is updating this template or its cache.' :
+          message: config ? (busy ? 'Runtime settings are being updated. Reload them before saving.' :
+            'Could not confirm exclusive access to runtime settings.') : busy ? 'Another request is updating this template or its cache.' :
             'Could not confirm exclusive access to update this template or its cache.' });
         return null;
       }
@@ -10070,9 +10076,10 @@ function extractDesignerSection(pathname, requestUrl) {
   return /^[a-z0-9-]+$/.test(section) ? section : '';
 }
 
-function renderViewLargeExecutionHelpers() {
+function renderViewLargeExecutionHelpers(part) {
+  if (part === 'styles') return viewerFilterStyles;
   return [
-    createReportCellComparator, reportCsvChunks, reportCsvFilename,
+    createReportCellComparator, reportCsvChunks, reportCsvFilename, createViewerFilters, createViewerFilterControls,
     readStepOrParam, normalizeStringList, normalizePathColumnSpecs, normalizeComposeColumns, composeRightAlias, reportLookupOrigins,
     buildMatchRowsColumnMapping, buildRightColumnMapping, normalizeRowOperationKeys, reportClosedOutputFields,
     operationInputAliases, executionScopeFromAliases, isRawObjectGroupTableNameServer, visibleRuntimeResultTables,
@@ -10241,6 +10248,21 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     @media(max-width:768px){.snapshot-toolbar button{min-width:44px;min-height:44px}}
     [data-cmdp-model-view] [hidden]{display:none!important}.cmdp-build-view,.cmdp-build-section,.cmdp-build-panel{min-width:0}.cmdp-build-summary a{color:var(--accent)}.cmdp-build-toolbar label:has([data-cmdp-model-inherited-toggle]){display:flex;align-items:center;gap:6px;min-height:32px}.cmdp-build-toolbar input[type=checkbox]{width:auto;margin:0}.cmdp-build-panel>summary::before{content:'';display:inline-block;flex:0 0 6px;height:6px;border-right:1px solid currentColor;border-bottom:1px solid currentColor;transform:rotate(-45deg);margin-inline-end:2px}.cmdp-build-panel[open]>summary::before{transform:rotate(45deg)}[data-cmdp-model-children]{margin-inline-start:10px;margin-block:4px;padding-inline-start:5px;border-inline-start:1px solid var(--line)}[data-cmdp-model-help]{max-inline-size:min(48ch,55vw);overflow-x:auto;overflow-wrap:anywhere}[data-cmdp-model-help] table{inline-size:max-content;min-inline-size:100%}[data-cmdp-model-help] th,[data-cmdp-model-help] td{border:1px solid var(--line);max-inline-size:35ch}[data-cmdp-model-view] :focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
     @media(max-width:600px){.cmdp-build-toolbar{flex-direction:column}.cmdp-build-search{flex:0 0 auto;width:100%;max-width:100%}.cmdp-build-toolbar label:has([data-cmdp-model-inherited-toggle]),.cmdp-build-panel>summary{min-height:44px}[data-cmdp-model-children]{margin-inline-start:3px;padding-inline-start:2px}}
+    #cmdp-diagnostics #cmdp-cache-policy{grid-template-columns:minmax(0,1fr);font-variant-numeric:tabular-nums}
+    #cmdp-cache-policy h4{margin:4px 0 0}#cmdp-cache-policy .kpi{overflow-wrap:anywhere}
+    #cmdp-cache-templates{table-layout:fixed}#cmdp-cache-templates th:first-child{width:30%}
+    #cmdp-cache-templates :is(th,td){overflow-wrap:anywhere;vertical-align:middle;text-align:right}
+    #cmdp-cache-templates :is(th,td):first-child{text-align:left}
+    #cmdp-cache-templates .table-sort{display:grid;grid-template-columns:minmax(0,1fr) 1ch;align-items:center;gap:4px;width:100%;white-space:normal;text-align:right}
+    #cmdp-cache-templates .table-sort::after{content:none}
+    #cmdp-cache-templates .table-sort:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+    @media(max-width:700px){
+      #cmdp-cache-templates,#cmdp-cache-templates thead,#cmdp-cache-templates tbody{display:block}
+      #cmdp-cache-templates tr{display:grid;grid-template-columns:40% 30% 30%}
+      #cmdp-cache-templates th:first-child{width:auto}#cmdp-cache-templates th:nth-child(n+4){display:none}
+      #cmdp-cache-templates td[data-label]::before{content:attr(data-label);display:block;color:var(--muted)}
+      #cmdp-cache-templates .table-sort{min-height:44px}
+    }
     #cmdp-template-list table{table-layout:fixed}#cmdp-template-list th,#cmdp-template-list td{overflow-wrap:anywhere}
     #cmdp-template-list th:nth-child(1){width:32%}#cmdp-template-list th:nth-child(2){width:19%}#cmdp-template-list th:nth-child(3){width:12%}#cmdp-template-list th:nth-child(4){width:21%}
     #cmdp-template-list button{max-width:100%;white-space:normal}#cmdp-template-list .table-sort::after{content:none}
@@ -10280,6 +10302,7 @@ function renderDynamicPagesShell({ mode, session, templateCode = '', designerSec
     [data-viewer-rows]:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
     @media(max-height:420px){.runtime-viewer-header h1{-webkit-line-clamp:1}}
     @media(prefers-reduced-motion:reduce){.runtime-viewer-header{transition:none}}
+    ${renderViewLargeExecutionHelpers('styles')}
   </style>
 </head>
 <body${mode === 'runtime' ? ' class="runtime-page"' : ''}>
@@ -10309,6 +10332,9 @@ function dynamicPagesClientScript() {
   var coerceReportParameterValue = (${coerceReportParameterValue.toString()});
   var staticSnapshotParamPairs = (${staticSnapshotParamPairs.toString()});
   ${renderViewLargeExecutionHelpers()}
+  var viewerFilters = createViewerFilters();
+  var { viewerColumnButton, viewerFilterBar, syncViewerFilters, bindViewerFilters, chooseViewerCsv, dismissViewerMenu } =
+    createViewerFilterControls(t, escapeHtml, function () { return state.language; });
   var D2_IMPORT_SEMANTIC_MODEL_REVISION = ${JSON.stringify(D2_IMPORT_SEMANTIC_MODEL_REVISION)};
   var D2_IMPORT_ENDPOINT_PROFILE_VERSION = ${JSON.stringify(D2_IMPORT_ENDPOINT_PROFILE_VERSION)};
   var D2_IMPORT_STRUCTURE_TREE_VERSION = ${JSON.stringify(D2_IMPORT_STRUCTURE_TREE_VERSION)};
@@ -10436,6 +10462,75 @@ function dynamicPagesClientScript() {
       runtimeRefreshCooldownHelp: 'Minimum delay before a runtime result can be rebuilt manually.',
       runtimeExecutionLimits: 'Execution limits',
       saveExecutionLimits: 'Save execution limits',
+      cachePolicyTitle: 'Caching',
+      cachePolicyScope: 'These limits apply to all roots. Existing static snapshots are preserved.',
+      cachePolicyAdvanced: 'Additional limits',
+      cachePolicySave: 'Save cache settings',
+      cachePolicySaved: 'Cache settings saved.',
+      cachePolicySyncPending: 'Settings are saved in CMDBuild, but Redis has not confirmed synchronization. Reload limits to retry.',
+      cachePolicySaving: 'Saving cache settings…',
+      cachePolicyLoading: 'Loading cache settings…',
+      cachePolicyLoadFailed: 'Could not load the cache settings.',
+      cachePolicySaveFailed: 'The server did not confirm the save. Reload the settings to check the current limits.',
+      cachePolicyQuota: 'The new limits exceed the available quota. Check the limits and try again.',
+      cachePolicyConflict: 'Cache settings have changed. Reload the current limits before saving.',
+      cachePolicyReload: 'Reload limits',
+      cachePolicyDiscard: 'Discard unsaved cache settings and load the current limits?',
+      cachePolicyReduce: 'Reduce these limits for all roots? Records may be evicted or no longer cached. Existing static snapshots will be preserved.',
+      cachePolicyRange: '{field}: enter a whole number from {min} to {max}.',
+      cachePolicyEntrySize: 'A single entry cannot exceed the source cache size ({max} MiB).',
+      cacheLimit_maxSourceMiB: 'Source cache size (MiB)',
+      cacheLimit_maxSourceMiBHelp: 'Total space for source data in L1. When it fills up, entries are evicted to make room for new data.',
+      cacheLimit_maxEntries: 'Maximum source entries',
+      cacheLimit_maxEntriesHelp: 'Maximum number of entries in L1. The shared version limit is twice this number.',
+      cacheLimit_maxEntryMiB: 'Maximum size per source entry (MiB)',
+      cacheLimit_maxEntryMiBHelp: 'A source entry larger than this limit is not cached.',
+      cacheLimit_maxDependencies: 'Maximum dependencies per result',
+      cacheLimit_maxDependenciesHelp: 'A report result with more dependencies is not cached.',
+      cacheLimit_maxResultMiB: 'Maximum result size (MiB)',
+      cacheLimit_maxResultMiBHelp: 'A report result larger than this limit is not cached in L2.',
+      cacheUsageTitle: 'Redis / Cache',
+      cacheUsageUnavailable: 'Cache statistics are unavailable.',
+      cacheUsageBytes: 'L1 source data (MiB)',
+      cacheUsageExact: 'Bytes used: {count}',
+      cacheUsageEntries: 'L1 entries',
+      cacheUsageVersions: 'Versions',
+      cacheUsageWarning: 'At least 80% used',
+      cacheUsageCritical: 'At least 95% used',
+      cacheUsageSources: 'L1 sources',
+      cacheUsageResults: 'L2 results',
+      cacheUsageRequests: 'Hits: {hits}. Misses: {misses}.',
+      cacheUsageEvictions: 'Evictions',
+      cacheUsageFailures: 'Failed writes',
+      cacheUsageTotal: 'Cumulative',
+      cacheUsageHour: 'Last 60 minutes',
+      cacheUsageHourUnavailable: 'Statistics for the last 60 minutes are unavailable.',
+      cacheUsageHitRate: 'Hit rate: {rate}',
+      cacheUsageLru: 'LRU evictions',
+      cacheUsageExpired: 'TTL expirations',
+      cacheUsageRemovals: 'Other quota evictions',
+      cacheUsageRebuilds: 'Rebuilds',
+      cacheUsageReasons: 'Failed writes by reason (sources and results)',
+      cacheUsageNoFailures: 'No failed writes.',
+      cacheFailure_capacity_entries: 'Entry count limit',
+      cacheFailure_capacity_bytes: 'Cache size limit',
+      cacheFailure_entry_too_large: 'Source entry too large',
+      cacheFailure_version_capacity: 'Version count limit',
+      cacheFailure_version_unconfirmed: 'Version not confirmed',
+      cacheFailure_source_reference_limit: 'Source reference limit',
+      cacheFailure_result_too_large: 'Result too large',
+      cacheFailure_redis_unavailable: 'Redis unavailable',
+      cacheFailure_expired: 'Entry expired',
+      cacheFailure_unavailable: 'Cache unavailable',
+      cacheFailure_other: 'Other',
+      cacheUsageTemplates: 'Top 20 templates by total size of generated results',
+      cacheUsageNoTemplates: 'No requests for template results.',
+      cacheUsageTemplate: 'Template / root',
+      cacheUsageVolume: 'Size',
+      cacheUsageUnits: 'B KiB MiB GiB TiB PiB',
+      cacheUsageRuns: 'Requests',
+      cacheUsageHits: 'Hits',
+      cacheUsageMisses: 'Misses',
       saveAssistantSettings: 'Save Assistant settings',
       saveRuntimeCache: 'Save cache settings',
       runtimeLimitsRows: 'Report rows and paging',
@@ -11456,7 +11551,7 @@ function dynamicPagesClientScript() {
       visualizationBaseStyle: 'Base style',
       visualizationRuntimeBehavior: 'Runtime behavior',
       visualizationCsvExport: 'Allow CSV download',
-      visualizationCsvExportHelp: 'Downloads all pages of the table for the current object, mode and sort order. The search filter is not applied.',
+      visualizationCsvExportHelp: 'Downloads all pages for the current object, mode and sort order. With filters or search, choose matching rows or all rows.',
       visualizationTableHeader: 'Table header',
       visualizationSorting: 'Sorting',
       visualizationSubtables: 'Subtables',
@@ -11961,9 +12056,8 @@ function dynamicPagesClientScript() {
       runtimeReportBlocksUnavailable: 'Some report blocks are unavailable.',
       runtimeRequestId: 'Request ID',
       runtimeRefreshId: 'Refresh ID',
-      runtimeCacheBuilt: 'Recalculated',
-      runtimeCacheHit: 'Cached result',
-      runtimeCacheJoined: 'Waiting for the current build',
+      runtimeCacheBuilt: 'The result was generated again',
+      runtimeCacheJoined: 'The result was generated for simultaneous requests',
       runtimeSnapshotHit: 'Published snapshot',
       runtimeSnapshotMiss: 'Published page is missing',
       runtimeSnapshotPublished: 'Snapshot published',
@@ -12064,7 +12158,12 @@ function dynamicPagesClientScript() {
       largeTableRowsView: 'Rows',
       largeTableIncomplete: 'The table is incomplete. Execution limits were reached.',
       downloadCsv: 'Download CSV',
-      downloadCsvHint: 'Download all pages as CSV in the current order, ignoring row search.',
+      downloadCsvHint: 'Download CSV in the current order across all pages. With filters or search, choose matching rows or all rows.',
+      vfClose: 'Close', vfList: 'Filters', vfClearAll: 'Clear all', vfColumn: 'Filter: {name}',
+      vfCounts: 'Showing {count} of {total}', vfContains: 'Contains', vfFind: 'Search values',
+      vfAll: 'Select all', vfPrev: 'Previous values', vfNext: 'Next values', vfReset: 'Reset', vfApply: 'Apply',
+      vfLoading: 'Loading values…', vfEmpty: '(Empty)', vfNone: 'No values', vfFailed: 'Could not load values',
+      vfExcept: 'Except', vfCsvFiltered: 'Matching filters and search', vfCsvAll: 'All rows',
       downloadCsvFailed: 'Could not download CSV.',
       downloadCsvBusy: 'Preparing CSV…',
       downloadCsvCancelled: 'CSV download cancelled.',
@@ -12079,21 +12178,18 @@ function dynamicPagesClientScript() {
       largeTableKeyUnavailable: 'The selected object is no longer available. Open the list and select an object.',
       selectorOwnerConflict: 'Only one selector can set parameter {parameter}: {tables}.',
       runtimeAwaitingSelection: 'Select an object to load this result.',
-      runtimeCacheGeneratedAt: 'Generated',
       runtimeCacheExpiresIn: 'Cache expires in {time}',
       runtimeCacheAge: 'Data cached {time} ago',
       runtimeCacheExpired: 'Cache has expired',
-      runtimeCacheBackend: 'Storage',
       runtimeCacheConfiguredMode: 'Template setting',
       runtimeCacheResultMode: 'Report result cache',
-      runtimeCacheResultStatus: 'Report result',
-      runtimeCacheSources: 'Report sources',
+      runtimeCacheResultStatus: 'Report',
+      runtimeCacheDiagram: 'Diagram',
+      runtimeCacheDiagrams: 'Diagrams',
+      runtimeCacheMixed: 'Tables and diagrams',
       runtimeCacheReason: 'Why',
-      runtimeCacheSharedResult: 'Shared cache',
-      runtimeCachePrivateResult: 'Personal cache',
-      runtimeCacheDependencies: 'Dependencies: classes {classes}, domains {domains}, lookups {lookups}',
-      runtimeCacheLookupConfirmed: 'Lookup access confirmed: {confirmed} of {checks}',
-      runtimeCacheNoResult: 'Not used',
+      runtimeCacheSharedResult: 'Shared cache for users with matching access',
+      runtimeCachePrivateResult: 'Personal cache, only for you',
       runtimeResultNotStored: 'Report completed. The result was not saved to the cache.',
       runtimeTableNotStored: 'Table ready. The result was not saved to the cache.',
       runtimeCacheReasonConfiguredPrivate: 'Personal cache is selected in the template.',
@@ -12104,11 +12200,13 @@ function dynamicPagesClientScript() {
       runtimeCacheReasonRelationRecheck: 'Relations are read again with the current session; the complete report is not reused.',
       runtimeCacheReasonSourceRestriction: 'The result cache cannot verify access without an unfiltered read, which this template forbids.',
       runtimeCacheReasonAccess: 'Access to the cached result could not be confirmed.',
-      runtimeCacheIssue_missing_read: 'CMDBuild did not provide _can_read',
-      runtimeCacheIssue_invalid_read: 'CMDBuild returned an invalid value for _can_read',
-      runtimeCacheIssue_missing_active: 'CMDBuild did not provide active',
-      runtimeCacheIssue_invalid_active: 'CMDBuild returned an invalid value for active',
-      runtimeCacheIssue_invalid_permissions: 'CMDBuild returned an invalid permissions object',
+      runtimeCacheIssue_missing_read: 'CMDBuild did not confirm read access',
+      runtimeCacheIssue_domain_sample_missing: 'No relation is available yet to check access. If this run finds one, the next run can check it before using the shared cache.',
+      runtimeCacheIssue_domain_sample_unconfirmed: 'The server could not verify access to the sample relation. It read the data without using the shared cache.',
+      runtimeCacheIssue_invalid_read: 'CMDBuild returned invalid read access information',
+      runtimeCacheIssue_missing_active: 'CMDBuild did not confirm whether this item is active',
+      runtimeCacheIssue_invalid_active: 'CMDBuild returned an invalid activity status',
+      runtimeCacheIssue_invalid_permissions: 'CMDBuild returned invalid access information',
       runtimeCacheIssue_domain_root_missing: 'The root class was not found in the CMDBuild catalog',
       runtimeCacheIssue_domain_target_missing: 'The target class was not found in the CMDBuild catalog',
       runtimeCacheIssue_domain_inheritance_unconfirmed: 'Could not verify class inheritance for this domain',
@@ -12119,17 +12217,11 @@ function dynamicPagesClientScript() {
       runtimeCachePaged: 'Pages use the prepared table without reading the cards again. When the report opens, the table may be loaded from the cache.',
       pageCacheRows: 'Table',
       pageCacheOptions: 'Options',
-      pageCacheSources: 'Source data',
-      pageCacheRowCount: 'Rows: {count}',
-      pageCacheBytes: 'Bytes: {count}',
       pageCache_unknown: 'Cache status not received',
-      pageCache_bypass: 'Cache not used',
+      pageCache_bypass: 'The result was not saved to the cache',
       pageCache_hit: 'Loaded from cache',
-      pageCache_built: 'Recalculated and cached',
-      pageCache_miss: 'Read again and cached',
+      pageCache_built: 'The result was generated again and saved to the cache',
       pageCache_view: 'From the prepared table',
-      pageCache_not_read: 'No new source read',
-      pageCache_mixed: 'Different sources used different cache modes',
       pageCache_disabled: 'Caching disabled',
       pageCache_access: 'Shared cache scope not confirmed',
       pageCache_active_tenant_unconfirmed: 'The active tenant could not be verified',
@@ -12144,19 +12236,36 @@ function dynamicPagesClientScript() {
       pageCache_lookup_policy_disabled: 'Class-based checks are disabled',
       pageCache_fields_unconfirmed: 'Access to the required fields could not be verified',
       pageCache_unsupported_mode: 'The selected mode does not support caching',
-      pageCache_unsupported_plan: 'The report uses operations whose dependencies cannot be verified for caching',
-      pageCache_unavailable: 'Cache unavailable or write not confirmed',
-      pageCache_size: 'Table exceeds the cache entry size limit',
+      pageCache_unsupported_plan: 'Some operations in this report do not support caching',
+      pageCache_unavailable: 'An unknown error occurred while saving the result',
+      pageCache_size: 'The result exceeds the cache size limit',
       pageCache_incomplete: 'Incomplete result cannot be cached',
       pageCache_source_only: 'Only source caching applies',
       pageCache_composed: 'Called reports cache their own results',
-      pageCache_result_only: 'Caching is configured for the result, not individual sources',
-      pageCache_no_source: 'No separate source cache used',
       pageCache_source_restriction_policy: 'Skipped by the source restriction policy',
       pageCache_row_budget: 'Source row limit exceeded',
       pageCache_incomplete_source: 'Incomplete source data',
-      pageCache_not_stored: 'Source data was not stored',
-      runtimeCacheKey: 'Cache key',
+      pageCache_capacity_entries: 'Source entry limit reached',
+      sourceCacheHit: 'Source data loaded from cache',
+      sourceCacheMiss: 'Source data saved to cache',
+      sourceCacheMixed: 'Some source data was reused, the rest was read again',
+      sourceCacheEviction: 'Cache space was freed automatically',
+      sourceCacheRefused: 'Source data not fully cached',
+      sourceCacheNoSpace: 'Not enough cache space could be freed',
+      pageCache_capacity_bytes: 'Source cache size limit reached',
+      pageCache_entry_too_large: 'One source is larger than its cache limit',
+      pageCache_result_too_large: 'The prepared result is larger than its cache limit',
+      pageCache_version_capacity: 'The limit on saved data versions was reached',
+      pageCache_source_reference_limit: 'The result uses too many data sources',
+      pageCache_expired: 'Cache lifetime expired during processing',
+      pageCache_redis_unavailable: 'Redis is unavailable. The data was fetched again.',
+      pageCache_policy_changed: 'Cache settings changed during calculation. Run the report again to cache the data.',
+      pageCache_visibility_unconfirmed: 'Could not confirm visibility of the source fields',
+      pageCacheActual: 'Actual: {value}',
+      pageCacheLimit: 'Limit: {value}',
+      pageCacheBytes: '{value} bytes',
+      pageCacheMiB: '{value} MiB',
+      pageCacheAdministrator: 'Contact your administrator to change this limit.',
       runtimeCacheManualDisabled: 'Manual refresh is disabled',
       d2DownloadSource: 'Download D2 source',
       d2RendererUnavailable: 'D2 renderer is unavailable; showing fallback diagram. D2 source is still available for download.',
@@ -12316,6 +12425,75 @@ function dynamicPagesClientScript() {
       runtimeRefreshCooldownHelp: 'Минимальная пауза перед ручной перестройкой результата страницы выполнения.',
       runtimeExecutionLimits: 'Лимиты выполнения',
       saveExecutionLimits: 'Сохранить лимиты выполнения',
+      cachePolicyTitle: 'Кэширование',
+      cachePolicyScope: 'Лимиты общие для всех корней. Ранее созданные статические снимки сохраняются.',
+      cachePolicyAdvanced: 'Дополнительные ограничения',
+      cachePolicySave: 'Сохранить настройки кэширования',
+      cachePolicySaved: 'Настройки кэширования сохранены.',
+      cachePolicySyncPending: 'Настройки сохранены в CMDBuild, но Redis не подтвердил синхронизацию. Нажмите «Загрузить лимиты заново», чтобы повторить.',
+      cachePolicySaving: 'Сохраняем настройки кэширования…',
+      cachePolicyLoading: 'Загружаем настройки кэширования…',
+      cachePolicyLoadFailed: 'Не удалось загрузить настройки кэширования.',
+      cachePolicySaveFailed: 'Сервер не подтвердил сохранение. Загрузите настройки заново, чтобы проверить текущие лимиты.',
+      cachePolicyQuota: 'Для новых лимитов не хватает доступной квоты. Проверьте значения и повторите попытку.',
+      cachePolicyConflict: 'Настройки кэширования изменились. Перед сохранением загрузите актуальные лимиты.',
+      cachePolicyReload: 'Загрузить лимиты заново',
+      cachePolicyDiscard: 'Отменить несохранённые изменения настроек кэширования и загрузить актуальные лимиты?',
+      cachePolicyReduce: 'Снизить эти лимиты для всех корней? Часть записей может быть вытеснена или не попасть в кэш. Существующие статические снимки сохранятся.',
+      cachePolicyRange: '{field}: введите целое число от {min} до {max}.',
+      cachePolicyEntrySize: 'Размер одной записи не может превышать объём кэша источников ({max} МиБ).',
+      cacheLimit_maxSourceMiB: 'Объём кэша источников (МиБ)',
+      cacheLimit_maxSourceMiBHelp: 'Общий объём данных источников в L1. При заполнении кэша записи вытесняются, освобождая место для новых данных.',
+      cacheLimit_maxEntries: 'Максимум записей источников',
+      cacheLimit_maxEntriesHelp: 'Максимальное число записей в L1. Общий лимит версий вдвое больше этого значения.',
+      cacheLimit_maxEntryMiB: 'Размер одной записи источника (МиБ)',
+      cacheLimit_maxEntryMiBHelp: 'Запись источника не кэшируется, если её размер превышает этот лимит.',
+      cacheLimit_maxDependencies: 'Максимум зависимостей результата',
+      cacheLimit_maxDependenciesHelp: 'Результат отчёта с большим числом зависимостей не кэшируется.',
+      cacheLimit_maxResultMiB: 'Размер результата (МиБ)',
+      cacheLimit_maxResultMiBHelp: 'Результат отчёта не сохраняется в L2, если его размер превышает этот лимит.',
+      cacheUsageTitle: 'Redis / Кэш',
+      cacheUsageUnavailable: 'Статистика кэша недоступна.',
+      cacheUsageBytes: 'Данные источников L1 (МиБ)',
+      cacheUsageExact: 'Занято байт: {count}',
+      cacheUsageEntries: 'Записи L1',
+      cacheUsageVersions: 'Версии',
+      cacheUsageWarning: 'Заполнено не менее 80%',
+      cacheUsageCritical: 'Заполнено не менее 95%',
+      cacheUsageSources: 'Источники L1',
+      cacheUsageResults: 'Результаты L2',
+      cacheUsageRequests: 'Попадания: {hits}. Промахи: {misses}.',
+      cacheUsageEvictions: 'Вытеснения',
+      cacheUsageFailures: 'Отказы записи',
+      cacheUsageTotal: 'Накопительно',
+      cacheUsageHour: 'Последние 60 минут',
+      cacheUsageHourUnavailable: 'Статистика за последние 60 минут недоступна.',
+      cacheUsageHitRate: 'Доля попаданий: {rate}',
+      cacheUsageLru: 'Вытеснения по LRU',
+      cacheUsageExpired: 'Истечения TTL',
+      cacheUsageRemovals: 'Прочие вытеснения по квотам',
+      cacheUsageRebuilds: 'Пересборки',
+      cacheUsageReasons: 'Причины отказов записи источников и результатов',
+      cacheUsageNoFailures: 'Отказов записи нет.',
+      cacheFailure_capacity_entries: 'Лимит числа записей',
+      cacheFailure_capacity_bytes: 'Лимит объёма кэша',
+      cacheFailure_entry_too_large: 'Слишком большая запись источника',
+      cacheFailure_version_capacity: 'Лимит числа версий',
+      cacheFailure_version_unconfirmed: 'Версия не подтверждена',
+      cacheFailure_source_reference_limit: 'Лимит ссылок на источники',
+      cacheFailure_result_too_large: 'Слишком большой результат',
+      cacheFailure_redis_unavailable: 'Redis недоступен',
+      cacheFailure_expired: 'Срок действия записи истёк',
+      cacheFailure_unavailable: 'Кэш недоступен',
+      cacheFailure_other: 'Прочее',
+      cacheUsageTemplates: 'Топ-20 шаблонов по суммарному объёму сформированных результатов',
+      cacheUsageNoTemplates: 'Обращений за результатами шаблонов нет.',
+      cacheUsageTemplate: 'Шаблон / корень',
+      cacheUsageVolume: 'Объём',
+      cacheUsageUnits: 'Б КиБ МиБ ГиБ ТиБ ПиБ',
+      cacheUsageRuns: 'Обращения',
+      cacheUsageHits: 'Попадания',
+      cacheUsageMisses: 'Промахи',
       saveAssistantSettings: 'Сохранить настройки помощника',
       saveRuntimeCache: 'Сохранить настройки кэша',
       runtimeLimitsRows: 'Строки и постраничный вывод',
@@ -13336,7 +13514,7 @@ function dynamicPagesClientScript() {
       visualizationBaseStyle: 'Базовый стиль',
       visualizationRuntimeBehavior: 'Поведение при выполнении',
       visualizationCsvExport: 'Разрешить скачивание CSV',
-      visualizationCsvExportHelp: 'В CSV выгружаются все страницы таблицы с учётом текущего объекта, режима и сортировки. Поиск не учитывается.',
+      visualizationCsvExportHelp: 'В CSV выгружаются все страницы с учётом текущего объекта, режима и сортировки. При активных фильтрах или поиске можно скачать найденные строки или все строки.',
       visualizationTableHeader: 'Заголовок таблицы',
       visualizationSorting: 'Сортировка',
       visualizationSubtables: 'Подтаблицы',
@@ -13841,9 +14019,8 @@ function dynamicPagesClientScript() {
       runtimeReportBlocksUnavailable: 'Часть блоков отчёта недоступна.',
       runtimeRequestId: 'Идентификатор запроса',
       runtimeRefreshId: 'ID обновления',
-      runtimeCacheBuilt: 'Рассчитан заново',
-      runtimeCacheHit: 'Результат из кэша',
-      runtimeCacheJoined: 'Ожидание текущего построения',
+      runtimeCacheBuilt: 'Результат сформирован заново',
+      runtimeCacheJoined: 'Результат сформирован для нескольких одновременных запросов',
       runtimeSnapshotHit: 'Опубликованный снимок',
       runtimeSnapshotMiss: 'Опубликованная страница отсутствует',
       runtimeSnapshotPublished: 'Снимок опубликован',
@@ -13944,7 +14121,12 @@ function dynamicPagesClientScript() {
       largeTableRowsView: 'Строки',
       largeTableIncomplete: 'Таблица неполная: достигнуты лимиты выполнения.',
       downloadCsv: 'Скачать CSV',
-      downloadCsvHint: 'Скачать CSV со всех страниц в текущем порядке, без учёта поиска по строкам.',
+      downloadCsvHint: 'Скачать CSV со всех страниц в текущем порядке. Если задан поиск или фильтры, можно выбрать найденные или все строки.',
+      vfClose: 'Закрыть', vfList: 'Фильтры', vfClearAll: 'Сбросить все', vfColumn: 'Фильтр: {name}',
+      vfCounts: 'Показано {count} из {total}', vfContains: 'Содержит', vfFind: 'Поиск по значениям',
+      vfAll: 'Выбрать все', vfPrev: 'Предыдущие значения', vfNext: 'Следующие значения', vfReset: 'Сбросить', vfApply: 'Применить',
+      vfLoading: 'Загрузка значений…', vfEmpty: '(Пустые)', vfNone: 'Нет значений', vfFailed: 'Не удалось загрузить значения',
+      vfExcept: 'Кроме', vfCsvFiltered: 'По фильтрам и поиску', vfCsvAll: 'Все строки',
       downloadCsvFailed: 'Не удалось скачать CSV.',
       downloadCsvBusy: 'Подготовка CSV…',
       downloadCsvCancelled: 'Скачивание CSV отменено.',
@@ -13959,21 +14141,18 @@ function dynamicPagesClientScript() {
       largeTableKeyUnavailable: 'Выбранный объект недоступен. Откройте список и выберите объект.',
       selectorOwnerConflict: 'Параметр {parameter} может задавать только один селектор. Конфликтующие таблицы: {tables}.',
       runtimeAwaitingSelection: 'Выберите объект, чтобы загрузить результат.',
-      runtimeCacheGeneratedAt: 'Построено',
       runtimeCacheExpiresIn: 'Кэш истекает через {time}',
       runtimeCacheAge: 'Данные закэшированы {time} назад',
       runtimeCacheExpired: 'Срок действия кэша истёк',
-      runtimeCacheBackend: 'Хранилище',
       runtimeCacheConfiguredMode: 'Настройка шаблона',
       runtimeCacheResultMode: 'Кэш готового результата',
-      runtimeCacheResultStatus: 'Готовый результат',
-      runtimeCacheSources: 'Источники отчёта',
+      runtimeCacheResultStatus: 'Отчёт',
+      runtimeCacheDiagram: 'Диаграмма',
+      runtimeCacheDiagrams: 'Диаграммы',
+      runtimeCacheMixed: 'Таблицы и диаграммы',
       runtimeCacheReason: 'Почему',
-      runtimeCacheSharedResult: 'Общий кэш',
-      runtimeCachePrivateResult: 'Персональный кэш',
-      runtimeCacheDependencies: 'Зависимости: классов {classes}, доменов {domains}, справочников {lookups}',
-      runtimeCacheLookupConfirmed: 'Доступ к справочникам подтвержден: {confirmed} из {checks}',
-      runtimeCacheNoResult: 'Не используется',
+      runtimeCacheSharedResult: 'Общий кэш для пользователей с одинаковыми правами',
+      runtimeCachePrivateResult: 'Персональный кэш, только для вас',
       runtimeResultNotStored: 'Отчёт выполнен. Результат не сохранён в кэше.',
       runtimeTableNotStored: 'Таблица подготовлена. Результат не сохранён в кэше.',
       runtimeCacheReasonConfiguredPrivate: 'В шаблоне выбран персональный кэш.',
@@ -13984,11 +14163,13 @@ function dynamicPagesClientScript() {
       runtimeCacheReasonRelationRecheck: 'Связи перечитываются под текущей сессией; готовый отчёт не переиспользуется.',
       runtimeCacheReasonSourceRestriction: 'Для проверки доступа к кэшу результата нужна выборка без фильтра, которую шаблон запрещает.',
       runtimeCacheReasonAccess: 'Не удалось подтвердить доступ к данным из кэша результата.',
-      runtimeCacheIssue_missing_read: 'CMDBuild не передал _can_read',
-      runtimeCacheIssue_invalid_read: 'CMDBuild передал некорректное значение _can_read',
-      runtimeCacheIssue_missing_active: 'CMDBuild не передал active',
-      runtimeCacheIssue_invalid_active: 'CMDBuild передал некорректное значение active',
-      runtimeCacheIssue_invalid_permissions: 'CMDBuild передал некорректный объект permissions',
+      runtimeCacheIssue_missing_read: 'CMDBuild не подтвердил право на чтение',
+      runtimeCacheIssue_domain_sample_missing: 'Пока нет контрольной связи для проверки доступа. Если отчёт найдёт подходящую связь, при следующем запуске сервер проверит её перед обращением к общему кэшу.',
+      runtimeCacheIssue_domain_sample_unconfirmed: 'Не удалось подтвердить доступ к контрольной связи. Сервер прочитал данные без общего кэша.',
+      runtimeCacheIssue_invalid_read: 'CMDBuild передал некорректные сведения о праве на чтение',
+      runtimeCacheIssue_missing_active: 'CMDBuild не подтвердил, активен ли этот объект',
+      runtimeCacheIssue_invalid_active: 'CMDBuild передал некорректные сведения об активности',
+      runtimeCacheIssue_invalid_permissions: 'CMDBuild передал некорректные сведения о правах доступа',
       runtimeCacheIssue_domain_root_missing: 'Корневой класс не найден в каталоге CMDBuild',
       runtimeCacheIssue_domain_target_missing: 'Целевой класс не найден в каталоге CMDBuild',
       runtimeCacheIssue_domain_inheritance_unconfirmed: 'Не удалось подтвердить наследование классов для этого домена',
@@ -13999,17 +14180,11 @@ function dynamicPagesClientScript() {
       runtimeCachePaged: 'Страницы берутся из подготовленной таблицы без повторного чтения карточек. При открытии отчёта таблица может быть загружена из кэша.',
       pageCacheRows: 'Таблица',
       pageCacheOptions: 'Варианты',
-      pageCacheSources: 'Исходные данные',
-      pageCacheRowCount: 'Строк: {count}',
-      pageCacheBytes: 'Байт: {count}',
       pageCache_unknown: 'Состояние кэша не получено',
-      pageCache_bypass: 'Кэш не использовался',
+      pageCache_bypass: 'Результат не сохранён в кэше',
       pageCache_hit: 'Загружено из кэша',
-      pageCache_built: 'Рассчитано заново и сохранено в кэше',
-      pageCache_miss: 'Прочитано заново и сохранено в кэше',
+      pageCache_built: 'Результат сформирован заново и сохранён в кэше',
       pageCache_view: 'Из подготовленной таблицы',
-      pageCache_not_read: 'Повторного чтения не было',
-      pageCache_mixed: 'Источники использовали разные режимы кэша',
       pageCache_disabled: 'Кэширование отключено',
       pageCache_access: 'Не подтверждены условия общего доступа к кэшу',
       pageCache_active_tenant_unconfirmed: 'Не удалось подтвердить текущую организацию',
@@ -14024,19 +14199,36 @@ function dynamicPagesClientScript() {
       pageCache_lookup_policy_disabled: 'Проверка по классам отключена',
       pageCache_fields_unconfirmed: 'Не удалось подтвердить доступ к необходимым полям',
       pageCache_unsupported_mode: 'Выбранный режим не поддерживает кэширование',
-      pageCache_unsupported_plan: 'Для операций отчёта не удалось проверить все зависимости кэша',
-      pageCache_unavailable: 'Кэш недоступен или запись не подтверждена',
-      pageCache_size: 'Таблица превышает допустимый размер записи в кэше',
+      pageCache_unsupported_plan: 'Некоторые операции отчёта не поддерживают кэширование',
+      pageCache_unavailable: 'При сохранении результата произошла неизвестная ошибка',
+      pageCache_size: 'Размер результата превышает лимит кэша',
       pageCache_incomplete: 'Неполный результат нельзя сохранить в кэше',
       pageCache_source_only: 'Кэширование предусмотрено только для исходных данных',
       pageCache_composed: 'Вызванные отчёты кэшируют результаты отдельно',
-      pageCache_result_only: 'Кэширование настроено для результата, а не отдельных источников',
-      pageCache_no_source: 'Отдельный кэш источников не применялся',
       pageCache_source_restriction_policy: 'Кэш пропущен из-за ограничений источника',
       pageCache_row_budget: 'Превышен лимит строк кэша источника',
       pageCache_incomplete_source: 'Источник прочитан не полностью',
-      pageCache_not_stored: 'Исходные данные не сохранены',
-      runtimeCacheKey: 'Ключ кэша',
+      pageCache_capacity_entries: 'Достигнут предел количества записей источников',
+      sourceCacheHit: 'Исходные данные получены из кэша',
+      sourceCacheMiss: 'Исходные данные сохранены в кэш',
+      sourceCacheMixed: 'Часть исходных данных получена из кэша, часть прочитана заново',
+      sourceCacheEviction: 'Место в кэше освобождено автоматически',
+      sourceCacheRefused: 'Исходные данные сохранены в кэш не полностью',
+      sourceCacheNoSpace: 'Не удалось освободить достаточно места в кэше',
+      pageCache_capacity_bytes: 'Заполнен кэш источников',
+      pageCache_entry_too_large: 'Превышен размер одной записи источника',
+      pageCache_result_too_large: 'Превышен размер готового результата',
+      pageCache_version_capacity: 'Достигнут лимит сохранённых версий данных',
+      pageCache_source_reference_limit: 'Превышено допустимое число источников данных для одного результата',
+      pageCache_expired: 'Срок действия кэша истёк во время выполнения',
+      pageCache_redis_unavailable: 'Redis недоступен. Данные получены заново.',
+      pageCache_policy_changed: 'Настройки кэша изменились во время расчёта. Для сохранения данных в кэше запустите отчёт ещё раз.',
+      pageCache_visibility_unconfirmed: 'Не подтверждена видимость полей источника',
+      pageCacheActual: 'Фактически: {value}',
+      pageCacheLimit: 'Лимит: {value}',
+      pageCacheBytes: '{value} Б',
+      pageCacheMiB: '{value} МиБ',
+      pageCacheAdministrator: 'Для изменения ограничения обратитесь к администратору.',
       runtimeCacheManualDisabled: 'Ручное обновление отключено',
       d2DownloadSource: 'Скачать D2 source',
       d2RendererUnavailable: 'D2 renderer недоступен; показана fallback-диаграмма. D2 source по-прежнему доступен для скачивания.',
@@ -14332,7 +14524,7 @@ function dynamicPagesClientScript() {
     return state.runtimeSettingsDraft;
   }
 
-  var runtimeSettingsContainers = '#cmdp-runtime-settings, #cmdp-general-settings, #cmdp-assistant-settings, #cmdp-assistant-debug-policy';
+  var runtimeSettingsContainers = '#cmdp-runtime-settings [data-report-limit-controls], #cmdp-general-settings, #cmdp-assistant-settings, #cmdp-assistant-debug-policy';
 
   function runtimeSettingsFields(selector) {
     return document.querySelectorAll(':is(' + runtimeSettingsContainers + ') ' + selector);
@@ -15185,7 +15377,7 @@ function dynamicPagesClientScript() {
         throw error;
       });
     };
-    if (method === 'GET') return execute(0);
+    if (method === 'GET' || options.publicTableRead) return execute(0);
     return getCsrfToken(deadlineAt, requestContext, options.signal).then(function (token) {
       fetchOptions.headers['X-CMDBDynamicPages-CSRF'] = token;
       return execute(0);
@@ -22331,6 +22523,225 @@ function dynamicPagesClientScript() {
     ].join('');
   }
 
+  var cacheLimitFields = [
+    ['maxSourceMiB', 'cmdp-cache-max-source-mib', 16, 4096],
+    ['maxEntries', 'cmdp-cache-max-entries', 100, 500000],
+    ['maxEntryMiB', 'cmdp-cache-max-entry-mib', 1, 256],
+    ['maxDependencies', 'cmdp-cache-max-dependencies', 100, 100000],
+    ['maxResultMiB', 'cmdp-cache-max-result-mib', 1, 512]
+  ];
+  var cacheViews = {};
+
+  function renderCachePanel(diagnostics) {
+    if (!canBootstrapSchema()) return '';
+    return '<section class="settings-block" aria-labelledby="cmdp-cache-heading"><h3 id="cmdp-cache-heading">' +
+      escapeHtml(t(diagnostics ? 'cacheUsageTitle' : 'cachePolicyTitle')) + '</h3>' +
+      '<div id="cmdp-cache-policy" class="form"></div></section>';
+  }
+
+  function validCacheCount(count) {
+    return Number.isSafeInteger(count) && count >= 0;
+  }
+
+  function renderCacheTemplates(templates, sort, format) {
+    if (!Array.isArray(templates)) return '<span class="muted">' + escapeHtml(t('noData')) + '</span>';
+    if (!templates.length) return '<span class="muted">' + escapeHtml(t('cacheUsageNoTemplates')) + '</span>';
+    // Rank by generated bytes before sorting within the selected top 20.
+    var rows = templates.filter(function (row) {
+      return typeof row?.templateCode === 'string' && typeof row.root === 'string' &&
+        [row.bytes, row.writeFailures, row.runs, row.hits, row.misses].every(validCacheCount);
+    }).sort(function (a, b) { return b.bytes - a.bytes; }).slice(0, 20);
+    if (!rows.length) return '<span class="muted">' + escapeHtml(t('noData')) + '</span>';
+    rows.sort(function (a, b) {
+      return (sort.ascending ? 1 : -1) * (a[sort.key] - b[sort.key]);
+    });
+    var units = t('cacheUsageUnits').split(' ');
+    function size(bytes) {
+      var unit = 0;
+      while (bytes >= 1024 && unit < units.length - 1) {
+        bytes /= 1024;
+        unit++;
+      }
+      return format.format(bytes) + ' ' + units[unit];
+    }
+    function header(key, label) {
+      var direction = sort.ascending ? 'ascending' : 'descending';
+      var ariaSort = key === sort.key ? ' aria-sort="' + direction + '"' : '';
+      return '<th scope="col"' + ariaSort + '><button type="button" class="table-sort" data-action="sort-cache-templates" data-column="' +
+        key + '">' + escapeHtml(t(label)) + '<span class="template-sort-indicator" aria-hidden="true">' +
+        (key !== sort.key ? '&#8597;' : sort.ascending ? '&#8593;' : '&#8595;') + '</span></button></th>';
+    }
+    var counts = [['runs', 'cacheUsageRuns'], ['hits', 'cacheUsageHits'], ['misses', 'cacheUsageMisses']];
+    return '<table class="compact" id="cmdp-cache-templates" aria-labelledby="cmdp-cache-templates-heading">' +
+      '<thead><tr><th scope="col">' + escapeHtml(t('cacheUsageTemplate')) + '</th>' +
+      header('bytes', 'cacheUsageVolume') + header('writeFailures', 'cacheUsageFailures') +
+      counts.map(function ([, label]) { return '<th scope="col">' + escapeHtml(t(label)) + '</th>'; }).join('') +
+      '</tr></thead><tbody>' + rows.map(function (row) {
+        return '<tr><td><strong>' + escapeHtml(row.templateCode) + '</strong><br><span class="muted">' + escapeHtml(row.root) +
+          '</span></td><td title="' + escapeHtml(format.format(row.bytes) + ' ' + units[0]) + '">' + escapeHtml(size(row.bytes)) +
+          '</td><td>' + format.format(row.writeFailures) + '</td>' + counts.map(function ([key, label]) {
+            return '<td data-label="' + escapeHtml(t(label)) + '">' + format.format(row[key]) + '</td>';
+          }).join('') + '</tr>';
+      }).join('') + '</tbody></table>';
+  }
+
+  function sortCacheTemplates(key) {
+    var view = cacheViews.diagnostics;
+    if (!view || view !== cacheViews.active || !canBootstrapSchema() || view.busy ||
+        !['bytes', 'writeFailures'].includes(key) || !document.getElementById('cmdp-cache-templates')) return;
+    view.sort = { key: key, ascending: view.sort.key === key && !view.sort.ascending };
+    updateCachePanel(view);
+    document.querySelector('#cmdp-cache-templates [data-column="' + key + '"]')?.focus({ preventScroll: true });
+  }
+
+  function renderCacheFailures(hour, format) {
+    var reasons = ['capacity_entries', 'capacity_bytes', 'entry_too_large', 'version_capacity', 'version_unconfirmed',
+      'source_reference_limit', 'result_too_large', 'redis_unavailable', 'expired', 'unavailable', 'other'];
+    var items = reasons.filter(function (reason) {
+      var count = hour.failures?.[reason];
+      return validCacheCount(count) && count > 0;
+    }).map(function (reason) {
+      return renderKpi(t('cacheFailure_' + reason), format.format(hour.failures[reason]));
+    });
+    return items.length ? '<div class="kpis">' + items.join('') + '</div>' :
+      '<span class="muted">' + escapeHtml(t(hour.writeFailures === 0 ? 'cacheUsageNoFailures' : 'noData')) + '</span>';
+  }
+
+  function renderCacheUsage(limits, stats, sort) {
+    var counters = ['bytes', 'entries', 'versions', 'evictions', 'writeFailures'];
+    if (!counters.every(function (key) { return validCacheCount(stats?.[key]); })) {
+      return '<p class="notice warning" role="status">' + escapeHtml(t('cacheUsageUnavailable')) + '</p>';
+    }
+    var format = new Intl.NumberFormat(state.language, { maximumFractionDigits: 2 });
+    function usage(key, label, maximum, unit) {
+      var used = stats[key];
+      var percent = Math.floor(used * 1000 / maximum) / 10;
+      var warning = percent >= 95 ? 'cacheUsageCritical' : percent >= 80 ? 'cacheUsageWarning' : '';
+      var amount = used && used / unit < 0.01 ? '<' + format.format(0.01) : format.format(used / unit);
+      var share = used && !percent ? '<' + format.format(0.1) : format.format(percent);
+      return '<div class="setting-field" data-cache-usage="' + key + '">' +
+        '<label for="cmdp-cache-usage-' + key + '">' + escapeHtml(t(label)) + '</label>' +
+        '<strong>' + escapeHtml(amount + ' / ' + format.format(maximum / unit) + ' (' + share + '%)') + '</strong>' +
+        '<progress id="cmdp-cache-usage-' + key + '" value="' + used + '" max="' + maximum + '"></progress>' +
+        (used % unit ? '<span class="muted">' + escapeHtml(t('cacheUsageExact', { count: format.format(used) })) + '</span>' : '') +
+        (warning ? '<span class="notice ' + (percent >= 95 ? 'error' : 'warning') + '" role="status">' +
+          escapeHtml(t(warning)) + '</span>' : '') + '</div>';
+    }
+    function requests(label, hits, misses) {
+      if (![hits, misses].every(validCacheCount)) return renderKpi(t(label), t('noData'));
+      var rate = hits + misses ? format.format(100 * hits / (hits + misses)) + '%' : '—';
+      return '<div class="kpi"><span>' + escapeHtml(t(label)) + '</span><strong>' +
+        escapeHtml(t('cacheUsageHitRate', { rate: rate })) + '</strong><span>' +
+        escapeHtml(t('cacheUsageRequests', { hits: format.format(hits), misses: format.format(misses) })) + '</span></div>';
+    }
+    function summary(period, hourly) {
+      return '<div class="visual-grid" data-cache-period="' + (hourly ? 'hour' : 'total') + '">' +
+        requests('cacheUsageSources', period.hits, period.misses) +
+        requests('cacheUsageResults', period.resultHits, period.resultMisses) +
+        renderKpi(t(hourly ? 'cacheUsageLru' : 'cacheUsageEvictions'), format.format(period.evictions)) +
+        renderKpi(t('cacheUsageFailures'), format.format(period.writeFailures)) + '</div>';
+    }
+    var mib = 1024 * 1024;
+    var current = '<div class="visual-grid">' +
+      usage('bytes', 'cacheUsageBytes', limits.maxSourceMiB * mib, mib) +
+      usage('entries', 'cacheUsageEntries', limits.maxEntries, 1) +
+      usage('versions', 'cacheUsageVersions', 2 * limits.maxEntries, 1) +
+      '</div><h4>' + escapeHtml(t('cacheUsageTotal')) + '</h4>' + summary(stats, false);
+    var hour = stats.hour;
+    if (hour?.minutes !== 60 || ![hour.evictions, hour.expired, hour.removals, hour.rebuilds, hour.writeFailures].every(validCacheCount)) {
+      return current + '<span class="muted" role="status">' + escapeHtml(t('cacheUsageHourUnavailable')) + '</span>';
+    }
+    return current + '<h4>' + escapeHtml(t('cacheUsageHour')) + '</h4>' + summary(hour, true) +
+      '<div class="kpis">' + renderKpi(t('cacheUsageExpired'), format.format(hour.expired)) +
+      renderKpi(t('cacheUsageRemovals'), format.format(hour.removals)) +
+      renderKpi(t('cacheUsageRebuilds'), format.format(hour.rebuilds)) + '</div>' +
+      '<h4>' + escapeHtml(t('cacheUsageReasons')) + '</h4>' + renderCacheFailures(hour, format) +
+      '<h4 id="cmdp-cache-templates-heading">' + escapeHtml(t('cacheUsageTemplates')) + '</h4>' +
+      renderCacheTemplates(hour.templates, sort, format);
+  }
+
+  function renderCacheSettings(view) {
+    function field([key, id, min, max]) {
+      var label = 'cacheLimit_' + key;
+      return renderNumberSetting(id, label, label + 'Help', view.draft?.[key] ?? view.limits[key], {
+        min: min, max: max, readonly: view.busy, positionedHelp: true,
+        help: t(label + 'Help') + ' (' + min + '–' + max + ')'
+      });
+    }
+    return '<p class="muted">' + escapeHtml(t('cachePolicyScope')) + '</p>' +
+      '<div class="visual-grid">' + cacheLimitFields.slice(0, 2).map(field).join('') + '</div>' +
+      '<details class="help-details" id="cmdp-cache-advanced"' + (view.advanced ? ' open' : '') + '>' +
+      '<summary aria-controls="cmdp-cache-extra" aria-expanded="' + Boolean(view.advanced) + '">' +
+      escapeHtml(t('cachePolicyAdvanced')) + '</summary><div class="visual-grid" id="cmdp-cache-extra">' +
+      cacheLimitFields.slice(2).map(field).join('') + '</div></details>';
+  }
+
+  function updateCacheActions(view) {
+    var actions = document.getElementById('cmdp-cache-actions');
+    if (!actions || cacheViews.active !== view) return;
+    var editor = view === cacheViews.settings;
+    var params = view.invalid && { field: t('cacheLimit_' + view.invalid.key), min: view.invalid.min, max: view.invalid.max };
+    var message = view.error ? t(view.error, params) : view.busy ? t(view.busy) :
+      view.draft ? t('draftUnsaved') : view.syncPending ? t('cachePolicySyncPending') : view.saved ? t('cachePolicySaved') : '';
+    var reload = !editor || !view.limits || view.conflict || view.syncPending || view.error === 'cachePolicySaveFailed' || view.error === 'cachePolicyLoadFailed';
+    var statusClass = view.error ? 'notice error' : view.syncPending ? 'notice warning' : view.saved ? 'notice ok' : 'muted';
+    actions.innerHTML = (editor && view.limits ? renderActionButton('save-cache-settings', t('cachePolicySave'), {
+      type: 'button', primary: true, disabled: view.busy || !view.draft || view.conflict
+    }) : '') +
+      (!view.busy && reload
+        ? renderActionButton('reload-cache-settings', t(editor ? 'cachePolicyReload' : 'refresh'), { type: 'button' }) : '') +
+      (message ? '<span id="cmdp-cache-status" class="' + statusClass + '" role="' + (view.error ? 'alert' : 'status') + '">' + escapeHtml(message) + '</span>' : '');
+    if (view.invalid) {
+      var invalid = document.getElementById(view.invalid.id);
+      invalid.setAttribute('aria-invalid', 'true');
+      invalid.setAttribute('aria-errormessage', 'cmdp-cache-status');
+    }
+  }
+
+  function updateCachePanel(view) {
+    var panel = document.getElementById('cmdp-cache-policy');
+    if (!panel || cacheViews.active !== view || !canBootstrapSchema()) return;
+    var editor = view === cacheViews.settings;
+    panel.innerHTML = (view.limits ? (editor ? renderCacheSettings(view) : renderCacheUsage(view.limits, view.stats, view.sort)) : '') +
+      '<div id="cmdp-cache-actions" class="toolbar"></div>';
+    updateCacheActions(view);
+    var advanced = panel.querySelector('details');
+    if (!advanced) return;
+    advanced.ontoggle = function () {
+      if (!advanced.isConnected) return;
+      view.advanced = advanced.open;
+      advanced.querySelector('summary').setAttribute('aria-expanded', String(advanced.open));
+    };
+    panel.oninput = function () {
+      if (view.invalid) {
+        var invalid = document.getElementById(view.invalid.id);
+        invalid.removeAttribute('aria-invalid');
+        invalid.removeAttribute('aria-errormessage');
+        view.invalid = null;
+      }
+      var values = {};
+      cacheLimitFields.forEach(function ([key, id]) { values[key] = document.getElementById(id).value; });
+      view.draft = cacheLimitFields.some(function ([key]) { return values[key] !== String(view.limits[key]); }) ? values : null;
+      view.saved = false;
+      if (!view.conflict) view.error = '';
+      updateCacheActions(view);
+    };
+  }
+
+  function mountCachePanel() {
+    // A cache revision belongs to the administrator session, never to a root's runtime settings.
+    var owner = state.sessionIdentity || state.session;
+    if (cacheViews.owner !== owner || !canBootstrapSchema()) {
+      cacheViews = { owner: owner, settings: {}, diagnostics: { sort: { key: 'bytes', ascending: false } } };
+    }
+    var view = document.getElementById('cmdp-cache-policy') && cacheViews[state.designerSection];
+    var opening = cacheViews.active !== view;
+    cacheViews.active = view;
+    if (!view) return;
+    if (opening && !view.busy && !view.draft) requestCachePolicy(view);
+    else updateCachePanel(view);
+  }
+
   function renderRuntimeSettings(config) {
     config = config || { runtimeConfig: defaultRuntimeConfig(), exists: false };
     var runtimeConfig = normalizeRuntimeConfigForEditor(config.runtimeConfig || defaultRuntimeConfig());
@@ -22344,6 +22755,7 @@ function dynamicPagesClientScript() {
       state.config ? renderExecutionLimitFields(executionLimits, !canBootstrapSchema()) :
         '<p class="notice warning" role="status">' + escapeHtml(t('runtimeExecutionSettingsUnavailable')) + '</p>',
       '</div>',
+      renderCachePanel(false),
       '</section>'
     ].join('');
   }
@@ -23252,6 +23664,7 @@ function dynamicPagesClientScript() {
       renderActionLink('/cmdbuild/custom-api/logging/status', 'Logging', { blank: true }) +
       renderActionLink('/health/ready', 'Readiness', { blank: true }) +
       renderActionLink('/health/redis', 'Redis health', { blank: true }) + '</div>',
+      renderCachePanel(true),
       assistantDiagnosticsUi.render(renderAssistantDiagnosticsPolicyFields(config.runtimeConfig?.assistant)),
       '</section>'
     ].join('');
@@ -23539,6 +23952,7 @@ function dynamicPagesClientScript() {
     updateManualDraftStatus();
     app.querySelectorAll('[data-cmdp-model-view]').forEach(function (view) { initializeCmdbModelView(view); });
     restoreRuntimeSettingsFields();
+    mountCachePanel();
     syncViewComposerColumnOrderControls();
     var structureViewportSnapshot = state.diagramImportStructureViewportRestoreSnapshot || state.diagramImportStructureViewport;
     hydrateVisualizationRowGroupOptions(app);
@@ -30221,24 +30635,25 @@ function dynamicPagesClientScript() {
   }
 
   function formatRuntimeDuration(ms) {
-    var total = Math.max(0, Math.ceil(Number(ms || 0) / 1000));
-    var minutes = Math.floor(total / 60);
-    var seconds = total % 60;
-    if (minutes > 0) return String(minutes) + ':' + String(seconds).padStart(2, '0');
-    return String(seconds) + 's';
+    return formatCacheTime(ms, Math.ceil);
   }
 
-  function runtimeCacheStatusLabel(cache) {
-    if (!cache) return '';
-    if (cache.resultStatus) return cacheEvidenceText(cache.resultStatus);
-    if (cache.status === 'hit') return t('runtimeCacheHit');
-    if (cache.status === 'built' || cache.status === 'disabled') return cacheEvidenceText(cache.status);
-    if (cache.status === 'joined') return t('runtimeCacheJoined');
-    if (cache.status === 'snapshot-hit') return t('runtimeSnapshotHit');
-    if (cache.status === 'snapshot-miss') return t('runtimeSnapshotMiss');
-    if (cache.status === 'snapshot-published') return t('runtimeSnapshotPublished');
-    if (['miss', 'bypass', 'refresh', 'force-refresh'].includes(cache.status)) return t('runtimeCacheBuilt');
-    return '';
+  function runtimeResultStatus(cache) {
+    if (cache.resultStatus) return cache.resultStatus;
+    if (['refresh', 'force-refresh'].includes(cache.status) &&
+        (cache.scope === 'disabled' || cache.scopeMode === 'disabled' || cache.enabled === false)) return 'bypass';
+    return cache.status;
+  }
+
+  function runtimeCacheStatusLabel(status) {
+    if (status === 'miss' || status === 'built') return t('pageCache_built');
+    if (['hit', 'view', 'bypass', 'disabled'].includes(status)) return t('pageCache_' + status);
+    if (status === 'joined') return t('runtimeCacheJoined');
+    if (status === 'snapshot-hit') return t('runtimeSnapshotHit');
+    if (status === 'snapshot-miss') return t('runtimeSnapshotMiss');
+    if (status === 'snapshot-published') return t('runtimeSnapshotPublished');
+    if (status === 'refresh' || status === 'force-refresh') return t('runtimeCacheBuilt');
+    return t('pageCache_unknown');
   }
 
   function formatCacheTime(ms, round) {
@@ -30265,12 +30680,13 @@ function dynamicPagesClientScript() {
       ? t('runtimeCacheAge', { time: formatCacheTime(now - createdMs, Math.floor) }) : '';
   }
 
-  function runtimeSourceTiming(createdAt, expiresAt, now) {
+  function runtimeCacheTiming(createdAt, expiresAt, now) {
     return [runtimeCacheAgeText(Date.parse(createdAt || ''), now),
       runtimeCacheExpiryText(Date.parse(expiresAt || ''), now)].filter(Boolean).join('. ');
   }
 
   function cacheEvidenceKey(value) {
+    if (typeof value !== 'string' || ['hit', 'built', 'view', 'bypass'].includes(value)) return 'pageCache_unknown';
     if (['aggregate_fields_unconfirmed', 'display_fields_unconfirmed', 'field_path_unconfirmed', 'structural_field_unconfirmed'].includes(value)) {
       return 'pageCache_fields_unconfirmed';
     }
@@ -30278,17 +30694,7 @@ function dynamicPagesClientScript() {
     return Object.hasOwn(I18N.en, key) ? key : 'pageCache_unknown';
   }
 
-  function cacheEvidenceText(status, reason) {
-    function label(value) {
-      return t(cacheEvidenceKey(value));
-    }
-    return [label(status), reason && reason !== status ? label(reason) : ''].filter(Boolean).join('. ');
-  }
-
   function runtimeCacheScopeLabel(info) {
-    if (info.scope === 'disabled' || info.scopeMode === 'disabled' || ['bypass', 'disabled'].includes(info.resultStatus || info.status)) {
-      return t('runtimeCacheNoResult');
-    }
     if (info.scope === 'endpoint') return t('runtimeCacheSharedResult');
     if (info.scope === 'per-user') return t('runtimeCachePrivateResult');
     if (!info.scope && info.scopeMode === 'privateUser') return t('runtimeCachePrivateResult');
@@ -30350,97 +30756,121 @@ function dynamicPagesClientScript() {
     return (endpoint && runtimeCacheAccessIssueText(issue, configuredMode)) || t('pageCache_domain_endpoints_unconfirmed');
   }
 
-  function runtimeCacheResultReason(info, configuredMode) {
-    var status = info.resultStatus || info.status;
-    if (info.reason === 'domain_endpoints_unconfirmed') {
-      return status === 'bypass' ? runtimeDomainIssueText(info, configuredMode) : '';
+  function runtimeCacheLimitText(limit, bytes) {
+    function known(value) { return Number.isSafeInteger(value) && value >= 0; }
+    var values = [limit?.observed, limit?.limit].filter(known);
+    // Keep exact bytes when rounding would hide the difference at the boundary.
+    var mib = bytes && values.every(function (value) { return value >= 1048576; }) &&
+      (values.length < 2 || (values[0] / 1048576).toFixed(2) !== (values[1] / 1048576).toFixed(2));
+    function amount(label, value) {
+      if (!known(value)) return '';
+      var text = (mib ? value / 1048576 : value).toLocaleString(state.language, { maximumFractionDigits: 2 });
+      return t(label, { value: bytes ? t(mib ? 'pageCacheMiB' : 'pageCacheBytes', { value: text }) : text });
     }
-    if (info.reason === 'metadata_permission_unconfirmed' || (!info.reason && info.accessIssue)) {
-      if (status !== 'bypass') return '';
-      return runtimeCacheAccessIssueText(info.accessIssue, configuredMode) || t('pageCache_metadata_permission_unconfirmed');
-    }
-    if (!info.reason || info.reason === status) return '';
-    var key = cacheEvidenceKey(info.reason);
-    return key === 'pageCache_unknown' ? '' : t(key);
+    return [amount('pageCacheActual', limit?.observed), amount('pageCacheLimit', limit?.limit),
+      t('pageCacheAdministrator')].filter(Boolean).join('. ');
   }
 
-  function runtimeCacheVolume(info) {
-    var volume = [];
-    if (Number.isSafeInteger(info.rows) && info.rows >= 0) volume.push(t('pageCacheRowCount', { count: info.rows.toLocaleString(state.language) }));
-    if (Number.isSafeInteger(info.bytes) && info.bytes >= 0) volume.push(t('pageCacheBytes', { count: info.bytes.toLocaleString(state.language) }));
-    return volume.join('. ');
+  function runtimeCacheResultReason(info, status, configuredMode) {
+    var reason = info.reason;
+    if (status === 'bypass') {
+      if (reason === 'domain_endpoints_unconfirmed') return runtimeDomainIssueText(info, configuredMode);
+      if (reason === 'metadata_permission_unconfirmed' || (!reason && info.accessIssue)) {
+        return runtimeCacheAccessIssueText(info.accessIssue, configuredMode) || t('pageCache_metadata_permission_unconfirmed');
+      }
+      // Source writes can fail independently. Only the result reason identifies the applicable limit.
+      var resultSize = reason === 'result_too_large' || reason === 'size';
+      if (resultSize || ['row_budget', 'capacity_entries', 'capacity_bytes', 'entry_too_large',
+          'version_capacity', 'source_reference_limit'].includes(reason)) {
+        var bytes = resultSize || reason === 'entry_too_large' || reason === 'capacity_bytes';
+        return t(cacheEvidenceKey(reason)) + '. ' + runtimeCacheLimitText(resultSize ? info.resultLimit : info.sourceLimit, bytes);
+      }
+    } else if (!['explicit_user_scope', 'lookup_policy_disabled'].includes(reason) &&
+        !(status === 'view' && ['lookup_access_unconfirmed', 'lookup_incomplete', 'lookup_supplied_unverified'].includes(reason))) {
+      reason = '';
+    }
+    var key = reason && reason !== status && cacheEvidenceKey(reason);
+    if (key && key !== 'pageCache_unknown') return t(key);
+    var scopeReason = { configured_private: 'runtimeCacheReasonConfiguredPrivate', relation_visibility: 'runtimeCacheReasonRelation',
+      shared_source_scope: 'runtimeCacheReasonSharedSource', visibility_unconfirmed: 'runtimeCacheReasonVisibility',
+      verified_class_access: 'runtimeCacheReasonVerifiedClassAccess',
+      relation_visibility_recheck: 'runtimeCacheReasonRelationRecheck', source_restriction_policy: 'runtimeCacheReasonSourceRestriction',
+      access_probe_unconfirmed: 'runtimeCacheReasonAccess' }[reason || info.resultScopeReason];
+    if (typeof scopeReason === 'string' && !(status === 'bypass' && scopeReason === 'runtimeCacheReasonVerifiedClassAccess')) return t(scopeReason);
+    return status === 'bypass' ? t('pageCache_unavailable') : '';
   }
 
-  function runtimeCacheDependencies(info) {
-    if (['lookup_access_unconfirmed', 'lookup_incomplete', 'lookup_supplied_unverified'].includes(info.reason)) return '';
-    var counts = info.dependencies;
-    if (!counts || ![counts.classes, counts.domains, counts.lookups].every(function (count) {
-      return Number.isSafeInteger(count) && count >= 0;
-    })) return '';
-    var dependencies = t('runtimeCacheDependencies', {
-      classes: counts.classes.toLocaleString(state.language),
-      domains: counts.domains.toLocaleString(state.language),
-      lookups: counts.lookups.toLocaleString(state.language)
-    });
-    // Dependencies describe the result. Only probes on this request confirm access.
-    if (!counts.lookups || ['bypass', 'disabled'].includes(info.resultStatus || info.status) ||
-        !Number.isSafeInteger(info.lookupChecks) || info.lookupChecks <= 0 ||
-        info.lookupConfirmed !== info.lookupChecks) return dependencies;
-    return dependencies + '. ' + t('runtimeCacheLookupConfirmed', {
-      confirmed: info.lookupConfirmed.toLocaleString(state.language),
-      checks: info.lookupChecks.toLocaleString(state.language)
-    });
+  function runtimeSourceCacheText(info, status) {
+    if (status === 'hit' || info.status === 'view' || !info.sourceStatus || info.sourceStatus === 'not_read') return '';
+    var reason = info.sourceReason;
+    if (reason && reason === info.reason) return '';
+    if (['capacity_entries', 'capacity_bytes', 'entry_too_large', 'version_capacity', 'source_reference_limit'].includes(reason)) {
+      var description = reason === 'capacity_entries' || reason === 'capacity_bytes'
+        ? t('sourceCacheNoSpace') : t(cacheEvidenceKey(reason));
+      return t('sourceCacheRefused') + ': ' + description + '. ' +
+        runtimeCacheLimitText(info.sourceLimit, reason === 'capacity_bytes' || reason === 'entry_too_large');
+    }
+    if (reason === 'redis_unavailable') return t('sourceCacheRefused') + ': ' + t('pageCache_redis_unavailable');
+    var label = { hit: 'sourceCacheHit', miss: 'sourceCacheMiss', mixed: 'sourceCacheMixed' }[info.sourceStatus];
+    return label ? t(label) + (info.sourcesEvicted > 0 ? '. ' + t('sourceCacheEviction') : '') : '';
   }
+
+  function runtimeCacheDetails(info, configuredMode, tableCache) {
+    var status = runtimeResultStatus(info);
+    var view = info.status === 'view';
+    var stored = ['hit', 'built', 'miss'].includes(status) || ((!status || status === 'view') && Boolean(tableCache));
+    var created = tableCache?.createdAt || info.createdAt || info.generatedAt;
+    var expires = tableCache?.expiresAt || info.expiresAt;
+    var validDates = stored && Date.parse(expires || '') > Date.parse(created || '');
+    var label = runtimeCacheStatusLabel(status);
+    if (view) label = t('pageCache_view') + (status === 'bypass' || status === 'disabled' ? '. ' + label : '');
+    return {
+      label: label,
+      scope: status === 'bypass' || status === 'disabled' || view && !stored ? '' : runtimeCacheScopeLabel(info),
+      reason: runtimeCacheResultReason(info, status, configuredMode),
+      source: runtimeSourceCacheText(info, status),
+      created: validDates ? created : '', expires: validDates ? expires : ''
+    };
+  }
+
+  // A selector response covers only the blocks it replaced, not the whole report.
+  var viewerBlockCache = new WeakMap();
 
   function updatePagedRuntimeCacheTiming(now) {
     var container = document.querySelector('[data-runtime-table-cache-timing]');
     if (!container) return;
     var tables = runtimeLargeTables || [];
-    // A failed page can leave the previous grid visible. Its cache evidence
-    // does not describe the failed request or an in-flight retry.
-    function currentPage(item) {
-      if (item.awaitingSelection || item.retry[item.page ? 'rows' : 'options']) return null;
-      return item.page || item.options;
+    var statuses = [];
+    var timings = [];
+    function add(prefix, info, configuredMode, tableCache) {
+      var details = runtimeCacheDetails(info, info.configuredScopeMode || configuredMode, tableCache);
+      var configured = info.configuredScopeMode !== configuredMode && runtimeCacheConfiguredLabel(info.configuredScopeMode);
+      statuses.push(prefix + ': ' + [details.label, details.scope,
+        configured && t('runtimeCacheConfiguredMode') + ': ' + configured, details.reason, details.source].filter(Boolean).join('. '));
+      var timing = runtimeCacheTiming(details.created, details.expires, now);
+      if (timing) timings.push(prefix + ': ' + timing + '.');
     }
-    var statuses = tables.flatMap(function (item) {
-      if (item.view.kind !== 'dynamic') return [];
-      var page = currentPage(item);
-      var info = page?.pageCache;
-      var title = tables.length > 1 ? item.table.title || item.table.name : t('pageCacheRows');
+    runtimeViewerBlocks.forEach(function (block) {
+      var cache = viewerBlockCache.get(block.data);
+      if (!cache || block.data.awaitingSelection || block.data.accessUnavailable) return;
+      var label = block.diagram ? t('runtimeCacheDiagram') : t('pageCacheRows');
+      var title = block.data.title || block.data.name;
+      add(title ? label + ' (' + title + ')' : label, cache, cache.configuredScopeMode);
+    });
+    tables.forEach(function (item) {
+      if (item.view.kind !== 'dynamic') return;
+      var title = tables.length > 1 ? item.page?.table?.title || item.table.title || item.table.name : t('pageCacheRows');
       var optionsTitle = t('pageCacheOptions') + (tables.length > 1 ? ' (' + title + ')' : '');
-      var prefix = item.page ? title : optionsTitle;
-      var lines = [];
-      if (item.retry.rows) lines.push(title + ': ' + item.retry.rows.text);
-      if (item.retry.options) lines.push(optionsTitle + ': ' + item.retry.options.text);
-      if (!page && (item.awaitingSelection || item.keyed && !item.selection)) return lines;
-      if (!info) return page?.tableCache || lines.length ? lines : [title + ': ' + t('pageCache_unknown')];
-      var configured = runtimeCacheConfiguredLabel(info.configuredScopeMode);
-      var details = [cacheEvidenceText(info.status)];
-      if (configured && info.configuredScopeMode !== item.configuredScopeMode) {
-        details.push(t('runtimeCacheConfiguredMode') + ': ' + configured);
-      }
-      if (info.status !== 'bypass' && info.status !== 'disabled') details.push(runtimeCacheScopeLabel(info));
-      details.push(runtimeCacheResultReason(info, info.configuredScopeMode || item.configuredScopeMode),
-        runtimeCacheDependencies(info), runtimeCacheVolume(info));
-      lines.push(prefix + ': ' + details.filter(Boolean).join('. '));
-      var timing = runtimeSourceTiming(info.sourceCreatedAt, info.sourceExpiresAt, now);
-      if (info.sourceStatus || info.sourceReason || timing) lines.push(t('pageCacheSources') + ': ' +
-        cacheEvidenceText(info.sourceStatus, info.sourceReason) + (timing ? '. ' + timing : ''));
-      return lines;
+      if (item.retry.rows) statuses.push(title + ': ' + item.retry.rows.text);
+      if (item.retry.options) statuses.push(optionsTitle + ': ' + item.retry.options.text);
+      // A failed request can leave the previous grid visible. Do not reuse its cache details.
+      if (item.awaitingSelection || item.retry[item.page ? 'rows' : 'options']) return;
+      var page = item.page || item.options;
+      if (!page && (item.retry.rows || item.retry.options || item.keyed && !item.selection)) return;
+      add(!page || item.page ? title : optionsTitle, page?.pageCache || {}, item.configuredScopeMode, page?.tableCache);
     });
     updateCacheLines(document.querySelector('[data-runtime-table-cache-status]'), statuses);
-    var lines = tables.flatMap(function (item) {
-      if (item.view.kind !== 'dynamic' || item.awaitingSelection) return [];
-      var page = currentPage(item);
-      var createdMs = Date.parse(page?.tableCache?.createdAt || page?.pageCache?.createdAt || '');
-      var expiresMs = Date.parse(page?.tableCache?.expiresAt || page?.pageCache?.expiresAt || '');
-      if (!Number.isFinite(expiresMs) || expiresMs <= createdMs) return [];
-      var label = tables.length > 1 ? (item.page?.table?.title || item.table.title || item.table.name) + ': ' : '';
-      if (!item.page) label += t('pageCacheOptions') + ': ';
-      var age = runtimeCacheAgeText(createdMs, now);
-      return [label + (age ? age + '. ' : '') + runtimeCacheExpiryText(expiresMs, now) + '.'];
-    });
-    updateCacheLines(container, lines);
+    updateCacheLines(container, timings);
   }
 
   function updateCacheLines(container, lines) {
@@ -30454,47 +30884,39 @@ function dynamicPagesClientScript() {
     }));
   }
 
-  function runtimeCacheTooltipHtml(cache, refreshText, expiresText, ageText, now) {
-    var generated = cache.generatedAt || cache.publishedAt;
+  function runtimeCacheResultLabel(body) {
+    var mode = resultOutputMode(body);
+    function ready(block) {
+      return !block.awaitingSelection && !block.accessUnavailable && !viewerBlockCache.has(block);
+    }
+    var diagrams = mode === 'tables' ? [] : visibleResultDiagrams(body?.diagrams).filter(ready);
+    if (!diagrams.length) return 'runtimeCacheResultStatus';
+    if (mode !== 'diagrams' && visibleResultTables(body?.tables || []).some(function (table) {
+      return ready(table) && !table.presentation?.largeTable;
+    })) return 'runtimeCacheMixed';
+    return diagrams.length > 1 ? 'runtimeCacheDiagrams' : 'runtimeCacheDiagram';
+  }
+
+  function runtimeCacheTooltipHtml(cache, body, details, refreshText, now) {
     var html = [];
-    var configured = runtimeCacheConfiguredLabel(cache.configuredScopeMode);
-    var paged = cache.resultScopeReason === 'paged_viewer';
-    var resultMode = runtimeCacheScopeLabel(cache);
-    var reason = { configured_private: 'runtimeCacheReasonConfiguredPrivate', relation_visibility: 'runtimeCacheReasonRelation',
-      shared_source_scope: 'runtimeCacheReasonSharedSource', visibility_unconfirmed: 'runtimeCacheReasonVisibility',
-      verified_class_access: 'runtimeCacheReasonVerifiedClassAccess',
-      relation_visibility_recheck: 'runtimeCacheReasonRelationRecheck', source_restriction_policy: 'runtimeCacheReasonSourceRestriction',
-      access_probe_unconfirmed: 'runtimeCacheReasonAccess' }[cache.resultScopeReason || cache.reason];
     function line(label, value) {
-      html.push('<span>' + escapeHtml(t(label)) + ': ' + escapeHtml(value) + '</span>');
+      if (value) html.push('<span>' + escapeHtml(t(label)) + ': ' + escapeHtml(value) + '</span>');
     }
-    if (configured) line('runtimeCacheConfiguredMode', configured);
-    if (paged) html.push('<span>' + escapeHtml(t('runtimeCachePaged')) + '</span>');
-    if (!paged || cache.resultStatus) {
-      if (resultMode) line('runtimeCacheResultMode', resultMode);
-      var resultReason = runtimeCacheResultReason(cache, cache.configuredScopeMode);
-      if (resultReason) line('runtimeCacheReason', resultReason);
-      else if (typeof reason === 'string') line('runtimeCacheReason', t(reason));
-      var status = runtimeCacheStatusLabel(cache);
-      if (status) line('runtimeCacheResultStatus', [status, runtimeCacheVolume(cache)].filter(Boolean).join('. '));
+    if (details) {
+      line(runtimeCacheResultLabel(body), details.label);
+      line('runtimeCacheResultMode', details.scope);
+      line('runtimeCacheReason', details.reason);
+      if (details.source) html.push('<span>' + escapeHtml(details.source) + '</span>');
+      if (details.created) {
+        html.push('<span data-runtime-cache-live-age>' + escapeHtml(runtimeCacheAgeText(Date.parse(details.created), now)) + '</span>');
+        html.push('<span data-runtime-cache-live-expires>' + escapeHtml(runtimeCacheExpiryText(Date.parse(details.expires), now)) + '</span>');
+      }
     }
-    var dependencies = runtimeCacheDependencies(cache);
-    if (dependencies) html.push('<span>' + escapeHtml(dependencies) + '</span>');
-    if (ageText) html.push('<span data-runtime-cache-live-age>' + escapeHtml(ageText) + '</span>');
-    else if (generated) html.push('<span>' + escapeHtml(t('runtimeCacheGeneratedAt')) + ': ' + escapeHtml(generated) + '</span>');
-    if (expiresText) html.push('<span data-runtime-cache-live-expires>' + escapeHtml(expiresText) + '</span>');
-    var timing = runtimeSourceTiming(cache.sourceCreatedAt, cache.sourceExpiresAt, now);
-    if (cache.sourceStatus || cache.sourceReason || timing) {
-      html.push('<span>' + escapeHtml(t('runtimeCacheSources')) + ': ' +
-        escapeHtml(cacheEvidenceText(cache.sourceStatus, cache.sourceReason)) +
-        (timing ? '. <span data-runtime-cache-live-source data-created="' + escapeHtml(cache.sourceCreatedAt || '') +
-          '" data-expires="' + escapeHtml(cache.sourceExpiresAt || '') + '">' + escapeHtml(timing) + '</span>' : '') + '</span>');
-    }
+    line('runtimeCacheConfiguredMode', runtimeCacheConfiguredLabel(cache.configuredScopeMode));
+    if (cache.resultScopeReason === 'paged_viewer') html.push('<span>' + escapeHtml(t('runtimeCachePaged')) + '</span>');
+    html.push('<div data-runtime-table-cache-status></div><div data-runtime-table-cache-timing></div>');
     if (!runtimeManualRefreshAllowed(cache)) html.push('<span>' + escapeHtml(t('runtimeCacheManualDisabled')) + '</span>');
     else if (refreshText) html.push('<span data-runtime-cache-live-wait>' + escapeHtml(refreshText) + '</span>');
-    if (cache.backend) html.push('<span>' + escapeHtml(t('runtimeCacheBackend')) + ': ' + escapeHtml(cache.backend) + '</span>');
-    if (cache.key) html.push('<span>' + escapeHtml(t('runtimeCacheKey')) + ': ' + escapeHtml(cache.key) + '</span>');
-    html.push('<div data-runtime-table-cache-status></div><div data-runtime-table-cache-timing></div>');
     return html.join('');
   }
 
@@ -30504,28 +30926,27 @@ function dynamicPagesClientScript() {
 
   function renderRuntimeCacheControl(result) {
     var cache = result && result.json ? result.json.cache : null;
-    if (!cache || (!cache.enabled && !cache.resultStatus && !cache.sourceStatus && !runtimeManualRefreshAllowed(cache)) ||
+    if (!cache || (!cache.enabled && !cache.status && !cache.resultStatus && !runtimeManualRefreshAllowed(cache)) ||
         boot.mode === 'runtime' && cache.scope === 'staticSnapshot') return '';
     var now = Date.now();
     var nextRefreshMs = Date.parse(cache.nextRefreshAllowedAt || '');
-    var expiresMs = Date.parse(cache.expiresAt || '');
-    var createdAt = Number.isFinite(expiresMs) && (cache.resultStatus || cache.status) !== 'bypass' ? cache.generatedAt : '';
+    var details = cache.resultScopeReason === 'paged_viewer' && !cache.resultStatus ? null :
+      runtimeCacheDetails(cache, cache.configuredScopeMode);
     var waitMs = Number.isFinite(nextRefreshMs) ? nextRefreshMs - now : 0;
     var refreshText = waitMs > 0
       ? t('runtimeCacheRefreshWait', { time: formatRuntimeDuration(waitMs) })
       : t('runtimeCacheRefreshReady');
-    var expiresText = runtimeCacheExpiryText(expiresMs, now);
     var manualDisabled = !runtimeManualRefreshAllowed(cache);
     var disabled = waitMs > 0 || state.runtimeRefreshInProgress || manualDisabled;
     var buttonLabel = state.runtimeRefreshInProgress ? t('runtimeRefreshing') : t('runtimeRefresh');
     return [
       '<span class="runtime-cache-control" data-runtime-cache',
       ' data-next-refresh="' + escapeHtml(cache.nextRefreshAllowedAt || '') + '"',
-      ' data-created="' + escapeHtml(createdAt || '') + '"',
-      ' data-expires="' + escapeHtml(cache.expiresAt || '') + '">',
+      ' data-created="' + escapeHtml(details?.created || '') + '"',
+      ' data-expires="' + escapeHtml(details?.expires || '') + '">',
       '<button type="button" class="runtime-cache-button' + (state.runtimeRefreshInProgress ? ' refreshing' : '') + '" data-action="runtime-refresh" data-manual-disabled="' + (manualDisabled ? 'true' : 'false') + '" data-disabled="' + (disabled ? 'true' : 'false') + '" aria-disabled="' + (disabled ? 'true' : 'false') + '" aria-label="' + escapeHtml(buttonLabel) + '" aria-describedby="cmdp-runtime-cache-tooltip"><span aria-hidden="true">&#8635;</span></button>',
       '<span class="runtime-cache-tooltip" id="cmdp-runtime-cache-tooltip" role="tooltip" data-runtime-cache-tooltip>',
-      runtimeCacheTooltipHtml(cache, refreshText, expiresText, runtimeCacheAgeText(Date.parse(createdAt || ''), now), now),
+      runtimeCacheTooltipHtml(cache, result.json.result, details, refreshText, now),
       '</span>',
       '</span>'
     ].join('');
@@ -30560,11 +30981,9 @@ function dynamicPagesClientScript() {
     if (tooltip) {
       var waitNode = tooltip.querySelector('[data-runtime-cache-live-wait]');
       var expiresNode = tooltip.querySelector('[data-runtime-cache-live-expires]');
-      var sourceNode = tooltip.querySelector('[data-runtime-cache-live-source]');
       var ageNode = tooltip.querySelector('[data-runtime-cache-live-age]');
       if (waitNode) waitNode.textContent = state.runtimeRefreshInProgress ? t('runtimeRefreshing') : refreshText;
       if (expiresNode) expiresNode.textContent = expiresText;
-      if (sourceNode) sourceNode.textContent = runtimeSourceTiming(sourceNode.dataset.created, sourceNode.dataset.expires, now);
       if (ageNode) ageNode.textContent = runtimeCacheAgeText(Date.parse(bar.getAttribute('data-created') || ''), now);
     }
     updatePagedRuntimeCacheTiming(now);
@@ -31246,15 +31665,110 @@ function dynamicPagesClientScript() {
     return columns.map(function (column) { return rowColumnText(row, column); }).join(' ').toLowerCase();
   }
 
+  var localViewerTables = new WeakMap();
+  function localViewerTable(table, columns, readRows, sortable) {
+    // A refresh renders while the old grid is still mounted. A selector change removes its dependent grids first.
+    var previous = table.name && localViewerTables.get(app.querySelector('[data-local-table="' + CSS.escape(table.name) + '"]'));
+    var selection = JSON.stringify(activeRuntimeSelections(table.viewerSelectors || []));
+    if (previous?.selection !== selection) previous = null;
+    var local = {
+      selection: selection, columns: columns, rows: readRows, text: text,
+      search: previous?.search || '',
+      filters: (previous?.filters || []).filter(function (filter) { return columns.includes(filter.column); }),
+      sort: sortable && previous?.sort && columns.includes(previous.sort.sortColumn) ? previous.sort : null,
+      match: function (rows) {
+        // Search also covers the hidden group key; filter buttons and CSV only use the projection.
+        return viewerFilters.match(rows || readRows(), table.columns, local.search, local.filters, text);
+      }
+    };
+    function text(row, column) {
+      if (table.presentation?.columnLinks?.[column]?.textTemplate) return renderResultCell(row, column, table, []).text;
+      return Object.hasOwn(row, column) ? rowColumnText(row, column) : '';
+    }
+    return local;
+  }
+
+  function bindLocalViewerFilters(wrapper, table, local, redraw) {
+    if (table.name) wrapper.dataset.localTable = table.name;
+    localViewerTables.set(wrapper, local);
+    var input = wrapper.querySelector('[data-result-filter]');
+    input.value = local.search;
+    function apply(filters) {
+      var trigger = document.activeElement;
+      var column = trigger?.dataset.viewerColumnFilter;
+      local.search = input.value;
+      local.filters = filters;
+      redraw(local.match());
+      if (column && (!trigger.isConnected || trigger.closest('[hidden]'))) {
+        var buttons = wrapper.querySelectorAll('[data-viewer-column-filter="' + CSS.escape(column) + '"]');
+        Array.from(buttons).find(function (button) { return !button.closest('[hidden]'); })?.focus({ preventScroll: true });
+      } else if (trigger?.matches('[data-filter-list][hidden]')) {
+        input.focus({ preventScroll: true });
+      }
+    }
+    bindViewerFilters(wrapper, {
+      columns: local.columns,
+      labels: table.columnLabels || {},
+      filters: function () { return local.filters; },
+      apply: apply,
+      facets: async function (query, signal) {
+        signal?.throwIfAborted();
+        return viewerFilters.facets(local.rows(), table.columns, Object.assign({}, query, { search: local.search }), local.text);
+      },
+      reset: function () {
+        input.value = '';
+        apply([]);
+        input.focus({ preventScroll: true });
+      }
+    });
+    input.addEventListener('input', function (event) {
+      event.stopPropagation();
+      dismissViewerMenu();
+      apply(local.filters);
+    });
+    var total = table.rows?.length || 0;
+    if (local.search || local.filters.length) apply(local.filters);
+    else syncViewerFilters(wrapper, local.filters, local.search, total, total);
+  }
+
+  function bindOrdinaryViewerFilters(table, local) {
+    var id = 'cmdp-local-grid-' + (++autoPageSequence);
+    queueMicrotask(function () {
+      var grid = document.getElementById(id);
+      if (!grid) return;
+      var wrapper = grid.closest('[data-result-table]');
+      // Keep the row-to-node association even when a header sort moves the nodes.
+      var ordered = local.rows();
+      var nodes = grid.querySelectorAll('[data-result-row]');
+      var groups = grid.querySelectorAll('[data-result-group]');
+      var empty = grid.querySelector('[data-local-empty]');
+      bindLocalViewerFilters(wrapper, table, local, function (matches) {
+        var visible = new Set(matches);
+        nodes.forEach(function (node, index) { node.hidden = !visible.has(ordered[index]); });
+        groups.forEach(function (group, index) {
+          var hasRows = Boolean(group.querySelector('[data-result-row]:not([hidden])'));
+          group.hidden = !hasRows && (matches.length > 0 || index > 0);
+          var subtitle = group.querySelector('.result-subtitle');
+          if (subtitle) subtitle.hidden = !hasRows;
+        });
+        empty.hidden = matches.length > 0 || !ordered.length;
+        setViewerRowsScroll?.(grid, 0);
+        syncViewerFilters(wrapper, local.filters, local.search, matches.length, ordered.length);
+      });
+    });
+    return ' id="' + id + '"';
+  }
+
   var autoPageSequence = 0;
-  function renderAutoPagedRows(table, rows, renderPage, viewerAttributes, onSorted) {
+  function renderAutoPagedRows(table, rows, renderPage, viewerAttributes, onSorted, local) {
     var id = 'cmdp-auto-page-' + (++autoPageSequence);
     var page = { offset: 0, limit: table.autoPageSize, total: rows.length };
     var notice = autoPageNotice(rows.length, table.autoPageThreshold);
     var matches = rows;
     function gridHtml() {
-      return matches.length ? renderPage(matches.slice(page.offset, page.offset + page.limit), page.offset)
-        : '<div class="runtime-large-message" role="status">' + escapeHtml(t('largeTableNoRows')) + '</div>';
+      if (matches.length) return renderPage(matches.slice(page.offset, page.offset + page.limit), page.offset);
+      return (local ? renderPage([], 0) : '') +
+        '<div class="runtime-large-message" role="status">' + escapeHtml(t('largeTableNoRows')) + '</div>';
     }
     // Designer and Viewer insert the returned HTML synchronously. Keep the rows owned by that DOM instance.
     queueMicrotask(function () {
@@ -31272,15 +31786,20 @@ function dynamicPagesClientScript() {
         pager.innerHTML = largeTablePager(page, 'rows');
         if (viewerAttributes) setViewerRowsScroll?.(grid, 0);
         if (sortColumn) syncResultSortHeaders(grid, sortColumn, direction);
+        if (local) syncViewerFilters(wrapper, local.filters, local.search, matches.length, rows.length);
       }
-      function search() {
-        var query = filter?.value.toLowerCase();
-        matches = query ? rows.filter(function (row) {
-          return resultRowSearchText(row, table.columns).includes(query);
-        }) : rows;
+      function search(filtered) {
+        if (local) matches = filtered || local.match();
+        else {
+          var query = filter?.value.toLowerCase();
+          matches = query ? rows.filter(function (row) {
+            return resultRowSearchText(row, table.columns).includes(query);
+          }) : rows;
+        }
         update(0);
       }
-      if (filter) filter.addEventListener('input', function (event) {
+      if (local) bindLocalViewerFilters(wrapper, table, local, search);
+      else if (filter) filter.addEventListener('input', function (event) {
         event.stopPropagation();
         search();
       });
@@ -31291,8 +31810,10 @@ function dynamicPagesClientScript() {
         event.stopPropagation();
         sortColumn = button.getAttribute('data-result-sort');
         direction = button.getAttribute('data-sort-direction') === 'desc' ? 'asc' : 'desc';
+        var sort = { sortColumn: sortColumn, sortDirection: direction };
+        if (local) local.sort = sort;
         rows = groupRowsForPresentation(rows, table.presentation || {}).flatMap(function (group) {
-          return sortRowsForPresentation(group.rows, { sortColumn: sortColumn, sortDirection: direction }, table);
+          return sortRowsForPresentation(group.rows, sort, table);
         });
         if (onSorted) onSorted(rows);
         search();
@@ -31344,20 +31865,24 @@ function dynamicPagesClientScript() {
     var controlsDisabledByRowGrouping = rowGroupColumns.length > 0;
     var sortable = Boolean(presentation.sortable !== false && !controlsDisabledByRowGrouping);
     var filtersEnabled = Boolean(presentation.filters !== false && !controlsDisabledByRowGrouping);
+    var local = viewer && filtersEnabled && columns.length ? localViewerTable(table, columns, currentRows, sortable) : null;
+    var initialSort = local?.sort || presentation;
     var groups = groupRowsForPresentation(rows, presentation).map(function (group) {
       return {
         key: group.key,
-        rows: controlsDisabledByRowGrouping ? group.rows : sortRowsForPresentation(group.rows || [], presentation)
+        rows: controlsDisabledByRowGrouping ? group.rows : sortRowsForPresentation(group.rows || [], initialSort, local?.sort ? table : null)
       };
     });
     var head = columns.map(function (column, index) {
-      var label = escapeHtml(columnLabels[column] || column);
-      var sorted = sortable && presentation.sortColumn === column;
-      var direction = sorted && presentation.sortDirection === 'desc' ? 'desc' : 'asc';
+      var name = columnLabels[column] || column;
+      var label = escapeHtml(name);
+      var filter = local ? viewerColumnButton(column, name) : '';
+      var sorted = sortable && initialSort.sortColumn === column;
+      var direction = sorted && initialSort.sortDirection === 'desc' ? 'desc' : 'asc';
       var open = '<th' + (viewer ? ' scope="col"' : '') +
         (sorted ? ' aria-sort="' + (direction === 'desc' ? 'descending' : 'ascending') + '"' : '') + '>';
-      if (!sortable) return open + label + '</th>';
-      return open + '<button class="table-sort" data-result-sort="' + escapeHtml(column) + '" data-column-index="' + index + '" data-sort-direction="' + direction + '">' + label + '</button></th>';
+      if (!sortable) return open + label + filter + '</th>';
+      return open + '<button class="table-sort" data-result-sort="' + escapeHtml(column) + '" data-column-index="' + index + '" data-sort-direction="' + direction + '">' + label + '</button>' + filter + '</th>';
     }).join('');
     function renderRows(groupRows) {
       return groupRows.map(function (row, rowIndex) {
@@ -31377,7 +31902,7 @@ function dynamicPagesClientScript() {
       : '';
     function renderGroup(group) {
       var groupTitleColumnLabel = presentation.groupTitleColumnLabel || columnLabels[presentation.groupBy] || presentation.groupBy;
-      var subtitle = presentation.splitSubtables && presentation.groupBy ? '<div class="result-subtitle">' + escapeHtml(renderGroupTitle(presentation.groupTitleTemplate, presentation.groupBy, group.key, groupTitleColumnLabel)) + '</div>' : '';
+      var subtitle = group.rows.length && presentation.splitSubtables && presentation.groupBy ? '<div class="result-subtitle">' + escapeHtml(renderGroupTitle(presentation.groupTitleTemplate, presentation.groupBy, group.key, groupTitleColumnLabel)) + '</div>' : '';
       var sortBinding = sortable && !autoPaged ? bindRenderedTableSort(group, table) : '';
       return '<div data-result-group>' + subtitle + '<table class="' + tableClass + '"><thead><tr>' + head + '</tr></thead><tbody' + sortBinding + '>' + renderRows(group.rows) + '</tbody></table></div>';
     }
@@ -31386,19 +31911,27 @@ function dynamicPagesClientScript() {
     function currentRows() {
       return orderedRows || groups.flatMap(function (group) { return group.rows; });
     }
-    if (viewer) bindLocalCsv(table, columns, currentRows);
+    if (viewer) bindLocalCsv(table, columns, currentRows, local);
     if (autoPaged) {
       // Page the presentation order, then repeat subtitles and recompute rowspans at page boundaries.
       orderedRows = currentRows();
       tableHtml = renderAutoPagedRows(table, orderedRows, function (pageRows) {
+        if (!pageRows.length) return renderGroup({ rows: [] });
         return groupRowsForPresentation(pageRows, presentation).map(renderGroup).join('');
-      }, viewerAttributes, function (sorted) { orderedRows = sorted; });
+      }, viewerAttributes, function (sorted) { orderedRows = sorted; }, local);
     } else {
       tableHtml = rows.length ? groups.map(renderGroup).join('') : '<table class="' + tableClass + '"><tbody><tr><td>' + escapeHtml(table.emptyText || DEFAULT_EMPTY_RESULT_TEXT) + '</td></tr></tbody></table>';
+      if (local) {
+        viewerAttributes += bindOrdinaryViewerFilters(table, local);
+        tableHtml += '<div class="runtime-large-message" role="status" data-local-empty hidden>' + escapeHtml(t('largeTableNoRows')) + '</div>';
+      }
       if (viewerAttributes) tableHtml = '<div' + viewerAttributes + '>' + tableHtml + '</div>';
     }
     var actions = [
-      filtersEnabled ? '<input class="result-table-filter" data-result-filter placeholder="' + escapeHtml(t('runtimeFilterPlaceholder')) + '">' : '',
+      filtersEnabled ? '<input class="result-table-filter" data-result-filter' +
+        (viewer ? ' maxlength="256" aria-label="' + escapeHtml(t('largeTableSearchRows')) + '"' : '') +
+        ' placeholder="' + escapeHtml(t('runtimeFilterPlaceholder')) + '">' : '',
+      local ? viewerFilterBar() : '',
       cacheControlHtml || ''
     ].filter(Boolean).join('');
     return wrapper + resultTableHeader(title, presentation, actions, table.truncated) + disabledNotice + tableHtml + '</div>';
@@ -38657,6 +39190,74 @@ function dynamicPagesClientScript() {
     });
   }
 
+  async function requestCachePolicy(view, cacheLimits) {
+    if (!view || view !== cacheViews.active || view.busy || !canBootstrapSchema()) return;
+    if (!cacheLimits && view.draft && !window.confirm(t('cachePolicyDiscard'))) return;
+    view.busy = cacheLimits ? 'cachePolicySaving' : 'cachePolicyLoading';
+    view.error = '';
+    view.saved = false;
+    if (!view.draft) view.limits = null;
+    updateCachePanel(view);
+    try {
+      var result = await request(apiPrefix + '/config?configScope=cache', cacheLimits ? {
+        method: 'PUT', body: { runtimeConfig: { cacheLimits: cacheLimits }, revision: view.revision }
+      } : {});
+      var limits = result.json?.runtimeConfig?.cacheLimits;
+      var revision = result.json?.revision;
+      if (cacheLimits && result.status === 409) {
+        view.conflict = true;
+        view.error = 'cachePolicyConflict';
+      } else if (cacheLimits && result.status === 422) {
+        view.error = 'cachePolicyQuota';
+      } else if (!result.ok || result.json?.success !== true || typeof revision !== 'string' || !revision ||
+          !cacheLimitFields.every(function ([key, id, min, max]) {
+            return Number.isSafeInteger(limits?.[key]) && limits[key] >= min && limits[key] <= max;
+          }) || limits.maxEntryMiB > limits.maxSourceMiB) {
+        view.error = cacheLimits ? 'cachePolicySaveFailed' : 'cachePolicyLoadFailed';
+      } else {
+        view.limits = limits;
+        view.revision = revision;
+        view.stats = result.json.cacheStats;
+        view.syncPending = result.json.warning === 'cache_policy_sync_pending';
+        view.draft = null;
+        view.conflict = false;
+        view.saved = Boolean(cacheLimits);
+      }
+    } catch {
+      view.error = cacheLimits ? 'cachePolicySaveFailed' : 'cachePolicyLoadFailed';
+    } finally {
+      view.busy = '';
+      updateCachePanel(view);
+    }
+  }
+
+  function saveCacheSettings() {
+    var view = cacheViews.settings;
+    if (!view?.draft || view !== cacheViews.active || view.busy || view.conflict || !canBootstrapSchema()) return;
+    var limits = {};
+    var reductions = [];
+    for (var [key, id, min, max] of cacheLimitFields) {
+      var label = t('cacheLimit_' + key);
+      var raw = view.draft[key];
+      var value = Number(raw);
+      var rangeError = !/^[0-9]+$/.test(raw) || !Number.isSafeInteger(value) || value < min || value > max;
+      if (rangeError || (key === 'maxEntryMiB' && value > limits.maxSourceMiB)) {
+        view.error = rangeError ? 'cachePolicyRange' : 'cachePolicyEntrySize';
+        view.invalid = { id: id, key: key, min: min, max: rangeError ? max : limits.maxSourceMiB };
+        updateCacheActions(view);
+        var field = document.getElementById(id);
+        var advanced = field.closest('details');
+        if (advanced) advanced.open = true;
+        field.focus();
+        return;
+      }
+      if (value < view.limits[key]) reductions.push(label + ': ' + view.limits[key] + ' → ' + value);
+      limits[key] = value;
+    }
+    if (reductions.length && !window.confirm([t('cachePolicyReduce')].concat(reductions).join('\\n'))) return;
+    return requestCachePolicy(view, limits);
+  }
+
   function saveConfig() {
     try {
       if (!canBootstrapSchema()) throw new Error(t('runtimeExecutionLimitsForbidden'));
@@ -39423,6 +40024,7 @@ function dynamicPagesClientScript() {
     largeTableStop(item, 'options');
     item.options = null;
     item.selection = null;
+    item.columnFilters = [];
     item.restoringSelection = false;
     resetDynamicTableView(item);
     resetLargeTableRows(item);
@@ -39455,6 +40057,7 @@ function dynamicPagesClientScript() {
       }));
     });
     blocks.forEach(function (block) {
+      viewerBlockCache.delete(block.data);
       var button = !block.diagram && viewerCsvButton(block.data);
       if (button) {
         button.disabled = true;
@@ -39463,6 +40066,7 @@ function dynamicPagesClientScript() {
       block.node.innerHTML = runtimeViewerBlockNotice(block.diagram ? block.data.title || block.data.name : resultTableTitle(block.data), t('largeTableLoading'));
     });
     paged.forEach(function (other) {
+      other.columnFilters = [];
       resetDynamicTableView(other);
       resetLargeTableRows(other);
       other.awaitingSelection = true;
@@ -39472,6 +40076,7 @@ function dynamicPagesClientScript() {
     blocks.concat(paged.map(function (other) { return { data: other.table }; })).forEach(function (block) {
       (block.data.viewerSelectors || []).forEach(function (name) { selectors.add(name); });
     });
+    updatePagedRuntimeCacheTiming(Date.now());
     var path = runtimeDependentsPath(changed, activeRuntimeSelections(Array.from(selectors)));
     request(path, { signal: controller.signal, maxRetries: 0, timeoutMs: reportRequestTimeoutMs(false) }).then(function (result) {
       if (runtimeDependentsRequest !== controller) return;
@@ -39486,11 +40091,13 @@ function dynamicPagesClientScript() {
         var data = (block.diagram ? body.diagrams : body.tables)?.find(function (entry) { return entry.viewerBlock === block.data.viewerBlock; });
         if (!data || !block.node.isConnected) return;
         block.data = data;
+        if (result.json.cache) viewerBlockCache.set(data, result.json.cache);
         block.reportAccess = body.reportAccess;
         block.node.outerHTML = renderRuntimeViewerBlock(data, block.diagram, '', result, block.index);
         block.node = app.querySelector('[data-viewer-block="' + CSS.escape(data.viewerBlock) + '"]');
         if (block.diagram && block.node) initializeDiagramViewports(block.node);
       });
+      updatePagedRuntimeCacheTiming(Date.now());
       if (accessNotice) accessNotice.innerHTML = renderViewerReportAccess({
         partial: runtimeViewerBlocks.some(function (block) { return block.reportAccess?.partial === true; }),
         unavailableBlocks: runtimeViewerBlocks.some(function (block) { return block.data.accessUnavailable === true; }) ? 1 : 0
@@ -39523,19 +40130,27 @@ function dynamicPagesClientScript() {
     });
   }
 
-  function largeTablePagePath(item, op, options, tables) {
+  function requestTableData(item, op, options, signal, tables, refresh) {
     var query = runtimeQuery(state.runParams);
     var viewId = item.view.kind === 'personal' ? item.view.viewId :
       item.view.kind === 'dynamic' && op !== 'options' ? item.viewId : undefined;
     var selections = item.view.kind === 'dynamic' && op !== 'options' ? activeRuntimeSelections(item.table.viewerSelectors || [], item, tables) : [];
-    query.set('cmdpTable', JSON.stringify(Object.assign({
+    var payload = Object.assign({
       table: item.table.name, op: op, limit: op === 'exportCsv' ? undefined : item.view.pageSize || boot.reportPaging?.defaultSize || 50,
       key: op !== 'options' && item.selection ? item.selection.key : undefined,
       viewId: viewId || undefined, snapshotRevision: item.view.snapshotRevision || undefined,
       selections: selections.length ? selections : undefined
-    }, options)));
+    }, options);
     var collection = item.view.kind === 'public' ? '/public-snapshots/' : '/templates/';
-    return apiPrefix + collection + encodeURIComponent(boot.templateCode) + '/table-page?' + query.toString();
+    var config = tablePageRequestOptions(item, signal);
+    if (op === 'exportCsv') config.action = op;
+    if (op === 'filterValues' || payload.columnFilters?.length || payload.filtered) {
+      config.method = 'POST';
+      config.publicTableRead = item.view.kind === 'public';
+      config.body = payload;
+    } else query.set('cmdpTable', JSON.stringify(payload));
+    var path = apiPrefix + collection + encodeURIComponent(boot.templateCode) + '/table-page?' + query.toString();
+    return refresh ? viewerRefreshRequest(refresh, op, path, config) : request(path, config);
   }
 
   function renderViewerCsv(body) {
@@ -39556,7 +40171,7 @@ function dynamicPagesClientScript() {
     return reportCsvFilename(app.querySelector('[data-viewer-header] h1')?.textContent || boot.templateCode);
   }
 
-  function bindLocalCsv(table, columns, readRows) {
+  function bindLocalCsv(table, columns, readRows, local) {
     // Bind after the Viewer has inserted the new header and table together.
     queueMicrotask(function () {
       var button = viewerCsvButton(table);
@@ -39564,8 +40179,13 @@ function dynamicPagesClientScript() {
       button.disabled = Boolean(table.truncated);
       button.title = t(button.disabled ? 'largeTableIncomplete' : 'downloadCsvHint');
       button.onclick = button.disabled ? null : function () {
-        var chunks = reportCsvChunks({ columns: columns, columnLabels: table.columnLabels, rows: readRows() });
-        downloadViewerFile(new Blob(Array.from(chunks), { type: 'text/csv;charset=utf-8' }), viewerCsvFilename());
+        var rows = readRows();
+        var active = Boolean(local && (local.search || local.filters.length));
+        var matches = active ? local.match(rows) : rows;
+        chooseViewerCsv(button, active, matches.length, rows.length, function (filtered) {
+          var chunks = reportCsvChunks({ columns: columns, columnLabels: table.columnLabels, rows: filtered ? matches : rows });
+          downloadViewerFile(new Blob(Array.from(chunks), { type: 'text/csv;charset=utf-8' }), viewerCsvFilename());
+        });
       };
     });
   }
@@ -39596,10 +40216,11 @@ function dynamicPagesClientScript() {
     });
   }
 
-  async function downloadPagedCsv(item) {
+  async function downloadPagedCsv(item, filtered) {
     var button = item.csvButton;
     if (!button || button.disabled) return;
     var params = largeTableOrderParams(item, item.rowView);
+    if (filtered) Object.assign(params, { filtered: true, search: item.search, columnFilters: item.columnFilters });
     var controller = new AbortController();
     item.pending.exportCsv = controller;
     syncPagedCsv(item);
@@ -39607,8 +40228,7 @@ function dynamicPagesClientScript() {
     status.textContent = t('downloadCsvBusy');
     function active() { return button.isConnected && item.pending.exportCsv === controller; }
     try {
-      var response = await request(largeTablePagePath(item, 'exportCsv', params),
-        Object.assign(tablePageRequestOptions(item, controller.signal), { action: 'exportCsv' }));
+      var response = await requestTableData(item, 'exportCsv', params, controller.signal);
       if (!active()) return;
       status.textContent = '';
       if (response.ok && response.blob?.size) {
@@ -39692,7 +40312,7 @@ function dynamicPagesClientScript() {
         '<div class="runtime-large-pager" data-large-option-pager></div></div></div>' : '') +
       (item.presentation.filters !== false ? '<div class="runtime-large-filter"' + (item.keyed && !item.selection ? ' hidden' : '') +
         '><input type="search" maxlength="256" data-large-row-search aria-label="' + escapeHtml(t('largeTableSearchRows')) +
-        '" placeholder="' + escapeHtml(t('largeTableSearchRows')) + '" value="' + escapeHtml(item.search) + '"></div>' : '') + '</div>' +
+        '" placeholder="' + escapeHtml(t('largeTableSearchRows')) + '" value="' + escapeHtml(item.search) + '">' + viewerFilterBar() + '</div>' : '') + '</div>' +
       '<div class="runtime-large-message" role="status" data-large-status></div><div data-large-message-action></div>' +
       '<div class="runtime-large-scroll" id="' + id + '-rows" data-large-rows' +
       (boot.mode === 'runtime' ? ' data-viewer-rows tabindex="0" role="group"' + accessibleName : '') +
@@ -39712,11 +40332,12 @@ function dynamicPagesClientScript() {
     var presentation = table.presentation || {};
     var head = columns.map(function (column, index) {
       var label = escapeHtml(labels[column] || column);
-      if (item.presentation.sortable === false) return '<th scope="col">' + label + '</th>';
+      var filter = item.presentation.filters === false ? '' : viewerColumnButton(column, labels[column] || column);
+      if (item.presentation.sortable === false) return '<th scope="col">' + label + filter + '</th>';
       var direction = largeTableSortDirection(item, table, column);
       return '<th scope="col"' + (direction ? ' aria-sort="' + (direction === 'desc' ? 'descending' : 'ascending') + '"' : '') +
         '><button type="button" class="table-sort" data-large-action="sort" data-large-index="' + index + '">' + label +
-        (direction ? ' <span aria-hidden="true">' + (direction === 'desc' ? '&#8595;' : '&#8593;') + '</span>' : '') + '</button></th>';
+        (direction ? ' <span aria-hidden="true">' + (direction === 'desc' ? '&#8595;' : '&#8593;') + '</span>' : '') + '</button>' + filter + '</th>';
     }).join('');
     var rows = table.rows.map(function (row, index) {
       var indexed = Object.assign({}, row || {}, { __cmdpRowIndex: index });
@@ -39725,7 +40346,7 @@ function dynamicPagesClientScript() {
       }).join('');
       return '<tr data-result-row>' + cells + '</tr>';
     }).join('');
-    return rows ? '<table class="' + presentationClassNames(presentation, (table.mode || table.view) === 'compact') +
+    return rows || item.columnFilters.length ? '<table class="' + presentationClassNames(presentation, (table.mode || table.view) === 'compact') +
       '"><thead><tr>' + head + '</tr></thead><tbody>' + rows + '</tbody></table>' : '';
   }
 
@@ -39743,7 +40364,9 @@ function dynamicPagesClientScript() {
   }
 
   function largeTableRowParams(item, offset, view) {
-    return Object.assign(largeTableOrderParams(item, view), { offset: offset, search: item.search });
+    var params = Object.assign(largeTableOrderParams(item, view), { offset: offset, search: item.search });
+    if (item.columnFilters.length) params.columnFilters = item.columnFilters;
+    return params;
   }
 
   function validLargeTablePage(response, picker) {
@@ -39776,12 +40399,13 @@ function dynamicPagesClientScript() {
     var message = page.incomplete ? t('largeTableIncomplete') : !page.table.rows.length ? t('largeTableNoRows') : '';
     var notice = autoPageNotice(page.total, page.table.autoPageThreshold ?? item.table.autoPageThreshold);
     if (notice) message = [notice, message].filter(Boolean).join(' ');
-    if (!page.incomplete && item.view.kind === 'dynamic' && page.pageCache?.status === 'bypass') {
+    if (!page.incomplete && item.view.kind === 'dynamic' && page.pageCache && runtimeResultStatus(page.pageCache) === 'bypass') {
       message = [message, t('runtimeTableNotStored')].filter(Boolean).join(' ');
     }
     item.node.querySelector('[data-large-status]').textContent = message;
     var rows = item.node.querySelector('[data-large-rows]');
     rows.innerHTML = largeTableGrid(item, page);
+    syncViewerFilters(item.node, item.columnFilters, item.search, page.total, page.unfilteredTotal);
     if (rows.hasAttribute('data-viewer-rows')) setViewerRowsScroll?.(rows, 0);
     item.node.querySelector('[data-large-pager]').innerHTML = largeTablePager(page, 'rows', item.grouped
       ? (item.rowView === 'summary' ? 'largeTableGroupRange' : 'largeTableRowRange') : undefined);
@@ -39817,7 +40441,8 @@ function dynamicPagesClientScript() {
   async function requestViewerTablePage(item, op, params, send) {
     var response = await send(params);
     // Automatic indexes can only be recreated by running the report again.
-    if (item.view.kind !== 'dynamic' || item.table.autoPageThreshold || op !== 'rows' || !item.viewId || response.status !== 409 ||
+    if (item.view.kind !== 'dynamic' || item.table.autoPageThreshold || op !== 'rows' || params.columnFilters?.length ||
+        !item.viewId || response.status !== 409 ||
         response.json?.reason !== 'table_view_expired' || response.json.recoverable !== true ||
         runtimeViewerAccessInvalidated(response)) return response;
 
@@ -39921,7 +40546,7 @@ function dynamicPagesClientScript() {
     }
     return requestViewerTablePage(item, op, params, function (query) {
       if (!active()) throw viewerRefreshCancelled();
-      return request(largeTablePagePath(item, op, query), tablePageRequestOptions(item, controller.signal));
+      return requestTableData(item, op, query, controller.signal);
     }).then(function (response) {
       if (!active()) return;
       if (item.view.kind === 'dynamic' && runtimeViewerAccessInvalidated(response)) return clearDeniedRuntimeViewer(response);
@@ -40021,7 +40646,9 @@ function dynamicPagesClientScript() {
 
   function resetLargeTableRows(item, keepCsv) {
     largeTableStop(item, 'rows');
+    delete item.retry.rows;
     item.page = null;
+    syncViewerFilters(item.node, item.columnFilters, item.search);
     if (item.csvButton) {
       if (!keepCsv && !item.csvCancelledByRefresh && !cancelPagedCsv(item)) {
         app.querySelector('[data-viewer-csv-status]').textContent = '';
@@ -40041,6 +40668,7 @@ function dynamicPagesClientScript() {
     item.retry = {};
     item.viewId = '';
     item.viewExpired = false;
+    if (item.rowView !== 'summary') item.columnFilters = [];
     item.rowView = 'summary';
     syncLargeTableViewControl(item);
   }
@@ -40104,11 +40732,61 @@ function dynamicPagesClientScript() {
     });
   }
 
+  async function pagedColumnValues(item, query, signal) {
+    var params = Object.assign(largeTableOrderParams(item, item.rowView), query, { search: item.search });
+    var response = await requestTableData(item, 'filterValues', params, signal);
+    if (signal.aborted || !item.node.isConnected) throw viewerRefreshCancelled();
+    if (!response.ok || !Array.isArray(response.json?.items)) {
+      if (item.view.kind !== 'public' && runtimeViewerAccessInvalidated(response)) {
+        dismissViewerMenu();
+        clearDeniedRuntimeViewer(response, undefined, item.view.kind === 'personal');
+      } else if ([404, 409, 410].includes(response.status)) {
+        dismissViewerMenu();
+        if (!recoverRuntimeSelector(response, item, document.activeElement)) {
+          showLargeTableRecovery(item, t(item.view.kind === 'public' ? 'largeTableSnapshotExpired' : 'largeTableViewExpired'), true);
+        }
+      }
+      throw createRequestError(response, response.ok);
+    }
+    return response.json;
+  }
+
   function mountLargeTable(item, node) {
     item.node = node;
+    if (item.presentation.filters !== false) {
+      var apply = function (filters) {
+        var trigger = document.activeElement;
+        var column = trigger?.dataset.viewerColumnFilter;
+        item.columnFilters = filters;
+        if (item.viewExpired || item.restoringSelection || item.awaitingSelection || item.keyed && !item.selection) {
+          syncViewerFilters(node, filters, item.search);
+          return;
+        }
+        resetLargeTableRows(item);
+        largeTableRequest(item, 'rows', 0).then(function (loaded) {
+          if (!loaded || !node.isConnected || document.activeElement !== document.body) return;
+          var next = column && node.querySelector('[data-viewer-column-filter="' + CSS.escape(column) + '"]');
+          (next || node.querySelector('[data-large-row-search]'))?.focus({ preventScroll: true });
+        });
+      };
+      bindViewerFilters(node, {
+        get labels() { return item.page?.table.columnLabels || item.table.columnLabels || {}; },
+        filters: function () { return item.columnFilters; },
+        facets: function (query, signal) { return pagedColumnValues(item, query, signal); },
+        apply: apply,
+        reset: function () {
+          item.search = node.querySelector('[data-large-row-search]').value = '';
+          apply([]);
+        }
+      });
+    }
     item.csvButton = viewerCsvButton(item.table);
     if (item.csvButton) {
-      item.csvButton.onclick = function () { downloadPagedCsv(item); };
+      item.csvButton.onclick = function () {
+        if (!item.page) return;
+        chooseViewerCsv(item.csvButton, Boolean(item.search.trim() || item.columnFilters.length),
+          item.page.total, item.page.unfilteredTotal, function (filtered) { downloadPagedCsv(item, filtered); });
+      };
       syncPagedCsv(item);
     }
     if (item.grouped) {
@@ -40120,6 +40798,7 @@ function dynamicPagesClientScript() {
         var view = button.getAttribute('data-large-view');
         if (view === item.rowView) return;
         item.rowView = view;
+        item.columnFilters = [];
         syncLargeTableViewControl(item);
         resetLargeTableRows(item);
         if (!item.keyed || item.selection) largeTableRequest(item, 'rows', 0);
@@ -40142,6 +40821,7 @@ function dynamicPagesClientScript() {
         closeLargeTablePicker(item, true);
         var needsDynamicView = item.view.kind === 'dynamic' && !item.pending.rows && (!item.viewId || item.viewExpired);
         if (item.selection && item.selection.key === option.key && !needsDynamicView) return;
+        if (item.selection?.key !== option.key) item.columnFilters = [];
         item.selection = option;
         item.selectionOrder = ++runtimeSelectionOrder;
         if (item.view.kind === 'dynamic') resetDynamicTableView(item);
@@ -40188,12 +40868,13 @@ function dynamicPagesClientScript() {
         node.querySelector('[data-large-options]').innerHTML = '';
         node.querySelector('[data-large-option-pager]').innerHTML = '';
       } else {
+        dismissViewerMenu();
         item.search = event.target.value;
         if (item.viewExpired || item.restoringSelection || item.awaitingSelection) return;
         resetLargeTableRows(item, true);
       }
       node.querySelector(options ? '[data-large-option-status]' : '[data-large-status]').textContent = t('largeTableLoading');
-      item[op + 'Timer'] = window.setTimeout(function () { largeTableRequest(item, op, 0); }, 180);
+      item[op + 'Timer'] = window.setTimeout(function () { largeTableRequest(item, op, 0); }, options ? 180 : 300);
     });
     node.addEventListener('keydown', function (event) {
       var panel = event.target.closest('[data-large-picker]');
@@ -40287,10 +40968,13 @@ function dynamicPagesClientScript() {
       var previous = runtimeLargeTables.find(function (item) { return item.table.name === table.name; });
       var sort = previous && presentation.sortable !== false && (table.columns || []).indexOf(previous.sort) !== -1 ? previous.sort : '';
       var selection = keyed && previous?.keyed ? previous.selection : null;
+      var rowView = grouped && (view.kind !== 'dynamic' || refreshing) && previous?.rowView === 'rows' ? 'rows' : 'summary';
+      var columnFilters = previous && presentation.filters !== false && previous.rowView === rowView && previous.keyed === keyed
+        ? previous.columnFilters.filter(function (filter) { return table.columns?.includes(filter.column); }) : [];
       return {
         table: table, presentation: presentation, view: view, keyed: keyed, grouped: grouped, pending: {}, retry: {},
         configuredScopeMode: payload.cache?.configuredScopeMode,
-        rowView: grouped && (view.kind !== 'dynamic' || refreshing) && previous?.rowView === 'rows' ? 'rows' : 'summary',
+        rowView: rowView, columnFilters: columnFilters,
         viewId: keyed ? '' : view.viewId,
         selection: selection, selectionOrder: previous?.selectionOrder || 0, awaitingSelection: table.awaitingSelection === true,
         restoringSelection: Boolean(restoringDynamic && view.kind === 'dynamic' && selection),
@@ -40467,7 +41151,7 @@ function dynamicPagesClientScript() {
       (soleTable && soleTable.viewInSnapshotToolbar ? renderLargeTableViewControl(soleTable, 0) : '') +
       (viewerHeader ? '' : snapshotStatus) + '</div>' : '';
     var title = result.json?.template?.description || result.json?.template?.code || boot.templateCode;
-    var notStored = viewerHeader && !snapshot && (cache?.resultStatus || cache?.status) === 'bypass';
+    var notStored = viewerHeader && !snapshot && cache && runtimeResultStatus(cache) === 'bypass';
     app.innerHTML = (viewerHeader ? '<div class="runtime-viewer-header" data-viewer-header><h1>' + escapeHtml(title) + '</h1>' +
       snapshotActions + renderRuntimeCacheControl(result) + (snapshot ? '' : csv) + '</div>' : snapshotActions) +
       (csv || cancelledCsv ? '<div role="status" data-viewer-csv-status>' +
@@ -40500,7 +41184,7 @@ function dynamicPagesClientScript() {
 
   function viewerRefreshControls() {
     return JSON.stringify(runtimeLargeTables.map(function (item) {
-      return [item.selection?.key, item.selectionOrder, item.search, item.sort, item.direction, item.rowView];
+      return [item.selection?.key, item.selectionOrder, item.search, item.columnFilters, item.sort, item.direction, item.rowView];
     }));
   }
 
@@ -40574,7 +41258,7 @@ function dynamicPagesClientScript() {
   async function readViewerRefreshPage(refresh, item, op, params, tables, signal, controls) {
     var response = await requestViewerTablePage(item, op, params, function (query) {
       if (signal?.aborted || controls !== undefined && controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
-      return viewerRefreshRequest(refresh, op, largeTablePagePath(item, op, query, tables), tablePageRequestOptions(item, signal));
+      return requestTableData(item, op, query, signal, tables, refresh);
     });
     return validatedViewerRefresh(response, function (response) {
       return validLargeTablePage(response, op === 'options') && !response.json.incomplete;
@@ -40602,9 +41286,11 @@ function dynamicPagesClientScript() {
   async function prepareDynamicRefreshAttempt(result, controller, refresh, controls, unavailable, warmed) {
     var tables = prepareRuntimeLargeTables(result, false, true);
     tables.forEach(function (item) {
+      if (item.table.viewerSelectors?.some(function (name) { return unavailable.has(name); })) item.columnFilters = [];
       if (!unavailable.has(item.table.name)) return;
       item.selection = null;
       item.rowView = 'summary';
+      item.columnFilters = [];
       item.refreshKeyUnavailable = true;
     });
     var body = result.json.result;
@@ -40651,7 +41337,7 @@ function dynamicPagesClientScript() {
           if (item) {
             item.table = refreshed;
             item.awaitingSelection = refreshed.awaitingSelection === true;
-          }
+          } else if (update.cache) viewerBlockCache.set(refreshed, update.cache);
           return refreshed;
         });
       }
@@ -41032,9 +41718,12 @@ function dynamicPagesClientScript() {
     if (!wrapper) return;
     var column = button.getAttribute('data-result-sort') || '';
     var direction = button.getAttribute('data-sort-direction') === 'desc' ? 'asc' : 'desc';
+    var sort = { sortColumn: column, sortDirection: direction };
+    var local = localViewerTables.get(wrapper);
+    if (local) local.sort = sort;
     syncResultSortHeaders(wrapper, column, direction);
     wrapper.querySelectorAll('tbody').forEach(function (body) {
-      renderedTableSorts.get(body)?.({ sortColumn: column, sortDirection: direction });
+      renderedTableSorts.get(body)?.(sort);
     });
   }
 
@@ -41318,6 +42007,9 @@ function dynamicPagesClientScript() {
     if (action === 'load-version') runUiOperation(action, function () { loadVersion(target.getAttribute('data-version'), target.getAttribute('data-version-generation')); });
     if (action === 'schema-preview') runUiOperation(action, function () { previewSchema(); });
     if (action === 'bootstrap-schema') runUiOperation(action, function () { bootstrapSchema(); });
+    if (action === 'save-cache-settings') return saveCacheSettings();
+    if (action === 'reload-cache-settings') return requestCachePolicy(cacheViews.active);
+    if (action === 'sort-cache-templates') return sortCacheTemplates(target.getAttribute('data-column'));
     if (action === 'save-config') runUiOperation(action, saveConfig);
     if (action === 'save-assistant-settings') runUiOperation(action, saveAssistantSettings);
     if (action === 'save-general-settings') runUiOperation(action, saveGeneralSettings);
@@ -43652,7 +44344,7 @@ function buildListPath(basePath, requestUrl, defaults = {}) {
 async function cmdbuildRequest(path, authToken, options = {}) {
   const capture = assistantTraceContext.getStore();
   const modelPath = new URL(path, CMDBUILD_ORIGIN).pathname;
-  const traceModel = capture?.mcpDepth > 0 && !/\/(cards|sessions)(\/|$)/.test(modelPath) && /\/rest\/v3\/(classes|domains|lookups)(\/|$)/.test(modelPath);
+  const traceModel = capture?.mcpDepth > 0 && !/\/(cards|relations|sessions)(\/|$)/.test(modelPath) && /\/rest\/v3\/(classes|domains|lookups)(\/|$)/.test(modelPath);
   if (traceModel) {
     const span = startAssistantSpan('cmdbuild', 'CMDB model REST', { method: options.method || 'GET', path: sanitizeRequestPath(new URL(path, CMDBUILD_ORIGIN)) });
     try {
@@ -44286,6 +44978,10 @@ function cmdbuildSessionFailureHttpStatus(upstreamStatus) {
 async function requireValidBackendSession(authToken, res, runtimeContext) {
   const session = await getSessionData(authToken);
   if (session.response.ok && session.data) {
+    const context = requestContext.getStore();
+    if (context && runtimeContext?.root && reportCacheTenantConfirmed(session.data)) {
+      context.relationSampleScope = hashJson([runtimeContext.root, reportClassAccessContext(session.data)]);
+    }
     admitReportRefreshCapture(res);
     return session;
   }
@@ -45685,15 +46381,27 @@ function sanitizeConfigCard(card, root) {
     description: card.Description || '',
     rootCode: card.RootCode || root,
     active: card.Active === undefined ? null : Boolean(card.Active),
-    runtimeConfig: mergeRuntimeConfigDefaults(safeJsonValue(card.RuntimeConfigJson, defaultRuntimeConfig())),
+    runtimeConfig: publicRuntimeConfig(card),
     exists: true
   };
 }
 
-function normalizeConfigPayload(body, root, { preservedAssistantDiagnostics } = {}) {
+function publicRuntimeConfig(card) {
+  const config = mergeRuntimeConfigDefaults(safeJsonValue(card.RuntimeConfigJson, {}));
+  delete config.cacheLimits;
+  delete config.cacheRevision;
+  return config;
+}
+
+function normalizeConfigPayload(body, root, { preservedAssistantDiagnostics, storedCache } = {}) {
   const runtimeConfig = body.runtimeConfig ?? safeJsonValue(body.RuntimeConfigJson, {});
   const normalizedRuntimeConfig = mergeRuntimeConfigDefaults(runtimeConfig);
   normalizedRuntimeConfig.executionLimits = storedExecutionLimits(normalizedRuntimeConfig.executionLimits);
+  // A full config save is not an administrative cache mutation.
+  for (const key of ['cacheLimits', 'cacheRevision']) {
+    if (storedCache && Object.hasOwn(storedCache, key)) normalizedRuntimeConfig[key] = storedCache[key];
+    else delete normalizedRuntimeConfig[key];
+  }
   if (preservedAssistantDiagnostics !== undefined) normalizedRuntimeConfig.assistant.diagnostics = preservedAssistantDiagnostics;
   return {
     Code: root,
@@ -45755,6 +46463,10 @@ async function findStrictConfigCard(authToken, root, requestOptions) {
 
 async function getReportRuntimeConfig(authToken, root, requestOptions) {
   const { card } = await findStrictConfigCard(authToken, root, requestOptions);
+  const context = requestContext.getStore();
+  if (context && !context.cacheLimits) {
+    context.cacheLimits = await globalCacheLimits(authToken, root, card, requestOptions);
+  }
   if (!card || card.Active === false) return defaultRuntimeConfig();
   const config = safeJsonValue(card.RuntimeConfigJson, null);
   if (!isRuntimeConfigObject(config) ||
@@ -45781,6 +46493,146 @@ function readConfigForScopedMutation({ card, response, schema }, section) {
     throw reportRuntimeConfigUnavailable();
   }
   return stored;
+}
+
+function currentCacheLimits() {
+  return requestContext.getStore()?.cacheLimits || REPORT_CACHE_LIMITS;
+}
+
+function withConfigGuard(res, root, operation, onUnavailable) {
+  // Every scope rewrites the same RuntimeConfigJson card.
+  return withTemplateMutationLock(root, ['RuntimeConfig'], () =>
+    withTemplateCacheMutationGuard(res, root, ['@cache-policy'], operation, undefined, { config: true, onUnavailable }),
+  { namespace: 'config' });
+}
+
+const cachePolicyKey = () => cacheKey('cache-policy-v3', DEFAULT_TECHNICAL_ROOT);
+const cacheRevisionKey = () => cacheKey('cache-policy-revision', DEFAULT_TECHNICAL_ROOT);
+
+function resolvedCachePolicy(stored) {
+  const cacheLimits = stored?.cacheLimits ?? REPORT_CACHE_LIMITS;
+  return { cacheLimits, revision: stored?.cacheRevision || hashJson(cacheLimits) };
+}
+
+function useCachePolicy(policy) {
+  requestContext.getStore().cacheRevision = policy.revision;
+  return policy.cacheLimits;
+}
+
+// The default root already travels with most requests. Other roots can use
+// the quota-only mirror without granting readers access to that config class.
+async function globalCacheLimits(authToken, root, card, options) {
+  if (root !== DEFAULT_TECHNICAL_ROOT) {
+    if (REDIS_ENABLED) {
+      try {
+        const [raw, revision] = await redisCommand(['MGET', cachePolicyKey(), cacheRevisionKey()],
+          { isolatedReportSource: true, deadlineAt: options?.deadlineAt });
+        const policy = safeJsonValue(raw, null);
+        if (revision && policy?.revision === revision && !validateCacheLimits(policy.cacheLimits).length) {
+          return useCachePolicy(policy);
+        }
+      } catch (error) {
+        if (error.code === 'draft_preview_timeout') throw error;
+      }
+    }
+    try { ({ card } = await findStrictConfigCard(authToken, DEFAULT_TECHNICAL_ROOT, options)); }
+    catch (error) {
+      if (error.code === 'draft_preview_timeout') throw error;
+      logWarn('cache.policy_unavailable', { requestId: currentRequestId() });
+      requestContext.getStore().cachePolicyUnknown = true;
+      return REPORT_CACHE_LIMITS;
+    }
+  }
+  const policy = resolvedCachePolicy(safeJsonValue(card?.RuntimeConfigJson, null));
+  if (!validateCacheLimits(policy.cacheLimits).length) return useCachePolicy(policy);
+  requestContext.getStore().cachePolicyUnknown = true;
+  return REPORT_CACHE_LIMITS;
+}
+
+async function cachePolicyResponse(res, stored, locked = true) {
+  const { cacheLimits, revision } = resolvedCachePolicy(stored);
+  let cacheStats = null;
+  let pending = REDIS_ENABLED && !locked;
+  if (REDIS_ENABLED && locked) {
+    // A settings reload repairs an interrupted save. Only the lock owner may
+    // reconcile the mirror or trim live entries via the stats command.
+    try {
+      const opts = { isolatedReportSource: true };
+      const encoded = JSON.stringify({ cacheLimits, revision });
+      pending = await redisCommand(['SET', cacheRevisionKey(), revision], opts) !== 'OK' ||
+        await redisCommand(['SET', cachePolicyKey(), encoded, 'EX', 300], opts) !== 'OK';
+    } catch { pending = true; }
+    if (pending) logWarn('cache.policy_mirror_unavailable', { requestId: currentRequestId() });
+  }
+  if (REDIS_ENABLED && !pending) {
+    try {
+      const command = (parts) => redisCommand(parts, { isolatedReportSource: true });
+      cacheStats = await getVerifiedCacheStats(command, VERIFIED_SOURCE_NAMESPACE, cacheLimits);
+      const deadlineAt = Date.now() + REDIS_TIMEOUT_MS;
+      cacheStats.hour = await getVerifiedCacheHour(
+        (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt }), VERIFIED_SOURCE_NAMESPACE);
+    } catch {
+      logWarn('cache.stats_unavailable', { requestId: currentRequestId() });
+    }
+  }
+  return sendJson(res, 200, { success: true, runtimeConfig: { cacheLimits }, revision, cacheStats,
+    ...(pending ? { warning: 'cache_policy_sync_pending' } : {}) });
+}
+
+async function handleCachePolicy(req, res, authToken) {
+  if (!methodAllowed(req, res, ['GET', 'PUT'])) return;
+  const write = req.method === 'PUT';
+  if (write && (!requireStateChangingRequest(req, res, authToken) || !requireJsonContentType(req, res))) return;
+  if (!await requireReportExecutionLimitsAdmin(authToken, res)) return;
+  const body = write ? await readJsonObjectBody(req, res) : null;
+  if (write && !body) return;
+  const cacheLimits = body?.runtimeConfig?.cacheLimits;
+  if (write) {
+    const errors = validateCacheLimits(cacheLimits);
+    if (errors.length || typeof body.revision !== 'string' || !body.revision ||
+        Object.keys(body).length !== 2 || Object.keys(body.runtimeConfig).length !== 1) {
+      return sendJson(res, 422, { success: false, code: 'runtime_config_invalid', errors,
+        message: 'Expected cache limits and the current revision.' });
+    }
+  }
+  const root = DEFAULT_TECHNICAL_ROOT;
+  const update = async (locked = true) => {
+    const found = await findStrictConfigCard(authToken, root);
+    const stored = readConfigForScopedMutation(found, 'cacheLimits');
+    if (stored.cacheLimits !== undefined && validateCacheLimits(stored.cacheLimits).length) throw reportRuntimeConfigUnavailable();
+    if (!write) return cachePolicyResponse(res, stored, locked);
+    if (body.revision !== (stored.cacheRevision || hashJson(stored.cacheLimits ?? REPORT_CACHE_LIMITS))) {
+      return sendJson(res, 409, { success: false, code: 'cache_policy_conflict', message: 'Reload cache settings before saving.' });
+    }
+    const updated = { ...stored, cacheLimits, cacheRevision: crypto.randomUUID() };
+    // Invalidate the old mirror before the write. Even if the final SET fails,
+    // no reader or in-flight LRU writer can use the previous quota revision.
+    if (REDIS_ENABLED) {
+      // Outlive any previous mirror even if CMDBuild never acknowledges the write.
+      const fenced = await redisCommand(['SET', cacheRevisionKey(), updated.cacheRevision, 'EX', 600],
+        { isolatedReportSource: true }).catch(() => null);
+      if (fenced !== 'OK') return sendJson(res, 503, { success: false, code: 'runtime_cache_unavailable',
+        message: 'Could not invalidate the previous cache settings. No write was started.' });
+    }
+    const path = '/cmdbuild/services/rest/v3/classes/' + encodeURIComponent(found.schema.classNames.config) + '/cards';
+    const saved = await cmdbuildRequest(found.card ? path + '/' + encodeURIComponent(found.card._id) : path, authToken, {
+      method: found.card ? 'PUT' : 'POST', body: {
+        ...(found.card ? {} : { Code: root, Description: 'CMDB Dynamic Pages config for ' + root, RootCode: root, Active: true }),
+        RuntimeConfigJson: cmdbuildJsonAttribute(updated)
+      }
+    });
+    if (!saved.ok || saved.json?.success === false) {
+      if (REDIS_ENABLED && (saved.json?.success === false || isPermissionDeniedStatus(saved.statusCode))) {
+        await redisCommand(['SET', cacheRevisionKey(), resolvedCachePolicy(stored).revision],
+          { isolatedReportSource: true }).catch(() => logWarn('cache.policy_mirror_unavailable', { requestId: currentRequestId() }));
+      }
+      return sendJson(res, isPermissionDeniedStatus(saved.statusCode) ? 403 : 502, {
+        success: false, code: 'cache_policy_write_failed', message: 'Cache settings could not be saved.' });
+    }
+    logInfo('cache.policy_saved', { requestId: currentRequestId(), revision: updated.cacheRevision, cacheLimits });
+    return cachePolicyResponse(res, updated);
+  };
+  return withConfigGuard(res, root, update, write ? undefined : () => update(false));
 }
 
 function truncateText(value, maxLength) {
@@ -45818,7 +46670,7 @@ const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 2;
 const REPORT_CLASS_ACCESS_CACHE = (process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE ?? '1') === '1';
 const REPORT_CLASS_ACCESS_POLICY = 6;
-const REPORT_RUNTIME_RESULT_VERSION = 11;
+const REPORT_RUNTIME_RESULT_VERSION = 12;
 
 function reportCacheTenantConfirmed(sessionData) {
   const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
@@ -45913,7 +46765,7 @@ function createReportSourceCache(authToken, root, template, sessionData, cacheCo
   return options.sharedOnly && !state.shared ? null : state;
 }
 
-const VERIFIED_SOURCE_NAMESPACE = REDIS_KEY_PREFIX + ':verified';
+const VERIFIED_SOURCE_NAMESPACE = REDIS_KEY_PREFIX + ':verified-v2';
 const LOOKUP_SOURCE = 'lookup-values-v4';
 const VERIFIED_ORDER_KEY = VERIFIED_SOURCE_NAMESPACE + ':order';
 const VERIFIED_SOURCE_RETENTION_MS = MAX_TEMPLATE_CACHE_TTL_SEC * 1000;
@@ -45933,10 +46785,10 @@ export function createVerifiedSourceCache(authToken, root, template, sessionData
   // Never bind an attested source to the role, report, result parameters or the consuming report's TTL.
   const owner = privateUser ? [sha256Hex(authToken), runtimeUserCacheScope(sessionData), sessionData?.rolePrivileges || {}, session?.multigroup]
     : perUser ? [session?.userId, session?.username] : null;
-  const scope = hashJson(['verified-source-v2', root, reportClassAccessContext(sessionData), owner, templateEpoch]);
+  const scope = hashJson(['verified-source-v3', root, reportClassAccessContext(sessionData), owner, templateEpoch]);
   const refs = new Map();
   return {
-    scope, ttlMs, expiresAt: Infinity, namespace: VERIFIED_SOURCE_NAMESPACE, refs, reads: new Set(),
+    scope, ttlMs, expiresAt: Infinity, namespace: VERIFIED_SOURCE_NAMESPACE, refs, reads: new Set(), limits: currentCacheLimits(),
     unavailable: false, skipResultCache: !confirmed,
     command: (parts) => redisCommand(parts, { isolatedReportSource: true, deadlineAt }),
     verified: {
@@ -45948,10 +46800,25 @@ export function createVerifiedSourceCache(authToken, root, template, sessionData
 }
 
 export async function verifiedSourceRefsCurrent(refs, deadlineAt) {
-  if (!Array.isArray(refs) || executionDeadlineRemainingMs(deadlineAt) <= 0) return false;
+  if (!Array.isArray(refs) || refs.length > CACHE_LIMIT_RANGES.maxDependencies[1] || executionDeadlineRemainingMs(deadlineAt) <= 0) return false;
   if (!refs.every((pair) => Array.isArray(pair) && pair.length === 2 &&
       typeof pair[0] === 'string' && /^[a-f0-9]{64}$/.test(pair[0]))) return false;
   return await sharedReportSourcesCurrent(refs, deadlineAt, VERIFIED_SOURCE_NAMESPACE) && executionDeadlineRemainingMs(deadlineAt) > 0;
+}
+
+function dependencyLimitReached(state) {
+  // A previous refusal of an L1 body may still have allowed L2 storage.
+  const versions = state.refs.size >= 2 * state.limits.maxEntries;
+  state.bypassReason = versions ? 'version_capacity' : 'source_reference_limit';
+  state.sourceLimit = { limitName: versions ? 'maxVersions' : 'maxDependencies',
+    limit: versions ? 2 * state.limits.maxEntries : state.limits.maxDependencies,
+    observed: state.refs.size + 1, unit: versions ? 'versions' : 'entries' };
+  return verifiedSourceBypass(state, state.bypassReason);
+}
+
+function verifiedDependencyBudget(state) {
+  // A build must not evict its own UUIDs when the version registry is small.
+  return Math.min(state.limits.maxDependencies, 2 * state.limits.maxEntries);
 }
 
 function verifiedSourceBypass(state, reason) {
@@ -45970,8 +46837,8 @@ async function readVerifiedSource(request, state, identity, projection, load, ac
     return { value: (await load(false)).value, cache };
   }
   const key = hashJson([identity, projection?.shape || null]);
-  if (state.refs.size >= SHARED_REPORT_SOURCE_MAX_REFS && !state.verified.pinnedKeys?.has(key)) {
-    const cache = verifiedSourceBypass(state, 'source_reference_limit');
+  if (state.refs.size >= verifiedDependencyBudget(state) && !state.verified.pinnedKeys?.has(key)) {
+    const cache = dependencyLimitReached(state);
     return { value: (await load(false)).value, cache };
   }
   const refresh = state.lookupRefresh;
@@ -46061,12 +46928,15 @@ function acceptSharedReportSource(state, identity, key, entry, status) {
     state.skipResultCache = true;
     throw changedSharedReportSource();
   }
-  if (state.verified && shared.refs.size >= SHARED_REPORT_SOURCE_MAX_REFS && !shared.refs.has(key)) {
-    return { value: entry.value, cache: verifiedSourceBypass(state, 'source_reference_limit') };
+  if (state.verified && shared.refs.size >= verifiedDependencyBudget(state) && !shared.refs.has(key)) {
+    return { value: entry.value, cache: dependencyLimitReached(state) };
   }
   (shared.pinnedKeys ||= new Map()).set(identity, key);
   shared.refs.set(key, entry.version);
-  if (shared.refs.size > SHARED_REPORT_SOURCE_MAX_REFS) state.skipResultCache = true;
+  // Keep references, not cloned payloads. Their lifetime is one verified build,
+  // bounded by its dependency budget; the UUIDs are still checked before publication.
+  if (state.verified) (shared.pinnedEntries ??= new Map()).set(key, entry);
+  if (!state.verified && shared.refs.size > SHARED_REPORT_SOURCE_MAX_REFS) state.skipResultCache = true;
   state.expiresAt = Math.min(state.expiresAt, freshUntil);
   state.sourceCreatedAt = Math.min(state.sourceCreatedAt ?? Infinity, entry.startedAt);
   return { value: entry.value, cache: { scope: shared.perUser ? 'per-user' : 'shared', status, savedRestCalls: status === 'hit' ? entry.savedRestCalls : 0,
@@ -46104,6 +46974,11 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept, 
   const deadline = shared.deadlineAt || Date.now() + DRAFT_PREVIEW_TIMEOUT_MS;
   const pinnedKey = shared.pinnedKeys?.get(identity);
   if (pinnedKey && pinnedKey !== key) throw changedSharedReportSource();
+  const local = state.verified?.pinnedEntries?.get(key);
+  if (local) {
+    if (!accept(local.value) || local.version === staleVersions?.get(key)) throw changedSharedReportSource();
+    return acceptSharedReportSource(state, identity, key, local, 'hit');
+  }
   const markBypass = () => markSharedReportSourceBypass(state, identity, key);
   const bypassed = () => shared.bypassedKeys?.has(identity);
   const bypass = (value, reason) => {
@@ -46113,13 +46988,12 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept, 
   // Reject only the version observed before the missing lookup. A concurrent
   // worker may already have replaced it while we were waiting for the lease.
   let rejectedVersion = staleVersions?.get(key);
-  // Verified sources have a single Redis retention horizon. Each consumer
-  // applies its own freshness window before Redis even loads the payload.
+  // Test the consuming report's freshness window before loading a payload.
   const startedAfter = () => shared.refs.has(key) ? undefined : state.verified
     ? Math.max(0, Date.now() - state.ttlMs + 1) : shared.refreshAfter;
   const forceRead = () => state.verified?.refresh && !shared.refs.has(key);
   const get = (version = shared.refs.get(key)) => getReportSource(command, namespace, key, {
-    retainForMs: state.verified ? undefined : state.ttlMs, expectedVersion: version, startedAfter: startedAfter()
+    retainForMs: state.ttlMs, expectedVersion: version, startedAfter: startedAfter()
   });
   const use = (entry) => {
     if (entry?.version && entry.version === rejectedVersion) return null;
@@ -46196,15 +47070,29 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept, 
     if (state.verified && startedAt + state.ttlMs <= Date.now()) return bypass(value, 'expired');
     if (bypassed()) return bypass(value, 'shared_source_bypassed');
     const version = crypto.randomUUID();
-    const freshUntil = startedAt + (state.verified ? VERIFIED_SOURCE_RETENTION_MS : SHARED_REPORT_SOURCE_FRESHNESS_MS);
-    const retentionCap = state.verified ? freshUntil : startedAt + SHARED_REPORT_SOURCE_RETENTION_MS;
+    const freshUntil = startedAt + (state.verified ? state.ttlMs : SHARED_REPORT_SOURCE_FRESHNESS_MS);
+    const retentionCap = startedAt + (state.verified ? VERIFIED_SOURCE_RETENTION_MS : SHARED_REPORT_SOURCE_RETENTION_MS);
     const retainUntil = Math.min(retentionCap, Math.max(freshUntil, startedAt + state.ttlMs));
     const entry = { value, startedAt, readOrder, savedRestCalls, version, freshUntil, retentionCap,
       bytes: Buffer.byteLength(JSON.stringify(value)) };
     let stored;
     try {
       stored = await putReportSource(command, namespace, key, entry, freshUntil,
-        { retainUntil, retentionCap, version, leaseToken: token });
+        { retainUntil, retentionCap, version, leaseToken: token, limits: state.limits, versionUntil: retentionCap,
+          ...(state.verified && { policyKey: cacheRevisionKey(),
+            policyRevision: requestContext.getStore()?.cacheRevision || hashJson(state.limits) }),
+          onEvict: (count) => {
+            state.evictions = (state.evictions || 0) + count;
+            countCacheDecision('sourcesEvicted', count);
+          },
+          onDecision: ({ reason, limit, observed, unit }) => {
+            state.writeFailures = (state.writeFailures || 0) + 1;
+            if (Number.isSafeInteger(limit) && Number.isSafeInteger(observed)) {
+              if (!state.sourceLimit || reason === 'version_capacity') {
+                state.sourceLimit = { limitName: sourceLimitName(reason), limit, observed, unit };
+              }
+            }
+          } });
     } catch (error) {
       state.unavailable = true;
       assertExecutionDeadline(deadline, DRAFT_PREVIEW_TIMEOUT_MS);
@@ -46212,7 +47100,17 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept, 
       return bypass(value, 'redis_unavailable');
     }
     if (stored === 'superseded') throw changedSharedReportSource();
-    if (state.verified && stored !== 'stored') countCacheDecision('sourcesRetired');
+    if (state.verified && stored !== 'stored') {
+      countCacheDecision('sourceWriteFailures');
+      if (['version_capacity', 'expired', 'policy_changed'].includes(stored)) state.bypassReason = stored;
+      // L1 can decline the body but still fence this value for the whole lifetime of L2.
+      if (['entry_too_large', 'capacity_entries', 'capacity_bytes'].includes(stored)) {
+        const pinned = { ...entry, retainUntil };
+        const result = acceptSharedReportSource(state, identity, key, pinned, 'bypass');
+        result.cache.reason = stored;
+        return result;
+      }
+    }
     if (stored !== 'stored') return bypass(value, stored);
     return acceptSharedReportSource(state, identity, key, { ...entry, retainUntil }, 'miss');
   } finally {
@@ -46677,9 +47575,9 @@ function runtimeCacheMeta(entry, status, now = Date.now(), extra = {}) {
   };
 }
 
-function countCacheDecision(name) {
+function countCacheDecision(name, count = 1) {
   const counters = requestContext.getStore()?.cacheDecisions;
-  if (counters) counters[name] = (counters[name] || 0) + 1;
+  if (counters) counters[name] = (counters[name] || 0) + count;
 }
 
 function runtimeRelationCacheUnavailable(error, phase = 'result_cache') {
@@ -46732,7 +47630,7 @@ async function runtimeResultGeneration(indexId, key, ttlMs, rotate = false, orde
   return generation;
 }
 
-async function storeRuntimeResultGeneration(indexId, key, generation, storageKey, entry, ttlMs, touch = false, lease) {
+async function storeRuntimeResultGeneration(indexId, key, generation, storageKey, entry, ttlMs, touch = false, lease, onUnavailable) {
   if (REDIS_ENABLED) {
     try {
       return await redisCommand(['EVAL', `
@@ -46758,6 +47656,7 @@ async function storeRuntimeResultGeneration(indexId, key, generation, storageKey
         ...(lease ? [lease.token] : [])]) === 1;
     } catch (error) {
       if (REDIS_REQUIRED) throw runtimeRelationCacheUnavailable(error);
+      onUnavailable?.();
       return false;
     }
   }
@@ -47099,9 +47998,11 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
   const metadata = new Map();
   const prove = async (scoped) => {
     const diagnostics = {};
+    const domainReads = { domainChecks: 0, domainConfirmed: 0, domainSampleMisses: 0, domainCheckMs: 0, names: [] };
     const result = await prepareReportClassAccess({
       spec: scoped, params: applyTemplateParamDefaults(scoped, inputParams), mode, diagnostics,
       requireExplicitFieldRead: !enabled || config.scopeMode !== 'permissionOnly',
+      confirmDomainRead: (domain, used) => confirmReportDomainRead(request, domain, used, domainReads),
       maxClasses: REPORT_EXECUTION_CAPS.maxClassesMax, maxDomains: REPORT_EXECUTION_CAPS.maxDomainsMax,
       assertDeadline: request.assertDeadline,
       allowReportCalls: executionOptions.allowReportCalls === true,
@@ -47113,6 +48014,7 @@ async function getReportClassAccess(authToken, spec, inputParams, executionOptio
         return metadata.get(path);
       }
     });
+    if (domainReads.domainChecks || domainReads.domainSampleMisses) recordDomainReads(domainReads, authToken, result.denied);
     if (result.ok) return result;
     const failure = { ...result, dependencyCounts: diagnostics.dependencies };
     if (result.denied && diagnostics.accessIssue?.issue === 'domain_access_denied') {
@@ -47428,7 +48330,7 @@ async function executeTemplateRunWithCache(authToken, root, template, params, se
     const status = refresh ? (forceRefreshRequested ? 'force-refresh' : 'refresh') : outcome.status;
     const cache = { ...verifiedRuntimeMetadata(outcome, viewer), ...common, ...ack, status };
     return { result, cache, viewEvidence: { templateEpoch, classAccess: outcome.access,
-      expiresAt: outcome.expiresAt, tableCache: outcome.tableCache, pageEvidence: pageCacheMetadata(outcome) } };
+      expiresAt: outcome.expiresAt, tableCache: outcome.tableCache, pageEvidence: preparedPageEvidence(outcome) } };
   }
   const reportSourceCache = createReportSourceCache(authToken, root, template, sessionData, configuredCache, {
     refresh, forceRefresh: forceRefreshRequested, cooldownMs: refreshCooldownMs, deadlineAt: executionOptions.executionDeadlineAt,
@@ -63162,16 +64064,28 @@ function lookupScopeExplanation(config) {
 
 // Each HTTP request has its own access decisions. Only counters, never the
 // sample IDs or type names, are copied to diagnostics.
+function mergeLookupSamples(...groups) {
+  const unique = new Map();
+  for (const group of groups) {
+    for (const pair of group || []) unique.set(JSON.stringify(pair), pair);
+  }
+  return [...unique.values()];
+}
+
 async function confirmReportLookups(request, samples, onMissing) {
   if (!Array.isArray(samples)) return 'unconfirmed';
   const context = requestContext.getStore() || request;
   const checks = context.lookupChecks ??= new Map();
+  const sampleChecks = context.lookupSampleChecks ??= new Map();
   for (const pair of samples) {
     if (!Array.isArray(pair) || pair.length !== 2) return 'unconfirmed';
     const [type, id] = pair;
-    if (!checks.has(type)) {
+    if (checks.get(type) === 'denied') return 'denied';
+    const key = JSON.stringify(pair);
+    const catalog = context.liveLookupCatalogs?.get(type);
+    let status = catalog ? (catalog.ids.has(id) ? 'allowed' : 'missing') : sampleChecks.get(key);
+    if (!status) {
       const started = Date.now();
-      let status;
       try {
         status = await checkLookupSample(request, type, id);
       } catch (error) {
@@ -63182,17 +64096,18 @@ async function confirmReportLookups(request, samples, onMissing) {
         if (error.reportLimits || ['draft_preview_timeout', 'execution_cancelled'].includes(error.code)) throw error;
         status = 'unconfirmed';
       }
-      checks.set(type, status);
+      sampleChecks.set(key, status);
+      // A missing value says nothing about access to other values of this type.
+      if (!checks.has(type) || status === 'denied' || status === 'allowed') checks.set(type, status);
       const counters = context.cacheDecisions;
       if (counters) {
-        counters.lookupChecks = checks.size;
-        counters.lookupConfirmed = (counters.lookupConfirmed || 0) + Number(status === 'allowed');
+        Object.assign(counters, lookupCheckEvidence());
         counters.lookupCheckMs = (counters.lookupCheckMs || 0) + Date.now() - started;
         if (status !== 'allowed') counters.lookupFailure = status;
       }
     }
-    if (checks.get(type) === 'missing') onMissing?.(type);
-    if (checks.get(type) !== 'allowed') return checks.get(type);
+    if (status === 'missing') onMissing?.(type);
+    if (status !== 'allowed') return status;
   }
   return 'allowed';
 }
@@ -63334,6 +64249,45 @@ async function executePagedViewerPart(authToken, scope, inputParams, options, vi
 
 // The same generation covers a report, its diagrams, options and row indexes.
 // Only the rendered part is in the storage key: sort/search/page operate on that index.
+function verifiedResultStorage(key, options, limits) {
+  const deadlineAt = options.executionDeadlineAt;
+  return { key, namespace: REDIS_KEY_PREFIX, deadlineAt, maxBytes: limits.maxResultMiB * 1024 * 1024,
+    redis: REDIS_ENABLED ? async (parts) => {
+      try { return await redisCommand(parts, { isolatedReportSource: true, deadlineAt }); }
+      catch (error) {
+        assertExecutionDeadline(deadlineAt, options.executionDeadlineTimeoutMs);
+        throw runtimeRelationCacheUnavailable(error);
+      }
+    } : null };
+}
+
+// Count the final decision, not lease polls, retry reads or individual chunks.
+// The only labels sent to Redis are the persisted template identity and a fixed reason.
+function recordResultUse(root, template, hit, refresh, measurement, sources) {
+  if (!REDIS_ENABLED) return;
+  const failure = measurement?.failure ||
+    (sources?.bypassReason === 'source_reference_limit' ? 'source_reference_limit' : undefined);
+  void countVerifiedResult((parts) => redisCommand(parts, { isolatedReportSource: true }),
+    VERIFIED_SOURCE_NAMESPACE, hit, { root, templateCode: template.code, refresh,
+      bytes: measurement?.bytes, failure, sourceFailures: sources?.writeFailures })
+    .catch(() => logDiagnosticBasic('cache.counter_unavailable', { requestId: currentRequestId() }));
+}
+
+async function storeMeasuredResult(storage, entry, index, fenceKey, generation, lease, measurement) {
+  measurement.failure = 'unavailable';
+  const stored = await storePageEntry({ ...storage, entry, ttlMs: entry.expiresAt - Date.now(),
+    onSize: (bytes) => { measurement.bytes = bytes; },
+    onOversize: (observed) => {
+      measurement.failure = 'result_too_large';
+      measurement.limit = { limitName: 'maxResultMiB', unit: 'bytes', limit: storage.maxBytes, observed };
+    },
+    publish: (payload, remaining) => storeRuntimeResultGeneration(index, fenceKey, generation, storage.key,
+      payload, remaining, false, lease, () => { measurement.failure = 'redis_unavailable'; }) });
+  if (stored) measurement.failure = undefined;
+  else if (!measurement.limit && entry.expiresAt <= Date.now()) measurement.failure = 'expired';
+  return stored;
+}
+
 async function executeVerifiedResult(authToken, scope, params, options, viewer, part, proof, execute, complete) {
   const { root, template, session, cacheConfig, runtimeConfig } = viewer;
   const ttlMs = cacheConfig.ttlSeconds * 1000;
@@ -63344,7 +64298,8 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
   const user = runtimeUserCacheScope(session);
   const unconfirmed = !reportCacheTenantConfirmed(session) ||
     (cacheConfig.shareMode === 'user' && !user.userId && !user.username);
-  const bypass = viewer.noCache || viewer.bypassResult || unconfirmed || viewer.templateEpoch === null;
+  const bypass = viewer.noCache || viewer.bypassResult || unconfirmed || viewer.templateEpoch === null ||
+    requestContext.getStore()?.cachePolicyUnknown;
   const access = { shapeHash: proof.shapeHash, partial: proof.partial, params, ...fence };
   const keyParts = !bypass && generation && runtimeCacheKeyParts(root, { ...template, spec: scope }, params, session,
     options, normalizeRuntimeCacheConfig(runtimeConfig), cacheConfig, null, { visibilityHash: proof.shapeHash }, {
@@ -63354,14 +64309,8 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
       ...(part[0] === 'shell' || part[0] === 'report' || part[0] === 'diagram' ? d2CacheContext() : {})
     });
   const key = keyParts?.key;
-  const storage = { key, namespace: REDIS_KEY_PREFIX, deadlineAt,
-    redis: REDIS_ENABLED ? async (parts) => {
-      try { return await redisCommand(parts, { isolatedReportSource: true, deadlineAt }); }
-      catch (error) {
-        assertExecutionDeadline(deadlineAt, options.executionDeadlineTimeoutMs);
-        throw runtimeRelationCacheUnavailable(error);
-      }
-    } : null };
+  const limits = currentCacheLimits();
+  const storage = verifiedResultStorage(key, options, limits);
   const recheck = async (refs) => {
     await assertSameReportClassAccess(authToken, scope, params, options, proof);
     await assertPagedViewerGeneration({ ...access, verifiedRefs: refs }, options);
@@ -63369,6 +64318,7 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
       deadlineAt, options.executionDeadlineTimeoutMs);
   };
   let lookupFailure;
+  let missReason;
   let lookupRefresh;
   const restBudget = options.restBudget || { calls: 0 };
   const matchBudget = options.matchBudget || { checked: 0 };
@@ -63379,7 +64329,11 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
       const cached = await wait(cacheGetJson('runtime', key, runtimeResultCache));
       const entry = await wait(loadPageEntry({ ...storage, value: cached.value }));
       if (entry?.manifest?.shapeHash !== proof.shapeHash || !Array.isArray(entry.refs) ||
-          !await verifiedSourceRefsCurrent(entry.refs, deadlineAt)) return null;
+          entry.refs.length > limits.maxDependencies) return null;
+      if (!await verifiedSourceRefsCurrent(entry.refs, deadlineAt)) {
+        missReason = 'version_unconfirmed';
+        return null;
+      }
       if (cacheConfig.hasLookupPaths) {
         const status = await recheckReportLookups(authToken, entry.manifest.lookups, { ...options, restBudget },
           (type) => { lookupRefresh = lookupRefreshPlan(type, new Map(entry.manifest.lookupChildren), entry.refs); });
@@ -63424,6 +64378,8 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
       if (!(error instanceof MissingLookupSample) || !sources || lookupRefresh) throw error;
       lookupRefresh = lookupRefreshPlan(error.type, reportResultState.lookupChildren, sources.refs);
       return build(lease);
+    } finally {
+      sources?.verified?.pinnedEntries?.clear();
     }
     // The page index already holds every visible row and its link/group metadata.
     const value = part[0] === 'rows'
@@ -63445,20 +64401,25 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
     let cacheReason = viewer.noCache ? 'disabled' : lookupReason ||
       (viewer.bypassResult || unconfirmed ? 'access' : !key || sources?.skipResultCache ? 'unavailable' : 'incomplete');
     let stored = false;
+    const measurement = { bytes: entry.bytes };
+    if (!lookupReason && sources?.skipResultCache && sources.bypassReason) cacheReason = sources.bypassReason;
     if (key && !reportResultState.skipResultCache && complete(value) && expiresAt > Date.now()) {
-      stored = await wait(storePageEntry({ ...storage, entry, ttlMs: expiresAt - Date.now(),
-        publish: (payload, remaining) => storeRuntimeResultGeneration(indexId, fenceKey, generation, key, payload, remaining, false, lease) }));
-      cacheReason = entry.bytes >= 64 * 1024 * 1024 ? 'size' : 'unavailable';
+      stored = await wait(storeMeasuredResult(storage, entry, indexId, fenceKey, generation, lease, measurement));
+      cacheReason = measurement.failure;
       await assertPagedViewerGeneration({ ...access, verifiedRefs: refs }, options);
     }
-    return { entry, sources, lookupReason, status: stored ? 'miss' : 'bypass', cacheReason: stored ? undefined : cacheReason };
+    return { entry, sources, lookupReason, measurement, resultLimit: measurement.limit, missReason,
+      status: stored ? 'miss' : 'bypass', cacheReason: stored ? undefined : cacheReason };
   };
   const outcome = key ? await withCacheFlight({ ...storage, read, build }) : await build();
   const { entry, status } = outcome;
+  if (key && storage.redis) recordResultUse(root, template, status === 'hit', viewer.refresh, outcome.measurement, outcome.sources);
   // Selector dependencies belong to this view, not to the reusable row index.
   const lookups = viewer.optionLookups?.length
-    ? [...new Map([...viewer.optionLookups, ...(entry.manifest.lookups || [])])] : entry.manifest.lookups;
-  const dependencyCounts = { ...reportDependencyCounts(proof), ...(lookups ? { lookups: lookups.length } : {}) };
+    ? mergeLookupSamples(viewer.optionLookups, entry.manifest.lookups)
+    : entry.manifest.lookups;
+  const dependencyCounts = { ...reportDependencyCounts(proof),
+    ...(lookups ? { lookups: new Set(lookups.map(([type]) => type)).size } : {}) };
   const decisions = requestContext.getStore()?.cacheDecisions;
   if (lookups && decisions?.classAccess) decisions.classAccess.dependencies = dependencyCounts;
   return { ...outcome, ...entry, access: { ...access, lookups, lookupReason: outcome.lookupReason,
@@ -63480,6 +64441,17 @@ function pageCacheMetadata(outcome) {
     } : {}) } : {};
 }
 
+// A viewId can serve more pages even when the result could not be cached.
+// Retain the write decision, never a previous reader's permission checks.
+function preparedPageEvidence(outcome) {
+  const metadata = pageCacheMetadata(outcome);
+  if (outcome.status !== 'bypass' || !outcome.cacheReason) return metadata;
+  return { ...metadata, resultStatus: 'bypass', reason: outcome.cacheReason,
+    ...(outcome.resultLimit ? { resultLimit: outcome.resultLimit } : {}),
+    ...(outcome.sources?.sourceLimit && ['version_capacity', 'source_reference_limit'].includes(outcome.cacheReason)
+      ? { sourceLimit: outcome.sources.sourceLimit } : {}) };
+}
+
 // Never persist the previous reader's checks in pageEvidence.
 function lookupCheckEvidence() {
   const checks = requestContext.getStore()?.lookupChecks;
@@ -63489,7 +64461,10 @@ function lookupCheckEvidence() {
 
 function pageCacheEvidence(outcome, viewer, sources) {
   sources = outcome.sources || sources;
-  const metadata = { ...pageCacheMetadata(outcome), ...lookupCheckEvidence() };
+  const metadata = { ...pageCacheMetadata(outcome), ...lookupCheckEvidence(),
+    ...(outcome.resultLimit ? { resultLimit: outcome.resultLimit } : {}),
+    ...(sources?.sourceLimit ? { sourceLimit: sources.sourceLimit } : {}),
+    ...(outcome.missReason ? { missReason: outcome.missReason } : {}) };
   if (outcome.status === 'hit') return { ...metadata, status: 'hit', sourceStatus: 'not_read' };
   const reason = outcome.cacheReason || (viewer.noCache || !viewer.cacheConfig.enabled ? 'disabled' : 'source_only');
   const page = outcome.tableCache ? { status: 'built' } : { status: 'bypass', reason };
@@ -63498,9 +64473,10 @@ function pageCacheEvidence(outcome, viewer, sources) {
       sourceStatus: 'bypass', sourceReason: 'access' };
   }
   if (sources?.reads.size) {
+    if (sources.evictions) page.sourcesEvicted = sources.evictions;
     page.sourceStatus = sources.reads.size > 1 ? 'mixed' : [...sources.reads][0];
     if (Number.isFinite(sources.expiresAt)) page.sourceExpiresAt = new Date(sources.expiresAt).toISOString();
-    if (sources.unavailable) page.sourceReason = 'unavailable';
+    if (sources.unavailable) page.sourceReason = 'redis_unavailable';
     else if (sources.bypassReason) page.sourceReason = sources.bypassReason;
   } else if (reason !== 'composed') {
     page.sourceStatus = 'bypass';
@@ -63658,10 +64634,9 @@ function putReportTableView(owner, indexes, executionOptions, {
   const fence = ({ fenceKey, generation } = {}) => generation ? { fenceKey, generation } : undefined;
   const selectors = optionEvidence.map(({ owner, expiresAt, classAccess }) => ({ owner, expiresAt, fence: fence(classAccess) }));
   const verifiedRefs = [...(classAccess?.verifiedRefs || []), ...optionEvidence.flatMap((entry) => entry.classAccess?.verifiedRefs || [])];
-  const lookups = new Map(optionEvidence.flatMap((entry) => entry.classAccess?.lookups || []));
-  for (const [type, sample] of classAccess?.lookups || []) lookups.set(type, sample);
+  const lookups = mergeLookupSamples(optionEvidence.flatMap((entry) => entry.classAccess?.lookups || []), classAccess?.lookups);
   storeReportTableView(id, { owner, indexes, key, executionLimits, sharedSourceRefs, templateEpoch, tableCache, pageEvidence, verifiedRefs, resultFence,
-    lookups: [...lookups],
+    lookups,
     partial: classAccess?.partial === true, fence: fence(classAccess), selectors }, undefined, expiresAt, true);
   return id;
 }
@@ -63742,14 +64717,60 @@ function storeReportTableView(id, view, remainingMs, sourceExpiresAt = Infinity,
   reportTableViews.set(id, { ...view, bytes, expiresAt: Math.min(now + REPORT_TABLE_VIEW_TTL_MS, sourceExpiresAt) });
 }
 
-function parseReportTableQuery(requestUrl) {
+const REPORT_TABLE_POST_MAX_BYTES = 1024 * 1024;
+const REPORT_TABLE_QUERY_FIELDS = new Set(['op', 'table', 'view', 'key', 'group', 'search', 'sort', 'direction',
+  'viewId', 'snapshotRevision', 'selections', 'offset', 'limit']);
+const REPORT_TABLE_FILTER_FIELDS = new Set(['columnFilters', 'column', 'valueSearch', 'filtered']);
+
+async function readReportTablePayload(req) {
+  // Keep the socket open for a 413 response, including for chunked uploads.
+  const tooLarge = () => {
+    req.resume();
+    throw snapshotStoreError('request_body_limit', 'Report table request is too large.', 413);
+  };
+  if (Number(req.headers['content-length']) > REPORT_TABLE_POST_MAX_BYTES) tooLarge();
+  const chunks = [];
+  let bytes = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    bytes += chunk.length;
+    if (bytes > REPORT_TABLE_POST_MAX_BYTES) tooLarge();
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, bytes).toString('utf8');
+}
+
+function validReportColumnFilters(filters) {
+  if (!Array.isArray(filters)) return false;
+  const columns = new Set();
+  for (const filter of filters) {
+    if (!filter || typeof filter.column !== 'string' || !filter.column || filter.column.length > 512 ||
+        columns.has(filter.column) || Object.keys(filter).some((key) => !['column', 'contains', 'values', 'exclude'].includes(key))) return false;
+    columns.add(filter.column);
+    if (filter.contains !== undefined && (typeof filter.contains !== 'string' || filter.contains.length > 256)) return false;
+    if (filter.exclude !== undefined && filter.exclude !== true) return false;
+    if (filter.values !== undefined && (!Array.isArray(filter.values) || filter.values.some((value) => typeof value !== 'string'))) return false;
+  }
+  return true;
+}
+
+async function parseReportTableQuery(req, requestUrl) {
   const payloads = requestUrl.searchParams.getAll('cmdpTable');
+  const post = req.method === 'POST';
+  const payload = post ? await readReportTablePayload(req) : payloads[0];
   try {
-    if (payloads.length !== 1 || payloads[0].length > 8192) throw new Error();
-    const query = JSON.parse(payloads[0]);
-    if (!query || typeof query.table !== 'string' || !query.table || query.table.length > 256 ||
-      !['options', 'rows', 'details', 'exportCsv'].includes(query.op)) throw new Error();
-    if (query.view !== undefined && (!['rows', 'exportCsv'].includes(query.op) || (query.view !== 'summary' && query.view !== 'rows'))) throw new Error();
+    if (post ? payloads.length !== 0 : payloads.length !== 1 || payload.length > 8192) throw new Error();
+    const query = JSON.parse(payload);
+    const operations = post ? ['rows', 'filterValues', 'exportCsv'] : ['options', 'rows', 'details', 'exportCsv'];
+    if (!query || typeof query.table !== 'string' || !query.table || query.table.length > 256 || !operations.includes(query.op) ||
+        Object.keys(query).some((key) => !REPORT_TABLE_QUERY_FIELDS.has(key) && !(post && REPORT_TABLE_FILTER_FIELDS.has(key)))) throw new Error();
+    if (query.view !== undefined && (!['rows', 'filterValues', 'exportCsv'].includes(query.op) ||
+        !['summary', 'rows'].includes(query.view))) throw new Error();
+    if (query.filtered !== undefined && (query.op !== 'exportCsv' || typeof query.filtered !== 'boolean')) throw new Error();
+    if (query.op === 'filterValues') {
+      if (typeof query.column !== 'string' || !query.column || query.column.length > 512 ||
+          query.valueSearch !== undefined && (typeof query.valueSearch !== 'string' || query.valueSearch.length > 256)) throw new Error();
+    } else if (query.column !== undefined || query.valueSearch !== undefined) throw new Error();
+    if (query.columnFilters !== undefined && !validReportColumnFilters(query.columnFilters)) throw new Error();
     for (const field of ['key', 'group', 'search', 'sort', 'direction', 'viewId', 'snapshotRevision']) {
       if (query[field] !== undefined && (typeof query[field] !== 'string' || query[field].length > 2048)) throw new Error();
     }
@@ -64451,7 +65472,11 @@ function assertCsvExportAllowed(result, table) {
 }
 
 async function handleReportTablePage(req, res, requestUrl, root, templateCode, authToken, publicRead = false) {
-  if (!methodAllowed(req, res, 'GET')) return;
+  if (!methodAllowed(req, res, ['GET', 'POST'])) return;
+  if (req.method === 'POST') {
+    if (publicRead ? !requireSameOriginMutation(req, res) : !requireStateChangingRequest(req, res, authToken)) return;
+    if (!requireJsonContentType(req, res)) return;
+  }
   const action = 'table-page';
   const context = { requestId: currentRequestId(), root, templateCode, action };
   let limits;
@@ -64460,11 +65485,13 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
   try {
     validateCmdbuildIdentifier(templateCode, 'template code');
     let params = reportParamsFromUrl(requestUrl);
-    const query = parseReportTableQuery(requestUrl);
+    const query = await parseReportTableQuery(req, requestUrl);
+    const selections = parseViewerSelections(query.selections);
+    bindReportRefreshCapture(req, res, requestUrl, query.op);
     const capture = res.cmdpReportRefresh;
     const pageMetrics = capture?.pageMetrics;
     if (capture) {
-      const pageSize = Math.min(query.limit || LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE);
+      const pageSize = Math.min(query.limit || LARGE_TABLE_DEFAULT_PAGE_SIZE, query.op === 'filterValues' ? 50 : LARGE_TABLE_MAX_PAGE_SIZE);
       capture.page = { pageSize, pageNumber: 1 + Math.floor((query.offset || 0) / pageSize) };
     }
     if (publicRead) {
@@ -64498,7 +65525,9 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     const template = sanitizeTemplateCard(found.card);
     if (query.op === 'exportCsv' && template?.active) {
       assertCsvExportAllowed(withReportPublication(template.spec), query.table);
-      if (!query.viewId) throw snapshotStoreError('table_view_expired', 'A current table view is required.', 409);
+    }
+    if (template?.active && !query.viewId && ['exportCsv', 'filterValues'].includes(query.op)) {
+      throw snapshotStoreError('table_view_expired', 'A current table view is required.', 409);
     }
     // Automatic pagination leaves no largeTable marker in the authored spec.
     // Only an existing, owned view may serve an ordinary table through this route.
@@ -64512,13 +65541,12 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     }
     if (normalizePublishConfig(template.spec).mode !== 'staticSnapshot') params = normalizeDynamicInputs(template.spec, params);
     const baseOwner = reportTableOwner(authToken, session.data, root, template, params);
-    const selections = parseViewerSelections(query.selections);
     const owner = selections.length ? hashJson([baseOwner, selections]) : baseOwner;
     if (query.viewId) {
       // The view is session-bound. Its stored labels may also reference parent
       // dictionaries whose permissions changed since the first page.
       const view = reportTableViews.get(query.viewId);
-      const canRebuildPage = query.op === 'rows' && Boolean(table.presentation?.largeTable);
+      const canRebuildPage = query.op === 'rows' && !query.columnFilters?.length && Boolean(table.presentation?.largeTable);
       if (!view?.indexes || view.expiresAt <= Date.now() || view.owner !== owner ||
         !Object.hasOwn(view.indexes, query.table) || view.key && view.key !== query.key) {
         throw Object.assign(snapshotStoreError('table_view_expired', 'This table view has expired. Run the table again.', 409), {
@@ -64648,7 +65676,7 @@ async function handleReportTablePage(req, res, requestUrl, root, templateCode, a
     const viewId = putReportTableView(owner, { [table.name]: prepared.index }, options, {
       key: query.key, expiresAt, sharedSourceRefs, classAccess: outcome.access, optionEvidence, templateEpoch,
       tableCache: outcome.tableCache,
-      pageEvidence: pageCacheMetadata(outcome)
+      pageEvidence: preparedPageEvidence(outcome)
     });
     const selection = config.mode === 'key' ? prepared.index.options.find(({ key }) => key === query.key) : null;
     sendJson(res, 200, { ...tablePageResult(prepared.index, query), viewId,
@@ -69432,8 +70460,16 @@ function reportLookupDisplay(request) {
     if (result?.checkLookupReads && await confirmReportLookups(request, [[type, id]]) !== 'allowed') {
       return { value: [], reason: 'lookup_unavailable' };
     }
-    const load = () => (requestContext.getStore() || request).lookupChecks?.get(type) === 'denied'
-      ? { value: [], reason: 'lookup_unavailable' } : readLookupValues(request, type);
+    const load = async () => {
+      const context = requestContext.getStore() || request;
+      if (context.lookupChecks?.get(type) === 'denied') return { value: [], reason: 'lookup_unavailable' };
+      const catalogs = context.liveLookupCatalogs ??= new Map();
+      const existing = catalogs.get(type);
+      if (existing) return { value: existing.value, savedRestCalls: 0 };
+      const loaded = await readLookupValues(request, type);
+      if (!loaded.reason) catalogs.set(type, { value: loaded.value, ids: new Set(loaded.value.map((item) => item.id)) });
+      return loaded;
+    };
     let catalog;
     if (state?.verified && samples) {
       const projection = { shape: state.verified.lookupScope };
@@ -70452,6 +71488,91 @@ function relationReadDenied(row) {
     row?.canRead === false || row?.permissions?.canRead === false;
 }
 
+// Process-local probe targets only. A successful read is never a grant for another request.
+const REPORT_DOMAIN_SAMPLE_LIMIT = 1024;
+const REPORT_DOMAIN_TRACE_NAMES = 32;
+const reportDomainSamples = new Map();
+
+function relationSampleFingerprint(row, source, destination) {
+  if (!sourceFilterId(source.id) || !sourceFilterId(destination.id) ||
+      row.permissions !== undefined && (!row.permissions || typeof row.permissions !== 'object' || Array.isArray(row.permissions)) ||
+      [row.active, row._can_read, row.canRead, row.permissions?._can_read, row.permissions?.canRead]
+        .some((flag) => flag !== undefined && flag !== true)) return null;
+  return hashJson([source.className, source.id, destination.className, destination.id]);
+}
+
+function recordDomainReads({ names, domainCheckMs, ...counts }, authToken, denied) {
+  const decisions = requestContext.getStore()?.cacheDecisions;
+  if (!decisions && !diagnosticModeAllows('Basic')) return;
+  const confirmedDomains = denied ? [] : names.filter((domain) => safeReportAccessIssue({ domain }, authToken).domain);
+  if (decisions) {
+    for (const [name, value] of Object.entries(counts)) countCacheDecision(name, value);
+    countCacheDecision('domainCheckMs', domainCheckMs);
+    decisions.confirmedDomains = [...new Set([...(decisions.confirmedDomains || []), ...confirmedDomains])]
+      .slice(0, REPORT_DOMAIN_TRACE_NAMES);
+  }
+  logDiagnosticBasic('report.domain_access', { requestId: currentRequestId(), ...counts,
+    ...(diagnosticModeAllows('Verbose') ? { domainCheckMs, confirmedDomains } : {}) });
+}
+
+async function confirmReportDomainRead(request, domain, used, stats) {
+  const context = requestContext.getStore();
+  if (!context?.relationSampleScope) return 'unconfirmed';
+  const key = hashJson([context.relationSampleScope, domain, [...used.source].sort(), [...used.destination].sort()]);
+  const sample = reportDomainSamples.get(key);
+  if (sample) {
+    const path = '/cmdbuild/services/rest/v3/domains/' + encodeURIComponent(domain) + '/relations/' + sample.id;
+    const started = Date.now();
+    stats.domainChecks++;
+    const response = await request(path, { advisory: true, bypassSourceMemo: true }).catch((error) => {
+      // A transport failure is not a grant. Execution limits still stop the report.
+      request.assertAccess();
+      request.assertDeadline();
+      if (error.reportLimits || ['draft_preview_timeout', 'execution_cancelled'].includes(error.code)) throw error;
+      return { ok: false };
+    });
+    stats.domainCheckMs += Date.now() - started;
+    const row = response.json?.data;
+    if (isPermissionDeniedStatus(response.statusCode) || relationReadDenied(row)) return 'denied';
+    if (response.ok && response.json?.success !== false && sourceFilterId(row?._id) === sample.id &&
+        relationDomainName(row) === domain && (row._domain === undefined || row._domain === domain) &&
+        relationSampleFingerprint(row, relationSourceEndpoint(row), relationDestinationEndpoint(row)) === sample.fingerprint) {
+      stats.domainConfirmed++;
+      if (stats.names.length < REPORT_DOMAIN_TRACE_NAMES) stats.names.push(domain);
+      return 'allowed';
+    }
+  } else {
+    stats.domainSampleMisses++;
+  }
+  // Missing or stale sample: only an ordinary uncached execution may supply a replacement.
+  (context.pendingDomainSamples ??= new Map()).set(domain, { key, used });
+  return sample ? 'unconfirmed' : 'missing';
+}
+
+function rememberReportDomainSamples(rows, className, id) {
+  const pending = requestContext.getStore()?.pendingDomainSamples;
+  if (!pending?.size) return;
+  for (const row of rows) {
+    const domain = relationDomainName(row);
+    const candidate = pending.get(domain);
+    const relationId = sourceFilterId(row._id);
+    if (!candidate || !relationId) continue;
+    // Card-relative rows can put the inverse anchor first. The domain GET uses domain order.
+    const { sourceEndpoint, relatedEndpoint } = chooseRelatedEndpoint(row, className, id, 'both');
+    const [source, destination] = domainDirection(relationDirection(row)) === 'source'
+      ? [sourceEndpoint, relatedEndpoint] : [relatedEndpoint, sourceEndpoint];
+    if (!candidate.used.source.has(source.className) || !candidate.used.destination.has(destination.className)) continue;
+    const fingerprint = relationSampleFingerprint(row, source, destination);
+    if (!fingerprint) continue;
+    reportDomainSamples.delete(candidate.key);
+    if (reportDomainSamples.size >= REPORT_DOMAIN_SAMPLE_LIMIT) reportDomainSamples.delete(reportDomainSamples.keys().next().value);
+    reportDomainSamples.set(candidate.key, { id: relationId, fingerprint });
+    countCacheDecision('domainSamplesLearned');
+    pending.delete(domain);
+    if (!pending.size) break;
+  }
+}
+
 function verifiedRelationRows(rows, className, id, projection, checkRead = true, rules) {
   const ids = new Set();
   return rows.every((row) => {
@@ -70578,6 +71699,9 @@ async function readExecutionRelations(request, className, id, readLimit, limit, 
     const rows = Array.isArray(response.json?.data) ? response.json.data : [];
     const incomplete = recordIncompleteRelationRead(request, response, rows, limit, readLimit);
     const selected = selectedRows(normalized);
+    if (!state?.verified && !access && !incomplete && response.json?.success !== false) {
+      rememberReportDomainSamples(selected, className, id);
+    }
     return { ok: true, relationCount: rows.length, incomplete,
       rows: projection ? selected.map((row) => projectExecutionRelation(row, projection)) : selected };
   };
@@ -73185,6 +74309,7 @@ function executeComposeRows(step, params, context, limits) {
 function executionRestOperation(path) {
   const parts = path.split('?')[0].split('/').slice(5);
   const [resource, , collection, entry, child] = parts;
+  if (resource === 'domains' && collection === 'relations') return 'relations';
   if (resource === 'classes' && collection === 'cards') {
     if (child === 'relations') return 'relations';
     return entry ? 'cards' : 'lists';
@@ -73194,12 +74319,22 @@ function executionRestOperation(path) {
   return 'other';
 }
 
+const SOURCE_CACHE_REASONS = new Set(['source_restriction_policy', 'row_budget', 'incomplete_source',
+  'capacity_entries', 'capacity_bytes', 'entry_too_large', 'version_capacity', 'version_unconfirmed', 'policy_changed',
+  'source_reference_limit', 'expired', 'redis_unavailable', 'visibility_unconfirmed']);
+
+function sourceLimitName(reason) {
+  return { capacity_bytes: 'maxSourceMiB', entry_too_large: 'maxEntryMiB', capacity_entries: 'maxEntries',
+    version_capacity: 'maxVersions' }[reason];
+}
+
 function recordPageSourceRead(state, evidence) {
   if (!state?.reads || !['hit', 'miss', 'bypass'].includes(evidence?.status)) return;
   state.reads.add(evidence.status);
   if (evidence.status === 'bypass') {
-    state.bypassReason = ['source_restriction_policy', 'row_budget', 'incomplete_source'].includes(evidence.reason)
-      ? evidence.reason : 'not_stored';
+    if (!state.bypassReason || state.bypassReason === 'not_stored') {
+      state.bypassReason = SOURCE_CACHE_REASONS.has(evidence.reason) ? evidence.reason : 'not_stored';
+    }
   }
 }
 
@@ -73688,7 +74823,7 @@ function reportExportAccessOptions(options, restBudget = { calls: 0 }) {
 }
 
 async function reportFunctionCache(authToken, owner, output, params, options, proof) {
-  if (!owner?.template || owner.noCache) return null;
+  if (!owner?.template || owner.noCache || requestContext.getStore()?.cachePolicyUnknown) return null;
   const { root, template, session } = owner;
   const configured = normalizeTemplateCacheConfig(template.spec);
   if (!configured.enabled || !proof?.ok || !proof.shapeHash || !session) return null;
@@ -73703,13 +74838,15 @@ async function reportFunctionCache(authToken, owner, output, params, options, pr
   const ttlMs = config.ttlSeconds * 1000;
   const index = runtimeTemplateIndexId(root, template.code);
   const key = runtimeCacheKeyParts(root, template, params, session, options, {}, config, null, { visibilityHash: proof.shapeHash }, {
-    reportFunction: 3, output: output.name, epoch, templateId: template.id, templateSpecHash: template.specHash,
+    reportFunction: 4, output: output.name, epoch, templateId: template.id, templateSpecHash: template.specHash,
     updatedAt: template.updatedAt, classAccess: reportClassAccessContext(session),
     ...(config.shareMode === 'user' ? { session: sha256Hex(authToken) } : {})
   }).key;
   const generation = await runtimeResultGeneration(index, key, Math.max(ttlMs, 300000), owner.refresh === true);
   if (!generation) return null;
   const storageKey = hashJson([key, generation]);
+  const limits = currentCacheLimits();
+  const storage = verifiedResultStorage(storageKey, options, limits);
   const verify = async (entry, deadlineAt = options.executionDeadlineAt) => {
     const currentEpoch = await readTemplateCacheEpoch(root, template.code);
     if (currentEpoch === null) throw runtimeRelationCacheUnavailable();
@@ -73725,22 +74862,22 @@ async function reportFunctionCache(authToken, owner, output, params, options, pr
     verify,
     async get() {
       if (owner.refresh) return null;
-      const { value } = await cacheGetJson('runtime', storageKey, runtimeResultCache);
-      if (!value?.data || !(value.expiresAt > Date.now()) ||
+      const cached = await cacheGetJson('runtime', storageKey, runtimeResultCache);
+      const value = await loadPageEntry({ ...storage, value: cached.value });
+      if (!value?.data || !(value.expiresAt > Date.now()) || value.verifiedSourceRefs?.length > limits.maxDependencies ||
           !await verifiedSourceRefsCurrent(value.verifiedSourceRefs, options.executionDeadlineAt)) return null;
       await verify();
       return value.expiresAt > Date.now() ? value : null;
     },
-    async put(data, sourceCache = options.reportSourceCache) {
+    async put(data, sourceCache = options.reportSourceCache, measurement = {}) {
       if (sourceCache?.skipResultCache) return;
       const verifiedSourceRefs = [...(sourceCache?.refs || [])];
       const expiresAt = Math.min(Date.now() + ttlMs, sourceCache?.expiresAt ?? Infinity);
       const entry = { data, expiresAt, verifiedSourceRefs };
-      if (Buffer.byteLength(JSON.stringify(entry)) > REPORT_TABLE_VIEW_MAX_BYTES / 2) return;
       await verify(entry);
       const remaining = expiresAt - Date.now();
       if (remaining <= 0) return;
-      if (await storeRuntimeResultGeneration(index, key, generation, storageKey, entry, remaining)) return entry;
+      if (await storeMeasuredResult(storage, entry, index, key, generation, undefined, measurement)) return entry;
       await verify();
     }
   };
@@ -73883,6 +75020,7 @@ async function executeReportCall(authToken, step, parentParams, options) {
       const execution = await executeSnapshotReportPhase(authToken, proof?.executionSpec || scope, params,
         { ...childOptions, reportFunctionOutput: output, reportSourceCache: sourceCache,
           reportResultState: sourceCache || { relationAccess: reportSourceAccess(proof) } }, reportLimitContext);
+      sourceCache?.verified?.pinnedEntries?.clear();
       data = execution.data;
       if (!data) {
         throw attachReportLimits(reportFunctionError('report_call_incomplete',
@@ -73896,7 +75034,9 @@ async function executeReportCall(authToken, step, parentParams, options) {
       deadlineAt: ownDeadline, deadlineTimeoutMs: limits.executionTimeoutMs });
     assertReportCallRevision(current, template, details);
     if (cached) await cache.verify(cached);
-    const entry = cached || await tryReportExportCache(() => cache?.put(data, sourceCache));
+    const measurement = {};
+    const entry = cached || await tryReportExportCache(() => cache?.put(data, sourceCache, measurement));
+    if (cache) recordResultUse(root, template, Boolean(cached), parent?.refresh, measurement, sourceCache);
     const evidence = entry || (sourceCache?.refs.size
       ? { verifiedSourceRefs: [...sourceCache.refs], expiresAt: sourceCache.expiresAt } : null);
     details.revision = template.specHash;
@@ -74805,16 +75945,18 @@ function reportRefreshDiagnosticId(root, templateCode, authToken, refreshId, kin
   return hash.slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
 }
 
-function bindReportRefreshCapture(req, res, url) {
+function bindReportRefreshCapture(req, res, url, pageOp) {
   if (!url.pathname.startsWith(BACKEND_PREFIX + '/')) return null;
   const match = /^\/(templates|public-snapshots)\/([A-Za-z][A-Za-z0-9_]{0,255})\/(run|table-page|refresh-snapshot|refresh-diagnostics)$/
     .exec(url.pathname.slice(BACKEND_PREFIX.length));
   if (!match) return null;
   const [, collection, templateCode, route] = match;
+  // Bind pages only after validating the query. Never keep filter text in the capture.
+  if (route === 'table-page' && !['options', 'rows', 'details', 'filterValues'].includes(pageOp)) return null;
   const receipt = collection === 'templates' && route === 'refresh-diagnostics';
   const refreshId = String(req.headers['x-cmdp-refresh-id'] || '').toLowerCase();
-  const standalone = !refreshId && req.method === 'GET' &&
-    (route === 'table-page' || collection === 'templates' && route === 'run');
+  const standalone = !refreshId && (route === 'table-page' ||
+    req.method === 'GET' && collection === 'templates' && route === 'run');
   if (!receipt && (!REDIS_ENABLED || !standalone && !REPORT_REFRESH_UUID.test(refreshId))) return null;
   const authToken = backendAuthFromRequest(req, url).token;
   if (!receipt && !authToken) return null;
@@ -74833,12 +75975,11 @@ function bindReportRefreshCapture(req, res, url) {
   const primary = !standalone && collection === 'templates' &&
     (req.method === 'POST' && route === 'refresh-snapshot' ||
       req.method === 'GET' && route === 'run' && url.searchParams.get('refresh') === '1');
-  let phase = primary ? route === 'run' ? 'run' : 'snapshot' : standalone && route === 'run' ? 'access' : '';
-  const rawTable = url.searchParams.get('cmdpTable');
-  if (!phase && req.method === 'GET' && rawTable?.length <= 16384) {
-    const op = safeJsonValue(rawTable, null)?.op;
-    if (route === 'table-page' && ['options', 'rows', 'details'].includes(op)) phase = op;
-    if (collection === 'templates' && route === 'run' && op === 'dependents') phase = op;
+  let phase = route === 'table-page' ? pageOp : primary ? route === 'run' ? 'run' : 'snapshot'
+    : standalone && route === 'run' ? 'access' : '';
+  if (!phase && collection === 'templates' && route === 'run' && req.method === 'GET') {
+    const rawTable = url.searchParams.get('cmdpTable');
+    if (rawTable?.length <= 16384 && safeJsonValue(rawTable, null)?.op === 'dependents') phase = 'dependents';
   }
   if (!phase) return null;
   const capture = res.cmdpReportRefresh = {
@@ -74875,12 +76016,23 @@ function admitReportRefreshCapture(res) {
   }
 }
 
+function cacheLimitEvidence(cache) {
+  const evidence = {};
+  for (const key of ['sourceLimit', 'resultLimit']) {
+    const detail = cache[key];
+    if (!detail || !Object.hasOwn(REPORT_CACHE_LIMITS, detail.limitName) && detail.limitName !== 'maxVersions') continue;
+    if (!['bytes', 'entries', 'versions'].includes(detail.unit)) continue;
+    evidence[key] = { limitName: detail.limitName, unit: detail.unit, ...assistantTraceCounts(detail, ['limit', 'observed']) };
+  }
+  return evidence;
+}
+
 export function reportRefreshServerEvidence(capture, statusCode, payload) {
   const code = REPORT_REFRESH_REASON_CODES.has(payload?.code) ? payload.code
     : REPORT_REFRESH_REASON_CODES.has(payload?.reason) ? payload.reason : undefined;
   const cacheStatus = ['refresh', 'refresh-wait', 'ready', 'read', 'bypass', 'miss', 'hit', 'snapshot-published'].includes(payload?.cache?.status)
     ? payload.cache.status : undefined;
-  const responseShapeOk = capture.phase === 'options' ? Array.isArray(payload?.items)
+  const responseShapeOk = ['options', 'filterValues'].includes(capture.phase) ? Array.isArray(payload?.items)
     : ['rows', 'details'].includes(capture.phase) ? Array.isArray(payload?.table?.rows) : payload?.success === true;
   const success = Number.isInteger(statusCode) && statusCode >= 200 && statusCode < 300 && responseShapeOk;
   let outcome = statusCode === null ? 'response_not_sent' : !success ? 'rejected'
@@ -74896,7 +76048,10 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
     statusCode, outcome, code, cacheStatus, snapshotMode: capture.snapshotMode, snapshotOutcome };
   if (capture.cacheDecisions && Object.keys(capture.cacheDecisions).length) {
     metadata.cacheDecisions = assistantTraceCounts(capture.cacheDecisions,
-      ['accessConfirmed', 'accessDenied', 'accessUnconfirmed', 'generationsRotated', 'sourcesRetired', 'lookupChecks', 'lookupConfirmed', 'lookupCheckMs']);
+      ['accessConfirmed', 'accessDenied', 'accessUnconfirmed', 'generationsRotated', 'sourcesRetired', 'sourcesEvicted',
+        'sourceWriteFailures', 'lookupChecks', 'lookupConfirmed', 'lookupCheckMs',
+        'domainChecks', 'domainConfirmed', 'domainSampleMisses', 'domainSamplesLearned',
+        ...(capture.status.mode === 'Verbose' ? ['domainCheckMs'] : [])]);
     if (['denied', 'missing', 'unconfirmed'].includes(capture.cacheDecisions.lookupFailure)) {
       metadata.cacheDecisions.lookupFailure = capture.cacheDecisions.lookupFailure;
     }
@@ -74904,6 +76059,11 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
     if (access) {
       const { mode, reason, dependencies, accessIssue } = access;
       metadata.classAccess = { mode, reason, dependencies: assistantTraceCounts(dependencies, ['classes', 'domains', 'fields', 'lookups']) };
+      const confirmed = capture.cacheDecisions.confirmedDomains;
+      if (capture.status.mode === 'Verbose' && reason !== 'access_denied' && Array.isArray(confirmed) && confirmed.length) {
+        metadata.classAccess.confirmedDomains = confirmed.slice(0, REPORT_DOMAIN_TRACE_NAMES)
+          .filter((name) => typeof name === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,127}$/.test(name));
+      }
       if (accessIssue) {
         const { kind, issue } = accessIssue;
         metadata.classAccess.accessIssue = capture.status.mode === 'Verbose' ? accessIssue : { kind, issue };
@@ -74913,11 +76073,14 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
   if (payload?.cache?.resultStatus) {
     const { resultStatus, sourceStatus, scope, dependencies } = payload.cache;
     metadata.resultCache = {
-      ...(['access', 'unsupported_plan', 'metadata_permission_unconfirmed', 'metadata_unconfirmed', 'disabled', 'incomplete',
+      ...(SOURCE_CACHE_REASONS.has(payload.cache.reason) || ['result_too_large', 'access', 'unsupported_plan', 'metadata_permission_unconfirmed', 'metadata_unconfirmed', 'disabled', 'incomplete',
         'unavailable', 'size', 'composed', 'source_only', 'active_tenant_unconfirmed', 'lookup_access_unconfirmed',
         'lookup_incomplete', 'lookup_supplied_unverified', 'explicit_user_scope', 'lookup_policy_disabled'].includes(payload.cache.reason)
         ? { reason: payload.cache.reason } : {}),
       ...assistantTraceCounts(payload.cache, ['bytes', 'rows', 'ageSec', 'ttlSec']),
+      ...(SOURCE_CACHE_REASONS.has(payload.cache.sourceReason) ? { sourceReason: payload.cache.sourceReason } : {}),
+      ...(payload.cache.missReason === 'version_unconfirmed' ? { missReason: 'version_unconfirmed' } : {}),
+      ...cacheLimitEvidence(payload.cache),
       dependencies: assistantTraceCounts(dependencies, ['classes', 'domains', 'fields', 'lookups']),
       status: ['built', 'hit', 'bypass'].includes(resultStatus) ? resultStatus : undefined,
       sourceStatus: ['hit', 'miss', 'bypass', 'mixed', 'not_read'].includes(sourceStatus) ? sourceStatus : undefined,
@@ -75022,8 +76185,12 @@ function finishReportRefreshCapture(res, statusCode, payload) {
   try {
     const evidence = reportRefreshServerEvidence(capture, statusCode, payload);
     if (capture.standalone) {
-      const recordAccess = evidence.cacheDecisions?.lookupFailure ||
+      const cache = evidence.pageCache || evidence.resultCache;
+      const recordAccess = evidence.cacheDecisions?.lookupFailure || evidence.cacheDecisions?.sourceWriteFailures ||
+        evidence.cacheDecisions?.sourcesEvicted || cache?.missReason || SOURCE_CACHE_REASONS.has(cache?.sourceReason) ||
+        ['result_too_large', 'unavailable', 'expired'].includes(cache?.reason) ||
         ['lookup_incomplete', 'lookup_access_unconfirmed', 'lookup_supplied_unverified'].includes(evidence.resultCache?.reason || evidence.pageCache?.reason) ||
+        evidence.cacheDecisions?.domainChecks ||
         (evidence.classAccess || evidence.cacheDecisions?.lookupChecks) &&
           (evidence.classAccess?.reason || capture.status.mode === 'Verbose');
       if (!recordAccess && (capture.phase === 'access' || evidence.outcome === 'completed')) return;
@@ -76001,7 +77168,6 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
   }
 
   if (requestUrl.pathname.startsWith(`${BACKEND_PREFIX}/public-snapshots/`)) {
-    if (!methodAllowed(req, res, 'GET')) return;
     const suffix = requestUrl.pathname.slice(`${BACKEND_PREFIX}/public-snapshots/`.length);
     const parts = suffix.split('/').filter(Boolean).map((part) => decodeURIComponent(part));
     if (parts.length !== 2 || !['run', 'table-page'].includes(parts[1])) {
@@ -76014,7 +77180,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
     if (parts[1] === 'table-page') {
       const root = requireRuntimeRoot(res, requestUrl);
       if (root) await handleReportTablePage(req, res, requestUrl, root, parts[0], '', true);
-    } else await sendPublicSnapshotRun(res, requestUrl, parts[0]);
+    } else if (methodAllowed(req, res, 'GET')) await sendPublicSnapshotRun(res, requestUrl, parts[0]);
     return;
   }
 
@@ -76443,6 +77609,13 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
 
   if (requestUrl.pathname === `${BACKEND_PREFIX}/config`) {
     const root = requestUrl.searchParams.get('root') || DEFAULT_TECHNICAL_ROOT;
+    const cacheScope = requestUrl.searchParams.getAll('configScope');
+    if (cacheScope.length) {
+      if (cacheScope.length !== 1 || cacheScope[0] !== 'cache' || requestUrl.searchParams.has('scope')) {
+        return sendJson(res, 400, { success: false, code: 'invalid_config_scope', message: 'Invalid cache configuration scope.' });
+      }
+      return handleCachePolicy(req, res, authToken);
+    }
 
     if (req.method === 'GET') {
       const found = await findConfigCard(authToken, root);
@@ -76509,7 +77682,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       }
       if (numericErrors.length) return sendJson(res, 422, { success: false, code: 'runtime_config_invalid',
         message: 'Runtime settings contain invalid values.', errors: numericErrors });
-      return withTemplateMutationLock(root, ['RuntimeConfig'], async () => {
+      return withConfigGuard(res, root, async () => {
         let found;
         let payload;
         let stored;
@@ -76585,6 +77758,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           } else {
             const requested = isRuntimeConfigObject(requestedRuntimeConfig) ? requestedRuntimeConfig : {};
             payload = normalizeConfigPayload({ ...body, runtimeConfig: { ...requested, executionLimits } }, found.schema.root, {
+              storedCache: found.card && safeJsonValue(found.card.RuntimeConfigJson, null),
               preservedAssistantDiagnostics: preserveDiagnostics ? stored.assistant?.diagnostics : undefined
             });
             const keys = Object.keys(REPORT_EXECUTION_CAPS);
@@ -76623,7 +77797,7 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           reportExecutionCaps: REPORT_EXECUTION_CAPS,
           ...configDiagnostics
         });
-      }, { namespace: 'config' });
+      });
     }
 
     methodAllowed(req, res, ['GET', 'PUT']);

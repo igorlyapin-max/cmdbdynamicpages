@@ -143,6 +143,8 @@ async function backend(t, upstreamOrigin, redisOrigin, env = {}) {
     } catch { return []; }
   });
   request.snapshotReadLogs = () => request.logs('snapshot.read_failed');
+  request.origin = origin;
+  request.logged = (text) => stdout.includes(text) || stderr.includes(text);
   return request;
 }
 
@@ -222,6 +224,7 @@ async function redisFixture(t) {
         return 'OK';
       }
       case 'SET':
+        if (faults.rejectMirror && key.includes(':cache-policy-v3:')) return null;
         if (args.includes('NX') && values.has(key)) return null;
         values.set(key, args[0]);
         return 'OK';
@@ -257,7 +260,10 @@ async function redisFixture(t) {
           values.set(state, epoch);
           return [epoch, 'read', 0];
         }
-        if (state.includes(':source-v1:')) {
+        if (state.includes(':source-v1:') || state.includes(':source-v2:')) {
+          if (key.includes('verified-v2:stats')) return Array(9).fill(0);
+          if (key.includes('verified-v2:hour')) return [Math.floor(Date.now() / 60000), '0', []];
+          if (key.includes('verified-v2:result')) return 1;
           if (state.includes(':lease:')) return values.get(state) === argv[0] ? remove([state]) : 0;
           const check = key.includes('version ~= ARGV[i + 1]');
           if (check) faults.onSourceCheck?.();
@@ -278,7 +284,8 @@ async function redisFixture(t) {
             faults.onSourceMetadata?.(argv);
             return alive && cached.freshUntil > now && cached.startedAt >= Number(argv[1] ?? 0) ? cached.version : null;
           }
-          if (key.includes('retainForMs')) {
+          if (key.includes('retainForMs') || key.includes('verified-v2:get')) {
+            if (cached?.metadataOnly) return null;
             if (faults.missPinnedSource && argv[2]) {
               sourceEvents.push('pinned-miss');
               return null;
@@ -294,6 +301,19 @@ async function redisFixture(t) {
               cached.retainUntil = Math.max(cached.retainUntil, Math.min(cached.retentionCap, now + Number(argv[1])));
             }
             return [JSON.stringify(cached), cached.retainUntil];
+          }
+          if (key.includes('verified-v2:put')) {
+            if (values.get(args[8]) !== argv[5]) return 'superseded';
+            if (!argv[11]) {
+              sourceEntries.set(entryKey, { version: argv[4], startedAt: Number(argv[1]), metadataOnly: true,
+                freshUntil: Number(argv[3]), retainUntil: Number(argv[3]) });
+              return ['entry_too_large', 0, Number(argv[9]), Number(argv[10]), 'bytes'];
+            }
+            const proposed = JSON.parse(argv[11]);
+            proposed.retainUntil = Number(argv[2]);
+            sourceEntries.set(entryKey, proposed);
+            sourceEvents.push('store');
+            return 'stored';
           }
           assert.equal(argv.length, count === 2 ? (argv[7] === 'ordered' ? 8 : 7) : 4);
           if (count === 2 && values.get(value) !== argv[6]) return 'superseded';
@@ -412,7 +432,7 @@ async function redisFixture(t) {
         socket.end('-ERR fixture backend unavailable\r\n');
         return;
       }
-      if (faults.sourceUnavailable && parts[0] === 'EVAL' && /:(?:report-source-epoch|source-v1):/.test(parts[3] || '')) {
+      if (faults.sourceUnavailable && parts[0] === 'EVAL' && /:(?:report-source-epoch|source-v[12]):/.test(parts[3] || '')) {
         socket.end('-ERR optional source cache unavailable\r\n');
         return;
       }
@@ -2564,8 +2584,84 @@ async function executionConfigFixture(t, { templates = {}, configs = { [ROOT]: {
     assert.equal(response.json.root, root);
     return response.json.config;
   };
-  return { request, redis, putLimits, getConfig, writes, payloads };
+  return { request, redis, putLimits, getConfig, writes, payloads, mock };
 }
+
+test('cache quotas and execution limits share the runtime card lease across workers', { timeout: 12000 }, async (t) => {
+  const inside = deferredSignal();
+  const resume = deferredSignal();
+  let pause = false;
+  const { request, redis, putLimits, mock, payloads } = await executionConfigFixture(t, {
+    configRead(card) {
+      if (!pause) return;
+      pause = false;
+      const snapshot = { ...card };
+      inside.resolve();
+      return resume.promise.then(() => ({ data: [snapshot] }));
+    }
+  });
+  const other = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REDIS_TIMEOUT_MS: '2000' });
+  const path = '/config?configScope=cache';
+  const admin = { token: 'admin' };
+  const { revision, runtimeConfig } = (await request(path, admin)).json;
+  const save = () => other(path, { ...admin, method: 'PUT', body: { revision, runtimeConfig: {
+    cacheLimits: { ...runtimeConfig.cacheLimits, maxEntries: 789 }
+  } } });
+  pause = true;
+  const changing = putLimits({ maxRowsMax: 1300 });
+  try {
+    await inside.promise;
+    const conflict = await save();
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.json.code, 'runtime_config_busy');
+  } finally { resume.resolve(); }
+  assert.equal((await changing).status, 200);
+  redis.faults.rejectMirror = true;
+  const saved = await save();
+  assert.equal(saved.status, 200);
+  assert.equal(saved.json.warning, 'cache_policy_sync_pending');
+  const config = JSON.parse(payloads.at(-1).RuntimeConfigJson);
+  assert.deepEqual(config.executionLimits, JSON.parse(payloads.at(-2).RuntimeConfigJson).executionLimits);
+  assert.equal(config.cacheLimits.maxEntries, 789);
+  const value = (part) => [...redis.values].find(([key]) => key.includes(part))[1];
+  assert.notEqual(JSON.parse(value(':cache-policy-v3:')).revision, value(':cache-policy-revision:'));
+  redis.faults.rejectMirror = false;
+  const repaired = await request(path, admin);
+  assert.equal(repaired.json.warning, undefined);
+  assert.equal(JSON.parse(value(':cache-policy-v3:')).revision, saved.json.revision);
+});
+
+test('cache quotas are global, revision checked, and isolated from other config scopes', async (t) => {
+  const { request, writes, getConfig, putLimits, payloads } = await executionConfigFixture(t, { configs: {
+    [ROOT]: { runtimeCache: { refreshCooldownSec: 67 } }, Other_QueryTool: {}
+  } });
+  const path = '/config?configScope=cache';
+  const admin = { token: 'admin' };
+  assert.equal((await request(path, { token: 'editor' })).status, 403);
+  const before = await request(path, admin);
+  assert.equal(before.status, 200, JSON.stringify(before.json));
+  const { runtimeConfig: { cacheLimits: defaults }, revision } = before.json;
+  assert.equal(defaults.maxEntries, 50000);
+  const put = (changes, options = {}) => request(path + '&root=Other_QueryTool', { ...admin, method: 'PUT',
+    body: { revision, runtimeConfig: { cacheLimits: { ...defaults, ...changes } } }, ...options });
+  assert.equal((await put({}, { token: 'editor' })).status, 403);
+  assert.equal((await put({}, { withCsrf: false })).status, 403);
+  for (const invalid of [{ maxSourceMiB: 15 }, { maxEntries: '500' }, { maxEntryMiB: 17, maxSourceMiB: 16 },
+    { maxDependencies: 1.5 }, { maxResultMiB: 513 }, { extra: true }]) {
+    assert.equal((await put(invalid)).status, 422);
+  }
+  assert.deepEqual(writes, []);
+  const changed = await put({ maxEntries: 12345 });
+  assert.equal(changed.status, 200, JSON.stringify(changed.json));
+  assert.notEqual(changed.json.revision, revision);
+  assert.deepEqual(writes, [{ root: ROOT, method: 'PUT' }]);
+  assert.equal((await put({ maxEntries: 888 })).status, 409);
+  assert.equal((await getConfig()).runtimeConfig.runtimeCache.refreshCooldownSec, 67);
+  assert.equal((await getConfig()).runtimeConfig.cacheLimits, undefined);
+  assert.equal((await putLimits({ maxRowsMax: 1300 }, { extraRuntime: { cacheLimits: defaults } })).status, 200);
+  assert.equal(JSON.parse(payloads.at(-1).RuntimeConfigJson).cacheLimits.maxEntries, 12345);
+  assert.equal((await request(path, admin)).json.runtimeConfig.cacheLimits.maxEntries, 12345);
+});
 
 test('scoped execution settings require admin and CSRF, validate bounds without writes, and merge per root', async (t) => {
   const anotherRoot = 'Other_QueryTool';
@@ -3186,7 +3282,7 @@ test('lookupDisplay hits both Redis catalog sources across result keys and reloa
   assert.deepEqual(catalogReads, ['Models', 'Types', 'Models', 'Types']);
 });
 
-async function lookupAccessFixture(t, redis, { classChecks = true } = {}) {
+async function lookupAccessFixture(t, redis, { classChecks = true, separateSelector = false } = {}) {
   const session = { username: 'editor', role: 'Reader', tenant: 'main', language: 'en', locale: 'en-US',
     multigroup: false, rolePrivileges: { readTypes: true } };
   const access = { types: true };
@@ -3209,12 +3305,13 @@ async function lookupAccessFixture(t, redis, { classChecks = true } = {}) {
     if (pathname.endsWith('/sessions/current')) return { data: { ...session, username: token } };
     if (pathname.endsWith('/classes/Hidden')) return { status: 403 };
     if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
-    if (pathname.endsWith('/Asset/attributes')) return { data: ['Status', 'Restricted'].map((name) => ({
-      name, type: 'lookup', lookupType: 'Models', active: true, _can_read: name === 'Status'
+    if (pathname.endsWith('/Asset/attributes')) return { data: ['Status', 'Restricted', ...(separateSelector ? ['Category'] : [])].map((name) => ({
+      name, type: 'lookup', lookupType: 'Models', active: true, _can_read: name !== 'Restricted'
     })) };
     if (/\/Asset\/cards(?:\/|$)/.test(pathname)) cardReads.push(pathname);
     if (pathname.endsWith('/Asset/cards')) return { data: [
-      { _id: 1, Class: 'Asset', Status: 17, _Status_description: 'Alpha', Restricted: 16, _Restricted_description: 'Private' }
+      { _id: 1, Class: 'Asset', Status: 17, _Status_description: 'Alpha', Restricted: 16, _Restricted_description: 'Private',
+        ...(separateSelector ? { Category: 15, _Category_description: 'Unused model' } : {}) }
     ] };
     const [, type, id] = /\/lookup_types\/(Models|Types)\/values(?:\/(\d+))?$/.exec(pathname) || [];
     if (!type) return;
@@ -3328,7 +3425,7 @@ test('lookupDisplay refuses a cached selection label after the parent probe alon
 
 test('lookupDisplay fullPath rechecks a live view before paging or exporting CSV', async (t) => {
   for (const mode of ['permissionOnly', 'visibilityHash']) await t.test(mode, async (t) => {
-    const { spec, page, access, resetReads, assertLookupProbes } = await lookupAccessFixture(t, await redisFixture(t));
+    const { spec, page, request, access, resetReads, assertLookupProbes } = await lookupAccessFixture(t, await redisFixture(t));
     spec.cache.scopeMode = mode;
     spec.result.tables[0].presentation = PAGED.presentation;
     spec.result.presentation.csvExport = true;
@@ -3343,7 +3440,21 @@ test('lookupDisplay fullPath rechecks a live view before paging or exporting CSV
       assertCsv(await page('reader', csv), ['"Status"', '"' + lookupAccessPath + '"']);
       assertLookupProbes('reader');
     });
+    const post = (query) => request('/templates/LookupAccess/table-page', { method: 'POST', token: 'reader',
+      body: { table: 'items', viewId, ...query } });
+    const values = { op: 'filterValues', column: 'Status', valueSearch: 'laptop' };
+    resetReads();
+    assert.deepEqual((await post(values)).json.items, [{ value: lookupAccessPath, count: 1 }]);
+    assertLookupProbes('reader');
     access.types = false;
+    for (const query of [values, { op: 'rows', columnFilters: [{ column: 'Status', contains: 'lap' }] },
+      { op: 'exportCsv', filtered: true, search: 'lap' }]) {
+      const denied = await post(query);
+      assert.equal(denied.status, 409);
+      assert.equal(denied.json.reason, 'table_view_expired');
+      assert.equal(denied.csv, undefined);
+      assert.doesNotMatch(JSON.stringify(denied.json), /Laptop/);
+    }
     for (const query of [csv, { op: 'rows', viewId }]) await t.test(query.op + ' after revocation', async () => {
       const denied = await page('reader', query);
       assert.doesNotMatch(denied.csv || JSON.stringify(denied.json), /Laptop/);
@@ -3472,6 +3583,41 @@ test('lookupDisplay counts selector-only types once on rows and rechecks them on
     viewId = row.json.viewId;
     assert.ok(viewId);
   }
+});
+
+test('lookupDisplay checks distinct selector and row samples of one type once each', async (t) => {
+  const { page, spec, probes, catalogs, resetReads, catalogReads } =
+    await lookupAccessFixture(t, await redisFixture(t), { separateSelector: true });
+  spec.steps.push({ ...SELECT, as: 'opts' });
+  spec.result.tables.push({ name: 'opts', columns: ['Category'] });
+  spec.result.presentation.tables.push({ name: 'opts', lookupDisplay: { Category: 'fullPath' } });
+  spec.result.tables[0].presentation = { largeTable: { mode: 'key',
+    selector: { kind: 'result', source: 'opts', idField: 'Category', labelField: 'Category', matchField: 'Category' } } };
+  const opts = await page('editor', { op: 'options' });
+  assert.equal(opts.status, 200, JSON.stringify(opts.json));
+  const { key } = opts.json.items[0];
+  const first = await page('editor', { key });
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.equal(first.json.table.rows[0].Status, lookupAccessPath);
+  assert.ok(first.json.viewId);
+  for (const viewId of [undefined, first.json.viewId]) {
+    resetReads();
+    const result = await page('editor', { key, viewId });
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    assert.equal(result.json.pageCache.status, viewId ? 'view' : 'hit');
+    assert.equal(result.json.pageCache.dependencies.lookups, 2);
+    assert.deepEqual(probes.map(({ type, id }) => [type, id]), [['Models', 15], ['Models', 17], ['Types', 11]]);
+    assert.deepEqual(catalogReads, []);
+  }
+  catalogs.Models.splice(1, 1);
+  resetReads();
+  const retired = await page('editor', { key });
+  assert.ok(probes.some(({ id }) => id === 17));
+  // Replacing the shared Models source also expires the selector pinned to its old version.
+  assert.equal(retired.status, 404, JSON.stringify(retired.json));
+  assert.equal(retired.json.reason, 'table_key_unavailable');
+  assert.deepEqual(catalogReads, ['Models']);
+  assert.doesNotMatch(JSON.stringify(retired.json), /Laptop/);
 });
 
 test('lookupDisplay replaces a deleted parent sample only after a complete fresh read', async (t) => {
@@ -3890,6 +4036,133 @@ test('exportCsv and snapshot publication report the combined subclass scan budge
   assert.deepEqual(await request('/public-snapshots/PublishedSubclasses/run?cmdpTableShell=1'), before);
 });
 
+test('POST table-page bounds JSON and rejects ambiguous or unknown fields before loading data', async (t) => {
+  const calls = [];
+  const origin = await upstream(t, {}, ({ pathname }) => { calls.push(pathname); });
+  const request = await backend(t, origin, undefined, { CMDP_LOG_LEVEL: 'debug', CMDP_DIAGNOSTIC_MODE: 'Verbose' });
+  const path = '/public-snapshots/Report/table-page';
+  const marker = 'private-filter-' + randomUUID();
+  const payload = { table: 'items', op: 'rows', columnFilters: [{ column: 'Code', values: [marker] }] };
+  const raw = (body, headers = {}) => fetch(request.origin + '/cmdbuild/custom-api' + path, {
+    method: 'POST', headers: { origin: request.origin, 'content-type': 'application/json', ...headers },
+    body, duplex: 'half', signal: AbortSignal.timeout(8000)
+  });
+  assert.equal((await raw('{}', { origin: 'https://other.test' })).status, 403);
+  assert.equal((await raw('{}', { 'content-type': 'text/plain' })).status, 415);
+  assert.equal((await raw('{"table":')).status, 400);
+  const large = JSON.stringify({ ...payload, columnFilters: [{ column: 'Code', values: ['x'.repeat(1024 * 1024)] }] });
+  assert.equal((await raw(large)).status, 413);
+  assert.equal((await raw((async function* () { yield large.slice(0, 4096); yield large.slice(4096); })())).status, 413);
+  for (const body of [{ query: payload }, { ...payload, unknown: true }, { ...payload, filtered: true },
+    { ...payload, selections: [{ unknown: marker }] }, { ...payload, columnFilters: [{ column: 'Code' }, { column: 'Code' }] },
+    { ...payload, columnFilters: [{ column: 'Code', extra: marker }] }, { ...payload, columnFilters: [{ column: 'Code', values: [1] }] },
+    { ...payload, op: 'filterValues' }, { ...payload, op: 'exportCsv', filtered: 'true' }]) {
+    const invalid = await request(path, { method: 'POST', withCsrf: false, body });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.json.reason, 'table_page_invalid');
+    assert.ok(!JSON.stringify(invalid.json).includes(marker));
+  }
+  assert.equal((await request(path + '?cmdpTable=%7B%7D', { method: 'POST', withCsrf: false, body: payload })).status, 400);
+  assert.equal((await togglePage(request, 'public-snapshots', 'Report', { unknown: true })).status, 400);
+  assert.equal((await request('/templates/Report/table-page', { token: 'reader', method: 'POST', withCsrf: false, body: payload })).status, 403);
+  assert.deepEqual(calls, []);
+  assert.ok(request.logs('report.table_page_failed').length > 0);
+  assert.equal(request.logged(marker), false);
+});
+
+test('POST table-page filters a prepared dynamic view and exports only the requested rows', async (t) => {
+  const spec = toggleSpec('all', { mode: 'dynamic' });
+  spec.result.presentation = { csvExport: true };
+  const calls = [];
+  let denied = false;
+  const origin = await upstream(t, { FilterDynamic: spec }, ({ pathname }) => {
+    calls.push(pathname);
+    if (pathname.endsWith('/Cst_QueryTemplate/cards') && denied) return { status: 403 };
+    if (pathname.endsWith('/Asset/cards')) return { data: toggleCards };
+  });
+  const request = await backend(t, origin);
+  const reader = { token: 'reader' };
+  const first = await togglePage(request, 'templates', 'FilterDynamic', { limit: 1 }, reader);
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  const { viewId } = first.json;
+  assert.ok(viewId);
+  const before = calls.length;
+  const post = (query, options = reader) => request('/templates/FilterDynamic/table-page', {
+    ...options, method: 'POST', body: { table: 'items', op: 'rows', viewId, view: 'rows', ...query }
+  });
+  const columnFilters = [{ column: 'Description', values: ['east'] }, { column: 'Code', contains: 'ＥＥＤ' }];
+  const query = { columnFilters, search: 'ＮＥＥＤＬＥ', sort: 'Code', direction: 'desc' };
+  const filtered = await post({ ...query, limit: 1 });
+  assert.equal(filtered.status, 200, JSON.stringify(filtered.json));
+  assert.equal(filtered.json.viewId, viewId);
+  assert.deepEqual([filtered.json.total, filtered.json.unfilteredTotal], [2, 4]);
+  assert.deepEqual(filtered.json.table.rows, [{ Description: 'east', Code: 'needle-2' }]);
+  const many = Array.from({ length: 1000 }, (_, i) => 'needle-' + (i + 10));
+  const largePage = await post({ columnFilters: [{ column: 'Code', values: [...many, 'needle-2'] }] });
+  assert.deepEqual(largePage.json.table.rows, filtered.json.table.rows);
+  const values = { op: 'filterValues', column: 'Description', columnFilters, valueSearch: 'WE', offset: 0, limit: 50 };
+  const variants = await post(values);
+  assert.equal(variants.status, 200, JSON.stringify(variants.json));
+  assert.deepEqual(variants.json.items, [{ value: 'west', count: 1 }]);
+  assert.deepEqual([variants.json.total, variants.json.offset, variants.json.limit], [1, 0, 50]);
+  assert.equal(variants.json.table, undefined);
+  assertCsv(await post({ ...query, op: 'exportCsv', filtered: true }),
+    ['"Description";"Code"', '"east";"needle-2"', '"east";"needle-1"']);
+  assertCsv(await post({ ...query, op: 'exportCsv', filtered: false }),
+    ['"Description";"Code"', '"east";"skip"', '"west";"needle-3"', '"east";"needle-2"', '"east";"needle-1"']);
+  assert.equal((await post({ columnFilters: [{ column: 'Description', values: [] }] })).json.total, 0);
+  assert.equal((await post({ ...values, column: 'Private' })).status, 400);
+  assert.equal((await post({ ...values, viewId: undefined, view: undefined })).status, 409);
+  assert.equal((await post(values, { token: 'other' })).status, 409);
+  assert.equal((await post({ ...query, op: 'exportCsv', filtered: true }, { token: 'other' })).status, 409);
+  assert.equal((await post(values, { withCsrf: false })).status, 401);
+  denied = true;
+  assert.equal((await post(values)).status, 403);
+  assert.ok(calls.slice(before).every((path) => path.endsWith('/sessions/current') || path.endsWith('/Cst_QueryTemplate/cards')),
+    'filtering a prepared view must not reload report data');
+});
+
+test('POST table-page uses the current public snapshot key and revision without a session', async (t) => {
+  const redis = await redisFixture(t);
+  const spec = toggleSpec('key');
+  spec.result.presentation = { csvExport: true };
+  const calls = [];
+  const origin = await upstream(t, { FilterPublic: spec }, ({ pathname }) => {
+    calls.push(pathname);
+    if (pathname.endsWith('/Asset/cards')) return { data: toggleCards };
+  });
+  const request = await backend(t, origin, redis.origin);
+  const published = await publish(request, 'FilterPublic', spec);
+  assert.equal(published.status, 200, JSON.stringify(published.json));
+  const before = calls.length;
+  const base = '/public-snapshots/FilterPublic';
+  const { snapshotRevision } = (await request(base + '/run?cmdpTableShell=1')).json.tableView;
+  const options = await togglePage(request, 'public-snapshots', 'FilterPublic', { op: 'options', snapshotRevision });
+  const { key } = options.json.items.find((item) => item.label === 'east');
+  const post = (query, extra = {}) => request(base + '/table-page', { method: 'POST', withCsrf: false,
+    body: { table: 'items', op: 'rows', snapshotRevision, key, view: 'rows', ...query }, ...extra });
+  const columnFilters = [{ column: 'Code', values: ['skip'], exclude: true }];
+  const values = { op: 'filterValues', column: 'Description', valueSearch: '', columnFilters, limit: 50 };
+  const variants = await post(values);
+  assert.equal(variants.status, 200, JSON.stringify(variants.json));
+  assert.deepEqual(variants.json.items, [{ value: 'east', count: 2 }]);
+  const page = await post({ columnFilters, sort: 'Code' });
+  assert.equal(page.status, 200, JSON.stringify(page.json));
+  assert.deepEqual([page.json.total, page.json.unfilteredTotal], [2, 3]);
+  assert.deepEqual(page.json.table.rows.map((row) => row.Code), ['needle-1', 'needle-2']);
+  assertCsv(await post({ op: 'exportCsv', filtered: true, columnFilters, search: '2' }),
+    ['"Description";"Code"', '"east";"needle-2"']);
+  for (const op of ['rows', 'filterValues', 'exportCsv']) {
+    const stale = await post({ ...(op === 'filterValues' ? values : { op, columnFilters }),
+      ...(op === 'exportCsv' ? { filtered: true } : {}), snapshotRevision: 'stale' });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.json.reason, 'table_snapshot_changed');
+    assert.equal(stale.csv, undefined);
+  }
+  assert.equal((await request(base + '/run', { method: 'POST', withCsrf: false, body: {} })).status, 405);
+  assert.equal(calls.length, before, 'anonymous snapshot reads must not contact CMDBuild');
+});
+
 test('exportCsv reuses only the current session view for dynamic summaries and rows', async (t) => {
   const redis = await redisFixture(t);
   const spec = toggleSpec('all', { mode: 'dynamic' });
@@ -3948,6 +4221,11 @@ test('exportCsv keeps a personal refresh separate from the public snapshot and o
   assert.equal(personal.status, 200);
   const download = { op: 'exportCsv', view: 'rows' };
   const own = { ...download, viewId: personal.json.tableView.viewId };
+  const values = (token, withCsrf = true) => request('/templates/PersonalCsv/table-page', { token, withCsrf, method: 'POST',
+    body: { ...own, op: 'filterValues', table: 'items', column: 'Code', valueSearch: '' } });
+  assert.deepEqual((await values('reader')).json.items, [{ value: 'personal', count: 1 }]);
+  assert.equal((await values('other')).status, 409);
+  assert.equal((await values('reader', false)).status, 403);
   assertCsv(await togglePage(request, 'templates', 'PersonalCsv', own, { token: 'reader' }),
     ['"Description";"Code"', '"Zone";"personal"']);
   assert.equal((await togglePage(request, 'templates', 'PersonalCsv', own, { token: 'other' })).status, 409);
@@ -3988,6 +4266,13 @@ test('exportCsv is forbidden by default and when disabled for both snapshots and
     assert.equal(denied.json.reason, 'csv_export_disabled', code);
     assert.equal(denied.json.success, false, code);
     assert.equal(denied.json.table, undefined, code);
+    const filtered = await request(`/${snapshot ? 'public-snapshots' : 'templates'}/${code}/table-page`, {
+      method: 'POST', ...(snapshot ? { withCsrf: false } : { token: 'reader' }),
+      body: { table: 'items', op: 'exportCsv', filtered: true, search: 'east', ...scope }
+    });
+    assert.equal(filtered.status, 403, code);
+    assert.equal(filtered.json.reason, 'csv_export_disabled', code);
+    assert.equal(filtered.csv, undefined);
     assert.equal(reads, before, code);
   }
 });
@@ -4471,6 +4756,114 @@ for (const size of [5000, 15000]) test('shared fullPath rechecks two types acros
   assert.deepEqual(limited.json.table.rows, [{ Status: 'Alpha' }]);
   assert.doesNotMatch(JSON.stringify(limited.json), /Parent/);
   assert.ok(reads.some(([type, id]) => type === 'Types' && id === '12'));
+});
+
+test('verified LRU eviction between two steps does not invalidate the running report', async (t) => {
+  const spec = { version: 1, cache: { ttlSeconds: 60 }, steps: [SELECT, { ...SELECT, as: 'again' },
+    { type: 'unionRows', as: 'combined', from: 'items', with: 'again', on: 'Code', distinct: false }],
+    result: { tables: [{ ...TABLE, name: 'combined' }] } };
+  const redis = await redisFixture(t);
+  redis.faults.missPinnedSource = true;
+  let lists = 0;
+  const origin = await upstream(t, { Repeat: spec }, ({ pathname }) => {
+    if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (pathname.endsWith('/Asset/cards')) {
+      lists++;
+      return { data: rows('stable'), total: 1 };
+    }
+  });
+  const request = await backend(t, origin, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = () => request('/templates/Repeat/run?json=1', { token: 'editor' });
+  const cold = await run();
+  assert.equal(cold.status, 200, JSON.stringify(cold.json));
+  assert.equal(cold.json.cache.status, 'miss');
+  assert.deepEqual(cold.json.tables[0].rows.map((row) => row.Code), ['stable', 'stable']);
+  assert.equal(redis.sourceEntries.size, 1);
+  assert.ok(!redis.sourceEvents.includes('pinned-miss'));
+  const initial = lists;
+  assert.equal((await run()).json.cache.status, 'hit');
+  assert.equal(lists, initial);
+});
+
+test('verified quotas: a metadata-only source permits L2 reuse and a smaller result budget takes effect live', async (t) => {
+  const redisUrl = process.env.CMDP_TEST_CALL_REPORT_REDIS_URL || (await redisFixture(t)).origin;
+  const spec = { version: 1, cache: { ttlSeconds: 60 }, steps: [SELECT], result: { tables: [PAGED] } };
+  const cacheLimits = { maxEntryMiB: 1, maxSourceMiB: 16, maxEntries: 110, maxDependencies: 500, maxResultMiB: 16 };
+  const rows = Array.from({ length: 600 }, (_, i) => ({ _id: 1 + i, Code: 'item-' + i + 'a'.repeat(1800) }));
+  let lists = 0;
+  const origin = await upstream(t, { Quotas: spec }, ({ pathname, searchParams }, token) => {
+    if (pathname.endsWith('/sessions/current') && token === 'admin') {
+      return { data: { username: token, role: 'Admin', rolePrivileges: { admin_classes_modify: true } } };
+    }
+    if (pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{ _id: 1, Code: ROOT, RootCode: ROOT, Active: true,
+      RuntimeConfigJson: JSON.stringify({ cacheLimits }) }] };
+    if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (pathname.endsWith('/Asset/cards')) {
+      lists++;
+      const start = Number(searchParams.get('start') || 0);
+      return { data: rows.slice(start, start + Number(searchParams.get('limit') || rows.length)), total: rows.length };
+    }
+  });
+  const env = { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1', CMDBDYNAMIC_REDIS_KEY_PREFIX: 'test-' + randomUUID() };
+  const a = await backend(t, origin, redisUrl, env);
+  const b = await backend(t, origin, redisUrl, env);
+  let viewId;
+  async function page(request, token) {
+    const response = await togglePage(request, 'templates', 'Quotas', { limit: 1 }, { token });
+    assert.equal(response.status, 200, JSON.stringify(response.json).slice(0, 400));
+    assert.equal(response.json.total, rows.length);
+    viewId = response.json.viewId;
+    return response.json.pageCache;
+  }
+  const cold = await page(a, 'alice');
+  assert.equal(cold.status, 'built', JSON.stringify(cold));
+  assert.equal(cold.sourceReason, 'entry_too_large');
+  assert.equal(cold.sourceLimit.limit, 1048576);
+  assert.ok(cold.sourceLimit.observed > cold.sourceLimit.limit);
+  const prior = lists;
+  assert.equal((await page(b, 'bob')).status, 'hit');
+  assert.equal(lists, prior);
+  cacheLimits.maxResultMiB = 1;
+  const reduced = await page(b, 'bob');
+  assert.equal(reduced.status, 'bypass');
+  assert.equal(reduced.reason, 'result_too_large');
+  assert.equal(reduced.resultLimit.limit, 1048576);
+  assert.ok(reduced.resultLimit.observed > reduced.resultLimit.limit);
+  const next = await togglePage(b, 'templates', 'Quotas', { limit: 1, offset: 1, viewId }, { token: 'bob' });
+  assert.equal(next.status, 200);
+  assert.equal(next.json.pageCache.status, 'view');
+  assert.equal(next.json.pageCache.resultStatus, 'bypass');
+  assert.equal(next.json.pageCache.reason, reduced.reason);
+  assert.deepEqual(next.json.pageCache.resultLimit, reduced.resultLimit);
+  assert.equal(next.json.tableCache, undefined);
+  assert.equal(next.json.pageCache.sourceLimit, undefined);
+  const path = '/config?configScope=cache';
+  assert.equal((await a(path, { token: 'alice' })).status, 403);
+  const stats = async () => {
+    const response = await a(path, { token: 'admin' });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.cacheStats?.hour?.minutes, 60);
+    return response.json.cacheStats.hour;
+  };
+  let hour = await stats();
+  if (process.env.CMDP_TEST_CALL_REPORT_REDIS_URL) {
+    // The result counters are best effort and don't hold up the report response.
+    for (let i = 0; i < 10 && hour.resultMisses < 2; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      hour = await stats();
+    }
+    assert.equal(hour.templates.length, 1);
+    const [row] = hour.templates;
+    assert.equal(row.templateCode, 'Quotas');
+    assert.equal(row.runs, 3);
+    assert.equal(row.hits, 1);
+    assert.equal(hour.rebuilds, 2);
+    assert.ok(row.bytes > reduced.resultLimit.observed);
+    assert.equal(hour.failures.result_too_large, 1);
+    assert.ok(hour.failures.entry_too_large > 0);
+    assert.equal(row.writeFailures, hour.writeFailures);
+    assert.doesNotMatch(JSON.stringify(hour), /item-|alice|bob/);
+  }
 });
 
 for (const size of [5000, 15000]) test('verified runtime shares a full ' + size + '-row index across workers', async (t) => {
@@ -4968,6 +5361,158 @@ test('class access relation cache rechecks the domain and related class before s
   assert.equal(conflicted.status, 422, JSON.stringify(conflicted.json));
   assert.equal(conflicted.json.reason, 'report_relation_field_conflict');
   assert.equal(conflicted.json.tables, undefined);
+});
+
+test('permissionOnly domain sample gates warm results and sources with the current session', async (t) => {
+  const redis = await redisFixture(t);
+  const table = { name: 'related', columns: ['Code'] };
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' },
+    steps: [SELECT, { type: 'expandRelations', as: 'related', from: 'items', domain: 'Owns',
+      targetClass: 'Target', direction: 'inverse', fetchRelated: false }], result: { tables: [table] } };
+  const domain = { name: 'Owns', active: true, source: 'Target', destination: 'Asset' };
+  const relation = { _id: 812345671, _domain: 'Owns', _sourceType: 'Asset', _sourceId: 812345672,
+    _destinationType: 'Target', _destinationId: 812345673, _direction: 'inverse' };
+  const detail = { _id: relation._id, _domain: 'Owns', _sourceType: 'Target', _sourceId: relation._destinationId,
+    _destinationType: 'Asset', _destinationId: relation._sourceId };
+  const probes = [];
+  const lists = [];
+  let probe = { data: detail };
+  let marker = 'shared';
+  const { request, reads } = await sourceReadFixture(t, {
+    redis, env: { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1', CMDP_LOG_LEVEL: 'debug', CMDP_DIAGNOSTIC_MODE: 'Verbose' },
+    templates: { Sampled: spec, SamplePage: { ...spec, result: { tables: [{ ...table, presentation: PAGED.presentation }] } } },
+    cards: () => [{ _id: relation._sourceId, Code: 'driver' }],
+    readExtra({ pathname }, token) {
+      if (token === 'other-tenant' && pathname.endsWith('/sessions/current')) {
+        return { data: { username: token, tenant: 'another' } };
+      }
+      const name = pathname.split('/').at(-1);
+      if (['Asset', 'Target'].includes(name)) return { data: { name, active: true, _can_read: true } };
+      if (pathname.endsWith('/domains/Owns')) return { data: domain };
+      if (pathname.endsWith('/Asset/cards/' + relation._sourceId + '/relations')) {
+        lists.push(token);
+        return { data: [{ ...relation, _id: 99, _domain: 'Other' }, { ...relation, _destinationCode: marker }] };
+      }
+      if (pathname.endsWith('/domains/Owns/relations/' + relation._id)) {
+        probes.push(token);
+        return probe;
+      }
+    }
+  });
+  const run = (token) => request('/templates/Sampled/run?json=1', { token });
+  const page = (token) => togglePage(request, 'templates', 'SamplePage', { table: 'related' }, { token });
+  const first = await run('reader');
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.equal(first.json.cache.status, 'bypass');
+  assert.equal(first.json.cache.accessIssue.issue, 'domain_sample_missing');
+  assert.deepEqual(first.json.tables[0].rows, [{ Code: 'shared' }]);
+  assert.deepEqual(probes, []);
+  assert.deepEqual(lists, ['reader']);
+  assert.equal(redis.sourceEntries.size, 0);
+
+  const built = await run('reader');
+  assert.equal(built.status, 200, JSON.stringify(built.json));
+  assert.equal(built.json.cache.status, 'miss');
+  assert.equal(probes.at(-1), 'reader');
+  const fullReads = reads.length;
+  marker = 'fresh';
+  const hit = await run('different-reader');
+  assert.equal(hit.json.cache?.status, 'hit', JSON.stringify(hit.json));
+  assert.equal(probes.at(-1), 'different-reader');
+  assert.deepEqual(hit.json.tables[0].rows, [{ Code: 'shared' }]);
+  const index = await page('reader');
+  assert.equal(index.json.pageCache?.sourceStatus, 'hit', JSON.stringify(index.json));
+  assert.equal(probes.at(-1), 'reader');
+  assert.equal((await page('different-reader')).json.pageCache.status, 'hit');
+  assert.equal(probes.at(-1), 'different-reader');
+  assert.deepEqual(lists, ['reader', 'reader']);
+  assert.equal(reads.length, fullReads);
+
+  const events = redis.sourceEvents.length;
+  for (probe of [{ status: 403 }, { data: { ...detail, permissions: { _can_read: false } } }]) {
+    const denied = await page('blocked');
+    assert.equal(denied.status, 403, JSON.stringify(denied.json));
+    assert.equal(denied.json.table, undefined);
+    assert.equal(probes.at(-1), 'blocked');
+  }
+  domain._can_read = false;
+  const before = probes.length;
+  assert.equal((await run('reader')).status, 403);
+  assert.equal(probes.length, before, 'explicit metadata denial needs no sample');
+  assert.equal(lists.length, 2);
+  delete domain._can_read;
+  const isolated = await run('other-tenant');
+  assert.equal(isolated.json.cache?.accessIssue?.issue, 'domain_sample_missing', JSON.stringify(isolated.json));
+  assert.equal(probes.length, before, 'an unrelated tenant must not even probe this relation');
+  for (probe of [{ status: 404 }, { data: { ...detail, _domain: 'Other' } }, { data: { ...detail, _id: 2 } },
+    { data: { ...detail, _domain: 'Other', domain: 'Owns' } },
+    { data: { ...detail, _sourceId: 9 } }, { data: { ...detail, _destinationType: 'Other' } },
+    { data: { ...detail, permissions: 'invalid' } }, { success: false, data: detail }]) {
+    const fresh = await page('different-reader');
+    assert.equal(fresh.status, 200, JSON.stringify(fresh.json));
+    assert.equal(fresh.json.pageCache.status, 'bypass');
+    assert.equal(fresh.json.pageCache.accessIssue.issue, 'domain_sample_unconfirmed');
+    assert.deepEqual(fresh.json.table.rows, [{ Code: 'fresh' }]);
+  }
+  assert.equal(redis.sourceEvents.length, events);
+  assert.ok(request.logs('diagnostic.cmdbuild.request.finish').some(({ path }) => path?.endsWith('/relations/[REDACTED]')));
+  assert.ok(request.logs('diagnostic.report.domain_access').some((event) => event.domainChecks === 1 &&
+    event.domainConfirmed === 1 && event.domainCheckMs >= 0 && event.confirmedDomains?.[0] === 'Owns'));
+  for (const id of [relation._id, relation._sourceId, relation._destinationId]) assert.equal(request.logged(String(id)), false);
+});
+
+test('permissionOnly domain samples require a real selected relation for every domain', async (t) => {
+  const columns = ['{Owns:Target}.Code', '{Uses:Target}.Code'];
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' }, steps: [{ ...SELECT, columns }],
+    result: { tables: [{ ...PAGED, columns }] } };
+  const relation = { _sourceType: 'Asset', _sourceId: 501, _destinationType: 'Target', _direction: 'direct' };
+  const links = [{ ...relation, _id: 1, _domain: 'Owns', _destinationId: 41 }];
+  const probes = [];
+  let lists = 0;
+  const { request } = await sourceReadFixture(t, {
+    redis: await redisFixture(t), env: { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1', CMDP_DIAGNOSTIC_MODE: 'Basic' },
+    templates: { Both: spec }, cards: () => [{ _id: 501, Code: 'driver' }],
+    readExtra({ pathname }) {
+      const name = pathname.split('/').at(-1);
+      if (['Asset', 'Target'].includes(name)) return { data: { name, active: true, _can_read: true } };
+      if (['Owns', 'Uses'].includes(name)) return { data: { name, active: true, source: 'Asset', destination: 'Target' } };
+      if (pathname.endsWith('/Asset/cards/501/relations')) {
+        lists++;
+        return { data: links };
+      }
+      const link = links.find((item) => pathname.endsWith('/domains/' + item._domain + '/relations/' + item._id));
+      if (link) {
+        probes.push(link._domain);
+        return { data: link };
+      }
+      if (pathname.endsWith('/Target/cards/41')) return { data: { _id: 41, Code: 'owned' } };
+      if (pathname.endsWith('/Target/cards/42')) return { data: { _id: 42, Code: 'used' } };
+    }
+  });
+  const page = async (status) => {
+    const result = await togglePage(request, 'templates', 'Both', {}, { token: 'reader' });
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    assert.equal(result.json.pageCache.status, status, JSON.stringify(result.json.pageCache));
+    return result.json.table.rows;
+  };
+  await page('bypass');
+  assert.deepEqual(probes, []);
+  assert.equal(lists, 1);
+  await page('bypass');
+  assert.deepEqual(probes, ['Owns']);
+  links.push({ ...relation, _id: 2, _domain: 'Uses', _destinationId: 42 });
+  await page('bypass');
+  assert.equal(lists, 3);
+  await page('built');
+  probes.length = 0;
+  assert.deepEqual(await page('hit'), [{ '{Owns:Target}.Code': 'owned', '{Uses:Target}.Code': 'used' }]);
+  assert.deepEqual(new Set(probes), new Set(['Owns', 'Uses']));
+  assert.equal(lists, 4, 'two paths share the same cold read, warm results need no list');
+  const events = request.logs('diagnostic.report.domain_access');
+  assert.ok(events.some((event) => event.domainChecks === 2 && event.domainConfirmed === 2));
+  assert.doesNotMatch(JSON.stringify(events), /domainCheckMs|confirmedDomains|Owns|Uses/);
+  assert.ok(request.logs('diagnostic.cmdbuild.request.finish').some(({ path }) =>
+    path?.endsWith('/domains/[REDACTED]/relations/[REDACTED]')));
 });
 
 test('permissionOnly caches two expandRelations branches on one domain and rechecks a disabled subclass', async (t) => {

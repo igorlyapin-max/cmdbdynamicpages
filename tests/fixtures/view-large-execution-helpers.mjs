@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { createReportCellComparator } from '../../scripts/report-table-pages.mjs';
+import { createReportCellComparator, createViewerFilters } from '../../scripts/report-table-pages.mjs';
+import { createViewerFilterControls, viewerFilterStyles } from '../../scripts/viewer-filter-controls.mjs';
 import { reportCsvChunks, reportCsvFilename } from '../../scripts/report-csv.mjs';
 
 function functionSource(source, name) {
@@ -19,7 +20,8 @@ export function bindViewLargeExecutionHelpers(proxySource) {
     'optionalSelectionParamName', 'isOptionalSelectionParam', 'selectionSkipMissingParam',
     'renderViewLargeExecutionHelpers'
   ];
-  return Function('createReportCellComparator', 'reportCsvChunks', 'reportCsvFilename',
+  return Function('createReportCellComparator', 'reportCsvChunks', 'reportCsvFilename', 'createViewerFilters', 'createViewerFilterControls', 'viewerFilterStyles',
     helpers.map((name) => functionSource(proxySource, name)).join('\n') +
-    '\nreturn renderViewLargeExecutionHelpers;')(createReportCellComparator, reportCsvChunks, reportCsvFilename);
+    '\nreturn renderViewLargeExecutionHelpers;')(createReportCellComparator, reportCsvChunks, reportCsvFilename,
+      createViewerFilters, createViewerFilterControls, viewerFilterStyles);
 }

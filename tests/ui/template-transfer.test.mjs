@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chromium } from 'playwright';
+import { CACHE_LIMIT_RANGES, REPORT_CACHE_LIMITS } from '../../scripts/report-cache-policy.mjs';
 import { buildLargeTableIndex, queryLargeTablePage } from '../../scripts/report-table-pages.mjs';
 import { defaultRuntimeConfig, executeEnrichRows, renderDynamicPagesShell, validateTemplateSpec, validateTemplateSpecForStorage } from '../../scripts/dev-proxy-server.mjs';
 import { resolveTemplateParameters } from '../../scripts/template-parameters.mjs';
@@ -50,7 +51,7 @@ const names = [
   'syncCompactMultiSelectOption', 'handleViewLargeTableChange', 'markViewLargeTableEdited', 'readViewLargeTableDraft',
   'readViewLargeSelectorDraft', 'captureViewLargeSelectorDrafts', 'rebindViewLargeTableSource',
   'captureViewComposerDraftFromDom', 'readViewComposerColumnRows', 'readViewComposerFields', 'validateViewComposerDraft',
-  'buildViewComposerSpec', 'applyViewComposerEditor', 'runDraftAction', 'readSpecWithEditorBlocks'
+  'findResultTableByName', 'buildViewComposerSpec', 'applyViewComposerEditor', 'runDraftAction', 'readSpecWithEditorBlocks'
 ];
 const functions = names.map((name) => {
   const start = source.indexOf('  function ' + name + '(');
@@ -325,14 +326,17 @@ async function withPage(run, viewport = { width: 1280, height: 1000 }, contextOp
   } finally { await browser.close(); }
 }
 
-async function withFullDesigner({ locale, section, runtimeConfig, spec, attributes, root, viewport, configResponse, previewResponse, templateList }, run) {
+async function withFullDesigner({ locale, section, runtimeConfig, spec, attributes, root, viewport, configResponse, previewResponse, templateList,
+  admin = true, configActive, cacheResponse }, run) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/google-chrome' });
   const origin = 'https://designer.test';
   const base = '/cmdbuild/dynamicpages/ui/designer';
-  const session = { username: 'editor', role: 'Admin', rolePrivileges: { admin_classes_modify: true } };
+  const session = { username: 'editor', role: admin ? 'Admin' : 'Editor', rolePrivileges: { admin_classes_modify: admin } };
   let saved = { ...original, spec };
   let listedTemplates = templateList;
   const config = { exists: true, runtimeConfig: structuredClone(runtimeConfig) };
+  if (configActive !== undefined) config.active = configActive;
+  const cacheCalls = [];
   const writes = [];
   try {
     const page = await browser.newPage({ viewport });
@@ -363,6 +367,12 @@ async function withFullDesigner({ locale, section, runtimeConfig, spec, attribut
         listedTemplates = listedTemplates.filter((entry) => entry.code !== code);
       }
       if (name === 'preview' && previewResponse) return route.fulfill(previewResponse);
+      if (name === 'config' && url.searchParams.get('configScope') === 'cache') {
+        const call = { method, query: Object.fromEntries(url.searchParams), body: route.request().postDataJSON() };
+        cacheCalls.push(call);
+        if (method === 'PUT') writes.push(call);
+        return route.fulfill(await cacheResponse?.(call) || { json: cachePolicyReply() });
+      }
       if (name === 'config') {
         if (method === 'PUT') {
           const body = route.request().postDataJSON();
@@ -384,9 +394,13 @@ async function withFullDesigner({ locale, section, runtimeConfig, spec, attribut
       await route.fulfill({ json });
     });
     await page.goto(origin + base + '/' + section + '?lang=' + locale);
-    try { await run(page, writes); }
+    try { await run(page, writes, cacheCalls); }
     finally { assert.deepEqual(errors, []); }
   } finally { await browser.close(); }
+}
+
+function cachePolicyReply(cacheLimits = REPORT_CACHE_LIMITS, revision = 'cache-1', cacheStats = null) {
+  return { success: true, runtimeConfig: { cacheLimits }, revision, cacheStats };
 }
 
 test('Designer sorts template rows locally with localized dates and preserves action targets', async () => {
@@ -938,6 +952,316 @@ test('Designer MCP manual catalog sync requests fresh data and Assistant shows o
   });
 });
 
+async function answerCacheDialog(page, button, accept) {
+  const [message] = await Promise.all([page.waitForEvent('dialog').then(async (dialog) => {
+    if (accept) await dialog.accept();
+    else await dialog.dismiss();
+    return dialog.message();
+  }), button.click()]);
+  return message;
+}
+
+for (const locale of ['ru', 'en']) {
+  test('Designer cache limits are global, scoped and independent of execution drafts: ' + locale, async () => {
+    const ru = locale === 'ru';
+    const viewport = { width: ru ? 390 : 1280, height: 900 };
+    await withFullDesigner({ locale, viewport, section: 'general-settings', root: 'Root_NoLocalPolicy',
+      configActive: false, runtimeConfig: defaultRuntimeConfig(),
+      cacheResponse: ({ method, body }) => method === 'PUT' ? { json: cachePolicyReply(body.runtimeConfig.cacheLimits, 'cache-2') } : null
+    }, async (page, writes, calls) => {
+      const open = (name) => page.locator('a[data-designer-section="' + name + '"]').click();
+      const panel = page.locator('#cmdp-cache-policy');
+      const source = panel.locator('#cmdp-cache-max-source-mib');
+      const entries = panel.locator('#cmdp-cache-max-entries');
+      const advanced = panel.locator('summary');
+      const timeout = page.locator('#cmdp-report-timeout');
+      const save = panel.getByRole('button', { name: ru ? 'Сохранить настройки кэширования' : 'Save cache settings' });
+      await page.locator('#cmdp-general-settings').waitFor();
+      assert.deepEqual(calls, []);
+      await open('settings');
+      await source.waitFor();
+      assert.deepEqual(calls.map(({ method, query }) => ({ method, query })), [{ method: 'GET', query: { configScope: 'cache' } }]);
+      assert.match(await panel.innerText(), ru ? /для всех корней/ : /all roots/);
+      assert.equal(await panel.locator('input:visible').count(), 2);
+      assert.equal(await save.isDisabled(), true);
+      await advanced.click();
+      await panel.locator('summary[aria-expanded="true"]').waitFor();
+      assert.equal(await panel.locator('input:visible').count(), 5);
+      assert.deepEqual(await panel.locator('input').evaluateAll((nodes) => nodes.map((node) =>
+        [Number(node.min), Number(node.max), Number(node.value)])), Object.entries(CACHE_LIMIT_RANGES)
+        .map(([key, range]) => [...range, REPORT_CACHE_LIMITS[key]]));
+      const help = panel.locator('.field-help-button');
+      assert.equal(await help.count(), 5);
+      for (const button of await help.all()) {
+        await button.scrollIntoViewIfNeeded();
+        await button.focus();
+        const tooltip = page.locator('#' + await button.getAttribute('aria-describedby'));
+        await tooltip.waitFor();
+        const bounds = await tooltip.boundingBox();
+        assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= viewport.width);
+        assert.match(await tooltip.innerText(), ru ? /[а-яё]/i : /[a-z]/i);
+        await button.press('Escape');
+        await tooltip.waitFor({ state: 'hidden' });
+      }
+      await timeout.fill('43');
+      await entries.fill('49999');
+      await page.locator('[data-action="save-config"]').click();
+      await page.locator('#cmdp-designer-current-notice .notice.ok').waitFor();
+      assert.equal(await entries.inputValue(), '49999');
+      assert.deepEqual(Object.keys(writes[0].body.runtimeConfig), ['executionLimits']);
+      assert.equal(writes[0].scope, 'execution');
+      assert.equal(calls.length, 1);
+      await timeout.fill('44');
+      const warning = await answerCacheDialog(page, save, false);
+      assert.match(warning, ru ? /для всех корней/ : /all roots/);
+      assert.match(warning, /50000.*49999/);
+      assert.equal(calls.length, 1);
+      await answerCacheDialog(page, save, true);
+      await panel.locator('.notice.ok').waitFor();
+      assert.deepEqual(calls[1], { method: 'PUT', query: { configScope: 'cache' },
+        body: { revision: 'cache-1', runtimeConfig: { cacheLimits: { ...REPORT_CACHE_LIMITS, maxEntries: 49999 } } } });
+      assert.equal(await timeout.inputValue(), '44');
+      assert.equal(await save.isDisabled(), true);
+      await source.fill('300');
+      await save.click();
+      await panel.locator('.notice.ok').waitFor();
+      assert.equal(calls[2].body.revision, 'cache-2');
+      assert.equal(calls[2].body.runtimeConfig.cacheLimits.maxEntries, 49999);
+      assert.equal(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth), true);
+    });
+  });
+
+  test('Designer cache diagnostics show actual usage, thresholds and unavailable stats: ' + locale, async () => {
+    const ru = locale === 'ru';
+    const limits = { ...REPORT_CACHE_LIMITS, maxSourceMiB: 100, maxEntries: 200 };
+    let stats = { bytes: 80 * 1024 * 1024, entries: 159, versions: 380, hits: 21, misses: 4, resultHits: 13,
+      resultMisses: 7, evictions: 12, writeFailures: 3 };
+    await withFullDesigner({ locale, section: 'diagnostics', viewport: { width: ru ? 390 : 1280, height: 860 },
+      runtimeConfig: defaultRuntimeConfig(), cacheResponse: () => ({ json: cachePolicyReply(limits, 'current', stats) })
+    }, async (page, writes, calls) => {
+      const panel = page.locator('#cmdp-diagnostics #cmdp-cache-policy');
+      const usage = (key) => panel.locator('[data-cache-usage="' + key + '"]');
+      await usage('bytes').waitFor();
+      assert.match(await usage('bytes').innerText(), /80 \/ 100 \(80%\)/);
+      assert.match(await usage('bytes').locator('.notice.warning').innerText(), /80%/);
+      assert.equal(await usage('entries').locator('.notice').count(), 0);
+      assert.match(await usage('versions').innerText(), /380 \/ 400 \(95%\)/);
+      assert.match(await usage('versions').locator('.notice.error').innerText(), /95%/);
+      const text = await panel.innerText();
+      assert.match(text, ru ? /Попадания: 21. Промахи: 4/ : /Hits: 21. Misses: 4/);
+      assert.match(text, ru ? /Попадания: 13. Промахи: 7/ : /Hits: 13. Misses: 7/);
+      assert.match(text, ru ? /Вытеснения\s+12/ : /Evictions\s+12/);
+      assert.match(text, ru ? /Отказы записи\s+3/ : /Failed writes\s+3/);
+      assert.match(text, ru ? /Статистика за последние 60 минут недоступна/ : /Statistics for the last 60 minutes are unavailable/);
+      assert.equal(await panel.locator('[data-cache-period="hour"]').count(), 0);
+      assert.equal(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth), true);
+      stats = { ...stats, bytes: 512 };
+      await panel.locator('[data-action="reload-cache-settings"]').click();
+      await usage('bytes').getByText(ru ? 'Занято байт: 512' : 'Bytes used: 512').waitFor();
+      assert.equal(await usage('bytes').locator('.notice').count(), 0);
+      stats = null;
+      await panel.locator('[data-action="reload-cache-settings"]').click();
+      await panel.getByText(ru ? 'Статистика кэша недоступна.' : 'Cache statistics are unavailable.').waitFor();
+      assert.equal(await panel.locator('progress').count(), 0);
+      assert.deepEqual(calls.map(({ method }) => method), ['GET', 'GET', 'GET']);
+      assert.deepEqual(writes, []);
+    });
+  });
+
+  test('Designer cache diagnostics separate hourly counters and sort only the top 20 templates: ' + locale, async () => {
+    const ru = locale === 'ru';
+    const viewport = { width: ru ? 390 : 1280, height: 860 };
+    const templates = Array.from({ length: 21 }, (_, index) => ({
+      root: 'Root_A', templateCode: 'Report_' + index, runs: 3, hits: 2, misses: 1,
+      bytes: (index + 1) * 1024, writeFailures: index === 0 ? 12 : index === 1 ? 10 : 0
+    }));
+    templates[20] = { ...templates[20], root: 'Root_<b>test</b>', templateCode: 'Large_<b>report</b>',
+      runs: 6, bytes: 1.5 * 1024 * 1024, writeFailures: 2 };
+    const stats = { bytes: 512, entries: 100, versions: 110, hits: 60, misses: 20, resultHits: 90,
+      resultMisses: 10, evictions: 20, writeFailures: 40, hour: {
+        minutes: 60, hits: 0, misses: 5, resultHits: 42, resultMisses: 21, evictions: 4, expired: 5,
+        removals: 6, rebuilds: 3, writeFailures: 24, templates, failures: {
+          capacity_entries: 1, capacity_bytes: 2, entry_too_large: 1, version_capacity: 1, version_unconfirmed: 1,
+          source_reference_limit: 1, result_too_large: 1, redis_unavailable: 12, expired: 1, unavailable: 1, other: 2
+        }
+      } };
+    await withFullDesigner({ locale, viewport, section: 'diagnostics', runtimeConfig: defaultRuntimeConfig(),
+      cacheResponse: () => ({ json: cachePolicyReply(REPORT_CACHE_LIMITS, 'current', stats) })
+    }, async (page, writes, calls) => {
+      const panel = page.locator('#cmdp-diagnostics #cmdp-cache-policy');
+      const table = panel.locator('#cmdp-cache-templates');
+      const rows = table.locator('tbody tr');
+      const failures = table.getByRole('button', { name: ru ? 'Отказы записи' : 'Failed writes', exact: true });
+      const volume = table.getByRole('button', { name: ru ? 'Объём' : 'Size', exact: true });
+      const order = () => rows.locator('strong').allTextContents();
+      const rates = (period) => panel.locator('[data-cache-period="' + period + '"] strong').allTextContents();
+      const rate = ru ? 'Доля попаданий: ' : 'Hit rate: ';
+      await table.waitFor();
+      assert.deepEqual(await rates('total'), [rate + '75%', rate + '90%', '20', '40']);
+      assert.deepEqual(await rates('hour'), [rate + '0%', rate + (ru ? '66,67%' : '66.67%'), '4', '24']);
+      const text = await panel.innerText();
+      assert.match(text, ru ? /Последние 60 минут/ : /Last 60 minutes/);
+      assert.match(text, /LRU\s+4|LRU evictions\s+4/);
+      assert.match(text, /TTL\s+5|TTL expirations\s+5/);
+      assert.match(text, ru ? /Прочие вытеснения по квотам\s+6/ : /Other quota evictions\s+6/);
+      assert.match(text, ru ? /Пересборки\s+3/ : /Rebuilds\s+3/);
+      assert.match(text, ru ? /Redis недоступен\s+12/ : /Redis unavailable\s+12/);
+      assert.match(text, ru ? /Лимит объёма кэша\s+2/ : /Cache size limit\s+2/);
+      assert.doesNotMatch(text, /cacheFailure_|cacheUsage|NaN|undefined/);
+      assert.equal(await table.locator('b').count(), 0);
+      assert.equal(await rows.first().locator('td .muted').innerText(), templates[20].root);
+      assert.deepEqual((await rows.first().locator('td').allTextContents()).slice(1), [ru ? '1,5 МиБ' : '1.5 MiB', '2', '6', '2', '1']);
+      assert.equal(await table.locator('thead th').nth(3).textContent(), ru ? 'Обращения' : 'Requests');
+      const top = templates.slice(1).reverse().map((row) => row.templateCode);
+      assert.deepEqual(await order(), top);
+      assert.equal(await table.locator('th[aria-sort="descending"] button').getAttribute('data-column'), 'bytes');
+      await failures.scrollIntoViewIfNeeded();
+      const box = await failures.boundingBox();
+      assert.ok(box.width >= 44 && box.height >= (ru ? 44 : 12) && box.x >= 0 && box.x + box.width <= viewport.width);
+      assert.equal(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth), true);
+      await failures.click();
+      assert.deepEqual((await order()).slice(0, 2), ['Report_1', templates[20].templateCode]);
+      assert.equal(await table.locator('th[aria-sort="descending"] button').getAttribute('data-column'), 'writeFailures');
+      assert.ok(await failures.evaluate((node) => document.activeElement === node));
+      await page.keyboard.press('Enter');
+      assert.equal(await table.locator('th[aria-sort="ascending"] button').getAttribute('data-column'), 'writeFailures');
+      assert.equal((await order()).at(-1), 'Report_1');
+      await volume.click();
+      assert.deepEqual(await order(), top);
+      await volume.click();
+      assert.deepEqual(await order(), top.toReversed());
+      assert.equal(calls.length, 1);
+
+      Object.assign(stats, { hits: 0, misses: 0, resultHits: 0, resultMisses: 0 });
+      stats.hour = { minutes: 60, hits: 0, misses: 0, resultHits: 0, resultMisses: 0, evictions: 0,
+        expired: 0, removals: 0, rebuilds: 0, writeFailures: 0, failures: {}, templates: [] };
+      await panel.locator('[data-action="reload-cache-settings"]').click();
+      await panel.getByText(ru ? 'Обращений за результатами шаблонов нет.' : 'No requests for template results.').waitFor();
+      assert.equal(await table.count(), 0);
+      assert.deepEqual((await rates('hour')).slice(0, 2), [rate + '\u2014', rate + '\u2014']);
+      assert.deepEqual((await rates('total')).slice(0, 2), [rate + '\u2014', rate + '\u2014']);
+      assert.match(await panel.innerText(), ru ? /Отказов записи нет/ : /No failed writes/);
+      assert.deepEqual(calls.map(({ method }) => method), ['GET', 'GET']);
+      assert.deepEqual(writes, []);
+    });
+  });
+}
+
+test('Designer cache editor validates integer limits and preserves a conflicting draft until an explicit reload', async () => {
+  let response = 422;
+  let revision = 'initial';
+  await withFullDesigner({ locale: 'ru', section: 'settings', runtimeConfig: defaultRuntimeConfig(),
+    cacheResponse({ method }) {
+      if (method === 'PUT') return { status: response, json: { success: false, message: 'Internal server detail' } };
+      const maxEntries = revision === 'initial' ? 50000 : 40000;
+      return { json: cachePolicyReply({ ...REPORT_CACHE_LIMITS, maxEntries }, revision) };
+    }
+  }, async (page, writes, calls) => {
+    const panel = page.locator('#cmdp-cache-policy');
+    const size = panel.locator('#cmdp-cache-max-source-mib');
+    const entry = panel.locator('#cmdp-cache-max-entry-mib');
+    const entries = panel.locator('#cmdp-cache-max-entries');
+    const save = panel.locator('[data-action="save-cache-settings"]');
+    const reload = panel.locator('[data-action="reload-cache-settings"]');
+    const error = panel.getByRole('alert');
+    for (const invalid of ['15', '4097', '16.5', '']) {
+      await size.fill(invalid);
+      await save.click();
+      assert.match(await error.innerText(), /целое число от 16 до 4096/);
+    }
+    await size.fill('32');
+    await panel.locator('summary').click();
+    await entry.fill('33');
+    await panel.locator('summary').click();
+    await save.click();
+    assert.match(await error.innerText(), /не может превышать.*32 МиБ/);
+    assert.ok(await entry.isVisible());
+    assert.equal(await entry.getAttribute('aria-invalid'), 'true');
+    assert.equal(await entry.getAttribute('aria-errormessage'), await error.getAttribute('id'));
+    assert.deepEqual(writes, []);
+    await entry.fill('32');
+    assert.equal(await entry.getAttribute('aria-invalid'), null);
+    await size.fill('256');
+    await save.click();
+    assert.match(await error.innerText(), /квоты/);
+    assert.equal(await entry.inputValue(), '32');
+    assert.ok(await save.isEnabled());
+    response = 409;
+    revision = 'new';
+    await entries.fill('51000');
+    await page.locator('[data-designer-section="diagnostics"]').click();
+    await panel.getByText('Статистика кэша недоступна.').waitFor();
+    await page.locator('[data-designer-section="settings"]').click();
+    assert.equal(await entries.inputValue(), '51000');
+    await save.click();
+    assert.match(await error.innerText(), /загрузите актуальные лимиты/);
+    assert.doesNotMatch(await panel.innerText(), /Internal server detail/);
+    assert.equal(await entries.inputValue(), '51000');
+    assert.equal(await save.isDisabled(), true);
+    assert.deepEqual(writes.map(({ body }) => body.revision), ['initial', 'initial']);
+    await answerCacheDialog(page, reload, false);
+    assert.equal(await entries.inputValue(), '51000');
+    await answerCacheDialog(page, reload, true);
+    await panel.locator('#cmdp-cache-max-entries[value="40000"]').waitFor();
+    assert.equal(await save.isDisabled(), true);
+    assert.deepEqual(calls.map(({ method }) => method), ['GET', 'PUT', 'GET', 'PUT', 'GET']);
+  });
+});
+
+test('Designer warns about a pending cache mirror and reloads without a second write', async () => {
+  let saved = false;
+  await withFullDesigner({ locale: 'ru', section: 'settings', runtimeConfig: defaultRuntimeConfig(),
+    cacheResponse({ method }) {
+      if (method === 'PUT') saved = true;
+      return { json: { ...cachePolicyReply({ ...REPORT_CACHE_LIMITS, maxEntries: saved ? 51000 : 50000 },
+        saved ? 'next' : 'initial'), ...(method === 'PUT' && { warning: 'cache_policy_sync_pending' }) } };
+    }
+  }, async (page, writes, calls) => {
+    const panel = page.locator('#cmdp-cache-policy');
+    await panel.locator('#cmdp-cache-max-entries').fill('51000');
+    await panel.locator('[data-action="save-cache-settings"]').click();
+    await panel.getByText(/Redis не подтвердил синхронизацию/).waitFor();
+    const reload = panel.locator('[data-action="reload-cache-settings"]');
+    await reload.click();
+    await panel.locator('#cmdp-cache-max-entries[value="51000"]').waitFor();
+    await panel.getByText(/Redis не подтвердил синхронизацию/).waitFor({ state: 'hidden' });
+    assert.deepEqual(calls.map(({ method }) => method), ['GET', 'PUT', 'GET']);
+    assert.equal(writes.length, 1);
+  });
+});
+
+test('Designer cache load failure stays local and retries without replacing unsaved execution limits', async () => {
+  let failed = true;
+  await withFullDesigner({ locale: 'en', section: 'settings', runtimeConfig: defaultRuntimeConfig(),
+    cacheResponse: () => failed ? { status: 403, json: { success: false } } : null
+  }, async (page, writes, calls) => {
+    const panel = page.locator('#cmdp-cache-policy');
+    const timeout = page.locator('#cmdp-report-timeout');
+    await panel.getByText('Could not load the cache settings.').waitFor();
+    assert.equal(await panel.locator('input').count(), 0);
+    await timeout.fill('46');
+    failed = false;
+    await panel.locator('[data-action="reload-cache-settings"]').click();
+    await panel.locator('#cmdp-cache-max-entries').waitFor();
+    assert.equal(await timeout.inputValue(), '46');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(writes, []);
+  });
+});
+
+test('Designer cache settings and statistics never load without admin_classes_modify', async () => {
+  await withFullDesigner({ locale: 'en', section: 'settings', admin: false, runtimeConfig: defaultRuntimeConfig() },
+    async (page, writes, calls) => {
+      await page.locator('#cmdp-runtime-settings').waitFor();
+      assert.equal(await page.locator('#cmdp-cache-policy').count(), 0);
+      await page.locator('[data-designer-section="diagnostics"]').click();
+      await page.locator('#cmdp-diagnostics').waitFor();
+      assert.equal(await page.locator('#cmdp-cache-policy').count(), 0);
+      assert.deepEqual(calls, []);
+      assert.deepEqual(writes, []);
+    });
+});
+
 test('Designer validates and saves only three execution limits without overwriting sibling config', async () => {
   const runtimeConfig = defaultRuntimeConfig();
   const previousLimits = structuredClone(runtimeConfig.executionLimits);
@@ -1212,8 +1536,8 @@ test('Designer saves CSV download permission on the report and restores it after
       await help.click();
       const tooltip = group.locator('#' + await csv.getAttribute('aria-describedby'));
       await tooltip.waitFor();
-      assert.match(await tooltip.innerText(), ru ? /все страницы.*текущего объекта, режима и сортировки.*Поиск не учитывается/ :
-        /all pages.*current object, mode and sort order.*search filter is not applied/);
+      assert.match(await tooltip.innerText(), ru ? /все страницы.*текущего объекта, режима и сортировки.*найденные строки или все строки/ :
+        /all pages.*current object, mode and sort order.*matching rows or all rows/);
       for (const element of [csv, help, tooltip]) {
         const box = await element.boundingBox();
         assert.ok(box && box.width > 0 && box.height > 0 && box.x >= 0 && box.x + box.width <= page.viewportSize().width);

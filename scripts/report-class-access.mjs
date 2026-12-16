@@ -172,15 +172,16 @@ function setPairs(on) {
 }
 
 /**
- * Attests a bounded subset of report specs using the current session's
- * schema only. The caller owns opt-in to the class-level permission model.
+ * Attests a bounded subset of report specs using the current session's schema.
+ * Only permissionOnly may supplement a missing domain grant with a live relation read.
  * `request(path)` must return the CMDBuild request envelope for a GET.
  */
 export async function prepareReportClassAccess({ spec, params = {}, request, mode, verifiedD2 = false, allowReportCalls = false,
-  maxClasses = 50000, maxDomains = 50000, assertDeadline, diagnostics, requireExplicitFieldRead = false } = {}) {
+  maxClasses = 50000, maxDomains = 50000, assertDeadline, diagnostics, requireExplicitFieldRead = false, confirmDomainRead } = {}) {
   let deniedProjection = false;
   const classes = new Map();
   const domains = new Map();
+  const domainsNeedingRead = new Set();
   const usedFields = new Map();
   const inheritedFields = new Set();
   let accessIssue;
@@ -220,7 +221,9 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (deniedMetadata(data) || data?.active === false) fail('access_denied', true);
       if (!record(data) || data.name !== name) fail('metadata_unconfirmed');
       const issue = metadataIssue(data);
-      if (issue) accessIssue ??= { kind, issue, ...(kind === 'domain' ? { domain: name } : { className: name }) };
+      if (kind === 'domain' && issue === 'missing_read' && mode === 'permissionOnly' && !requireExplicitFieldRead && confirmDomainRead) {
+        domainsNeedingRead.add(name);
+      } else if (issue) accessIssue ??= { kind, issue, ...(kind === 'domain' ? { domain: name } : { className: name }) };
       return data;
     };
     const readList = async (path, kind) => {
@@ -946,6 +949,19 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       }
       if (!bindings.length) fail('diagram_access_unconfirmed');
       evidence.push(['diagram', diagram.id, imported.sourceHash, bindings]);
+    }
+    // Defer probes until the plan has proved all other grants and endpoint branches.
+    if (!accessIssue) {
+      for (const domain of domainsNeedingRead) {
+        assertDeadline?.();
+        const status = await confirmDomainRead(domain, domains.get(domain).used);
+        if (status === 'denied') {
+          accessIssue = { kind: 'domain', issue: 'domain_access_denied' };
+          fail('access_denied', true);
+        }
+        if (status !== 'allowed') accessIssue ??= { kind: 'domain', domain,
+          issue: status === 'missing' ? 'domain_sample_missing' : 'domain_sample_unconfirmed' };
+      }
     }
     if (accessIssue) fail(partial ? 'display_fields_unconfirmed' : 'metadata_permission_unconfirmed', deniedProjection);
     const dependencies = { classes: sorted(classes.keys()), domains: sorted(domains.keys()) };

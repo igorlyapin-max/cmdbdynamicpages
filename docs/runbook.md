@@ -346,9 +346,18 @@ The Refresh tooltip distinguishes result dependencies from checks made on the cu
 
 **Checking old snapshots.** For multi-table templates with `showOnly: false`, check the published table: an explicit publication marker takes priority, otherwise the Result Data projection is used. If an older snapshot includes unintended data, unpublish that snapshot, check the preview columns and republish.
 
+**Viewer filters.** Table search and column filters apply across all pages of the current table, including static reports. They do not change the template or rerun the report. Disabling presentation filters hides these controls.
+
+1. Open the filter in a column header. Use **Contains** for a case-insensitive substring. For exact matches, clear **Select all** and check one or more values, including **(Empty)**. You can also keep all values except those you uncheck.
+2. **Search values** narrows only the options list. It shows up to 50 values per page, with row counts taking table search and other columns into account but ignoring this column's filter.
+3. Click **Apply**. Any selected value matches, but **Contains**, table search and the other columns' filters must all match.
+4. Use **Filters** to inspect or remove individual conditions. **Clear all** also resets table search. Refresh retains filters for available columns. Switching objects or switching between **Summary / Rows** resets column filters.
+
 **CSV download.** In Designer, enable **Visualization → Runtime behavior → Allow CSV download** and save the template. Republish static snapshots. This option is off by default. All readers of an enabled report, including public snapshot readers, see **Download CSV** next to refresh. Diagram-only reports have no download button for CSV.
 
-The file includes the final table's visible columns and headers across all pages. Input parameters, sort order and **Summary / Rows** are preserved; row search is ignored. In **By selected object** mode, select an object first. Only that object's rows are exported. For example, searching 327 rows down to three matches still exports 327 data rows.
+The file includes the final table's visible columns and headers. Input parameters, sort order and **Summary / Rows** are preserved. In **By selected object** mode, select an object first. Only that object's rows are exported.
+
+Without a search or filters, the download starts immediately. Otherwise, choose **Matching filters and search** or **All rows**. Each option shows its row count. For example, if three of the selected object's 327 rows match, the first option exports three rows and the second exports all 327. Both include every page. The first option is disabled when nothing matches.
 
 Downloading does not rerun the report. Reopen expired views or reload changed snapshots. Incomplete results cannot be downloaded. CSV uses UTF-8 with BOM, semicolon delimiters and double-quoted fields. An apostrophe prefixes formula-like text.
 
@@ -421,6 +430,8 @@ node --test --test-name-pattern='source read' tests/api/report-publication-revie
 
 An explicit denial, inactive field or malformed flag is not an omitted flag. Classes and domains still need confirmed read access. For `metadata_permission_unconfirmed`, check the Refresh tooltip and inspect the indicated object's `active` and `_can_read` as the reader. Increasing the TTL or clearing Redis cannot resolve this.
 
+Only in **Permission checks only**, when an active domain omits its read flag, each backend learns a sample from a real relation selected during an uncached execution. Before reuse, the current reader must be able to read the same relation with matching domain and endpoints. A missing or stale sample does not authorize shared cache access. No permission decision is shared. Explicit denials remain authoritative; visibilityHash still requires explicit permission.
+
 **Related objects.** Each traversal verifies the domain, both roots, direction and actual endpoint ancestry. Two steps targeting different subclasses of the same domain are checked independently. Unrelated descendants listed by the domain need not be present in the catalog. The per-card relation limit applies before filtering. Only after confirming the complete response can L1 retain relations scoped to the requested domains and target classes, including an empty match. A scoped result cannot substitute for other relations.
 
 A superclass selection includes only subclasses enabled on the domain. If an explicitly selected subclass is disabled, check the domain configuration. A denied relation outside the requested direction, domain or target class does not block the selected rows. A denied selected relation returns HTTP 403.
@@ -445,7 +456,7 @@ Page size and CSV settings never disable these checks. Unknown presentation sett
 Upgrade all backend instances together. New verified source, result and index keys populate on first use. The key change does not require republishing every snapshot. Check previously published reports with custom page sizes and restricted columns individually; revoke and republish affected snapshots as needed.
 
 1. **Sources (L1, Redis 7.4+).** Compatible templates can reuse complete card lists, references and relations with matching upstream filters or anchors, projection and access. Local predicates alone do not split sources. The `requireSourceRestriction` policy applies before lookup. Multi-page list verification compares two passes against the execution budget. It is not a transactional snapshot. Inconsistent or incomplete reads are not stored.
-2. **Results (L2).** Ordinary results, shell, options, large-table index including aggregates and raw rows, and eligible D2 outputs are cached separately. Page number, search and sort do not split the index. Composed reports check child exports rather than caching the whole parent. Concurrent requests for a key wait for one build. Only complete results are published; entries above 32 MiB use 1 MiB parts up to 64 MiB.
+2. **Results (L2).** Ordinary results, shell, options, large-table index including aggregates and raw rows, and eligible D2 outputs are cached separately. Page number, search and sort do not split the index. Composed reports check child exports rather than caching the whole parent. Concurrent requests for a key wait for one build. Only complete results are published; entries above 32 MiB use 1 MiB parts up to the configured result limit.
 3. **Views (L3).** A local session-bound `viewId` lasts at most two minutes without renewal. On recoverable expiry Viewer reopens it once with fresh access checks. A valid index avoids rereading lists. Denials and owner mismatches are not retryable.
 
 Designer shows the TTL in hours. Default and maximum: **600 hours (25 days)**. Spec stores whole seconds in `cache.ttlSeconds`; saved values are not converted. `CMDBDYNAMIC_TEMPLATE_CACHE_TTL_HOURS` sets the default for templates without an explicit TTL. Source age starts at read time, bounded by the consuming report's TTL. Retention for up to 600 hours does not renew freshness. Results cannot outlive the earliest source expiry. Published snapshots do not expire with this TTL.
@@ -454,7 +465,7 @@ Drafts do not populate runtime caches. Public snapshot reads use the published s
 
 Presentation defaults do not disable caching. Matching, set, grouping and link dependencies include their source fields. Unsupported plans or missing permission flags in ordinary and paged reports use strict current-session reads without shared reuse, never overriding an explicit denial. Catalog checks paginate; a 422 with phase `access` and `maxRestCalls` indicates an exhausted metadata request budget. Child exports are checked before and after reading and again before returning the parent, including revision, expiry and source versions. Identical calls in one execution reuse the same data even without persistent caching.
 
-New dynamic source and result keys replace old ones without flushing Redis or changing the shared prefix. Keep the `<prefix>:verified:order` counter with the cache and permit Redis `INCR` both directly and in Lua. A complete source too large for L1 (8 MiB per entry or namespace capacity) retires its old version. Published snapshots are unaffected. `cache.status=refresh` with `resultStatus=bypass` means a fresh execution without a stored result. For paged reports also check the separate rows response. Basic and Verbose refresh traces include `cacheDecisions` counters. On 503 inspect `diagnostics.runtimeStorage.phase` and `cause` for source or result storage failures.
+New dynamic source and result keys replace old ones without flushing Redis or changing the shared prefix. Keep the `<prefix>:verified-v2:order` counter with the cache and permit Redis `INCR` both directly and in Lua. Payload eviction does not remove the version. Missing or replaced versions force dependent results to be recalculated. Published snapshots are unaffected. `cache.status=refresh` with `resultStatus=bypass` means a fresh execution without a stored result. For paged reports also check the separate rows response. Basic and Verbose refresh traces include `cacheDecisions` counters. On 503 inspect `diagnostics.runtimeStorage.phase` and `cause` for source or result storage failures.
 
 When a session reports available tenants but does not confirm the active tenant, report results are not shared. The ordinary run response reports `cache.reason=active_tenant_unconfirmed` and reads under the current session.
 
@@ -472,7 +483,34 @@ Before rolling out this version, check saved dynamic templates for more than one
 
 Before changing access policy, remove old instances from traffic or turn off class-based checks on them and follow the steps for differing card and relation visibility. Reopen existing dynamic views (`viewId`). Keep those restrictions on rollback. Verify and rebuild snapshots affected by join or field mapping errors individually; revoke any snapshot containing restricted data before rebuilding it.
 
-L1 storage limits: 20,000 cards per list, 8 MiB per entry, 64 MiB and 1,024 entries per source namespace. The 64 MiB L2 cap applies to one complete serialized record. Raising execution row limits does not increase Redis entry capacity. Reduce the selection or projected data size; a smaller page does not shrink the index.
+### Dynamic cache quotas
+
+Open **Runtime settings → Caching** in Designer. Reading and changing these settings requires `rolePrivileges.admin_classes_modify=true` and access to the default root configuration. Use **Save cache settings**. Reload after a revision conflict. These limits are global across roots, not part of exported templates.
+
+| Setting | Default | Range |
+|---|---:|---:|
+| L1 source payloads, MiB | 256 | 16–4096 |
+| L1 source entries | 50,000 | 100–500,000 |
+| Single L1 entry, MiB | 16 | 1–256, at most the total size |
+| Dependencies per result | 10,000 | 100–100,000 |
+| Single L2 result, MiB | 64 | 1–512 |
+
+These limits apply to the verified dynamic cache on Redis 7.4+. Snapshots, execution budgets, the 20,000-card list limit and working view limits are separate. Smaller pages do not shrink the index. L1 bytes count serialized payloads, not the entire Redis process.
+
+**Diagnostics → Redis / Cache** shows utilization (warnings at 80% and 95%), hits, misses, evictions and write refusals. L1 evicts least recently used payloads first. The version registry holds twice the configured entry count. Lower quotas can force evictions and new reads. Access mode and freshness remain template settings.
+
+Expired and oversized records are removed in batches before live LRU entries. Payload eviction preserves the version, so a running build can reuse its data and a cached result can still be served. Version checks update a separate LRU without extending freshness. Missing versions trigger a rebuild. No Redis flush is required on upgrade.
+
+Settings writes share a lock on the configuration card. On conflict reload before saving again. If CMDBuild saved the quotas but Redis did not confirm synchronization (`cache_policy_sync_pending`), check Redis availability and select **Reload limits**. The mirror for other roots expires after five minutes and is accepted only for the current revision.
+
+Even with HTTP 200, inspect `pageCache` or `resultCache`. For example, `sourceReason=entry_too_large` with `status=built` means L1 declined a source but the result is cached. Check the entry count for `version_capacity`, dependencies for `source_reference_limit`, and L2 size for `result_too_large`. Compare `observed` with `limit` and `unit` in `sourceLimit` or `resultLimit`. For `redis_unavailable`, check Redis itself. Counters `sourcesEvicted` and `sourceWriteFailures` distinguish evictions from write refusals. `domainChecks` and `domainConfirmed` report relation checks without card IDs.
+
+**Last 60 minutes** in **Diagnostics → Redis / Cache** covers the current minute and the previous 59 according to Redis time. All backend workers using the same Redis prefix contribute, even when capture is off. History starts on upgrade. Metrics can have gaps during Redis outages and are not an audit log.
+
+- Hit rate = hits / (hits + misses). A dash means there were no eligible requests. Source counts refer to payload reads, not version probes. For results, only the final decision after waiting for concurrent builds counts. Forced builds count as rebuilds, not misses.
+- Expired sources are cleaned up before LRU eviction. TTL expiration, LRU eviction and other removals on quota reduction are reported separately. Accounting indexes can remain for up to another hour to track expiry, without extending payload retention. Finished results retain their existing TTL and per-entry limit, without a separate global LRU.
+- The top 20 ranks templates by total size of generated results, including results too large to keep. This is not resident memory. Sorting by write refusals reorders those 20 rows. Requests count individual report parts: report, shell, options, row index, diagram or called export. Reading another page from an open view is not a rebuild. Several writes may fail per request, for both sources and results.
+- Verified cache metrics store only the root, template code and counters. History requires `HSCAN` on the statistics hash. For missing history check `cache.stats_unavailable`, Redis availability and command permissions. No Redis flush or report republication is required for statistics.
 
 ### Cache does not refresh
 

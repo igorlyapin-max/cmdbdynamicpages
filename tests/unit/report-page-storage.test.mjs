@@ -55,6 +55,11 @@ test('inline and memory entries use the same fence and cannot extend the source 
   assert.equal(await storePageEntry({ ...scope, entry: larger, ttlMs: 10_000, redis: null, publish }), true);
   assert.ok(value.expiresAt < larger.expiresAt);
   assert.ok(await loadPageEntry({ ...scope, value, redis: null }) === value);
+  assert.equal(await loadPageEntry({ ...scope, value, redis: null, maxBytes: 32 * MiB }), null);
+  let observed;
+  assert.equal(await storePageEntry({ ...scope, entry: larger, ttlMs, redis: null, maxBytes: 32 * MiB,
+    onOversize: (bytes) => { observed = bytes; }, publish: assert.fail }), false);
+  assert.equal(observed, 32 * MiB + 1);
   assert.equal(await storePageEntry({ ...scope, entry, ttlMs: 0, publish: assert.fail }), false);
   const stale = { expiresAt: Date.now(), value: {} };
   assert.equal(await storePageEntry({ ...scope, entry: stale, ttlMs, publish: assert.fail }), false);
