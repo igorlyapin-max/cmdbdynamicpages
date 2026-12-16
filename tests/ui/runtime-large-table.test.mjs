@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { chromium } from 'playwright';
 import { createAssistantDiagnosticsUi } from '../../scripts/assistant-diagnostics-ui.mjs';
+import { reportCsvChunks } from '../../scripts/report-csv.mjs';
 import { buildLargeTableIndex, LARGE_TABLE_DEFAULT_PAGE_SIZE, LARGE_TABLE_MAX_PAGE_SIZE, queryLargeTableExport, queryLargeTablePage } from '../../scripts/report-table-pages.mjs';
 import { coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs } from '../../scripts/template-parameters.mjs';
 import { createUiRequestDiagnostics } from '../../scripts/ui-request-diagnostics.mjs';
@@ -32,6 +33,7 @@ Object.assign(shellBindings, {
   REPORT_EXECUTION_CAPS,
   REPORT_ROW_LIMITS: { ordinary: 1800, paged: 8000, recommendedOrdinary: 2000, recommendedPaged: 10000 },
   DEFAULT_EMPTY_RESULT_TEXT: 'Nothing to display.',
+  SNAPSHOT_MISSING_TEXT: 'Страница отсутствует для загрузки',
   DEFAULT_PERMISSION_DENIED_TEXT: 'Denied',
   assistantStatus: () => ({}),
   renderViewLargeExecutionHelpers: bindViewLargeExecutionHelpers(source),
@@ -102,7 +104,7 @@ async function assertVisibleInWidth(locator, width) {
 }
 
 async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresent = false, locale = 'en', viewport = { width: 1280, height: 900 },
-  embedded = false, fixedTime, pauseClock = false, respond }, run) {
+  embedded = false, fixedTime, pauseClock = false, openId, openRoute, noCache, snapshotOnly, respond }, run) {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || '/usr/bin/google-chrome' });
   try {
     const page = await browser.newPage({ viewport });
@@ -119,7 +121,7 @@ async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresen
       const url = new URL(route.request().url());
       if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: renderShell({
         mode, session: mode === 'designer' ? { username: 'fixture' } : null,
-        templateCode: 'Report', root: 'Root_A', publicRuntime: kind === 'public', snapshotRefreshSessionPresent
+        templateCode: 'Report', root: 'Root_A', publicRuntime: kind === 'public', snapshotRefreshSessionPresent, openId, openRoute
       }) });
       if (url.pathname === api + '/client-log') return route.fulfill({ status: 204 });
       const headers = route.request().headers();
@@ -127,6 +129,7 @@ async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresen
         refreshId: headers['x-cmdp-refresh-id'], requestId: headers['x-request-id'], csrf: headers['x-cmdbdynamicpages-csrf'],
         pageTimeoutMs: headers['x-cmdp-page-timeout-ms'],
         query: tableQuery(route.request()), body: route.request().postData() ? route.request().postDataJSON() : null };
+      if (headers['x-cmdp-open-id']) call.openId = headers['x-cmdp-open-id'];
       calls.push(call);
       if (call.path.endsWith('/csrf')) return route.fulfill({ json: { success: true, token: 'fixture' } });
       if (call.path === refreshReceiptPath) return route.fulfill({ status: 202, json: { success: true } });
@@ -142,6 +145,8 @@ async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresen
     url.searchParams.set('snapshotParams', typed);
     url.searchParams.set('region', 'url-value');
     url.searchParams.set('lang', locale);
+    if (noCache) url.searchParams.set('noCache', '1');
+    if (snapshotOnly) url.hash = 'cmdp-current-snapshot';
     if (embedded) {
       await page.setContent('<body style="margin:0;min-height:200vh"><iframe name="report-viewer" title="Report" ' +
         'style="display:block;width:100%;height:100vh;border:0" src="' + url.href.replaceAll('&', '&amp;') + '"></iframe></body>');
@@ -161,6 +166,97 @@ async function withViewer({ kind, mode = 'runtime', snapshotRefreshSessionPresen
     await browser.close();
   }
 }
+
+const openId = '77d24d4e-65e9-4f88-a810-14467931aedd';
+const missingSnapshot = { success: true, snapshotFound: false, cache: { status: 'snapshot-miss', scope: 'staticSnapshot' },
+  result: { tables: [], emptyText: 'Страница отсутствует для загрузки' } };
+
+test('Viewer direct URL recovers a protected paged report with an API-only session; noCache and opening ID reach both reads', async () => {
+  await withViewer({ kind: 'public', openRoute: 'anonymous', openId, noCache: true, respond(call) {
+    if (call.path.includes('public-snapshots')) return missingSnapshot;
+    if (call.path.endsWith('/session')) return { success: true, session: { username: 'Reader' } };
+    if (call.path.endsWith('/run')) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all]);
+    return rowPage(call.query, ['Server']);
+  } }, async (page, calls) => {
+    await page.getByText('Server', { exact: true }).waitFor();
+    assert.deepEqual(calls.map(({ path }) => path.slice(api.length)), [
+      '/public-snapshots/Report/run', '/session', '/templates/Report/run', '/templates/Report/table-page'
+    ]);
+    for (const call of calls.slice(2)) {
+      assert.equal(call.openId, openId);
+      assert.equal(call.params.noCache, '1');
+      assert.equal(call.params.region, 'url-value');
+      assert.equal(call.params.snapshotParams, typed);
+      assert.equal(call.refreshId, undefined);
+    }
+    assert.equal(calls[0].params.noCache, undefined);
+  });
+});
+
+test('Viewer direct URL does not request a protected template when the session is unavailable', async () => {
+  await withViewer({ kind: 'public', locale: 'ru', openRoute: 'anonymous', openId, respond(call) {
+    return call.path.endsWith('/session') ? { status: 401, body: { success: false } } : missingSnapshot;
+  } }, async (page, calls) => {
+    const text = await page.getByRole('alert').innerText();
+    assert.match(text, /войдите в CMDBuild/);
+    assert.ok(text.includes(openId));
+    assert.deepEqual(calls.map(({ path }) => path.slice(api.length)), ['/public-snapshots/Report/run', '/session']);
+  });
+});
+
+test('Viewer direct URL distinguishes a failed session check from anonymous access', async () => {
+  await withViewer({ kind: 'public', locale: 'ru', openRoute: 'anonymous', openId, respond(call) {
+    return call.path.endsWith('/session') ? { status: 502, body: { success: false, cmdbuildStatus: 503 } } : missingSnapshot;
+  } }, async (page, calls) => {
+    const text = await page.getByRole('alert').innerText();
+    assert.match(text, /Не удалось проверить сессию/);
+    assert.ok(text.includes(openId));
+    assert.doesNotMatch(text, /войдите|Страница отсутствует/i);
+    assert.equal(calls.length, 2);
+  });
+});
+
+test('Viewer direct URL keeps explicit snapshot links separate from empty dynamic results', async () => {
+  await withViewer({ kind: 'dynamic', locale: 'ru', openRoute: 'session', snapshotOnly: true, openId,
+    respond: () => missingSnapshot }, async (page, calls) => {
+    assert.match(await page.getByRole('alert').innerText(), /статический снимок не опубликован/);
+    assert.deepEqual(calls.map(({ path }) => path.slice(api.length)), ['/public-snapshots/Report/run']);
+  });
+  await withViewer({ kind: 'dynamic', locale: 'ru', openRoute: 'session', openId, respond: () => ({
+    success: true, result: { tables: [], emptyText: 'Страница отсутствует для загрузки' }
+  }) }, async (page) => {
+    await page.getByText('По заданным условиям записи не найдены.', { exact: true }).waitFor();
+    assert.doesNotMatch(await page.locator('body').innerText(), /Страница отсутствует/);
+  });
+});
+
+test('Viewer direct URL explains which relation prevented caching and labels a warm shared result', async () => {
+  let warm = false;
+  await withViewer({ kind: 'dynamic', locale: 'ru', openRoute: 'session', openId, respond(call) {
+    if (call.path.endsWith('/run')) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
+      cache: { enabled: true, status: 'ready', resultScopeReason: 'paged_viewer', configuredScopeMode: 'permissionOnly' }
+    });
+    return rowPage(call.query, ['Server'], { viewId: 'view', pageCache: warm
+      ? { status: 'hit', scope: 'endpoint', dependencies: { classes: 2, domains: 1 }, sourceStatus: 'not_read' }
+      : { status: 'bypass', reason: 'unsupported_plan', accessIssue: { kind: 'plan', issue: 'unproven_identity',
+        mode: 'permissionOnly', stepLabel: 'Серверы', stepAlias: 'hiddenAlias', stepType: 'expandRelations',
+        stepIndex: 1, setting: 'from', domain: 'ServerDomain' } } });
+  } }, async (page) => {
+    const tooltip = page.locator('[data-runtime-cache-tooltip]');
+    for (const expected of [/Связанные объекты.*Серверы.*класс и ID.*ServerDomain.*from/, /Зависимости: классов 2, доменов 1/]) {
+      await page.getByText('Server', { exact: true }).waitFor();
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      const text = await tooltip.innerText();
+      assert.ok(text.includes(openId));
+      assert.match(text, expected);
+      assert.doesNotMatch(text, /hiddenAlias|unsupported_plan/);
+      if (!warm) {
+        warm = true;
+        await page.reload();
+      }
+    }
+  });
+});
 
 async function readCsvDownload(page, button) {
   const ready = page.waitForEvent('download');
@@ -246,6 +342,24 @@ for (const paged of [false, true]) {
     });
   });
 }
+
+test('Viewer CSV focuses Close when both choices are empty and Escape returns to the trigger', async () => {
+  await withViewer({ kind: 'dynamic', viewport: { width: 390, height: 640 },
+    respond: () => shellPayload(undefined, [], { result: { presentation: { csvExport: true }, tables: [{ ...ordinary, rows: [] }] } })
+  }, async (page) => {
+    await page.locator('[data-result-filter]').fill('needle');
+    const csv = page.locator('[data-viewer-csv]');
+    await csv.press('Enter');
+    const close = page.locator('.viewer-filter-menu [data-close]');
+    await assertVisibleInWidth(close, 390);
+    assert.equal(await page.locator('[data-csv-choice]:disabled').count(), 2);
+    assert.ok(await close.evaluate((button) => button === document.activeElement));
+    await page.keyboard.press('Escape');
+    await close.waitFor({ state: 'detached' });
+    assert.ok(await csv.evaluate((button) => button === document.activeElement));
+    assert.equal(await csv.getAttribute('aria-expanded'), 'false');
+  });
+});
 
 test('Viewer CSV downloads all selected rows in current order and refuses to recreate an expired index', async () => {
   const key = 'k_' + 'A'.repeat(43);
@@ -2147,7 +2261,7 @@ for (const locale of ['en', 'ru']) {
         await assertVisibleInWidth(notice, 1280);
         assert.equal(await button.isEnabled(), true);
         await button.focus();
-        assert.match(await tooltip.innerText(), ru ? /операции отчёта не поддерживают кэширование/ : /operations in this report do not support caching/);
+        assert.match(await tooltip.innerText(), ru ? /проверить зависимости отчёта/ : /verify report dependencies/);
         await Promise.all([page.waitForRequest((request) => new URL(request.url()).searchParams.get('refresh') === '1'),
           button.press('Enter')]);
         assert.equal(await button.isDisabled(), true);
@@ -2985,8 +3099,116 @@ test('Viewer local refresh reapplies search, column filters and sort to new rows
     await reload.click();
     await page.getByRole('cell', { name: 'Other 2 v2' }).waitFor();
     assert.equal(await page.getByRole('cell').count(), 4);
+    assert.equal(await page.locator('th').getAttribute('aria-sort'), 'descending');
     assert.equal(await page.locator('[data-result-filter], [data-viewer-column-filter], [data-filter-summary]').count(), 0);
   });
+});
+
+test('Viewer refresh across the automatic paging threshold keeps filters, order, counts and CSV both ways', async () => {
+  const versions = ['initial', 'paged', 'fresh'];
+  let revision = 0;
+  let index;
+  await withViewer({ kind: 'dynamic', respond({ params, query }) {
+    if (query?.op === 'exportCsv') return { csv: Array.from(reportCsvChunks(queryLargeTableExport(index, query))).join('') };
+    if (query) return { ...queryLargeTablePage(index, query), viewId: 'paged' };
+    if (params.refresh === '1') revision++;
+    const values = ['Asset 2', 'Asset 12', 'Other 2', 'Asset 4'];
+    if (revision === 1) values.push('Asset 22');
+    const rows = values.map((value) => ({ value: value + ' ' + versions[revision] }));
+    const paged = rows.length > 4;
+    const report = paged ? { ...ordinary, rows: [], autoPageThreshold: 4, presentation: all.presentation } : { ...ordinary, rows };
+    if (paged) index = buildLargeTableIndex({ ...report, rows }, []);
+    return shellPayload(paged ? { kind: 'dynamic', pageSize: 2, viewId: 'paged' } : undefined, [], {
+      cache: { enabled: true, status: revision ? 'refresh' : 'ready' },
+      result: { presentation: { csvExport: true }, tables: [report] }
+    });
+  } }, async (page) => {
+    const refresh = page.locator('[data-action="runtime-refresh"]');
+    const search = page.locator('[data-result-filter], [data-large-row-search]');
+    const filter = page.locator('[data-viewer-column-filter="value"]');
+    async function check(rev, numbers, total, order) {
+      const values = numbers.map((number) => 'Asset ' + number + ' ' + versions[rev]);
+      await assertVisibleInWidth(search, 1280);
+      assert.equal(await search.inputValue(), 'Asset');
+      assert.equal(await filter.getAttribute('aria-pressed'), 'true');
+      assert.equal(await page.locator('th').getAttribute('aria-sort'), order);
+      assert.deepEqual(await page.getByRole('cell').allTextContents(), values.slice(0, 2));
+      assert.equal(await page.locator('[data-filter-summary]').innerText(), 'Showing ' + values.length + ' of ' + total);
+      await page.locator('[data-viewer-csv]').click();
+      const filtered = page.locator('[data-csv-choice="filtered"]');
+      assert.equal(await filtered.locator('strong').innerText(), String(values.length));
+      assert.equal(await page.locator('[data-csv-choice="all"] strong').innerText(), String(total));
+      assert.equal(await readCsvDownload(page, filtered), '\ufeff"Value"\r\n' + values.map((value) => '"' + value + '"\r\n').join(''));
+    }
+    await search.fill('Asset');
+    await filter.click();
+    await page.locator('[data-filter-contains]').fill('2');
+    await page.locator('[data-filter-apply]').click();
+    await page.locator('[data-result-sort]').click();
+    await check(0, [12, 2], 4, 'descending');
+    await refresh.click();
+    await page.locator('[data-large-rows] td').first().waitFor();
+    await check(1, [22, 12, 2], 5, 'descending');
+    await action(page, 'sort').click();
+    await page.locator('th[aria-sort="ascending"]').waitFor();
+    await refresh.click();
+    await page.locator('[data-result-sort]').waitFor();
+    await check(2, [2, 12], 4, 'ascending');
+  });
+});
+
+test('Viewer refresh drops removed column filters and sort before the first automatic page request', async () => {
+  const report = { ...ordinary, columns: ['value', 'team'], rows: [{ value: 'Asset 1', team: 'Blue' }, { value: 'Asset 2', team: 'Red' }] };
+  const paged = { ...all, name: report.name, autoPageThreshold: 2 };
+  const index = buildLargeTableIndex({ ...paged, rows: [...report.rows, { value: 'Asset 12' }] }, []);
+  await withViewer({ kind: 'dynamic', respond({ params, query }) {
+    if (query) return { ...queryLargeTablePage(index, query), viewId: 'paged' };
+    const refreshed = params.refresh === '1';
+    return shellPayload(refreshed ? { kind: 'dynamic', pageSize: 2, viewId: 'paged' } : undefined, [refreshed ? paged : report],
+      { cache: { enabled: true, status: refreshed ? 'refresh' : 'ready' } });
+  } }, async (page, calls) => {
+    for (const [column, text] of [['team', 'Blue'], ['value', '1']]) {
+      await page.locator('[data-viewer-column-filter="' + column + '"]').click();
+      await page.locator('[data-filter-contains]').fill(text);
+      await page.locator('[data-filter-apply]').click();
+    }
+    await page.locator('[data-result-sort="team"]').click();
+    await page.locator('[data-action="runtime-refresh"]').click();
+    await assertVisibleInWidth(page.getByRole('cell', { name: 'Asset 12' }), 1280);
+    const first = calls.find(({ query }) => query?.op === 'rows').query;
+    assert.deepEqual(first.columnFilters, [{ column: 'value', contains: '1' }]);
+    assert.equal(first.sort, undefined);
+    assert.equal(first.direction, undefined);
+    assert.equal(await page.locator('[data-filter-summary]').innerText(), 'Showing 2 of 3');
+  });
+});
+
+test('Viewer refresh discards a pending automatic page when the local search changes', async () => {
+  const pending = deferred();
+  try {
+    await withViewer({ kind: 'dynamic', async respond({ params, query }) {
+      if (query) {
+        await pending.promise;
+        return rowPage(query, ['Obsolete page']);
+      }
+      if (params.refresh === '1') return shellPayload({ kind: 'dynamic', viewId: 'paged' },
+        [{ ...all, name: ordinary.name, autoPageThreshold: 1 }], { cache: { enabled: true, status: 'refresh' } });
+      return shellPayload(undefined, [ordinary], { cache: { enabled: true, status: 'ready' } });
+    } }, async (page) => {
+      await Promise.all([
+        page.waitForRequest((request) => tableQuery(request)?.op === 'rows'),
+        page.locator('[data-action="runtime-refresh"]').click()
+      ]);
+      const search = page.locator('[data-result-filter]');
+      await search.fill('Ordinary');
+      pending.resolve();
+      await assertVisibleInWidth(page.getByRole('alert').filter({ hasText: 'Refresh cancelled' }), 1280);
+      assert.equal(await search.inputValue(), 'Ordinary');
+      assert.deepEqual(await page.getByRole('cell').allTextContents(), ['Ordinary row']);
+    });
+  } finally {
+    pending.resolve();
+  }
 });
 
 test('Viewer local and paged dependent filters survive refresh for the same object but reset for a new selection', async () => {

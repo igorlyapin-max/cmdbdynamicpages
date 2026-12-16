@@ -47,6 +47,21 @@ if (requireLiveUi && skipReason) {
   throw new Error(`Browser UI smoke is required but cannot run: ${skipReason}`);
 }
 
+async function templateAction(page, code, action = 'select-template') {
+  const button = page.locator(`#cmdp-template-list [data-action="${action}"][data-code="${cssEscape(code)}"]`);
+  if (await button.count()) return button;
+  await page.locator('#cmdp-template-search').fill(code);
+  // Other codes and descriptions may also contain this code.
+  const next = page.locator('#cmdp-template-list [data-move="next"]:enabled');
+  while (!await button.count() && await next.count()) await next.click();
+  return button;
+}
+
+async function selectTemplateByCode(page, code, options) {
+  const button = await templateAction(page, code);
+  await button.click(options);
+}
+
 async function addAssistantBusinessBlock(page, values = {}) {
   if (await page.locator('[data-assistant-flow-block]').count() === 0) {
     await page.locator('button[data-action="assistant-flow-block-add"]').click();
@@ -105,7 +120,7 @@ test('[required:d2-current-contract] Designer blocks a retired D2 mapping until 
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
     assert.ok(templateCode, 'The Designer fixture must expose at least one readable template.');
-    await page.locator(`[data-action="select-template"][data-code="${templateCode}"]`).click();
+    await selectTemplateByCode(page, templateCode);
     await page.locator('a[data-designer-section="diagram-assistant"]').click();
     await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
     const reset = page.locator('button[data-action="diagram-import-reset-unsupported"]');
@@ -212,7 +227,7 @@ test('[required:object-flow-recovery-extraction] Extraction remains usable with 
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
     assert.ok(templateCode, 'The Designer fixture must expose at least one readable template.');
-    await page.locator(`[data-action="select-template"][data-code="${templateCode}"]`).click();
+    await selectTemplateByCode(page, templateCode);
     await page.locator('a[data-designer-section="extraction"]').click();
     await page.waitForSelector('#cmdp-extraction-editor', { timeout: 10_000 });
 
@@ -237,7 +252,7 @@ test('[required:object-flow-recovery-extraction] Extraction remains usable with 
     assert.equal((await saveResponse).status(), 200);
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-    await page.locator(`[data-action="select-template"][data-code="${templateCode}"]`).click();
+    await selectTemplateByCode(page, templateCode);
     await page.locator('a[data-designer-section="extraction"]').click();
     await page.waitForSelector('#cmdp-extraction-editor', { timeout: 10_000 });
     assert.equal(await page.locator('[data-object-flow-recovery]').count(), 0);
@@ -370,7 +385,7 @@ test('main Diagram editor is the only diagram authoring entry point', { skip: sk
     assert.equal(createResponse.status(), 201, await createResponse.text());
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       const editorLink = page.locator('a[data-designer-section="diagram"]');
       await editorLink.waitFor({ timeout: 10_000 });
       await page.waitForFunction(() => document.querySelector('a[data-designer-section="diagram"]')?.getAttribute('aria-disabled') !== 'true', null, { timeout: 10_000 });
@@ -386,7 +401,7 @@ test('main Diagram editor is the only diagram authoring entry point', { skip: sk
       assert.equal(await page.locator('a[data-designer-section="diagram-2"]').count(), 0);
     } finally {
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -436,9 +451,7 @@ test('testtemplate3 Diagram Assistant completes mapping and renders the applied 
     });
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 20_000 });
-    const templateButton = page.locator(`[data-action="select-template"][data-code="${runtimeAssistantDiagramTemplate}"]`);
-    await templateButton.waitFor({ state: 'visible', timeout: 20_000 });
-    await templateButton.click();
+    await selectTemplateByCode(page, runtimeAssistantDiagramTemplate, { timeout: 20_000 });
     await page.locator('a[data-designer-section="diagram-assistant"]').click();
     await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 20_000 });
 
@@ -540,9 +553,7 @@ test('testtemplate preview keeps mapped server scopes, cards, and selected-resul
         loadedSourceHash,
         diagramAuthoringStatus: loadedTemplate?.diagramAuthoringStatus
       }));
-      const templateButton = page.locator(`[data-action="select-template"][data-code="${runtimeDiagramTemplate}"]`);
-      await templateButton.waitFor({ state: 'visible', timeout: 20_000 });
-      await templateButton.click();
+      await selectTemplateByCode(page, runtimeDiagramTemplate, { timeout: 20_000 });
       await page.locator('a[data-designer-section="diagram-assistant"]').click();
       const analyzeButton = page.locator('button[data-action="diagram-import-analyze"]');
       await analyzeButton.waitFor({ state: 'visible', timeout: 20_000 });
@@ -561,9 +572,7 @@ test('testtemplate preview keeps mapped server scopes, cards, and selected-resul
     );
     const loadedRuleClasses = (loadedImport && loadedImport.relationRules || []).map((rule) => String(rule && rule.d2ClassKey || rule && rule.d2Label || ''));
     assert.ok(loadedRuleClasses.includes('acl_external'), `Template list must expose the external ACL class contract instead of a sample D2 arrow label: ${JSON.stringify({ classes: loadedRuleClasses, sourceHash: loadedImport && loadedImport.sourceHash, loadedSourceHash, structureHash: loadedImport && loadedImport.structureHash, mappingContractHash: loadedImport && loadedImport.mappingContractHash, validation: loadedImport && loadedImport.mappingValidation, recovery: loadedTemplate && loadedTemplate.authoringRecovery })}`);
-    const templateButton = page.locator(`[data-action="select-template"][data-code="${runtimeDiagramTemplate}"]`);
-    await templateButton.waitFor({ state: 'visible', timeout: 20_000 });
-    await templateButton.click();
+    await selectTemplateByCode(page, runtimeDiagramTemplate, { timeout: 20_000 });
     await page.locator('a[data-designer-section="diagram"]').click();
     await page.waitForSelector('#cmdp-diagram-section-editor', { timeout: 20_000 });
 
@@ -922,9 +931,7 @@ test('testtemplate edits one ACL algorithm per D2 connection class', {
   await withPage(async (page) => {
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-    const templateButton = page.locator(`[data-action="select-template"][data-code="${runtimeDiagramTemplate}"]`);
-    await templateButton.waitFor({ state: 'visible', timeout: 20_000 });
-    await templateButton.click();
+    await selectTemplateByCode(page, runtimeDiagramTemplate, { timeout: 20_000 });
     await page.locator('a[data-designer-section="diagram"]').click();
     await page.waitForSelector('#cmdp-diagram-section-editor', { timeout: 20_000 });
     await page.locator('button[data-action="diagram-import-editor-tab"][data-diagram-import-editor-tab="connections"]').click();
@@ -963,9 +970,7 @@ test('testtemplate defers deep VLAN catalog requests until a Result 5 diagram-fi
     await page.addInitScript(() => localStorage.setItem('cmdbdynamicpages.maxTraversalDepth', '3'));
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-    const templateButton = page.locator(`[data-action="select-template"][data-code="${runtimeDiagramTemplate}"]`);
-    await templateButton.waitFor({ state: 'visible', timeout: 20_000 });
-    await templateButton.click();
+    await selectTemplateByCode(page, runtimeDiagramTemplate, { timeout: 20_000 });
     await page.locator('a[data-designer-section="diagram"]').click();
     await page.waitForSelector('#cmdp-diagram-section-editor', { timeout: 20_000 });
 
@@ -1041,7 +1046,7 @@ test('Diagram endpoint comparison drafts survive template Save and reload', { sk
     assert.equal(createResponse.status(), 201, await createResponse.text());
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram-assistant"]').click();
       await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
       await page.locator('#cmdp-diagram-import-source').fill([
@@ -1094,7 +1099,7 @@ test('Diagram endpoint comparison drafts survive template Save and reload', { sk
           : [];
       }, { templateCode: code });
       assert.equal(storedProfiles.length, initialCount + 3, 'Template reload API must return every saved endpoint comparison draft.');
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram"]').click();
       await page.waitForSelector('#cmdp-diagram-section-editor', { timeout: 10_000 });
       await page.locator('button[data-action="diagram-import-editor-tab"][data-diagram-import-editor-tab="connections"]').click();
@@ -1113,7 +1118,7 @@ test('Diagram endpoint comparison drafts survive template Save and reload', { sk
       );
     } finally {
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -1140,7 +1145,7 @@ test('Diagram structure exposes shared filters for dynamic containers and inheri
       assert.equal((await createResponsePromise).status(), 201);
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram-assistant"]').click();
       await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
       await page.locator('#cmdp-diagram-import-source').fill([
@@ -1178,7 +1183,7 @@ test('Diagram structure exposes shared filters for dynamic containers and inheri
       assert.equal((await saveResponsePromise).status(), 200);
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram"]').click();
       const reloadedStructurePanel = page.locator('[data-diagram-import-editor-panel="structure"]');
       await reloadedStructurePanel.waitFor({ state: 'visible', timeout: 10_000 });
@@ -1206,7 +1211,7 @@ test('Diagram structure exposes shared filters for dynamic containers and inheri
       assert.deepEqual(pageErrors, []);
     } finally {
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -1233,7 +1238,7 @@ test('Diagram structure tree adds inline, clones branches, and deletes explicitl
     assert.equal((await createResponsePromise).status(), 201);
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram-assistant"]').click();
       await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
       await page.locator('#cmdp-diagram-import-source').fill([
@@ -1306,7 +1311,7 @@ test('Diagram structure tree adds inline, clones branches, and deletes explicitl
       assert.deepEqual(pageErrors, []);
     } finally {
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -1323,9 +1328,7 @@ test('Diagram structure selection keeps the scrolled tree viewport', { skip: ski
     page.on('pageerror', (error) => pageErrors.push(error && error.message ? error.message : String(error)));
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-    const templateButton = page.locator(`[data-action="select-template"][data-code="${runtimeDiagramTemplate}"]`);
-    await templateButton.waitFor({ state: 'visible', timeout: 20_000 });
-    await templateButton.click();
+    await selectTemplateByCode(page, runtimeDiagramTemplate, { timeout: 20_000 });
     await page.locator('a[data-designer-section="diagram"]').click();
     const structurePanel = page.locator('[data-diagram-import-editor-panel="structure"]');
     await structurePanel.waitFor({ state: 'visible', timeout: 20_000 });
@@ -1377,9 +1380,7 @@ test('testtemplate keeps deep editors lazy and bounds render serialization', { s
     });
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-    const templateButton = page.locator(`[data-action="select-template"][data-code="${runtimeDiagramTemplate}"]`);
-    await templateButton.waitFor({ state: 'visible', timeout: 20_000 });
-    await templateButton.click();
+    await selectTemplateByCode(page, runtimeDiagramTemplate, { timeout: 20_000 });
 
     async function open(section, marker) {
       await page.evaluate(() => {
@@ -1455,7 +1456,7 @@ test('Diagram editor offers template parameters in D2 mapping labels without cha
     assert.equal(createResponse.status(), 201, await createResponse.text());
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="params"]').click();
       await page.waitForSelector('#cmdp-params-editor', { timeout: 10_000 });
       const parameter = page.locator('[data-param-row]').last();
@@ -1528,7 +1529,7 @@ test('Diagram editor offers template parameters in D2 mapping labels without cha
       assert.deepEqual(pageErrors, []);
     } finally {
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -1558,7 +1559,7 @@ test('Diagram editor separates element data from hierarchy correlations', { skip
     assert.equal(createResponse.status(), 201, await createResponse.text());
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="object-group"]').click();
       await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
       const hierarchyStageIds = [];
@@ -1787,7 +1788,7 @@ test('Diagram editor separates element data from hierarchy correlations', { skip
       assert.equal((await saveResponsePromise).status(), 200);
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram"]').click();
       const savedMappingBlock = page.locator('[data-diagram-editor-section="d2-mappings"]');
       const savedHierarchyTab = savedMappingBlock.locator('button[data-action="diagram-import-editor-tab"][data-diagram-import-editor-tab="hierarchy"]');
@@ -1802,7 +1803,7 @@ test('Diagram editor separates element data from hierarchy correlations', { skip
       assert.deepEqual(pageErrors, []);
     } finally {
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -1828,7 +1829,7 @@ test('Diagram editor saves incomplete structure edits as template state', { skip
     assert.equal((await createResponsePromise).status(), 201);
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram-assistant"]').click();
       await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
       await page.locator('#cmdp-diagram-import-source').fill([
@@ -1929,7 +1930,7 @@ test('Diagram editor saves incomplete structure edits as template state', { skip
 
       await page.locator('a[data-designer-section="templates"]').click();
       await page.waitForSelector('#cmdp-template-list', { timeout: 10_000 });
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram"]').click();
       const reloadedStructurePanel = page.locator('[data-diagram-import-editor-panel="structure"]');
       await reloadedStructurePanel.waitFor({ state: 'visible', timeout: 10_000 });
@@ -1944,7 +1945,7 @@ test('Diagram editor saves incomplete structure edits as template state', { skip
 
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram"]').click();
       const restoredStructurePanel = page.locator('[data-diagram-import-editor-panel="structure"]');
       await restoredStructurePanel.waitFor({ state: 'visible', timeout: 10_000 });
@@ -1952,7 +1953,7 @@ test('Diagram editor saves incomplete structure edits as template state', { skip
       assert.equal(await restoredStructurePanel.locator('[data-diagram-import-placement-mapping] [data-diagram-import-placement-field="primary.labelTemplate"]').inputValue(), 'Сохраненная группа после preview');
     } finally {
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -2208,7 +2209,7 @@ test('Assistant persists canonical authoring only through the explicit template 
       await cleanupPage.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
       for (const fixtureCode of createdCodes) {
         await cleanupPage.locator('a[data-designer-section="templates"]').click();
-        const deleteButton = cleanupPage.locator(`[data-action="delete-template"][data-code="${fixtureCode}"]`);
+        const deleteButton = await templateAction(cleanupPage, fixtureCode, 'delete-template');
         await deleteButton.waitFor({ timeout: 10_000 });
         cleanupPage.once('dialog', (dialog) => dialog.accept());
         const deleted = cleanupPage.waitForResponse((response) => new URL(response.url()).pathname === `/cmdbuild/custom-api/templates/${fixtureCode}` && response.request().method() === 'DELETE');
@@ -2250,7 +2251,7 @@ test('Assistant persists canonical authoring only through the explicit template 
     assert.equal(createResponse.status(), 201, await createResponse.text());
     createdCodes.push(code);
 
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     const retiredAssistantDraftRequests = [];
     page.on('request', (request) => {
       if (request.url().includes(`/cmdbuild/custom-api/templates/${encodeURIComponent(code)}/assistant-draft`)) {
@@ -2324,17 +2325,17 @@ test('Assistant persists canonical authoring only through the explicit template 
     await page.locator('button[data-action="save-template"]').click();
     assert.equal((await otherCreated).status(), 201);
     createdCodes.push(otherCode);
-    await page.locator(`[data-action="select-template"][data-code="${otherCode}"]`).click();
+    await selectTemplateByCode(page, otherCode);
     assert.equal(await page.locator('#cmdp-template-context .code-inline').innerText(), otherCode);
     await page.locator('a[data-designer-section="templates"]').click();
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="diagram-assistant"]').click();
     await assertCanonicalDiagramPrompt(page);
 
     await withPage(async (freshPage) => {
       await freshPage.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
       await freshPage.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-      await freshPage.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(freshPage, code);
       assert.equal(await freshPage.locator('#cmdp-template-context .code-inline').innerText(), code);
       await freshPage.locator('a[data-designer-section="diagram-assistant"]').click();
       await assertCanonicalDiagramPrompt(freshPage);
@@ -2343,7 +2344,7 @@ test('Assistant persists canonical authoring only through the explicit template 
 
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="assistant"]').click();
     await page.waitForSelector('#cmdp-assistant-editor', { timeout: 10_000 });
     assert.equal(await page.locator('#assistant-flow-0-name').inputValue(), prompts.objectFlow.name);
@@ -2375,7 +2376,7 @@ test('Assistant persists canonical authoring only through the explicit template 
 
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="diagram-assistant"]').click();
     await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
     await assertCanonicalDiagramPrompt(page);
@@ -2433,7 +2434,7 @@ test('Assistant accepts an Object Flow response after a semantically unchanged d
     assert.equal(createResponse.status(), 201, await createResponse.text());
     await createdTemplatesReloadPromise;
 
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="params"]').click();
     await page.waitForSelector('#cmdp-params-editor', { timeout: 10_000 });
     const variableRow = page.locator('[data-param-row]').last();
@@ -2509,7 +2510,7 @@ test('Assistant accepts an Object Flow response after a semantically unchanged d
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/plan?*');
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/semantic-plan?*');
     await page.locator('a[data-designer-section="templates"]').click();
-    const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+    const deleteButton = await templateAction(page, code, 'delete-template');
     await deleteButton.waitFor({ timeout: 10_000 });
     page.once('dialog', (dialog) => dialog.accept());
     const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -2790,7 +2791,7 @@ async function openDesignerContractFixture(page, section = 'extraction') {
   await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('#cmdp-designer-menu');
   await page.locator('#cmdp-language').selectOption('ru');
-  await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+  await selectTemplateByCode(page, code);
   await page.locator(`a[data-designer-section="${section}"]`).click();
   return { code, unexpectedWrites };
 }
@@ -2884,9 +2885,10 @@ test('Designer ignores an extraction response after switching templates', { skip
     await page.locator('[data-action="extract-template"]').click();
     await pending;
     await page.locator('a[data-designer-section="templates"]').click();
+    await page.locator('#cmdp-template-search').fill('');
     const otherCode = await page.locator('[data-action="select-template"]').evaluateAll((nodes, selected) => nodes.find((node) => node.getAttribute('data-code') !== selected)?.getAttribute('data-code'), fixture.code);
     assert.ok(otherCode, 'The live stand needs two readable templates for the ownership scenario.');
-    await page.locator(`[data-action="select-template"][data-code="${otherCode}"]`).click();
+    await selectTemplateByCode(page, otherCode);
     const response = page.waitForResponse((value) => value.url().includes('/draft/preview'));
     release();
     await response;
@@ -3445,7 +3447,6 @@ test('[required:visible-columns-order] Designer reorders visible columns and kee
   async function checkVisibleColumnsOrder(page, code) {
     const templatePath = `/cmdbuild/custom-api/templates/${code}`;
     const designerUrl = `${proxyOrigin}/cmdbuild/dynamicpages/ui/designer?root=${root}`;
-    const template = page.locator(`[data-action="select-template"][data-code="${code}"]`);
     const section = (name) => page.locator(`a[data-designer-section="${name}"]`);
     const action = (name) => page.locator(`.designer-actionbar button[data-action="${name}"]`);
     const editor = page.locator('#cmdp-view-composer-editor');
@@ -3468,7 +3469,7 @@ test('[required:visible-columns-order] Designer reorders visible columns and kee
 
     async function openFinalData() {
       await page.goto(designerUrl, { waitUntil: 'domcontentloaded' });
-      await template.click();
+      await selectTemplateByCode(page, code);
       await section('final-view').click();
       await editor.waitFor({ state: 'visible' });
     }
@@ -3631,8 +3632,7 @@ test('Designer full preview and saved report URL show the same rows in one CMDBu
     assert.equal(created.status(), 201, 'Failed to save the temporary report template.');
     try {
       await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
-      const template = page.locator(`[data-action="select-template"][data-code=${JSON.stringify(code)}]`);
-      await template.click({ timeout: 10_000 });
+      await selectTemplateByCode(page, code, { timeout: 10_000 });
       await page.locator('a[data-designer-section="run"]').click();
       const launch = page.locator('#cmdp-run-launch-url');
       const previewResponse = page.waitForResponse((response) =>
@@ -3705,8 +3705,8 @@ test('Designer cache launch URLs do not collapse into one-character columns', { 
     await page.setViewportSize({ width: 360, height: 760 });
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-    const selector = `[data-action="select-template"][data-code="${cssEscape(runtimeCacheLayoutTemplate)}"]`;
-    if (await page.locator(selector).count() === 0) {
+    const template = await templateAction(page, runtimeCacheLayoutTemplate);
+    if (await template.count() === 0) {
       const diagnostic = await page.evaluate(async () => {
         const response = await fetch('/cmdbuild/custom-api/templates?limit=1000', { credentials: 'same-origin' });
         const json = await response.json().catch(() => ({}));
@@ -3719,7 +3719,7 @@ test('Designer cache launch URLs do not collapse into one-character columns', { 
       });
       assert.fail(`Template row is absent after Designer load: ${JSON.stringify(diagnostic)}`);
     }
-    await page.locator(selector).first().click();
+    await template.first().click();
     await page.locator('a[data-designer-section="cache"]').click();
     await page.waitForSelector('#cmdp-cache-editor', { timeout: 10_000 });
     await page.waitForSelector('#cmdp-run-launch-url', { timeout: 10_000 });
@@ -4080,7 +4080,7 @@ test('Diagram Assistant keeps partial mappings out of the draft and previews onl
     assert.equal((await createResponsePromise).status(), 201);
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="object-group"]').click();
       await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
       const selection = page.locator('[data-object-selection]').first();
@@ -4207,7 +4207,7 @@ test('Diagram Assistant keeps partial mappings out of the draft and previews onl
       const restoreResponsePromise = page.waitForResponse((response) =>
         response.url().includes('/cmdbuild/custom-api/draft/diagram-import/restore') && response.request().method() === 'POST'
       );
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       const restoreResponse = await restoreResponsePromise;
       assert.equal(restoreResponse.status(), 200, await restoreResponse.text());
       assert.deepEqual(pageErrors, []);
@@ -4215,7 +4215,7 @@ test('Diagram Assistant keeps partial mappings out of the draft and previews onl
       await page.unroute('**/cmdbuild/custom-api/assistant/diagram-import/interpret**');
       await page.unroute('**/cmdbuild/custom-api/assistant/diagram-import/map-selections**');
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -4307,7 +4307,7 @@ test('Diagram Assistant continues a staged D2 mapping through bounded correction
     const createResponsePromise = page.waitForResponse((response) => response.url().includes('/cmdbuild/custom-api/templates') && response.request().method() === 'POST');
     await page.locator('button[data-action="save-template"]').click();
     assert.equal((await createResponsePromise).status(), 201);
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="object-group"]').click();
     await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
     const selection = page.locator('[data-object-selection]').first();
@@ -4416,7 +4416,7 @@ test('Diagram Assistant continues a staged D2 mapping through bounded correction
     } finally {
       await page.unroute('**/cmdbuild/custom-api/assistant/diagram-import/map-selections?*');
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -4451,7 +4451,7 @@ test('Designer restores saved D2 analysis after selecting a template from the li
     assert.equal((await createResponsePromise).status(), 201);
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="diagram-assistant"]').click();
       await page.waitForSelector('#cmdp-diagram-assistant-editor', { timeout: 10_000 });
       await page.locator('#cmdp-diagram-import-source').fill(source);
@@ -4477,7 +4477,7 @@ test('Designer restores saved D2 analysis after selecting a template from the li
       const restoreResponsePromise = page.waitForResponse((response) =>
         response.url().includes('/cmdbuild/custom-api/draft/diagram-import/restore') && response.request().method() === 'POST'
       );
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       const restoreResponse = await restoreResponsePromise;
       const restoreText = await restoreResponse.text();
       const restoreRequest = restoreResponse.request().postDataJSON();
@@ -4505,7 +4505,7 @@ test('Designer restores saved D2 analysis after selecting a template from the li
       assert.deepEqual(pageErrors, []);
     } finally {
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         const deleteResponsePromise = page.waitForResponse((response) =>
@@ -4549,7 +4549,7 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
     await page.locator('button[data-action="save-template"]').click();
     const createResponse = await createResponsePromise;
     assert.equal(createResponse.status(), 201, await createResponse.text());
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="object-group"]').click();
     await page.waitForSelector('#cmdp-object-group-editor', { timeout: 10_000 });
     const firstSelection = page.locator('[data-object-selection]').first();
@@ -4805,7 +4805,7 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
 
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#cmdp-designer-menu', { timeout: 10_000 });
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="diagram"]').click();
     await page.waitForSelector('#cmdp-diagram-editor', { timeout: 10_000 });
     const reloadedStructurePanel = page.locator('[data-diagram-import-editor-panel="structure"]');
@@ -5073,7 +5073,7 @@ test('Designer analyzes and applies a reviewed D2 structure template', { skip: s
     );
     assert.deepEqual(pageErrors, []);
     await page.locator('a[data-designer-section="templates"]').click();
-    const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+    const deleteButton = await templateAction(page, code, 'delete-template');
     if (await deleteButton.count()) {
       page.once('dialog', (dialog) => dialog.accept());
       const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -5177,7 +5177,7 @@ test('Assistant generates an ARM by router Location object group and preview ren
     await page.locator('button[data-action="save-template"]').click();
     const createResponse = await createResponsePromise;
     assert.equal(createResponse.status(), 201, await createResponse.text());
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="assistant"]').click();
     await page.waitForSelector('#cmdp-assistant-editor', { timeout: 10_000 });
 
@@ -5412,7 +5412,7 @@ test('Assistant generates an ARM by router Location object group and preview ren
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/plan?*');
     await page.unroute('**/cmdbuild/custom-api/assistant/object-flow/semantic-plan?*');
     await page.locator('a[data-designer-section="templates"]').click();
-    const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+    const deleteButton = await templateAction(page, code, 'delete-template');
     await deleteButton.waitFor({ timeout: 10_000 });
     page.once('dialog', (dialog) => dialog.accept());
     const deleteResponsePromise = page.waitForResponse((response) => response.url().includes(`/cmdbuild/custom-api/templates/${code}`) && response.request().method() === 'DELETE');
@@ -5562,7 +5562,7 @@ test('[required:exact-snapshot-url] Designer links retain the published typed pa
 
   async function assertExactSnapshotLinks(page, code) {
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="publication"]').click();
     const publishMode = page.locator('#cmdp-publish-mode');
     assert.equal(await publishMode.inputValue(), 'dynamicUser');
@@ -5624,7 +5624,7 @@ test('[required:exact-snapshot-url] Designer links retain the published typed pa
 
     await page.context().addCookies(viewerCookies);
     await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
-    await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+    await selectTemplateByCode(page, code);
     await page.locator('a[data-designer-section="publication"]').click();
     await publishMode.selectOption('dynamicUser');
     const [saved] = await Promise.all([
@@ -5715,7 +5715,7 @@ test('[required:snapshot-refresh] Static reports reread, refresh personally or r
       assert.equal(await row(reader, 'New personal value').count(), 0);
 
       await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
-      await page.locator(`[data-action="select-template"][data-code="${reportCode}"]`).click();
+      await selectTemplateByCode(page, reportCode);
       await page.locator('a[data-designer-section="publication"]').click();
       await page.locator('#cmdp-publish-refresh-mode').selectOption('shared');
       await page.locator('#cmdp-publish-shared-refresh-accepted').check();
@@ -5898,7 +5898,7 @@ test('[required:publication-limit-diagnostics] Snapshot publish and refresh expl
 
       await page.goto(designerUrl, { waitUntil: 'domcontentloaded' });
       await page.locator('#cmdp-language').selectOption('ru');
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="publication"]').click();
       const [publish] = await Promise.all([postResponse('publish'), page.locator('.designer-actionbar [data-action="publish-snapshot"]').click()]);
       const failure = await assertLimitResponse(publish);
@@ -5956,7 +5956,7 @@ test('[required:publication-outcome] Designer distinguishes a proven deadline fr
       await page.clock.install();
       await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
       await page.locator('#cmdp-language').selectOption('ru');
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="publication"]').click();
       const publish = page.locator('.designer-actionbar [data-action="publish-snapshot"]');
       const isPublish = (request) => request.method() === 'POST' && new URL(request.url()).pathname.endsWith(`/${code}/publish`);
@@ -6112,6 +6112,7 @@ test('[required:publication-outcome] Designer distinguishes a proven deadline fr
       await page.locator('[data-run-param-field="site"]').fill('99');
       await page.locator('#cmdp-publish-params-mode').selectOption('ignore');
       await page.locator('a[data-designer-section="templates"]').click();
+      await page.locator('#cmdp-template-search').fill('');
       const other = page.locator(`[data-action="select-template"]:not([data-code="${code}"])`).first();
       page.once('dialog', (dialog) => dialog.accept());
       await other.click();
@@ -6122,7 +6123,7 @@ test('[required:publication-outcome] Designer distinguishes a proven deadline fr
       assert.equal(await check.isVisible(), false);
       assert.equal(await details.locator('summary').filter({ hasText: interruptedId }).count(), 0);
       await page.locator('a[data-designer-section="templates"]').click();
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="publication"]').click();
       await details.locator('summary').filter({ hasText: interruptedId }).waitFor();
       assert.ok((await check.boundingBox())?.height > 0);
@@ -6211,7 +6212,7 @@ test('[required:large-report-tables] Viewer selects a key and switches between S
       await create(source, label, { version: 1, steps: [], result: { tables: [] } });
       await create(code, 'Temporary large report', spec);
       await page.goto(proxyOrigin + '/cmdbuild/dynamicpages/ui/designer', { waitUntil: 'domcontentloaded' });
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="final-view"]').click();
       assert.equal(await page.locator('#cmdp-view-source').inputValue(), 'reportRows');
       await page.locator('[data-view-large-field="parameter"]').selectOption('selected');
@@ -6306,7 +6307,7 @@ test('[required:large-table-column-filter] A filter on the current result groups
         { type: 'enrichRows', from: 'reportRows', as: 'reportRowsView', purpose: 'viewComposer', columns: [{ path: 'Code', as: 'Code' }] }
       ], result: { tables: [{ name: 'reportRowsView', columns: ['Code'] }] } });
       await page.goto(proxyOrigin + '/cmdbuild/dynamicpages/ui/designer', { waitUntil: 'domcontentloaded' });
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="final-view"]').click();
       await page.locator('#cmdp-view-large-mode').selectOption('key');
       await page.locator('#cmdp-view-large-simple-field').selectOption('Description');
@@ -6418,7 +6419,7 @@ test('Designer serializes Save and Publish, reconciles the saved hash and preser
     try {
       await page.goto(`${proxyOrigin}/cmdbuild/dynamicpages/ui/designer`, { waitUntil: 'domcontentloaded' });
       await page.locator('#cmdp-language').selectOption('ru');
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click({ timeout: 10_000 });
+      await selectTemplateByCode(page, code, { timeout: 10_000 });
       const openPublication = () => page.locator('a[data-designer-section="publication"]').click();
       await openPublication();
       const actions = page.locator('.designer-actionbar');
@@ -6854,7 +6855,7 @@ test('Object Group exposes one right expression for parameters and previous-resu
     assert.equal(createResponse.status(), 201, await createResponse.text());
 
     try {
-      await page.locator(`[data-action="select-template"][data-code="${code}"]`).click();
+      await selectTemplateByCode(page, code);
       await page.locator('a[data-designer-section="assistant"]').click();
       await page.waitForSelector('#cmdp-assistant-editor', { timeout: 10_000 });
       await addAssistantBusinessBlock(page, { name: 'Маршрутизатор', entities: 'routerG', algorithm: 'Выбрать маршрутизатор.', expectedResult: 'Карточка маршрутизатора.' });
@@ -6896,7 +6897,7 @@ test('Object Group exposes one right expression for parameters and previous-resu
       assert.match(examples, /параметр шаблона|template parameter/i);
     } finally {
       await page.locator('a[data-designer-section="templates"]').click();
-      const deleteButton = page.locator(`[data-action="delete-template"][data-code="${code}"]`);
+      const deleteButton = await templateAction(page, code, 'delete-template');
       if (await deleteButton.count()) {
         page.once('dialog', (dialog) => dialog.accept());
         await deleteButton.click();

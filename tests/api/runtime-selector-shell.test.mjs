@@ -118,7 +118,8 @@ async function redisFixture(t) {
             resultGenerations.set(key, generation);
             socket.write(bulk(generation));
           } else {
-            assert.ok(count === 4 || count === 5);
+            assert.ok(count === 5 || count === 6);
+            assert.match(parts[7], /:cache-policy-revision:/);
             if (faults.exportStore) { socket.write('-ERR fixture store unavailable\r\n'); continue; }
             const [generation, payload, , , , touch] = args;
             const storageKey = parts[4];
@@ -403,7 +404,9 @@ test('dynamic shell defers only selector-dependent blocks and resolves scoped, t
     assert.equal(reads.length, beforeWait);
     const bypass = await shell({ refresh: '1', noCache: '1' }, 'one', code);
     assert.equal(bypass.status, 200, JSON.stringify(bypass.body));
-    assert.notEqual(bypass.body.cache?.status, 'refresh');
+    assert.equal(bypass.body.cache.status, 'refresh');
+    assert.equal(bypass.body.cache.resultStatus, 'bypass');
+    assert.equal(bypass.body.cache.reason, 'disabled');
   }
 
   redis.faults.delayedStore = true;

@@ -3,8 +3,9 @@ export function createAssistantDiagnosticsUi(deps) {
   const dict = {
     ru: {
       title: 'Захват диагностики', off: 'Выключено', basic: 'Основная', verbose: 'Подробная', mode: 'Режим захвата',
-      apply: 'Применить режим', refresh: 'Обновить', clear: 'Удалить записи', search: 'Найти записи', request: 'Request ID / ID обновления', template: 'Шаблон',
-      scope: 'Записываются операции Assistant, обновления отчётов, ошибки загрузки страниц и причины отказа от кэша по правам. В диагностике отчётов нет строк, значений параметров и тел HTTP.',
+      apply: 'Применить режим', refresh: 'Обновить', clear: 'Удалить записи', search: 'Найти записи', request: 'ID запроса, открытия или обновления', template: 'Шаблон',
+      scope: 'Записываются операции Assistant, открытия и обновления отчётов, ошибки загрузки страниц и причины отказа от кэша по правам. В диагностике отчётов нет строк, значений параметров и тел HTTP.',
+      openTrace: 'Диагностика открытия отчёта', opening: 'Открытие', shell: 'Загрузка страницы', openRun: 'Выполнение отчёта',
       access: 'Проверка прав для кэша отчёта',
       details: 'Детали группы', pageTrace: 'Диагностика страницы таблицы', refreshStatus: 'Обновить статус',
       request_timeout: 'Истекло время ожидания браузера',
@@ -28,8 +29,9 @@ export function createAssistantDiagnosticsUi(deps) {
     },
     en: {
       title: 'Diagnostic capture', off: 'Off', basic: 'Basic', verbose: 'Verbose', mode: 'Capture mode',
-      apply: 'Apply mode', refresh: 'Refresh', clear: 'Delete records', search: 'Find records', request: 'Request ID / Refresh ID', template: 'Template',
-      scope: 'Captures Assistant operations, report refreshes, table page failures and access-related cache bypasses. Report traces do not store rows, parameter values or HTTP bodies.',
+      apply: 'Apply mode', refresh: 'Refresh', clear: 'Delete records', search: 'Find records', request: 'Request ID / Open ID / Refresh ID', template: 'Template',
+      scope: 'Captures Assistant operations, report opens and refreshes, table page failures and access-related cache bypasses. Report traces do not store rows, parameter values or HTTP bodies.',
+      openTrace: 'Report opening diagnostics', opening: 'Opening', shell: 'Page load', openRun: 'Report execution',
       access: 'Report cache access check',
       details: 'Group details', pageTrace: 'Table page diagnostics', refreshStatus: 'Refresh status',
       request_timeout: 'Browser timeout',
@@ -67,7 +69,13 @@ export function createAssistantDiagnosticsUi(deps) {
   const path = (suffix) => deps.apiPrefix + '/assistant/diagnostics/' + suffix;
   const query = () => '?root=' + encodeURIComponent(sync());
   const id = (trace) => String(trace && (trace.id || trace.traceId) || '');
-  const reportStage = (trace) => /^report-(?:refresh|page|cache)\.(\w+)$/.exec(trace?.action)?.[1] || '';
+  const reportStage = (trace) => /^report-(?:open|refresh|page|cache)\.(\w+)$/.exec(trace?.action)?.[1] || '';
+  function stageLabel(trace) {
+    const stage = reportStage(trace);
+    if (!stage) return String(trace.action || trace.phase || '');
+    if (!trace.action.startsWith('report-open.')) return text(stage);
+    return text('opening') + ': ' + text(stage === 'run' ? 'openRun' : stage);
+  }
   const reportResult = (trace) => [
     trace.statusCode ? 'HTTP ' + trace.statusCode : '',
     text(trace.refreshOutcome || trace.status || ''),
@@ -116,7 +124,7 @@ export function createAssistantDiagnosticsUi(deps) {
     const traceId = id(trace);
     const spans = Array.isArray(trace.spans) ? trace.spans : [];
     const partial = trace.truncated || trace.capture?.truncated || trace.capture?.omitted || trace.diagnostics?.truncated || trace.diagnostics?.omitted || trace.omissions?.length;
-    const title = trace.action === 'report-cache.access' ? 'access' :
+    const title = trace.action?.startsWith('report-open.') ? 'openTrace' : trace.action === 'report-cache.access' ? 'access' :
       trace.action?.startsWith('report-page.') ? 'pageTrace' : reportStage(trace) ? 'reportTrace' : 'trace';
     return '<section data-assistant-debug-trace="' + e(traceId) + '"><h4>' + e(text(title)) + '</h4>'
       + '<p class="code-inline">' + e(String(trace.requestId || traceId)) + '</p>'
@@ -147,7 +155,7 @@ export function createAssistantDiagnosticsUi(deps) {
       + '<label>' + e(text('template')) + '<input id="cmdp-assistant-debug-template" maxlength="128" value="' + e(ui.templateCode) + '"></label></div>'
       + '<button type="button" data-action="assistant-debug-search"' + (ui.busy ? ' disabled' : '') + '>' + e(text('search')) + '</button>'
       + '<div class="table-wrap" style="max-width:100%;min-width:0;overflow-x:auto"><table class="compact"><thead><tr>' + ['time', 'request', 'template', 'phase', 'status'].map((key) => '<th>' + e(text(key)) + '</th>').join('') + '<th></th></tr></thead><tbody>'
-      + (ui.traces.length ? ui.traces.map((trace) => '<tr><td>' + e(String(trace.startedAt || '')) + '</td><td class="code-inline">' + e(String(trace.requestId || '')) + '</td><td>' + e(String(trace.templateCode || '')) + '</td><td>' + e(reportStage(trace) ? text(reportStage(trace)) : String(trace.action || trace.phase || '')) + '</td><td>' + e(reportStage(trace) ? reportResult(trace) : String(trace.statusCode || trace.status || '')) + '</td><td><button type="button" data-action="assistant-debug-open" data-trace-id="' + e(id(trace)) + '">' + e(text('open')) + '</button></td></tr>').join('') : '<tr><td colspan="6">' + e(text('empty')) + '</td></tr>')
+      + (ui.traces.length ? ui.traces.map((trace) => '<tr><td>' + e(String(trace.startedAt || '')) + '</td><td class="code-inline">' + e(String(trace.requestId || '')) + '</td><td>' + e(String(trace.templateCode || '')) + '</td><td>' + e(stageLabel(trace)) + '</td><td>' + e(reportStage(trace) ? reportResult(trace) : String(trace.statusCode || trace.status || '')) + '</td><td><button type="button" data-action="assistant-debug-open" data-trace-id="' + e(id(trace)) + '">' + e(text('open')) + '</button></td></tr>').join('') : '<tr><td colspan="6">' + e(text('empty')) + '</td></tr>')
       + '</tbody></table></div>' + (ui.searchedRequestId && ui.searchedRequestId === ui.requestId &&
         ui.traces.some((trace) => trace.action?.startsWith('report-refresh.')) && !ui.traces.some((trace) => reportStage(trace) === 'browser')
         ? '<p role="status">' + e(text('browserUnconfirmed')) + '</p>' : '') + renderTrace(ui.trace);

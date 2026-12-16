@@ -9,14 +9,16 @@ import { areReportSourceVersionsCurrent, getReportSource, getVerifiedCacheStats,
 test('Redis 7.4 verified source scaling, LRU and registry fencing', {
   skip: process.env.CMDP_CACHE_LOAD_TEST !== '1', timeout: 240000
 }, async (t) => {
-  const namespace = 'test-' + randomUUID() + ':verified-v2';
+  const namespace = { name: 'test-' + randomUUID() + ':verified-v2', version: 'v2' };
+  const fence = { policyKey: namespace.name + ':policy', policyRevision: 'first' };
   const state = createVerifiedSourceCache('fixture', 'root', {}, { username: 'fixture' },
     { enabled: true, scopeMode: 'privateUser', ttlSeconds: 300 }, { deadlineAt: Date.now() + 240000 });
   const keys = new Set();
   const command = (parts) => {
     assert.equal(parts[0], 'EVAL');
     for (const key of parts.slice(3, 3 + parts[2])) {
-      assert.ok(key.startsWith(namespace + ':source-v2:'));
+      if (key === fence.policyKey) continue;
+      assert.ok(key.startsWith(namespace.name + ':source-v2:'));
       if (!key.includes(':lease:')) keys.add(key);
     }
     return state.command(parts);
@@ -39,7 +41,7 @@ test('Redis 7.4 verified source scaling, LRU and registry fencing', {
       await Promise.all(Array.from({ length: 10 }, (_, j) => write(i + j)));
     }
     const writeMs = performance.now() - start;
-    const stats = await getVerifiedCacheStats(command, namespace, REPORT_CACHE_LIMITS);
+    const stats = await getVerifiedCacheStats(command, namespace, REPORT_CACHE_LIMITS, fence);
     assert.equal(stats.entries, count);
     assert.equal(stats.versions, count);
     assert.equal(stats.writeFailures, 0);
@@ -49,7 +51,7 @@ test('Redis 7.4 verified source scaling, LRU and registry fencing', {
       writeMs: Math.round(writeMs), versionCheckMs: Math.round(performance.now() - checkStart), bytes: stats.bytes }));
   }
   await write(50000);
-  const stats = await getVerifiedCacheStats(command, namespace, REPORT_CACHE_LIMITS);
+  const stats = await getVerifiedCacheStats(command, namespace, REPORT_CACHE_LIMITS, fence);
   assert.equal(stats.entries, 50000);
   assert.equal(stats.evictions, 1);
   assert.equal(stats.versions, 50001);

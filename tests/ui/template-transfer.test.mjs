@@ -492,6 +492,96 @@ test('Designer sorts template rows locally with localized dates and preserves ac
   }
 });
 
+for (const locale of ['ru', 'en']) {
+  test(`Designer searches and pages template rows locally in ${locale}`, async () => {
+    const ru = locale === 'ru';
+    const viewport = ru ? { width: 390, height: 844 } : { width: 1280, height: 900 };
+    const codes = Array.from({ length: 100 }, (_, i) => 'tpl_' + String(i + 1).padStart(3, '0'));
+    const templateList = codes.map((code, i) => ({
+      ...original, id: i + 1, code, description: i < 15 ? 'Северный склад' : i === 15 ? 'Северный офис' : 'Архив'
+    })).reverse();
+    await withFullDesigner({ locale, viewport, section: 'templates', templateList, runtimeConfig: defaultRuntimeConfig() }, async (page) => {
+      const list = page.locator('#cmdp-template-list');
+      const search = list.locator('#cmdp-template-search');
+      const rows = list.locator('[data-action="select-template"]');
+      const nav = list.locator('nav');
+      const move = (direction) => nav.locator(`[data-move="${direction}"]`).click();
+      const second = nav.locator('[data-action="template-page"][data-page="2"]');
+      const checkPage = async (number, matches) => {
+        const start = (number - 1) * 15;
+        const range = `${start + 1}–${Math.min(start + 15, matches.length)}`;
+        const text = ru ? `Показано ${range} из ${matches.length}` : `Showing ${range} of ${matches.length}`;
+        await list.locator('[role="status"]').filter({ hasText: text }).waitFor();
+        assert.deepEqual(await rows.evaluateAll((buttons) => buttons.map((button) => button.dataset.code)), matches.slice(start, start + 15));
+        assert.equal(await nav.isVisible(), matches.length > 15);
+        if (matches.length > 15) assert.equal(await nav.locator('[aria-current="page"]').innerText(), String(number));
+      };
+
+      const apiOrder = templateList.map(({ code }) => code);
+      await checkPage(1, apiOrder);
+      for (const control of [search, nav]) {
+        const box = await control.boundingBox();
+        assert.ok(box?.width > 0 && box.height > 0 && box.x >= 0 && box.x + box.width <= viewport.width);
+      }
+      if (ru) {
+        for (const width of [320, 360, 390]) {
+          await page.setViewportSize({ ...viewport, width });
+          assert.ok(await list.evaluate((el) => el.scrollWidth <= el.clientWidth));
+          assert.ok(await nav.evaluate((el) => el.scrollWidth <= el.clientWidth && el.clientHeight === el.querySelector('button').offsetHeight));
+        }
+      }
+      const requests = [];
+      page.on('request', (request) => requests.push(new URL(request.url()).pathname));
+      await second.click();
+      await checkPage(2, apiOrder);
+      for (const [direction, number] of [['next', 3], ['previous', 2], ['first', 1], ['last', 7]]) {
+        await move(direction);
+        await checkPage(number, apiOrder);
+      }
+      await list.locator('[data-action="sort-templates"][data-column="code"]').click();
+      await checkPage(1, codes);
+      await move('last');
+      await checkPage(7, codes);
+
+      const north = codes.slice(0, 16);
+      await search.fill('север');
+      await checkPage(1, north);
+      await second.click();
+      await checkPage(2, north);
+      await list.locator('[data-action="clear-template-search"]').click();
+      await checkPage(1, codes);
+      assert.equal(await search.inputValue(), '');
+      await search.fill('TPL_100');
+      await checkPage(1, ['tpl_100']);
+      await search.fill('склад');
+      await checkPage(1, codes.slice(0, 15));
+      await search.fill('tpl_999');
+      await list.getByText(ru ? 'Шаблоны не найдены.' : 'No matching templates.', { exact: true }).waitFor();
+      assert.equal(await rows.count(), 0);
+      assert.equal(await nav.isVisible(), false);
+      await search.fill('север');
+      await second.click();
+      await checkPage(2, north);
+      assert.deepEqual(requests, [], 'search, sorting and pagination must not call any endpoint');
+
+      await rows.click();
+      await page.locator('a[data-designer-section="template"]').click();
+      await page.locator('#cmdp-template-editor').waitFor();
+      assert.equal(await page.locator('#cmdp-code').inputValue(), 'tpl_016');
+      await page.locator('a[data-designer-section="templates"]').click();
+      await checkPage(2, north);
+      assert.equal(await search.inputValue(), 'север');
+      page.once('dialog', (dialog) => dialog.accept());
+      const deleted = page.waitForResponse((response) => response.request().method() === 'DELETE' &&
+        new URL(response.url()).pathname.endsWith('/templates/tpl_016'));
+      await list.locator('[data-action="delete-template"][data-code="tpl_016"]').click();
+      assert.ok((await deleted).ok());
+      await checkPage(1, codes.slice(0, 15));
+      assert.equal(await search.inputValue(), 'север');
+    });
+  });
+}
+
 for (const [ttlSeconds, hours, editedHours, savedSeconds] of [
   [undefined, '600', '600', 2_160_000],
   [28_800, '8', '36.5', 131_400],
@@ -784,6 +874,42 @@ test('Designer saves general settings without submitting an unchanged above-ceil
 });
 
 for (const locale of ['ru', 'en']) {
+  test(`Designer saves global prompts while collapsed in ${locale}`, async () => {
+    const ru = locale === 'ru';
+    const viewport = ru ? { width: 390, height: 844 } : { width: 1280, height: 900 };
+    await withFullDesigner({ locale, viewport, section: 'assistant-settings', runtimeConfig: defaultRuntimeConfig() },
+      async (page, writes) => {
+        const prompts = page.locator('#cmdp-global-prompts');
+        const summary = prompts.locator('summary');
+        const system = prompts.locator('#cmdp-assistant-system-prompt');
+        await summary.waitFor();
+        assert.equal(await summary.innerText(), ru ? 'Глобальные системные промпты' : 'Global system prompts');
+        assert.equal(await prompts.locator('textarea').count(), 8);
+        assert.equal(await prompts.locator('textarea:visible').count(), 0);
+        assert.ok(await page.locator('#cmdp-assistant-llm-model').isVisible());
+        assert.ok(await page.locator('#cmdp-assistant-mcp-tools').isVisible());
+        await summary.press('Enter');
+        await prompts.locator('summary[aria-expanded="true"]').waitFor();
+        assert.equal(await prompts.locator('textarea:visible').count(), 8);
+        const draft = 'Test prompt\nSecond line';
+        await system.fill(draft);
+        await summary.click();
+        await prompts.locator('summary[aria-expanded="false"]').waitFor();
+        assert.equal(await system.isVisible(), false);
+        assert.equal(writes.length, 0);
+        await page.locator('[data-action="save-assistant-settings"]').click();
+        await page.locator('.notice.ok').filter({ hasText: ru ? 'Настройки сохранены' : 'Config saved' }).waitFor();
+        assert.equal(writes.length, 1);
+        assert.equal(writes[0].scope, 'assistant');
+        assert.equal(writes[0].body.runtimeConfig.assistant.prompt.system, draft);
+        await page.reload();
+        await summary.waitFor();
+        assert.equal(await system.isVisible(), false);
+        await summary.click();
+        assert.equal(await system.inputValue(), draft);
+      });
+  });
+
   test(`Designer MCP settings preserve bytes and milliseconds on save in ${locale}`, async () => {
     const ru = locale === 'ru';
     const viewport = ru ? { width: 390, height: 844 } : { width: 1280, height: 900 };

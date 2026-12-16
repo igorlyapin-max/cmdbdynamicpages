@@ -201,12 +201,15 @@ function isSourceVersion(value) {
 }
 
 function verifiedV2(namespace) {
-  return typeof namespace === 'string' && namespace.endsWith(':verified-v2');
+  return namespace?.version === 'v2';
 }
 
 function sourceHash(namespace) {
-  if (!isNonEmptyString(namespace)) throw new TypeError('Report source namespace must be a non-empty string.');
-  return `${namespace}:source-${verifiedV2(namespace) ? 'v2' : 'v1'}:{${digest(namespace)}}`;
+  // Plain prefixes used by snapshot checks always address v1, regardless of their text.
+  const { name, version } = typeof namespace === 'string' ? { name: namespace, version: 'v1' } : namespace ?? {};
+  if (!isNonEmptyString(name)) throw new TypeError('Report source namespace must be a non-empty string.');
+  if (version !== 'v1' && version !== 'v2') throw new TypeError('Invalid report source namespace version.');
+  return `${name}:source-${version}:{${digest(name)}}`;
 }
 
 function sourceAddress(namespace, key) {
@@ -376,14 +379,17 @@ export async function getVerifiedCacheHour(redisCommand, namespace) {
   return hour;
 }
 
-export async function getVerifiedCacheStats(redisCommand, namespace, limits) {
+export async function getVerifiedCacheStats(redisCommand, namespace, limits, { policyKey, policyRevision } = {}) {
   if (!verifiedV2(namespace)) throw new TypeError('Verified cache statistics require a verified-v2 namespace.');
+  if (!isNonEmptyString(policyKey) || !isNonEmptyString(policyRevision)) throw new TypeError('Invalid verified cache policy fence.');
   const keys = verifiedKeys(sourceHash(namespace));
-  const args = ['EVAL', VERIFIED_STATS, keys.length, ...keys, ...verifiedLimits(limits)];
+  keys.push(policyKey);
+  const args = ['EVAL', VERIFIED_STATS, keys.length, ...keys, ...verifiedLimits(limits), policyRevision];
   // Each pass releases the Redis event loop before continuing a large quota reduction.
   for (let pass = 0; pass < VERIFIED_MAX_PASSES; pass++) {
     const reply = await redisCommand(args);
     if (reply === 'more') continue;
+    if (reply === 'policy_changed') return reply;
     if (!Array.isArray(reply) || reply.length !== VERIFIED_STATS_FIELDS.length || !reply.every(isTimestamp)) {
       throw new Error('Invalid Redis verified cache statistics.');
     }

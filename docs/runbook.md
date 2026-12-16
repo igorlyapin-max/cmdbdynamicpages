@@ -112,6 +112,41 @@ stage has its own trace: resumable operations can record MCP context and LLM gen
 separately. An interrupted response retains its already-read prefix with a partial
 marker; diagnostic storage does not replace the original error.
 
+### Opening a Report by URL
+
+Enable capture on the correct root before opening the link. Search Diagnostics
+for the **Report opening ID** in the dynamic report's Refresh tooltip. For a
+verified session, correlate `report-open.shell` (Viewer HTML), `report-open.run`
+and any `report-open.options`, `report-open.dependents` and `report-open.rows`
+stages within 10 minutes of opening, in the same capture and session. Use
+`reportOpenId` and `report.open` in backend logs. A successful HTML response
+does not prove that rows loaded. Manual refresh has a separate ID.
+
+- `route=session`: the server received the cookie and checks the session.
+  Dynamic reports need no static publication. An empty selection is not a missing snapshot.
+- `route=snapshot`: the public snapshot exists. An explicit current snapshot
+  link (`#cmdp-current-snapshot`) never falls through to dynamic execution.
+- `route=anonymous`: the HTML request lacked the cookie. On a snapshot miss Viewer
+  checks the session via the API. With an API-only cookie there is no verified
+  shell trace; use individual request IDs for failures and `reportOpenId` in logs.
+  If no session exists, sign in at the same CMDBuild origin and check cookie
+  scope for both paths. Never include cookie values in diagnostics.
+
+When a proxy supplies a nonstandard `X-Request-ID`, the response and HTTP log
+retain it as `requestId`. For capture lookup use the UUID from the response
+header `X-CMDP-Report-Request-ID` (the `reportRequestId` field of the same HTTP
+event). If that header is absent, use `X-Request-ID`.
+
+Add `noCache=1` to a dynamic link to bypass caching on the run and page reads
+without clearing stored results or changing permissions. **Refresh** on this link
+reads fresh data only for the current view (`status=refresh`, `resultStatus=bypass`).
+To refresh the shared cache, open the link without `noCache=1` and select **Refresh**.
+For `unsupported_plan`,
+inspect `classAccess.accessIssue`: `unproven_identity` means the relationship
+step could not establish that the class and ID refer to one source card.
+Check that step's input and column pair. Clearing the cache will not fix this.
+On a result hit the original sources need not be read.
+
 ### Report Refresh Capture
 
 Enable Basic or Verbose capture on the report's technical root, then reproduce a
@@ -484,6 +519,12 @@ Before rolling out this version, check saved dynamic templates for more than one
 Before changing access policy, remove old instances from traffic or turn off class-based checks on them and follow the steps for differing card and relation visibility. Reopen existing dynamic views (`viewId`). Keep those restrictions on rollback. Verify and rebuild snapshots affected by join or field mapping errors individually; revoke any snapshot containing restricted data before rebuilding it.
 
 ### Dynamic cache quotas
+
+Ordinary and paged tables, diagrams, CSV export and nested report calls use the
+same quota policy. If the policy changes during execution, Redis rejects writes
+under the old revision (`policy_changed`). The result remains available to the
+viewer. Run again to use the new policy. After upgrading, dynamic results
+are rebuilt on demand. No Redis flush or snapshot republication is required.
 
 Open **Runtime settings → Caching** in Designer. Reading and changing these settings requires `rolePrivileges.admin_classes_modify=true` and access to the default root configuration. Use **Save cache settings**. Reload after a revision conflict. These limits are global across roots, not part of exported templates.
 

@@ -93,7 +93,6 @@ export const VERIFIED_CHECK = `-- verified-v2:check
 
 const PAYLOAD = `
   local registry, data, lru, expires, sizes, deadlines, stats = unpack(KEYS, 1, 7)
-  local versionsLru = KEYS[9] or KEYS[8]
   ${VERSION_TOUCH}
   ${METRICS}
   local evictions, removals = 0, 0
@@ -116,6 +115,7 @@ const PAYLOAD = `
 `;
 
 export const VERIFIED_GET = `-- verified-v2:get
+  local versionsLru = KEYS[8]
   ${CLOCK}${READ_VERSION}${PAYLOAD}
   local id = ARGV[1]
   local version, startedAt, _, versionUntil = readVersion(id)
@@ -263,6 +263,7 @@ export const VERIFIED_PUT = `-- verified-v2:put
     local revision = redis.call('GET', KEYS[10])
     if revision and revision ~= '' and revision ~= ARGV[13] then return 'policy_changed' end
   end
+  local versionsLru = KEYS[9]
   ${CLOCK}${READ_VERSION}${PAYLOAD}${MAINTAIN}
   local id, start, fresh, deadline, version, token, order = unpack(ARGV, 1, 7)
   local maxBytes, maxEntries, maxEntry = tonumber(ARGV[8]), tonumber(ARGV[9]), tonumber(ARGV[10])
@@ -323,6 +324,9 @@ export const VERIFIED_PUT = `-- verified-v2:put
 `;
 
 export const VERIFIED_STATS = `-- verified-v2:stats
+  local revision = redis.call('GET', KEYS[9])
+  if revision and revision ~= ARGV[4] then return 'policy_changed' end
+  local versionsLru = KEYS[8]
   ${CLOCK}${PAYLOAD}${MAINTAIN}
   local maxBytes, maxEntries, maxEntry = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
   local pending = maintain(2 * maxEntries, maxEntry) or trim(maxBytes, maxEntries)

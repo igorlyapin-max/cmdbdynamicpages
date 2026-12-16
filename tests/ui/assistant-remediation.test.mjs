@@ -2529,6 +2529,7 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
   test(`embedded client raw settings and trace filters survive rerender at ${viewport.width}px`, async () => {
     await withClient(viewport, async ({ page, expectRequest, writes }) => {
       await page.locator('#cmdp-assistant-llm-max-tokens').fill('not-a-number');
+      await page.locator('#cmdp-global-prompts summary').click();
       await page.locator('#cmdp-assistant-system-prompt').fill('unsaved prompt\nsecond line');
       await page.locator('#cmdp-assistant-llm-model').fill('unsaved-model');
       await page.locator('#cmdp-assistant-llm-response-format').selectOption('prompt');

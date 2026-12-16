@@ -4,7 +4,8 @@ import test from 'node:test';
 import { prepareReportClassAccess } from '../../scripts/report-class-access.mjs';
 import { areReportSourceVersionsCurrent } from '../../scripts/report-source-redis.mjs';
 import {
-  createVerifiedSourceCache, dependencyMapWithHash, executeExpandRelations, executeSelectCards, verifiedSourceRefsCurrent
+  createVerifiedSourceCache, dependencyMapWithHash, executeExpandRelations, executeSelectCards, pageCacheEvidence,
+  verifiedSourceRefsCurrent
 } from '../../scripts/dev-proxy-server.mjs';
 
 const limits = { maxRows: 10, maxClasses: 10, maxRestCalls: 100, maxRelationsPerCard: 5 };
@@ -176,6 +177,46 @@ test('the consumer TTL is measured from the scan, not from a hit; generation and
 });
 
 const related = { steps: [select, expand], tables: [{ name: 'sites', columns: ['Code'] }] };
+
+test('page evidence separates relation reads from lists and individual related cards', async () => {
+  const { create, reads } = fixture();
+  const viewer = { cacheConfig: { enabled: true } };
+  const evidence = (sources) => pageCacheEvidence({ tableCache: {}, sources }, viewer);
+  const cold = await create(related);
+  assert.equal(evidence(cold.state).sourceStatusByKind, undefined);
+  await cold.select();
+  assert.deepEqual(evidence(cold.state).sourceStatusByKind, { cards: 'miss' });
+
+  const partial = await create(related);
+  await partial.select();
+  const listOnly = evidence(partial.state);
+  await partial.expand();
+  assert.deepEqual(listOnly.sourceStatusByKind, { cards: 'hit' });
+  const page = evidence(partial.state);
+  assert.equal(page.sourceStatus, 'mixed');
+  assert.deepEqual(page.sourceStatusByKind, { cards: 'mixed', relations: 'miss' });
+  assert.deepEqual(reads, { lists: 1, relations: 1, cards: 1 });
+
+  const warm = await create(related);
+  await warm.expand();
+  assert.deepEqual(evidence(warm.state).sourceStatusByKind, { cards: 'hit', relations: 'hit' });
+  assert.deepEqual(pageCacheEvidence({ status: 'hit', sources: warm.state }, viewer),
+    { status: 'hit', sourceStatus: 'not_read' });
+  assert.equal(evidence({ reads: new Set(['hit']) }).sourceStatusByKind, undefined);
+});
+
+test('a bypass affects only the measured source kind', async () => {
+  const { create, data } = fixture();
+  const report = await create(related);
+  data.relations.json.meta.total = 3;
+  await report.expand();
+  assert.deepEqual(report.state.sourceStatusByKind, { relations: 'bypass', cards: 'miss' });
+  const unavailable = await create(related);
+  unavailable.state.unavailable = true;
+  data.relations = response([]);
+  await unavailable.expand();
+  assert.deepEqual(unavailable.state.sourceStatusByKind, { relations: 'bypass' });
+});
 
 test('a reference path preserves the id without sharing unproved nested attributes or labels', async () => {
   const { create, data, reads, store } = fixture();

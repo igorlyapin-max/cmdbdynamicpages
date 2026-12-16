@@ -151,6 +151,7 @@ function generatedDynamicPagesClientScript() {
     'staticSnapshotParamPairs',
     'renderViewLargeExecutionHelpers',
     'DEFAULT_EMPTY_RESULT_TEXT',
+    'SNAPSHOT_MISSING_TEXT',
     'DEFAULT_PERMISSION_DENIED_TEXT',
     'DEFAULT_TEMPLATE_CACHE_TTL_SEC',
     'MAX_TEMPLATE_CACHE_TTL_HOURS',
@@ -179,7 +180,7 @@ function generatedDynamicPagesClientScript() {
     return Number(match[1]);
   });
   return factory(initializeCmdbModelView, createUiRequestDiagnostics, createAssistantDiagnosticsUi, resolveTemplateParameters, coerceReportParameterValue, staticSnapshotParamPairs,
-    bindViewLargeExecutionHelpers(proxySource), 'empty result', 'permission denied', DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS, ...versions, 'assistant system prompt',
+    bindViewLargeExecutionHelpers(proxySource), 'empty result', 'missing snapshot', 'permission denied', DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS, ...versions, 'assistant system prompt',
     'object flow prompt', 'semantic plan prompt', 'diagram semantics prompt', 'diagram binding intent prompt', 'diagram placement prompt',
     'diagram connections prompt', 'diagram critique prompt')();
 }
@@ -1427,7 +1428,7 @@ test('designer blocks template-bound menu sections until a template is selected'
   const canEnterStart = proxySource.indexOf('function canEnterDesignerSection(section)');
   const ensureStart = proxySource.indexOf('function ensureTemplateListOnNewDesignerSession()');
   const menuStart = proxySource.indexOf('function renderDesignerMenu()');
-  const renderSectionStart = proxySource.indexOf('function renderDesignerSection(selected, config, templateRows)');
+  const renderSectionStart = proxySource.indexOf('function renderDesignerSection(');
   const titleStart = proxySource.indexOf('function designerSectionTitle(section)');
   const clickStart = proxySource.indexOf("var sectionLink = event.target.closest('[data-designer-section]')");
   const actionStart = proxySource.indexOf("var target = event.target.closest('[data-action]')");
@@ -2167,7 +2168,7 @@ test('runtime diagram view exposes D2 rendered SVG and source download affordanc
   assert.match(runtimeSource, /initializeDiagramViewports\(app\)/);
   assert.match(loadSource, /runtimeSystemParam\(entry\[0\]\)/);
   assert.match(loadSource, /result\.downloadMode = 'template'/);
-  assert.match(loadSource, /if \(boot\.publicRuntime \|\| currentSnapshotViewer\) \{\s*request\(publicSnapshotRunPath\(templateCode, params, true\)\)/);
+  assert.match(loadSource, /if \(boot\.publicRuntime \|\| currentSnapshotViewer\) \{\s*return request\(publicSnapshotRunPath\(templateCode, params, true\)\)/);
   const authenticatedLoad = loadSource.slice(loadSource.indexOf('request(runtimeRunPath'));
   assert.doesNotMatch(authenticatedLoad, /publicSnapshotRunPath/);
 });

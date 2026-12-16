@@ -161,9 +161,41 @@ test('waits by scan start and reads only the exact selected version', async () =
   }, 'ns', 'key', { retainForMs: 500, expectedVersion: version, startedAfter: boundary }), null);
 });
 
-const verifiedNamespace = 'test:verified-v2';
+const verifiedNamespace = { name: 'test:verified-v2', version: 'v2' };
 const limits = { ...REPORT_CACHE_LIMITS, maxSourceMiB: 16, maxEntries: 100, maxEntryMiB: 1 };
 const MiB = 1024 * 1024;
+
+test('a configured :verified-v2 suffix cannot switch ordinary sources, leases or snapshot checks to v2', async () => {
+  const prefix = 'demo:verified-v2';
+  const namespace = { name: prefix, version: 'v1' };
+  const refs = [['key', randomUUID()]];
+  const calls = [];
+  const command = async (args) => { calls.push(args); return 'stored'; };
+  assert.equal(await putReportSource(command, namespace, 'key', makeEntry(100), 300), 'stored');
+  assert.equal(await putReportSource(command, prefix, 'key', makeEntry(100), 300), 'stored');
+  assert.deepEqual(calls[1], calls[0]);
+  const [, script, count, hash, id, , , payload] = calls[0];
+  assert.equal(count, 1);
+  assert.match(hash, /^demo:verified-v2:source-v1:\{[a-f0-9]{64}\}$/);
+  assert.doesNotMatch(script, /verified-v2:put/);
+  assert.deepEqual(await getReportSource(async (args) => {
+    assert.deepEqual(args.slice(2), [1, hash, id]);
+    return payload;
+  }, namespace, 'key'), { ...makeEntry(100), expiresAt: 300 });
+  assert.deepEqual(reportSourceVersionCheckArgs(prefix, refs), { hash, args: [id, refs[0][1]] });
+  assert.equal(await areReportSourceVersionsCurrent(async (args) => {
+    assert.deepEqual(args.slice(2), [1, hash, id, refs[0][1]]);
+    return 1;
+  }, prefix, refs), true);
+  assert.equal(await takeReportSourceLease(async (args) => {
+    assert.equal(args[1], hash + ':lease:' + id);
+    return 'OK';
+  }, namespace, 'key', 'owner', 500), true);
+  assert.throws(() => reportSourceVersionCheckArgs(namespace, Array(1025).fill(refs[0])), /at most 1024/);
+  assert.throws(() => reportSourceVersionCheckArgs({ name: prefix, version: 'v3' }, refs), /version/);
+  await assert.rejects(getVerifiedCacheHour(command, prefix), /verified-v2/);
+  assert.equal(calls.length, 2);
+});
 
 test('verified-v2: binds the payload to its UUID and propagates extended freshness only up to versionUntil', async () => {
   const version = randomUUID();
@@ -265,19 +297,37 @@ test('verified-v2: records result counters separately and finishes bounded quota
   const command = async (args) => { calls.push(args); return replies.shift(); };
   assert.equal(await countVerifiedResult(command, verifiedNamespace, true), 1);
   assert.equal(await countVerifiedResult(command, verifiedNamespace, false), 2);
-  assert.deepEqual(await getVerifiedCacheStats(command, verifiedNamespace, limits), {
+  const fence = { policyKey: 'policy', policyRevision: 'first' };
+  assert.deepEqual(await getVerifiedCacheStats(command, verifiedNamespace, limits, fence), {
     bytes: 512, entries: 1, versions: 3, evictions: 4, writeFailures: 5, hits: 6, misses: 7, resultHits: 1, resultMisses: 2
   });
   assert.deepEqual(calls[2], calls[3]);
-  assert.deepEqual(calls[2].slice(-3), [16 * MiB, 100, MiB]);
-  const statsKey = calls[2].at(-5);
+  assert.equal(calls[2][2], 9);
+  assert.deepEqual(calls[2].slice(-6), [calls[2][3] + ':version-lru', 'policy', 16 * MiB, 100, MiB, 'first']);
+  const statsKey = calls[2].at(-7);
   assert.match(statsKey, /:stats$/);
   assert.deepEqual(calls[0].slice(2), [1, statsKey, 'resultHits']);
   assert.deepEqual(calls[1].slice(2), [1, statsKey, 'resultMisses']);
   await assert.rejects(countVerifiedResult(command, verifiedNamespace, 1), /Invalid verified/);
-  await assert.rejects(getVerifiedCacheStats(command, 'test', limits), /verified-v2/);
-  await assert.rejects(getVerifiedCacheStats(async () => [0, 'invalid'], verifiedNamespace, limits), /Invalid Redis/);
+  await assert.rejects(getVerifiedCacheStats(command, 'test', limits, fence), /verified-v2/);
+  await assert.rejects(getVerifiedCacheStats(async () => [0, 'invalid'], verifiedNamespace, limits, fence), /Invalid Redis/);
   assert.equal(calls.length, 4);
+});
+
+test('verified-v2: stats stop at policy_changed and never request an unfenced maintenance pass', async () => {
+  const fence = { policyKey: 'policy', policyRevision: 'first' };
+  const calls = [];
+  const command = async (args) => {
+    calls.push([...args]);
+    return calls.length === 1 ? 'more' : 'policy_changed';
+  };
+  for (const invalid of [undefined, { ...fence, policyKey: '' }, { ...fence, policyRevision: '' }]) {
+    await assert.rejects(getVerifiedCacheStats(command, verifiedNamespace, limits, invalid), /policy fence/);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(await getVerifiedCacheStats(command, verifiedNamespace, limits, fence), 'policy_changed');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], calls[1]);
 });
 
 test('verified hour rolls by Redis minute, deduplicates scan pages and ranks 20 templates across roots', async () => {
@@ -345,10 +395,32 @@ function redisCli(args, target = container) {
   });
 }
 
+const testVerifiedNamespace = () => ({ name: 'test-report-' + randomUUID() + ':verified-v2', version: 'v2' });
+const testFence = (hash) => ({ policyKey: hash + ':policy', policyRevision: 'first' });
+
+test('real Redis: ordinary v1 and verified v2 isolate the same source under an identical :verified-v2 name', {
+  skip: !container, timeout: 30_000
+}, async (t) => {
+  const verified = testVerifiedNamespace();
+  const ordinary = { name: verified.name, version: 'v1' };
+  const { hash } = reportSourceVersionCheckArgs(verified, []);
+  const { hash: plainHash } = reportSourceVersionCheckArgs(ordinary, []);
+  assert.equal(plainHash, hash.replace(':source-v2:', ':source-v1:'));
+  t.after(() => redisCli(['DEL', plainHash, ...verifiedKeys(hash)]));
+  const now = Date.now();
+  const until = now + 60_000;
+  assert.equal(await putReportSource(redisCli, ordinary, 'same', makeEntry(now, 'ordinary'), until), 'stored');
+  assert.equal(await getReportSource(redisCli, verified, 'same'), null);
+  assert.equal(await putReportSource(redisCli, verified, 'same', makeEntry(now, 'verified'), until,
+    { limits, versionUntil: until }), 'stored');
+  assert.deepEqual((await getReportSource(redisCli, ordinary, 'same')).rows, ['ordinary']);
+  assert.deepEqual((await getReportSource(redisCli, verified, 'same')).rows, ['verified']);
+});
+
 test('real Redis: verified-v2 evicts payloads independently of versions and extends only matching data', {
   skip: !container, timeout: 60_000
 }, async (t) => {
-  const namespace = 'test-report-' + randomUUID() + ':verified-v2';
+  const namespace = testVerifiedNamespace();
   const versions = [randomUUID(), randomUUID(), randomUUID()];
   const refs = versions.map((version, index) => ['row' + index, version]);
   const { hash, args: [id] } = reportSourceVersionCheckArgs(namespace, refs);
@@ -379,7 +451,7 @@ test('real Redis: verified-v2 evicts payloads independently of versions and exte
   assert.equal(await getReportSource(redisCli, namespace, 'row0', { expectedVersion: versions[0] }), null);
   await countVerifiedResult(redisCli, namespace, true);
   await countVerifiedResult(redisCli, namespace, false);
-  assert.deepEqual(await getVerifiedCacheStats(redisCli, namespace, limits), {
+  assert.deepEqual(await getVerifiedCacheStats(redisCli, namespace, limits, testFence(hash)), {
     bytes: 0, entries: 0, versions: 3, evictions: 3, writeFailures: 0, hits: 2, misses: 2, resultHits: 1, resultMisses: 1
   });
   const counts = await getVerifiedCacheHour(redisCli, namespace);
@@ -409,7 +481,7 @@ test('real Redis: verified-v2 evicts payloads independently of versions and exte
 test('real Redis: verified-v2 backfills cold versions, touches only complete L2 hits and removes the victim body', {
   skip: !container, timeout: 30_000
 }, async (t) => {
-  const namespace = 'test-report-' + randomUUID() + ':verified-v2';
+  const namespace = testVerifiedNamespace();
   const refs = ['hot', 'cold'].map((key) => [key, randomUUID()]);
   const { hash, args: [hot, , cold] } = reportSourceVersionCheckArgs(namespace, refs);
   const lru = hash + ':version-lru';
@@ -433,7 +505,7 @@ test('real Redis: verified-v2 backfills cold versions, touches only complete L2 
   assert.equal(await putReportSource(redisCli, namespace, 'during-migration', makeEntry(Date.now()), deadline - 1000,
     { version: randomUUID(), versionUntil: deadline, limits: { ...limits, maxEntries: 1000 } }), 'stored');
   assert.equal(await redisCli(['ZCARD', lru]), 514);
-  const stats = await getVerifiedCacheStats(redisCli, namespace, limits);
+  const stats = await getVerifiedCacheStats(redisCli, namespace, limits, testFence(hash));
   assert.equal(stats.versions, 200);
   assert.equal(await redisCli(['ZCARD', lru]), 200);
   assert.deepEqual(await redisCli(['HPEXPIRETIME', hash, 'FIELDS', 1, hot]), [deadline]);
@@ -447,13 +519,59 @@ test('real Redis: verified-v2 backfills cold versions, touches only complete L2 
   assert.equal(await getReportSourceVersion(redisCli, namespace, 'cold'), null);
   assert.equal(await redisCli(['HEXISTS', hash + ':payload', cold]), 0);
   assert.equal(await areReportSourceVersionsCurrent(redisCli, namespace, [refs[0]]), true);
-  assert.equal((await getVerifiedCacheStats(redisCli, namespace, limits)).versions, 200);
+  assert.equal((await getVerifiedCacheStats(redisCli, namespace, limits, testFence(hash))).versions, 200);
+});
+
+test('real Redis: verified-v2 stats fence every eviction batch, including the first after policy creation', {
+  skip: !container, timeout: 30_000
+}, async (t) => {
+  const namespace = testVerifiedNamespace();
+  const { hash } = reportSourceVersionCheckArgs(namespace, []);
+  const fence = testFence(hash);
+  t.after(() => redisCli(['DEL', ...verifiedKeys(hash), fence.policyKey]));
+  await redisCli(['EVAL', `
+    for i = 1, 614 do
+      redis.call('HSET', KEYS[1], i, 'x')
+      redis.call('ZADD', KEYS[2], i, i)
+      redis.call('ZADD', KEYS[3], ARGV[1], i)
+      redis.call('ZADD', KEYS[4], 1, i)
+    end
+    return redis.call('HSET', KEYS[1], 'bytes', 614)`, 4,
+    ...['payload', 'lru', 'expires', 'sizes'].map((suffix) => hash + ':' + suffix), Date.now() + 120_000]);
+
+  const initial = await getVerifiedCacheStats(redisCli, namespace, { ...limits, maxEntries: 613 }, fence);
+  assert.equal(initial.entries, 613);
+  assert.equal(initial.evictions, 1);
+  assert.equal(await redisCli(['GET', fence.policyKey]), null);
+  for (const revision of ['', 'second']) {
+    await redisCli(['SET', fence.policyKey, revision]);
+    assert.equal(await getVerifiedCacheStats(redisCli, namespace, limits, fence), 'policy_changed');
+    assert.equal(await redisCli(['ZCARD', hash + ':sizes']), 613);
+  }
+
+  await redisCli(['SET', fence.policyKey, 'first']);
+  const replies = [];
+  const interrupt = async (args) => {
+    const reply = await redisCli(args);
+    replies.push(reply);
+    if (reply === 'more') await redisCli(['SET', fence.policyKey, 'second']);
+    return reply;
+  };
+  assert.equal(await getVerifiedCacheStats(interrupt, namespace, limits, fence), 'policy_changed');
+  assert.deepEqual(replies, ['more', 'policy_changed']);
+  assert.equal(await redisCli(['ZCARD', hash + ':sizes']), 101);
+  assert.equal(await redisCli(['HEXISTS', hash + ':payload', 514]), 1);
+  assert.equal(await redisCli(['GET', fence.policyKey]), 'second');
+  const resumed = await getVerifiedCacheStats(redisCli, namespace, limits, { ...fence, policyRevision: 'second' });
+  assert.equal(resumed.entries, 100);
+  assert.equal(resumed.evictions, 514);
+  assert.equal(await redisCli(['HEXISTS', hash + ':payload', 514]), 0);
 });
 
 test('real Redis: verified-v2 rechecks policy and lease between oversized sweeps before trimming live bodies', {
   skip: !container, timeout: 30_000
 }, async (t) => {
-  const namespace = 'test-report-' + randomUUID() + ':verified-v2';
+  const namespace = testVerifiedNamespace();
   const version = randomUUID();
   const { hash, args: [id] } = reportSourceVersionCheckArgs(namespace, [['live', version]]);
   const policyKey = hash + ':policy';
@@ -489,13 +607,13 @@ test('real Redis: verified-v2 rechecks policy and lease between oversized sweeps
   assert.equal((await getReportSource(redisCli, namespace, 'live')).version, version);
   assert.equal(await putReportSource(redisCli, namespace, 'new', makeEntry(start), deadline, retention), 'stored');
   assert.equal((await getReportSource(redisCli, namespace, 'live')).version, version);
-  assert.equal((await getVerifiedCacheStats(redisCli, namespace, limits)).entries, 2);
+  assert.equal((await getVerifiedCacheStats(redisCli, namespace, limits, retention)).entries, 2);
 });
 
 test('real Redis: verified-v2 reclaims multiple batches of expired indexes before a live LRU source', {
   skip: !container, timeout: 30_000
 }, async (t) => {
-  const namespace = 'test-report-' + randomUUID() + ':verified-v2';
+  const namespace = testVerifiedNamespace();
   const version = randomUUID();
   const { hash } = reportSourceVersionCheckArgs(namespace, [['first', version]]);
   const keys = ['payload', 'lru', 'expires', 'sizes'].map((suffix) => hash + ':' + suffix);
@@ -512,7 +630,7 @@ test('real Redis: verified-v2 reclaims multiple batches of expired indexes befor
       redis.call('ZADD', KEYS[4], 1, i)
     end
     return redis.call('HINCRBY', KEYS[1], 'bytes', 1025)`, 4, ...keys, start]);
-  const stats = await getVerifiedCacheStats(redisCli, namespace, limits);
+  const stats = await getVerifiedCacheStats(redisCli, namespace, limits, testFence(hash));
   assert.equal(stats.entries, 1);
   assert.equal(stats.evictions, 0);
   assert.equal((await getVerifiedCacheHour(redisCli, namespace)).expired, 1024);
@@ -522,7 +640,7 @@ test('real Redis: verified-v2 reclaims multiple batches of expired indexes befor
 test('real Redis: verified-v2 tracks the last TTL expiry, counts refresh separately and tolerates unavailable metrics', {
   skip: !container, timeout: 30_000
 }, async (t) => {
-  const namespace = 'test-report-' + randomUUID() + ':verified-v2';
+  const namespace = testVerifiedNamespace();
   const { hash } = reportSourceVersionCheckArgs(namespace, [['one', randomUUID()]]);
   const stats = hash + ':stats';
   t.after(() => redisCli(['DEL', hash, stats, ...['payload', 'lru', 'sizes', 'expires', 'version-expiry', 'version-lru']
@@ -537,7 +655,7 @@ test('real Redis: verified-v2 tracks the last TTL expiry, counts refresh separat
   await countVerifiedResult(redisCli, namespace, false, { ...detail, bytes: 100, refresh: true });
   await countVerifiedResult(redisCli, namespace, true, detail);
   await delay(Math.max(0, until - Date.now() + 20));
-  assert.equal((await getVerifiedCacheStats(redisCli, namespace, limits)).entries, 0);
+  assert.equal((await getVerifiedCacheStats(redisCli, namespace, limits, testFence(hash))).entries, 0);
   const hour = await getVerifiedCacheHour(redisCli, namespace);
   assert.equal(hour.evictions, 0);
   assert.equal(hour.expired, 1);

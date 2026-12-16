@@ -57,6 +57,8 @@ async function fixture(t, options = {}) {
         else if (op === 'MGET' && args.length === 2 && args[0].includes(':cache-policy-v3:') &&
           args[1].includes(':cache-policy-revision:')) result = args.map(read);
         else if (op === 'MGET' && args.every((key) => key.includes(':model-catalog:v3:'))) result = args.map(read);
+        else if (op === 'MGET' && args[0].includes(':snapshot-state:') &&
+          args.slice(1).every((key) => key.includes(':snapshot:'))) result = args.map(read);
         else if (op === 'INCR' && args[0].includes(':model-catalog:v3:')) {
           result = Number(read(args[0]) || 0) + 1;
           strings.set(args[0], { value: String(result), until: Infinity });
@@ -171,6 +173,7 @@ async function fixture(t, options = {}) {
     const path = new URL(req.url, 'http://mock').pathname;
     const configPath = /\/(Cst|Trace)_QueryToolConfig\/cards(\/1)?$/.exec(path);
     if (path.endsWith('/sessions/current')) {
+      await options.sessionReadWait?.(auth);
       status = auth === 'expired-test-session' || options.sessionExpired?.(auth) ? 401 : 200;
       data = { username: 'test', rolePrivileges: { admin_classes_modify: auth !== 'reader-test-session' } };
     } else if (configPath) {
@@ -226,7 +229,7 @@ async function fixture(t, options = {}) {
     CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: options.classAccess ? '1' : '0',
     CMDBDYNAMIC_REDIS_URL: `redis://127.0.0.1:${redisPort}`, CMDBDYNAMIC_REDIS_KEY_PREFIX: `diag-test-${port}`,
     CMDP_INPUT_MAX_COLLECTION_ITEMS: '5000', CMDP_INPUT_MAX_TOTAL_ITEMS: '50000',
-    CMDBDYNAMICPAGES_CSRF_SECRET: 'diagnostic-test-csrf-secret', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'warn',
+    CMDBDYNAMICPAGES_CSRF_SECRET: 'diagnostic-test-csrf-secret', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'warn', CMDP_LOG_FORMAT: 'json',
     LITELLM_API_KEY: 'diagnostic-test-key', LITELLM_BASE_URL: `http://127.0.0.1:${llmPort}`,
     CMDP_LITELLM_ALLOWED_BASE_URLS: `http://127.0.0.1:${llmPort}`
   }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -252,7 +255,7 @@ async function fixture(t, options = {}) {
       ...(rawBody !== undefined ? { body: rawBody } : body === undefined ? {} : { body: JSON.stringify(body) }), signal });
     return { status: response.status, headers: response.headers, json: await response.json() };
   }
-  return { request, outgoing, writes, runtime, configCards, configWrites, logs: () => logs, unavailable: () => { unavailable = true; },
+  return { origin, request, outgoing, writes, runtime, configCards, configWrites, logs: () => logs, unavailable: () => { unavailable = true; },
     hangDiagnostics: () => { hanging = true; }, releaseDiagnostics: () => { hanging = false; for (const socket of heldSockets) socket.destroy(); heldSockets.clear(); } };
 }
 
@@ -609,6 +612,261 @@ test('page capture distinguishes a disabled endpoint from a denied domain withou
   }
 });
 
+function keyedReportSpec(cardCode, parameter) {
+  return {
+    version: 1, params: { chosen: { type: 'string', default: cardCode }, note: { type: 'string', default: parameter } },
+    steps: [{ type: 'selectCards', className: 'Asset', as: 'assets',
+      filters: [{ path: 'Code', op: 'equals', valueParam: 'chosen' }] }],
+    result: { tables: [{ name: 'assets', columns: ['Code'], presentation: { largeTable: {
+      mode: 'key', groupKeys: ['Code'], selector: { kind: 'class', source: 'Asset', idField: 'Code', labelField: 'Description', matchField: 'Code', parameter: 'chosen' }
+    } } }] }
+  };
+}
+
+async function openViewer(f, root, templateCode, session, requestId) {
+  const supplied = randomUUID();
+  const response = await fetch(f.origin + '/cmdbuild/dynamicpages/ui/run/' + templateCode + '?root=' + root + '&note=PrivateOpenNote', {
+    headers: { 'X-CMDP-Open-ID': supplied, ...(requestId ? { 'X-Request-ID': requestId } : {}),
+      ...(session ? { cookie: 'CMDBuild-Authorization=' + session } : {}) }
+  });
+  assert.equal(response.status, 200);
+  const { openId, openRoute } = JSON.parse((await response.text()).match(/window\.CMDP_BOOT=(.*?);<\/script>/)[1]);
+  assert.match(openId, /^[a-f0-9-]{36}$/);
+  assert.notEqual(openId, supplied);
+  assert.equal(openRoute, session ? 'session' : 'anonymous');
+  if (requestId) assert.equal(response.headers.get('x-request-id'), requestId);
+  return { openId, httpRequestId: response.headers.get('x-cmdp-report-request-id') || response.headers.get('x-request-id') };
+}
+
+test('report open capture links authenticated shell, run, options, rows and dependents without refresh or payloads', async (t) => {
+  const root = 'Trace_QueryTool', code = 'OpenDiagnostics', session = 'reader-test-session';
+  const f = await fixture(t, {
+    templates: [{ _id: 1, Code: code, Active: true, SpecJson: JSON.stringify(keyedReportSpec('PrivateOpenCode', 'PrivateOpenNote')) }],
+    assetCards: [{ _id: 91825641, Code: 'PrivateOpenCode', Description: 'PrivateOpenDescription' }],
+    assetAttributes: ['Code', 'Description'].map((name) => ({ name, type: 'string', active: true, _can_read: true }))
+  });
+  const list = async (id) => (await f.request('/assistant/diagnostics/traces?root=' + root + '&requestId=' + id)).json.traces;
+  const off = await openViewer(f, root, code, session);
+  for (const mode of ['Basic', 'Verbose']) {
+    assert.equal((await f.request('/assistant/diagnostics/capture?root=' + root, {
+      method: 'POST', body: { mode, confirmed: true, durationSec: 60 }
+    })).status, 200);
+    const clientId = mode === 'Verbose' ? 'request-42' : undefined;
+    const { openId, httpRequestId } = await openViewer(f, root, code, session, clientId);
+    const ids = { shell: httpRequestId };
+    const load = async (phase, args = {}) => {
+      const path = phase === 'run' || phase === 'dependents' ? 'run' : 'table-page';
+      const query = new URLSearchParams({ root, cmdpTableShell: '1', note: 'PrivateOpenNote' });
+      if (phase !== 'run') query.set('cmdpTable', JSON.stringify({ op: phase, table: 'assets', ...args }));
+      const reply = await f.request('/templates/' + code + '/' + path + '?' + query, {
+        session, headers: { 'X-CMDP-Open-ID': openId, 'X-Request-ID': clientId || randomUUID() }
+      });
+      assert.equal(reply.status, 200, JSON.stringify(reply.json));
+      assert.equal(reply.headers.get('x-cmdp-refresh-captured'), null);
+      if (clientId) assert.equal(reply.headers.get('x-request-id'), clientId);
+      ids[phase] = reply.headers.get('x-cmdp-report-request-id') || reply.headers.get('x-request-id');
+      return reply.json;
+    };
+    await load('run');
+    const options = await load('options');
+    const page = await load('rows', { key: options.items[0].key });
+    assert.equal(page.table.rows[0].Code, 'PrivateOpenCode');
+    await load('dependents', { changed: ['assets'], selections: [] });
+    for (const id of Object.values(ids)) assert.match(id, /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/);
+    assert.equal(new Set([openId, ...Object.values(ids)]).size, 6);
+    let records;
+    await waitUntil(async () => (records = await list(openId)).length >= 5, 'Opening stages were not captured');
+    assert.deepEqual(records.map(({ action }) => action).sort(), Object.keys(ids).map((stage) => 'report-open.' + stage).sort());
+    for (const record of records) {
+      const { trace } = (await f.request('/assistant/diagnostics/traces/' + record.id + '/export?root=' + root)).json;
+      assert.equal(trace.requestId, openId);
+      assert.equal(trace.mode, mode);
+      assert.equal(trace.templateCode, code);
+      const [{ metadata, request, response }] = trace.spans;
+      assert.equal(trace.action, 'report-open.' + metadata.phase);
+      assert.equal(metadata.httpRequestId, ids[metadata.phase]);
+      assert.equal(metadata.outcome, 'completed');
+      assert.equal(request, undefined);
+      assert.equal(response, undefined);
+      if (metadata.phase === 'shell') {
+        assert.equal(metadata.route, 'session');
+        assert.equal(trace.status, 'completed');
+        assert.equal(trace.statusCode, 200);
+        assert.equal(trace.spans[0].statusCode, 200);
+        assert.equal(metadata.statusCode, 200);
+        assert.ok(trace.spans[0].durationMs >= 0);
+      }
+      if (metadata.phase === 'run') assert.equal(metadata.tableViewKind, 'dynamic');
+      if (metadata.phase === 'rows') assert.equal(Boolean(metadata.execution), mode === 'Verbose');
+    }
+    assert.deepEqual(await list(ids.rows), []);
+    assert.deepEqual(await list(off.openId), []);
+    assert.doesNotMatch(JSON.stringify(f.writes), /PrivateOpen|91825641|reader-test-session|request-42/);
+  }
+});
+
+test('report open capture records an interrupted shell only after the session is validated', async (t) => {
+  const root = 'Trace_QueryTool', session = 'reader-test-session', id = randomUUID();
+  let release, aborted, reading = false;
+  const paused = new Promise((resolve) => { release = resolve; });
+  const f = await fixture(t, { sessionReadWait: (auth) => {
+    if (auth === session) { reading = true; return paused; }
+  } });
+  assert.equal((await f.request('/assistant/diagnostics/capture?root=' + root, {
+    method: 'POST', body: { mode: 'Basic', confirmed: true, durationSec: 60 }
+  })).status, 200);
+  const list = async () => (await f.request('/assistant/diagnostics/traces?root=' + root)).json.traces;
+  const url = f.origin + '/cmdbuild/dynamicpages/ui/run/Interrupted?root=' + root;
+  const expired = await fetch(url, { headers: { cookie: 'CMDBuild-Authorization=expired-test-session' } });
+  assert.equal(expired.status, 401);
+  const client = new AbortController();
+  const pending = fetch(url, { signal: client.signal, headers: { cookie: 'CMDBuild-Authorization=' + session, 'X-Request-ID': id } });
+  try {
+    await waitUntil(() => reading, 'Session read not started');
+    client.abort();
+    await assert.rejects(pending, { name: 'AbortError' });
+    await waitUntil(() => {
+      aborted = f.logs().split('\n').find((line) => line.includes('http.request.aborted') && line.includes(id));
+      return Boolean(aborted);
+    }, 'Shell connection was not closed');
+    assert.deepEqual(await list(), []);
+  } finally { release(); }
+  let entries;
+  await waitUntil(async () => (entries = await list()).length, 'Missing interrupted shell');
+  assert.equal(entries.length, 1);
+  const { trace } = (await f.request('/assistant/diagnostics/traces/' + entries[0].id + '/export?root=' + root)).json;
+  assert.equal(trace.action, 'report-open.shell');
+  assert.equal(trace.status, 'error');
+  assert.equal(trace.statusCode, null);
+  assert.equal(trace.refreshOutcome, 'response_not_sent');
+  const [span] = trace.spans;
+  assert.equal(span.metadata.httpRequestId, id);
+  assert.equal(span.metadata.statusCode, null);
+  assert.equal(span.metadata.outcome, 'response_not_sent');
+  assert.equal(span.durationMs, JSON.parse(aborted).durationMs);
+  assert.equal(Date.parse(trace.finishedAt) - Date.parse(trace.startedAt), span.durationMs);
+  assert.doesNotMatch(JSON.stringify(f.writes), /reader-test-session|expired-test-session/);
+});
+
+test('report open capture retains plan issues across prepared pages with names only in Verbose', async (t) => {
+  const root = 'Trace_QueryTool', session = 'reader-test-session';
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' },
+    steps: [{ type: 'selectCards', className: 'Asset', as: 'assets', extraSetting: 'PrivatePlanValue' }],
+    result: { tables: [{ name: 'assets', columns: ['Code'], presentation: { largeTable: { mode: 'all' } } }] } };
+  const f = await fixture(t, { classAccess: true, templates: [{ _id: 1, Code: 'Plan', Active: true, SpecJson: JSON.stringify(spec) }],
+    assetCards: [{ _id: 7, Code: 'PrivatePlanCard' }] });
+  for (const mode of ['Basic', 'Verbose']) {
+    assert.equal((await f.request('/assistant/diagnostics/capture?root=' + root, {
+      method: 'POST', body: { mode, confirmed: true, durationSec: 60 }
+    })).status, 200);
+    const { openId } = await openViewer(f, root, 'Plan', session);
+    let viewId;
+    for (const status of ['bypass', 'view']) {
+      const query = new URLSearchParams({ root, cmdpTable: JSON.stringify({ op: 'rows', table: 'assets', viewId }) });
+      const reply = await f.request('/templates/Plan/table-page?' + query, { session, headers: { 'X-CMDP-Open-ID': openId } });
+      assert.equal(reply.status, 200, JSON.stringify(reply.json));
+      assert.equal(reply.json.pageCache.status, status);
+      assert.equal(reply.json.pageCache.accessIssue.kind, 'plan');
+      viewId = reply.json.viewId;
+    }
+    let pages;
+    await waitUntil(async () => {
+      const list = await f.request('/assistant/diagnostics/traces?root=' + root + '&requestId=' + openId);
+      pages = list.json.traces.filter(({ action }) => action === 'report-open.rows');
+      return pages.length === 2;
+    }, 'Missing prepared page capture');
+    for (const page of pages) {
+      const { trace } = (await f.request('/assistant/diagnostics/traces/' + page.id + '/export?root=' + root)).json;
+      const { classAccess, pageCache } = trace.spans[0].metadata;
+      assert.equal(pageCache.accessIssue, undefined);
+      assert.equal(classAccess.reason, 'unsupported_plan');
+      assert.deepEqual(classAccess.accessIssue, { kind: 'plan', issue: 'unknown_setting',
+        ...(mode === 'Verbose' ? { mode: 'permissionOnly', setting: 'extraSetting', stepIndex: 0, stepAlias: 'assets', stepType: 'selectCards' } : {}) });
+      assert.doesNotMatch(JSON.stringify(trace), /PrivatePlan|reader-test-session/);
+    }
+  }
+});
+
+test('unbound viewer IDs retain standalone evidence only for authenticated API requests', async (t) => {
+  const root = 'Trace_QueryTool', other = 'Cst_QueryTool', session = 'reader-test-session';
+  const spec = { version: 1, cache: { scopeMode: 'visibilityHash' },
+    steps: [{ type: 'selectCards', className: 'Asset', as: 'items' }], result: { tables: [{ name: 'items', columns: ['ModelName'] }] } };
+  const f = await fixture(t, { classAccess: true,
+    templates: [{ _id: 1, Code: 'Regular', Active: true, SpecJson: JSON.stringify(spec) }],
+    assetAttributes: [{ name: 'ModelName', active: true, type: 'string' }] });
+  for (const scope of [root, other]) {
+    assert.equal((await f.request('/assistant/diagnostics/capture?root=' + scope, {
+      method: 'POST', body: { mode: 'Basic', confirmed: true, durationSec: 60 }
+    })).status, 200);
+  }
+  const list = async (id, scope = root) => (await f.request('/assistant/diagnostics/traces?root=' + scope + '&requestId=' + id)).json.traces;
+  const anonymous = await openViewer(f, root, 'Regular');
+  const { openId } = await openViewer(f, root, 'Regular', session);
+  const probe = (id, scope = root, user = session, template = 'Regular', page = false) => {
+    const query = new URLSearchParams({ root: scope, json: '1' });
+    if (page) query.set('cmdpTable', JSON.stringify({ op: 'rows', table: 'PrivateMissingTable' }));
+    return f.request('/templates/' + template + (page ? '/table-page?' : '/run?') + query, {
+      session: user, headers: { 'X-CMDP-Open-ID': id }
+    });
+  };
+  const run = await probe(anonymous.openId);
+  assert.equal(run.status, 200);
+  const rejected = await probe(anonymous.openId, root, session, 'Regular', true);
+  assert.equal(rejected.status, 404);
+  await probe(openId, root, 'admin-test-session');
+  await probe(openId, other);
+  await probe(openId, root, session, 'Different', true);
+  assert.equal((await probe(openId, root, 'expired-test-session')).status, 401);
+  const unauthenticated = await probe(openId, root, '');
+  for (const [reply, action] of [[run, 'report-cache.access'], [rejected, 'report-page.rows']]) {
+    let entry;
+    await waitUntil(async () => ([entry] = await list(reply.headers.get('x-request-id'))).length, 'Missing standalone ' + action);
+    assert.equal(entry.action, action);
+  }
+  assert.deepEqual(await list(anonymous.openId), []);
+  assert.deepEqual(await list(unauthenticated.headers.get('x-request-id')), []);
+  assert.deepEqual((await list(openId)).map(({ action }) => action), ['report-open.shell']);
+  assert.deepEqual(await list(openId, other), []);
+});
+
+test('unbound run failures without cache evidence are recorded by HTTP ID only for validated API sessions', async (t) => {
+  const f = await fixture(t);
+  const root = 'Trace_QueryTool', code = 'MissingReport';
+  const list = async (id) => (await f.request('/assistant/diagnostics/traces?root=' + root + '&requestId=' + id)).json.traces;
+  for (const mode of ['Basic', 'Verbose']) {
+    assert.equal((await f.request('/assistant/diagnostics/capture?root=' + root, {
+      method: 'POST', body: { mode, confirmed: true, durationSec: 60 }
+    })).status, 200);
+    const { openId } = await openViewer(f, root, code);
+    const run = (session, headers = {}) => f.request('/templates/' + code + '/run?root=' + root + '&note=PrivateOpenNote', {
+      session, headers
+    });
+    const headers = { 'X-CMDP-Open-ID': openId, 'X-Request-ID': 'request-42' };
+    const expired = await run('expired-test-session', headers);
+    assert.equal(expired.status, 401);
+    for (const reply of [await run('reader-test-session'), await run('reader-test-session', headers)]) {
+      assert.equal(reply.status, 404);
+      const id = reply.headers.get('x-cmdp-report-request-id') || reply.headers.get('x-request-id');
+      let summary;
+      await waitUntil(async () => ([summary] = await list(id)).length, 'Missing standalone run failure');
+      const { trace } = (await f.request('/assistant/diagnostics/traces/' + summary.id + '/export?root=' + root)).json;
+      assert.equal(trace.action, 'report-cache.access');
+      assert.equal(trace.requestId, id);
+      assert.equal(trace.status, 'error');
+      assert.equal(trace.statusCode, 404);
+      const [{ metadata }] = trace.spans;
+      assert.equal(metadata.httpRequestId, id);
+      assert.equal(metadata.outcome, 'rejected');
+      assert.equal(metadata.resultCache, undefined);
+      assert.equal(metadata.cacheDecisions, undefined);
+    }
+    assert.deepEqual(await list(openId), []);
+    assert.equal(expired.headers.get('x-request-id'), 'request-42');
+    assert.deepEqual(await list(expired.headers.get('x-cmdp-report-request-id')), []);
+    assert.doesNotMatch(JSON.stringify(f.writes), /request-42|PrivateOpenNote|test-session|Template not found/);
+  }
+});
+
 test('report refresh capture groups only admitted server requests and the browser receipt by refresh ID', async (t) => {
   const root = 'Trace_QueryTool';
   const otherRoot = 'Cst_QueryTool';
@@ -620,14 +878,7 @@ test('report refresh capture groups only admitted server requests and the browse
   const forbidden = 'PrivateRefreshReceiptBody';
   let sessionExpired = false;
   let sourceUnavailable = false;
-  const spec = {
-    version: 1, params: { chosen: { type: 'string', default: cardCode }, note: { type: 'string', default: parameter } },
-    steps: [{ type: 'selectCards', className: 'Asset', as: 'assets',
-      filters: [{ path: 'Code', op: 'equals', valueParam: 'chosen' }] }],
-    result: { tables: [{ name: 'assets', columns: ['Code'], presentation: { largeTable: {
-      mode: 'key', groupKeys: ['Code'], selector: { kind: 'class', source: 'Asset', idField: 'Code', labelField: 'Description', matchField: 'Code', parameter: 'chosen' }
-    } } }] }
-  };
+  const spec = keyedReportSpec(cardCode, parameter);
   const f = await fixture(t, {
     sourceUnavailable: () => sourceUnavailable,
     sessionExpired: (auth) => sessionExpired && auth === browserSession,

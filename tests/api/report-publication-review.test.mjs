@@ -336,13 +336,16 @@ async function redisFixture(t) {
             values.set(state, generation);
             return generation;
           }
-          if (count === 5) {
-            assert.match(key, /redis\.call\('GET', KEYS\[5\]\) ~= ARGV\[8\] then return 0/);
-            if (values.get(args[5]) !== argv[7]) return 0;
+          if (count === 6) {
+            assert.match(key, /redis\.call\('GET', KEYS\[6\]\) ~= ARGV\[9\] then return 0/);
+            if (values.get(args[6]) !== argv[8]) return 0;
           }
-          assert.ok(count === 4 || count === 5);
+          assert.ok(count === 5 || count === 6);
+          assert.match(args[5], /:cache-policy-revision:/);
+          assert.match(key, /revision ~= ARGV\[8\] then return -1/);
           assert.match(key, /GET[\s\S]*return 0[\s\S]*SADD[\s\S]*SET/);
           if (values.get(state) !== argv[0]) return 0;
+          if (values.has(args[5]) && values.get(args[5]) !== argv[7]) return -1;
           if (argv[5] === '1') {
             if (!values.has(value)) return 0;
           } else {
@@ -4785,6 +4788,119 @@ test('verified LRU eviction between two steps does not invalidate the running re
   assert.equal(lists, initial);
 });
 
+test('class proof preserves target columns, copied projections and IPv4 results across cache modes', async (t) => {
+  const cases = [
+    { name: 'Direct', steps: [{ ...SELECT, className: 'Target', from: 'items', as: 'result' }],
+      row: { Source_Zone: 'zone' } },
+    { name: 'Enriched', steps: [
+      { type: 'enrichRows', purpose: 'viewComposer', from: 'items', as: 'enriched',
+        columns: [{ path: 'Owner.Description', as: 'Owner.Description', multiMode: 'join', emptyRow: true }] },
+      { type: 'expandRelations', from: 'enriched', as: 'result', domain: 'Owns', targetClass: 'Target', direction: 'source' }
+    ], row: { 'Source_Owner.Description': 'owner' } },
+    { name: 'IPv4', steps: [{ type: 'filterRows', as: 'result', from: 'items',
+      filters: [{ column: 'Code', operator: 'ipv4InCidr', value: '192.0.2.0/24' }] }], row: { Code: '192.0.2.1' } }
+  ];
+  const templates = {};
+  const modes = ['permissionOnly', 'visibilityHash', 'disabled'];
+  for (const scopeMode of modes) for (const { name, steps, row } of cases) {
+    templates[name + scopeMode] = { version: 1, cache: { scopeMode, enabled: scopeMode !== 'disabled' },
+      steps: [SELECT, ...steps], result: { tables: [{ name: 'result', columns: Object.keys(row) }] } };
+  }
+  const asset = { _id: 501, Code: '192.0.2.1', Owner: 42 };
+  const target = { _id: 41, Code: 'server', Source_Zone: 'zone' };
+  let denied = false;
+  const origin = await upstream(t, templates, ({ pathname: path }) => {
+    if (path.endsWith('/domains/Owns')) return { data: { name: 'Owns', active: true, source: 'Asset', destination: 'Target', _can_read: true } };
+    if (/classes\/(Asset|Target|Hidden)$/.test(path)) return { data: { name: path.split('/').at(-1),
+      active: true, prototype: false, _can_read: !denied } };
+    if (path.endsWith('/attributes')) {
+      const data = ['Code', 'Description'].map((name) => ({ name, type: 'string', active: true, _can_read: true }));
+      if (path.endsWith('/Target/attributes')) data.push({ name: 'Source_Zone', type: 'string', active: true, _can_read: true });
+      if (path.endsWith('/Asset/attributes')) data.push({ name: 'Owner', type: 'reference', targetClass: 'Hidden', active: true, _can_read: true });
+      return { data };
+    }
+    if (path.endsWith('/Asset/cards')) return { data: [asset] };
+    if (path.endsWith('/Asset/cards/501')) return { data: asset };
+    if (path.endsWith('/Asset/cards/501/relations')) return { data: [{ _id: 1, _sourceType: 'Asset', _sourceId: 501,
+      _destinationType: 'Target', _destinationId: 41, _domain: 'Owns' }] };
+    if (path.endsWith('/Hidden/cards/42')) return { data: { _id: 42, Description: 'owner' } };
+    if (path.endsWith('/Target/cards')) return { data: [target] };
+    if (path.endsWith('/Target/cards/41')) return { data: target };
+  });
+  const request = await backend(t, origin, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  for (const mode of modes) for (const { name, row } of cases) {
+    const run = (token) => request('/templates/' + name + mode + '/run?json=1', { token });
+    for (const [token, status] of [['reader', 'miss'], ['different-reader', 'hit']]) {
+      const result = await run(token);
+      assert.equal(result.status, 200, name + mode);
+      assert.deepEqual(result.json.tables[0].rows, [row]);
+      assert.equal(result.json.cache.status, mode === 'disabled' ? 'disabled' : status);
+    }
+    if (mode === 'disabled') continue;
+    denied = true;
+    const blocked = await run('different-reader');
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.json.tables, undefined);
+    denied = false;
+  }
+});
+
+test('ordinary reports honor global result limits on cold and warm reads', async (t) => {
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' }, steps: [SELECT], result: { tables: [TABLE] } };
+  const cacheLimits = { maxEntryMiB: 1, maxSourceMiB: 16, maxEntries: 110, maxDependencies: 500, maxResultMiB: 16 };
+  const rows = Array.from({ length: 150 }, (_, i) => ({ _id: i + 1, Code: String(i).padEnd(12500, 'X') }));
+  const mock = await upstream(t, { Report: spec }, ({ pathname, searchParams }) => {
+    if (pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{ _id: 1, Code: ROOT, Active: true,
+      RuntimeConfigJson: JSON.stringify({ cacheLimits }) }] };
+    if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (pathname.endsWith('/Asset/cards')) {
+      const start = Number(searchParams.get('start') || 0);
+      return { data: rows.slice(start, start + Number(searchParams.get('limit') || rows.length)), total: rows.length };
+    }
+  });
+  const request = await backend(t, mock, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = async (query) => {
+    const response = await request('/templates/Report/run?' + query, { token: 'reader' });
+    assert.equal(response.status, 200);
+    assert.equal((response.json.result ?? response.json).tables[0].rows.length, rows.length);
+    return response.json.cache;
+  };
+  assert.equal((await run('cmdpTableShell=1')).status, 'miss');
+  assert.equal((await run('cmdpTableShell=1')).status, 'hit');
+  cacheLimits.maxResultMiB = 1;
+  for (const query of ['cmdpTableShell=1', 'json=1', 'json=1']) {
+    const cache = await run(query);
+    assert.equal(cache.status, 'bypass');
+    assert.equal(cache.reason, 'result_too_large');
+    assert.equal(cache.resultLimit.limit, 1048576);
+    assert.ok(cache.resultLimit.observed > cache.resultLimit.limit);
+  }
+});
+
+test('a quota revision change during calculation vetoes L2 publication without dropping the live result', async (t) => {
+  const redis = await redisFixture(t);
+  let cacheRevision = 'first';
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' }, steps: [SELECT], result: { tables: [TABLE] } };
+  const mock = await upstream(t, { Report: spec }, ({ pathname }) => {
+    if (pathname.endsWith('/Cst_QueryToolConfig/cards')) return { data: [{ _id: 1, Code: ROOT, Active: true,
+      RuntimeConfigJson: JSON.stringify({ cacheRevision }) }] };
+    if (pathname.endsWith('/classes/Asset')) return { data: { name: 'Asset', active: true, _can_read: true } };
+    if (pathname.endsWith('/Asset/cards')) {
+      cacheRevision = 'second';
+      redis.values.set('publication-test:cache-policy-revision:' + ROOT, cacheRevision);
+      return { data: [{ _id: 1, Code: 'live' }] };
+    }
+  });
+  const request = await backend(t, mock, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = async () => (await request('/templates/Report/run?json=1', { token: 'reader' })).json;
+  const first = await run();
+  assert.deepEqual(first.tables[0].rows, [{ Code: 'live' }]);
+  assert.equal(first.cache.reason, 'policy_changed');
+  assert.equal([...redis.values.keys()].some((key) => key.includes(':runtime:')), false);
+  assert.equal((await run()).cache.status, 'miss');
+  assert.equal((await run()).cache.status, 'hit');
+});
+
 test('verified quotas: a metadata-only source permits L2 reuse and a smaller result budget takes effect live', async (t) => {
   const redisUrl = process.env.CMDP_TEST_CALL_REPORT_REDIS_URL || (await redisFixture(t)).origin;
   const spec = { version: 1, cache: { ttlSeconds: 60 }, steps: [SELECT], result: { tables: [PAGED] } };
@@ -5303,6 +5419,70 @@ test('class access field cache never serves a full result for a limited field se
   assert.deepEqual(available.json.reportAccess, { unavailableBlocks: 1 });
   assert.deepEqual(available.json.tables.map(({ name, rows }) => [name, rows]), [['items', [{ Code: 'public' }]]]);
   assert.doesNotMatch(JSON.stringify(available.json), /restricted-field-value/);
+});
+
+test('Viewer direct URL opens a paged relation report independently of caching and keeps the reason for a bypass', async (t) => {
+  const relation = { type: 'expandRelations', as: 'related', from: 'items', domain: 'Owns', targetClass: 'Target',
+    direction: 'source', sourceClassColumn: 'Class', sourceIdColumn: '_id', sourceClass: 'Asset', perCardLimit: 100 };
+  const table = { ...PAGED, name: 'related', columns: ['Code', 'SourceId'] };
+  const spec = { version: 1, cache: { scopeMode: 'permissionOnly' }, steps: [SELECT, relation], result: { tables: [table] } };
+  const templates = { Paged: spec, Disabled: { ...spec, cache: { ...spec.cache, enabled: false } },
+    Unverified: { ...spec, steps: [SELECT, { ...relation, unknownOption: 'not-for-logs' }] } };
+  let currentCode = 'server';
+  let reads = 0;
+  const mock = await upstream(t, templates, (url) => {
+    const path = url.pathname;
+    if (path.endsWith('/domains/Owns')) return { data: { name: 'Owns', active: true, source: 'Asset', destination: 'Target', _can_read: true } };
+    if (/\/classes\/(Asset|Target)$/.test(path)) return { data: { name: path.split('/').at(-1), active: true, _can_read: true } };
+    if (path.endsWith('/Asset/cards')) return { data: [{ _id: 501, Code: 'asset' }] };
+    if (path.endsWith('/Asset/cards/501/relations')) {
+      reads++;
+      return { data: [{ _id: 1, _sourceType: 'Asset', _sourceId: 501, _destinationType: 'Target', _destinationId: 41, _domain: 'Owns' }] };
+    }
+    if (path.endsWith('/Target/cards/41')) return { data: { _id: 41, Code: currentCode } };
+  });
+  const request = await backend(t, mock, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1', CMDP_LOG_LEVEL: 'info' });
+  async function open(code, token, bypass = '', refresh = false) {
+    const html = await request('/cmdbuild/dynamicpages/ui/run/' + code + '?input=private-string', { token });
+    assert.equal(html.status, 200);
+    assert.match(html.html, /"openRoute":"session"/);
+    assert.match(html.html, /"publicRuntime":false/);
+    const openId = /"openId":"([0-9a-f-]{36})"/.exec(html.html)[1];
+    const options = { token, headers: { 'x-cmdp-open-id': openId } };
+    const run = await request('/templates/' + code + '/run?cmdpTableShell=1' + bypass + (refresh ? '&refresh=1' : ''), options);
+    assert.equal(run.json.tableView?.kind, 'dynamic', JSON.stringify(run.json));
+    if (refresh) {
+      assert.equal(run.json.cache.status, 'refresh');
+      assert.equal(run.json.cache.resultStatus, 'bypass');
+    }
+    const query = { table: 'related', op: 'rows', offset: 0, limit: 50 };
+    const path = '/templates/' + code + '/table-page?cmdpTable=' + encodeURIComponent(JSON.stringify(query));
+    const page = await request(path + bypass, options);
+    assert.equal(page.status, 200, JSON.stringify(page.json));
+    assert.deepEqual(page.json.table.rows, [{ Code: refresh ? 'new' : 'server', SourceId: '501' }]);
+    return page.json.pageCache;
+  }
+  const cold = await open('Paged', 'reader');
+  assert.equal(cold.status, 'built', JSON.stringify(cold));
+  const count = reads;
+  assert.ok(count > 0);
+  assert.equal((await open('Paged', 'different-reader')).status, 'hit');
+  assert.equal(reads, count);
+  assert.equal((await open('Paged', 'reader', '&noCache=1')).reason, 'disabled');
+  currentCode = 'new';
+  const beforeRefresh = reads;
+  assert.equal((await open('Paged', 'reader', '&noCache=1', true)).reason, 'disabled');
+  assert.ok(reads > beforeRefresh);
+  assert.equal((await open('Paged', 'reader')).status, 'hit');
+  currentCode = 'server';
+  assert.equal((await open('Disabled', 'reader')).reason, 'disabled');
+  const bypass = await open('Unverified', 'reader');
+  assert.equal(bypass.reason, 'unsupported_plan');
+  assert.deepEqual(bypass.accessIssue, { mode: 'permissionOnly', kind: 'plan', issue: 'unknown_setting',
+    stepAlias: 'related', stepIndex: 1, stepType: 'expandRelations', setting: 'unknownOption', domain: 'Owns' });
+  const logs = request.logs('http.request.finish').filter((entry) => entry.reportOpenId);
+  assert.ok(logs.some((entry) => entry.path.endsWith('/table-page')));
+  assert.doesNotMatch(JSON.stringify(logs), /private-string|not-for-logs|cmdpTable=/);
 });
 
 test('class access relation cache rechecks the domain and related class before serving', async (t) => {

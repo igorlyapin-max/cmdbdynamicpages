@@ -3,7 +3,7 @@ import test from 'node:test';
 import { prepareReportClassAccess } from '../../scripts/report-class-access.mjs';
 import { relationSourceAccess, reportSourceAccess } from '../../scripts/report-source-cache.mjs';
 import { buildLargeTableIndex } from '../../scripts/report-table-pages.mjs';
-import { buildResultDiagrams } from '../../scripts/dev-proxy-server.mjs';
+import { buildResultDiagrams, executeFilterRows, executionValidationForSpec } from '../../scripts/dev-proxy-server.mjs';
 import { compileObjectFlowToSpec } from '../../scripts/assistant-object-flow.mjs';
 
 const entry = (name, properties = {}) => ({ name, active: true, _can_read: true, ...properties });
@@ -224,6 +224,66 @@ test('structural filter aliases and sorted or grouped fields are never hidden', 
     { ok: false, reason: 'display_fields_unconfirmed', denied: false });
 });
 
+test('filterRows proves the operator it executes, including direct IPv4 comparisons', async () => {
+  const cases = [
+    ['contains', 'net', 'subnet', 'other'],
+    ['isIpv4', undefined, '192.0.2.12', '192.0.2.999'],
+    ['isIpv4Network', undefined, '192.0.2.0/24', '192.0.2.12'],
+    ['ipv4InCidr', '192.0.2.0/24', '192.0.2.12', '192.0.3.12'],
+    ['ipv4InRange', '192.0.2.10-192.0.2.20', '192.0.2.20', '192.0.2.21'],
+    ['ipv4CidrOverlaps', '192.0.2.0/25', '192.0.2.0/24', '192.0.2.128/25'],
+    ['ipv4CidrContains', '192.0.2.0/25', '192.0.2.0/24', '192.0.2.0/26']
+  ];
+  const { run } = fixture();
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    for (const key of ['op', 'operator']) for (const [op, value, keep, drop] of cases) {
+      const filter = { column: 'Code', [key]: op, ...(value === undefined ? {} : { value }) };
+      const step = { type: 'filterRows', from: 'items', as: 'filtered', filters: [filter] };
+      const proof = await run(spec([select, step], { ...table, name: step.as }), {}, mode);
+      assert.equal(proof.ok, true, JSON.stringify({ filter, proof }));
+      assert.deepEqual(executionValidationForSpec(proof.executionSpec).errors, []);
+      assert.ok(proof.fields.some(([name, field, , structural]) => name === 'Asset' && field === 'Code' && structural));
+      const context = { items: { rows: [{ Code: drop }, { Code: keep }] } };
+      const result = executeFilterRows(proof.executionSpec.steps[1], {}, context, { maxRows: 10 });
+      assert.deepEqual(result.rows, [{ Code: keep }], JSON.stringify(filter));
+    }
+  }
+});
+
+test('filterRows rejects conflicts and unsupported operators even without input rows', async () => {
+  const { run } = fixture();
+  for (const invalid of [{ op: 'equals', operator: 'contains' }, { operator: '' }, { op: null },
+    { operator: 'gt' }, { op: 'notIn' }, { operator: 'ipv4InNetwork' }, { operator: 'matches' }]) {
+    const step = { type: 'filterRows', from: 'items', as: 'filtered', where: [{ field: 'Code', value: 'A', ...invalid }] };
+    const template = spec([select, step], { ...table, name: step.as });
+    assert.equal(executionValidationForSpec(template).errors[0]?.path, '$.steps[1].where[0]');
+    for (const mode of ['permissionOnly', 'visibilityHash']) {
+      const proof = await run(template, {}, mode);
+      assert.equal(proof.reason, 'unsupported_plan', JSON.stringify(invalid));
+    }
+    for (const rows of [[], [{ Code: 'A' }]]) {
+      assert.throws(() => executeFilterRows(step, {}, { items: { rows } }, { maxRows: 10 }), /filterRows/);
+    }
+  }
+});
+
+test('filterRows defaults to equals only when omitted and keeps matching rules separate', async () => {
+  const { run } = fixture();
+  const context = { items: { rows: [{ Code: 'A' }, { Code: 'AB' }] } };
+  const filtered = (filter) => ({ type: 'filterRows', from: 'items', as: 'filtered', filters: [{ field: 'Code', value: 'A', ...filter }] });
+  const execute = (step) => executeFilterRows(step, {}, context, { maxRows: 10 }).rows;
+  const matching = filtered({ matchCondition: true, operator: 'contains' });
+  assert.deepEqual(execute(matching), context.items.rows);
+  assert.throws(() => execute(filtered({ matchCondition: true, operator: 'contains', op: 'equals' })), /filterRows/);
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const prove = (step) => run(spec([select, step], { ...table, name: step.as }), {}, mode);
+    const implicit = await prove(filtered({}));
+    assert.deepEqual(execute(implicit.executionSpec.steps[1]), [{ Code: 'A' }]);
+    assert.equal((await prove(matching)).reason, 'unsupported_plan');
+    assert.equal((await prove(filtered({ operator: 'equals', compareAs: 'id' }))).reason, 'unsupported_plan');
+  }
+});
+
 test('raw reference output proves target class and labels; reference path proves its terminal field', async () => {
   const asset = [field('Code'), field('Owner', { type: 'reference', targetClass: 'Contact' })];
   const template = spec([select], { ...table, columns: ['Code', 'Owner'] });
@@ -260,6 +320,153 @@ test('domain expansion validates direction, endpoint descendants and projected o
   const inverse = await fixture({ domains: { RunsAt: domain } }).run(spec([select, { ...relation, direction: 'destination' }],
     template.result.tables[0], { params: template.params }));
   assert.deepEqual(inverse, { ok: false, reason: 'domain_endpoints_unconfirmed', denied: false });
+});
+
+const domainsByHop = {
+  RunsAt: entry('RunsAt', { source: 'Asset', destination: 'Site' }),
+  ManagedBy: entry('ManagedBy', { source: 'Site', destination: 'Contact' })
+};
+const hosts = { type: 'expandRelations', purpose: 'objectMatching', as: 'hosts', from: 'items',
+  domain: 'RunsAt', targetClass: 'Site', direction: 'source', distinct: true };
+const admins = { ...hosts, as: 'admins', from: 'hosts', domain: 'ManagedBy', targetClass: 'Contact' };
+const viewColumn = (path) => ({ path, as: path, multiMode: 'join', separator: ', ', emptyRow: true });
+
+test('a prefixed target attribute is not a driver copy unless the driver produces that key', async () => {
+  const target = { ...select, as: 'targets', from: 'items', className: 'Target' };
+  const setup = { classes: [entry('Asset'), entry('Target')] };
+  const output = { name: target.as, columns: ['Code', 'Source_Zone'] };
+  const template = spec([select, target], output);
+  const prove = (mode, Asset, Target, report = template) => fixture({ ...setup, attrs: { Asset, Target } }).run(report, {}, mode);
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const code = field('Code');
+    const zone = field('Source_Zone');
+    const local = await prove(mode, [code], [code, zone]);
+    assert.deepEqual(local.executionSpec, template);
+    assert.deepEqual(local.fields, [['Target', 'Code', true, false], ['Target', 'Source_Zone', true, false]]);
+    const copied = await prove(mode, [code, field('Zone')], [code]);
+    assert.ok(copied.fields.some(([cls, key]) => cls === 'Asset' && key === 'Zone'));
+    for (const flag of [{}, denied]) {
+      const collision = await prove(mode, [code, field('Zone', flag)], [code, zone]);
+      assert.equal(collision.reason, 'field_path_unconfirmed');
+    }
+    assert.equal((await prove(mode, [code], [code])).reason, 'field_path_unconfirmed');
+    for (const [asset, targets] of [[[code], [code, field('Source_Zone', denied)]], [[code, field('Zone', denied)], [code]]]) {
+      const restricted = await prove(mode, asset, targets);
+      if (mode === 'permissionOnly') assert.equal(restricted.denied, true);
+      else assert.deepEqual(restricted.hiddenColumnsByTable, { targets: ['Source_Zone'] });
+      const sorted = spec([select, target], { ...output, sortColumn: 'Source_Zone' });
+      assert.deepEqual(await prove(mode, asset, targets, sorted), structuralDenied);
+    }
+  }
+});
+
+test('viewComposer paths belong to the enriched alias and survive relation source copying', async () => {
+  const path = 'Owner.Description';
+  const view = { type: 'enrichRows', purpose: 'viewComposer', from: 'items', as: 'view', columns: [viewColumn(path)] };
+  const steps = [select, view, { ...hosts, from: 'view' }];
+  const column = 'Source_' + path;
+  const output = { name: 'hosts', columns: ['Code', column] };
+  const owner = field('Owner', { type: 'reference', targetClass: 'Contact' });
+  const attrs = { Asset: [owner], Contact: [field('Description')] };
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const prove = (attributes, plan = steps, table = output) =>
+      fixture({ attrs: attributes, domains: domainsByHop }).run(spec(plan, table), {}, mode);
+    const proof = await prove(attrs);
+    assert.deepEqual(proof.executionSpec, spec(steps, output));
+    assert.ok(proof.fields.some(([cls, key]) => cls === 'Asset' && key === 'Owner'));
+    assert.ok(proof.fields.some(([cls, key]) => cls === 'Contact' && key === 'Description'));
+    const filter = { type: 'filterRows', from: 'hosts', as: 'filtered', filters: [{ column, operator: 'exists' }] };
+    const filtered = (data) => prove(data, [...steps, filter], { ...table, name: filter.as });
+    const structural = await filtered(attrs);
+    assert.ok(structural.fields.some(([cls, key, , used]) => cls === 'Contact' && key === 'Description' && used));
+    assert.equal((await prove(attrs, [select, view, hosts])).reason, 'field_path_unconfirmed');
+    assert.equal((await prove({ ...attrs, Workstation: [field('Source_Owner')] })).reason, 'field_path_unconfirmed');
+    for (const restricted of [{ ...attrs, Asset: [{ ...owner, ...denied }] }, { ...attrs, Contact: [field('Description', denied)] }]) {
+      const blocked = await prove(restricted);
+      if (mode === 'permissionOnly') assert.equal(blocked.denied, true);
+      else {
+        assert.deepEqual(blocked.hiddenColumnsByTable, { hosts: [column] });
+        assert.deepEqual(blocked.executionSpec.steps[1].columns, []);
+        assert.deepEqual(blocked.executionSpec.result.tables[0].columns, ['Code']);
+        assert.deepEqual(await prove(restricted, steps, { ...output, sortColumn: column }), structuralDenied);
+        assert.deepEqual(await filtered(restricted), structuralDenied);
+      }
+    }
+  }
+});
+
+test('ordinary Designer relation and viewComposer prove actual target attributes, paths and Source labels', async () => {
+  const { steps } = compileObjectFlowToSpec({ version: 1, steps: [], result: { tables: [] } }, {
+    version: 1, selections: [{ alias: 'objects', className: 'IS', name: 'Systems', columns: ['Code'],
+      rules: [{ action: 'include', path: 'Code', op: 'matches', regex: '.*' }] }],
+    operations: [{ type: 'relation', from: 'objects', as: 'relatedObjects1', domain: 'Hosts',
+      targetClass: 'Server', direction: 'source', columns: ['Code'], distinct: true }],
+    publishedAlias: 'relatedObjects1'
+  });
+  const columns = ['SourceDescription', 'SourceId', 'RelatedId', 'Code', 'Owner.Description'];
+  const ordinary = spec(structuredClone(steps), { name: 'relatedObjects1', columns: columns.slice(0, 4) });
+  Object.assign(steps[1], { sourceClass: 'IS', sourceClassColumn: 'Class', sourceIdColumn: '_id',
+    perCardLimit: 100, columns: [viewColumn('Code'), viewColumn('Owner.Description')] });
+  steps.push({ type: 'enrichRows', purpose: 'viewComposer', from: 'relatedObjects1',
+    as: 'relatedObjects1View', columns: columns.map(viewColumn) });
+  const template = spec(steps, { name: 'relatedObjects1View', columns, published: true });
+  template.result.presentation = { tables: [{ name: 'relatedObjects1View', titleParam: '', columnLinks: {}, rowGroupBy: [] }] };
+  const setup = { classes: [entry('IS'), entry('Server'), entry('Person')],
+    domains: { Hosts: entry('Hosts', { source: 'IS', destination: 'Server' }) },
+    attrs: { Server: [field('Code'), field('Owner', { type: 'reference', targetClass: 'Person' })] } };
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const diagnostics = {};
+    const direct = await fixture(setup).run(ordinary, {}, mode);
+    assert.deepEqual(direct.executionSpec, ordinary);
+    assert.deepEqual(direct.dependencies, { classes: ['IS', 'Server'], domains: ['Hosts'] });
+    const proof = await fixture(setup).run(template, {}, mode, false, false, diagnostics);
+    assert.equal(proof.ok, true, JSON.stringify(diagnostics));
+    assert.equal(diagnostics.planIssue, undefined);
+    assert.deepEqual(proof.executionSpec, template);
+    assert.deepEqual(proof.dependencies, { classes: ['IS', 'Person', 'Server'], domains: ['Hosts'] });
+    assert.ok(proof.fields.some(([name, key]) => name === 'Person' && key === 'Description'));
+    const attrs = { ...setup.attrs, Person: [field('Description', denied)] };
+    const blocked = await fixture({ ...setup, attrs }).run(template, {}, mode);
+    if (mode === 'permissionOnly') assert.deepEqual(blocked, { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+    else assert.deepEqual(blocked.hiddenColumnsByTable, { relatedObjects1View: ['Owner.Description'] });
+  }
+});
+
+test('successive relations distinguish immediate Source labels from copied metadata and prove each domain', async () => {
+  const columns = ['Code', 'SourceId', 'SourceCode', 'Source_SourceCode', 'Source_SourceId',
+    'Source_RelatedClass', 'Source_RelatedId', 'Source_Domain', 'Source_Source_Tag'];
+  const template = spec([select, hosts, admins], { name: 'admins', columns });
+  const attrs = { Asset: [field('Code'), field('Tag')] };
+  const setup = { domains: domainsByHop, attrs };
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const proof = await fixture(setup).run(template, {}, mode);
+    assert.equal(proof.ok, true, JSON.stringify(proof));
+    assert.deepEqual(proof.dependencies.domains, ['ManagedBy', 'RunsAt']);
+    assert.deepEqual(proof.fields.filter(([, key]) => key === 'Code').map(([cls]) => cls), ['Asset', 'Contact', 'Workstation']);
+    assert.ok(proof.fields.some(([cls, key]) => cls === 'Asset' && key === 'Tag'));
+    for (const cls of ['Asset', 'Workstation']) {
+      const restricted = { ...attrs, [cls]: [field('Code'), field('_id', denied), field('Tag')] };
+      assert.deepEqual(await fixture({ ...setup, attrs: restricted }).run(template, {}, mode), structuralDenied);
+    }
+    const domains = { ...domainsByHop, ManagedBy: { ...domainsByHop.ManagedBy, ...denied } };
+    assert.deepEqual(await fixture({ ...setup, domains }).run(template, {}, mode), { ok: false, reason: 'access_denied', denied: true });
+    const disabled = { ...domainsByHop, ManagedBy: { ...domainsByHop.ManagedBy, disabledSourceDescendants: ['Workstation'] } };
+    assert.equal((await fixture({ ...setup, domains: disabled }).run(template, {}, mode)).reason, 'domain_endpoints_unconfirmed');
+  }
+  const restricted = fixture({ ...setup, attrs: { Asset: [field('Code', denied), field('Tag')] } });
+  assert.equal((await restricted.run(template)).denied, true);
+  assert.deepEqual((await restricted.run(template, {}, 'visibilityHash')).hiddenColumnsByTable, { admins: ['Source_SourceCode'] });
+  const custom = spec([select, hosts, { ...admins, sourcePrefix: 'Prev_' }],
+    { name: 'admins', columns: ['Prev_SourceId', 'Prev_SourceCode', 'Prev_Source_Tag'] });
+  assert.equal((await fixture(setup).run(custom)).ok, true);
+  const simple = (step, column) => spec([select, hosts, step], { name: 'admins', columns: [column] });
+  assert.equal((await fixture(setup).run(simple({ ...admins, includeSource: false }, 'SourceCode'))).ok, true);
+  for (const column of ['Source_Class', 'Source__id', 'Source_Code', 'Source_Description', 'Source_Id']) {
+    assert.equal((await fixture(setup).run(simple(admins, column))).ok, false, column);
+  }
+  assert.equal((await fixture(setup).run(simple({ ...admins, includeSource: false }, 'Source_SourceId'))).ok, false);
+  const collision = { ...attrs, Contact: [field('Code'), field('Source_SourceCode')] };
+  assert.equal((await fixture({ ...setup, attrs: collision }).run(template)).reason, 'field_path_unconfirmed');
 });
 
 test('domain proofs depend on the real endpoint chains, not unreferenced catalog entries', async () => {
@@ -590,6 +797,99 @@ test('compiled match and semi-join require both operands; matched display column
       assert.equal((await fixture({ attrs: collision }).run(template)).reason, 'field_path_unconfirmed');
     }
   }
+});
+
+test('relation drivers follow a complete pair through matches and sets, not every class in the row', async () => {
+  const match = { ...operation, type: 'matchRows', rightPrefix: 'My contacts.',
+    rules: [{ left: { column: 'Code' }, right: { column: 'Code' } }] };
+  const domains = { ...domainsByHop, At: entry('At', { source: 'Contact', destination: 'Site' }) };
+  const fromMatch = { ...hosts, from: match.as };
+  const plan = (step, columns = ['Code']) => spec([select, other, match, step], { name: 'hosts', columns });
+  const right = { ...fromMatch, domain: 'At', sourceClassColumn: 'My contacts.Class', sourceIdColumn: 'My contacts._id' };
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const { run } = fixture({ domains });
+    const leftProof = await run(plan(fromMatch, ['SourceCode', 'Source_My contacts.Description']), {}, mode);
+    assert.equal(leftProof.ok, true);
+    assert.deepEqual(leftProof.sourceAccess.domainShape, [['RunsAt', ['Asset', ['Asset']], ['Site', ['Workstation']]]]);
+    const rightProof = await run(plan(right, ['SourceDescription', 'Source_My contacts.Code']), {}, mode);
+    assert.equal(rightProof.ok, true);
+    assert.deepEqual(rightProof.sourceAccess.domainShape, [['At', ['Contact', ['Contact']], ['Site', ['Workstation']]]]);
+    // Even when navigation used the right pair, SourceDescription comes from the unprefixed row.
+    assert.ok(rightProof.fields.some(([cls, key]) => cls === 'Asset' && key === 'Description'));
+    const wrongSide = await run(plan({ ...fromMatch, domain: 'At' }), {}, mode);
+    assert.equal(wrongSide.reason, 'domain_endpoints_unconfirmed');
+    for (const step of [{ ...right, sourceIdColumn: '_id' }, { ...fromMatch, sourceClass: 'Contact' },
+      { ...fromMatch, sourceIdColumn: 'Code' }]) {
+      const diagnostics = {};
+      assert.deepEqual(await run(plan(step), {}, mode, false, false, diagnostics),
+        { ok: false, reason: 'unsupported_plan', denied: false });
+      assert.equal(diagnostics.planIssue.issue, 'unproven_identity');
+    }
+    const blocked = fixture({ domains, attrs: { Contact: [field('Code'), field('_id', denied)] } });
+    assert.deepEqual(await blocked.run(plan(right), {}, mode), structuralDenied);
+    for (const type of ['unionRows', 'differenceRows', 'intersectRows']) {
+      const set = { ...operation, type, on: ['Code'] };
+      const combine = (rhs) => spec([select, rhs, set, fromMatch], { name: 'hosts', columns: ['SourceCode', 'Code'] });
+      assert.equal((await run(combine({ ...other, className: 'Asset' }), {}, mode)).ok, true);
+      const mixed = await run(combine(other), {}, mode);
+      assert.equal(mixed.ok, type !== 'unionRows');
+      if (!mixed.ok) assert.equal(mixed.reason, 'unsupported_plan');
+    }
+  }
+});
+
+test('derived relation drivers keep paired synthetic fields and reject sparse or opaque identities', async () => {
+  const { run } = fixture({ domains: domainsByHop });
+  const toSecond = (settings) => spec([select, hosts, { ...admins, ...settings }], { name: 'admins', columns: ['Code'] });
+  const related = toSecond({ classColumn: 'RelatedClass', idColumn: 'RelatedId' });
+  assert.equal((await run(related)).ok, true);
+  const blocked = fixture({ domains: domainsByHop, attrs: { Workstation: [field('_id', denied)] } });
+  assert.deepEqual(await blocked.run(related), structuralDenied);
+  assert.equal((await run(toSecond({ sourceClassColumn: 'SourceClass', sourceIdColumn: 'SourceId',
+    targetClass: 'Site', domain: 'RunsAt' }))).ok, true);
+  assert.equal((await run(toSecond({ classColumn: 'SourceClass', idColumn: 'RelatedId' }))).ok, false);
+  const union = { ...operation, type: 'unionRows', on: ['Code'] };
+  const left = { ...select, columns: [{ path: 'Tag', as: 'OnlyLeft' }] };
+  const sparse = spec([left, { ...other, className: 'Asset' }, union, { ...hosts, from: union.as }],
+    { name: 'hosts', columns: ['Code', 'Source_OnlyLeft'], presentation: { sortColumn: 'Source_OnlyLeft' } });
+  const restricted = fixture({ domains: domainsByHop, attrs: { Asset: [field('Code'), field('Tag')] } });
+  assert.equal((await restricted.run(sparse)).reason, 'field_path_unconfirmed');
+  const opaque = spec([call, { ...hosts, from: call.as }], { name: 'hosts', columns: ['Code'] });
+  assert.equal((await run(opaque, {}, 'permissionOnly', false, true)).reason, 'unsupported_plan');
+});
+
+test('unsupported plans expose only bounded identifiers and stable reason codes without changing fallback', async () => {
+  const setup = { domains: domainsByHop };
+  const diagnostics = {};
+  const proof = (template, attrs, mode = 'permissionOnly') =>
+    fixture({ ...setup, attrs }).run(template, {}, mode, false, false, diagnostics);
+  const failed = { ok: false, reason: 'unsupported_plan', denied: false };
+  for (const [settings, issue, setting] of [
+    [{ sourceId: 'private-value' }, 'unknown_setting', 'sourceId'],
+    [{ from: 'notFound' }, 'missing_source', 'from'],
+    [{ domain: 'private-value' }, 'invalid_domain', 'domain'],
+    [{ targetClass: '' }, 'invalid_class', 'targetClass'],
+    [{ direction: 'private-value' }, 'invalid_direction', 'direction'],
+    [{ sourcePrefix: 'private-value' }, 'invalid_prefix', 'sourcePrefix'],
+    [{ domainParam: 'private-value' }, 'conflicting_settings', 'domainParam'],
+    [{ columns: [{ path: 'Code', as: 'private-value' }] }, 'invalid_projection', 'columns']
+  ]) {
+    assert.deepEqual(await proof(spec([select, { ...hosts, ...settings }])), failed);
+    assert.deepEqual(diagnostics.planIssue, { issue, setting, stepType: 'expandRelations', stepAlias: 'hosts', stepIndex: 1 });
+  }
+  assert.deepEqual(await proof(spec([{ ...select, as: 'https://private-value', type: 'token=private-value' }])), failed);
+  assert.deepEqual(diagnostics.planIssue, { issue: 'invalid_alias', stepIndex: 0, setting: 'as' });
+  assert.deepEqual(await proof(spec([{ ...select, 'private-value': 'secret' }])), failed);
+  assert.deepEqual(diagnostics.planIssue, { issue: 'unknown_setting', stepIndex: 0, stepAlias: 'items', stepType: 'selectCards' });
+  assert.deepEqual(await proof(spec([select, hosts], { ...table, columns: [] })), failed);
+  assert.deepEqual(diagnostics.planIssue, { issue: 'implicit_columns', stepAlias: 'items',
+    stepType: 'selectCards', stepIndex: 0, setting: 'columns' });
+  const attrs = { Asset: [field('Code'), field('Restricted', denied)] };
+  const partial = spec([{ ...select, columns: ['Restricted'] }, { type: 'joinRows', as: 'join' }]);
+  assert.deepEqual(await proof(partial, attrs, 'visibilityHash'), { ...failed, denied: true });
+  assert.equal(diagnostics.planIssue.issue, 'unsupported_step');
+  assert.equal((await proof(spec())).ok, true);
+  assert.equal(diagnostics.planIssue, undefined);
 });
 
 test('relation matching proves the driver identity, comparison row and domain target, retaining only the driver', async () => {

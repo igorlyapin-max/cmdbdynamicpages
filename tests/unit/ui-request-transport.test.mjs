@@ -54,6 +54,7 @@ function harness(fetchMock, { csrfToken = '', abortController = AbortController 
       return fetchMock(path, options, calls.length);
     },
     apiPrefix: '/api',
+    boot: {},
     csrfToken,
     clientRequestId: () => 'client-generated',
     uiRequestOwner: () => ({ ...owner }),

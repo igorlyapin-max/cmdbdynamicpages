@@ -299,7 +299,7 @@ export function createViewerFilterControls(t, escapeHtml, language) {
       dismissViewerMenu(true);
       if (!button.disabled) download(option.dataset.csvChoice === 'filtered');
     };
-    menu.find('[data-csv-choice]:enabled')?.focus();
+    (menu.find('[data-csv-choice]:enabled') || menu.find('[data-close]')).focus();
   }
   return { viewerColumnButton, viewerFilterBar, syncViewerFilters, bindViewerFilters, chooseViewerCsv, dismissViewerMenu };
 }
