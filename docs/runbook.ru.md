@@ -289,6 +289,13 @@ SVG и идентификаторы сессии не сохраняются. Е
 таблице (`view`). Последний не подтверждает чтение Redis. `tableCache`
 показывает срок кэша таблицы, не время жизни текущего `viewId`.
 
+**Помощник по-прежнему прерывает запрос через 60 секунд.** Проверьте в диагностике
+этап и действующее значение `assistant.mcp.timeoutMs`. Сохранённые 60 секунд в
+разделе «Настройки помощника» и явно заданный в окружении backend предел
+`CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE=60000` независимы. Обновление не меняет
+ни одно из этих значений. При внешнем `504` проверьте таймаут внешнего прокси
+на весь POST и LiteLLM на один вызов. См. [Время ожидания помощника](deployment-guide.ru.md#время-ожидания-помощника).
+
 `assistant.llm.maxTokens` default `16384`; каждый Assistant LiteLLM request передаёт
 effective значение как `max_tokens`, ограниченное deployment ceiling
 `CMDP_ASSISTANT_LLM_MAX_TOKENS_ABSOLUTE=131072`. После изменения env пересоздать backend.
@@ -353,7 +360,7 @@ docker compose -f docker-compose.nginx.yml config --quiet
 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' cmdbdynamicpages-nginx
 ```
 
-Шаблон `/etc/nginx/templates/default.conf.template` требует `CMDP_NGINX_PUBLIC_HOST`, `CMDP_NGINX_PUBLIC_PROTO` и `CMDP_NGINX_CUSTOM_API_READ_TIMEOUT`. Если в логах есть `unknown "cmdp_nginx_public_host" variable`, nginx был создан не через штатный Compose или без полного environment. Восстанавливать только Nginx командой `npm run nginx:dev`; она пересоздаёт этот контейнер с тем же `network_mode: host` и портом `8088`, не затрагивая backend, Redis или CMDBuild. Затем проверить `GET http://localhost:8088/health/live`, `GET http://localhost:8088/health/ready` и `GET http://localhost:8088/cmdbuild/ui/`.
+Шаблон `/etc/nginx/templates/default.conf.template` требует `CMDP_NGINX_PUBLIC_HOST`, `CMDP_NGINX_PUBLIC_PROTO`, `CMDP_NGINX_CUSTOM_API_READ_TIMEOUT` и `CMDP_NGINX_ASSISTANT_READ_TIMEOUT`. Если в логах есть `unknown "cmdp_nginx_public_host" variable`, nginx был создан не через штатный Compose или без полного environment. Восстанавливать только Nginx командой `npm run nginx:dev`; она пересоздаёт этот контейнер с тем же `network_mode: host` и портом `8088`, не затрагивая backend, Redis или CMDBuild. Затем проверить `GET http://localhost:8088/health/live`, `GET http://localhost:8088/health/ready` и `GET http://localhost:8088/cmdbuild/ui/`.
 
 Полезные endpoints:
 

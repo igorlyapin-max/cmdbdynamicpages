@@ -7050,8 +7050,18 @@ test('assistant MCP config keeps known allowed tools and bounded defaults', () =
   assert.equal(config.mcp.maxContextBytes, 999999);
   assert.equal(config.mcp.timeoutMs, 1000);
   assert.equal(assistantLiteLlmTimeoutMs({ assistant: { mcp: { timeoutMs: 1 } } }), 1000);
-  assert.equal(assistantLiteLlmTimeoutMs({ assistant: { mcp: { timeoutMs: 60000 } } }), 60000);
-  assert.equal(assistantLiteLlmTimeoutMs({ assistant: { mcp: { timeoutMs: 60001 } } }), 60000);
+  for (const timeoutMs of [60000, 60001, 120000, 300000]) {
+    const runtime = { assistant: { mcp: { timeoutMs } } };
+    assert.equal(assistantLiteLlmTimeoutMs(runtime), timeoutMs);
+    assert.equal(normalizeAssistantRuntimeConfig(runtime).mcp.limitConfig.timeoutMs.clamped, false);
+  }
+  const overCap = { assistant: { mcp: { timeoutMs: 300001 } } };
+  assert.equal(assistantLiteLlmTimeoutMs(overCap), 300000);
+  const timeout = normalizeAssistantRuntimeConfig(overCap).mcp.limitConfig.timeoutMs;
+  assert.equal(timeout.rawConfigured, 300001);
+  assert.equal(timeout.absoluteCap, 300000);
+  assert.equal(timeout.effectiveLimit, 300000);
+  assert.equal(timeout.clampedBy, 'CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE');
   for (const key of ['maxClasses', 'maxDomains', 'maxRelationDomains', 'maxCandidateClasses', 'maxClassFields']) {
     assert.equal(Object.hasOwn(config.mcp, key), false, key);
     assert.equal(Object.hasOwn(config.mcp.limitConfig, key), false, key);

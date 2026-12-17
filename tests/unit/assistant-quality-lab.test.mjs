@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -354,8 +355,9 @@ test('full worst-case budget is configurable and temperature is frozen and passe
 });
 
 test('public request allowlist excludes unexpected oracle keys and accepts opaque-case abstention', async () => {
-  const input = { ...cases[0].input, oracle: 'DO_NOT_PASS', expected: 'DO_NOT_PASS', password: 'DO_NOT_PASS' };
-  assert.doesNotMatch(JSON.stringify(buildRequest({ input, variant: 'E', stage: 'binding' })), /DO_NOT_PASS/);
+  const marker = randomUUID();
+  const input = { ...cases[0].input, oracle: marker, expected: marker, password: marker };
+  assert.ok(!JSON.stringify(buildRequest({ input, variant: 'E', stage: 'binding' })).includes(marker));
   const report = await runExperiment(options({ cases: [byId('dev-reference-choice')], complete: async () => ({
     content: '{"status":"unresolved","candidateId":null}',
   }) }));

@@ -423,7 +423,9 @@ const DEFAULT_ASSISTANT_REFERENCE_PATH_MAX_DEPTH = 5;
 const ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE = Math.max(1, Number(process.env.CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE || 5000) || 5000);
 const ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE = Math.max(1, Number(process.env.CMDP_ASSISTANT_MCP_MAX_DOMAINS_ABSOLUTE || 5000) || 5000);
 const ASSISTANT_MCP_MAX_CONTEXT_BYTES_ABSOLUTE = Math.max(1024, Number(process.env.CMDP_ASSISTANT_MCP_MAX_CONTEXT_BYTES_ABSOLUTE || 1048576) || 1048576);
-const ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE = Math.max(1000, Number(process.env.CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE || 60000) || 60000);
+const configuredAssistantTimeoutCap = Number(process.env.CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE);
+const ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE = Number.isSafeInteger(configuredAssistantTimeoutCap) && configuredAssistantTimeoutCap > 0
+  ? Math.max(1000, configuredAssistantTimeoutCap) : 300000;
 const ASSISTANT_SEMANTIC_PLAN_CHECKPOINT_TTL_SEC_ABSOLUTE = Math.max(60, Number(process.env.CMDP_ASSISTANT_SEMANTIC_PLAN_CHECKPOINT_TTL_SEC_ABSOLUTE || 3600) || 3600);
 const ASSISTANT_REFERENCE_PATH_MAX_DEPTH_ABSOLUTE = Math.max(1, Number(process.env.CMDP_ASSISTANT_REFERENCE_PATH_MAX_DEPTH_ABSOLUTE || 12) || 12);
 const clientLogs = [];
@@ -11095,7 +11097,7 @@ function dynamicPagesClientScript() {
       assistantMcpMaxContextKb: 'Maximum context size, KB',
       assistantMcpMaxContextKbHelp: 'Maximum size of the CMDBuild context sent to Assistant. 1 KB = 1000 bytes. The limit applies to size, not the number of classes or domains.',
       assistantMcpTimeoutSec: 'MCP and LLM timeout, s',
-      assistantMcpTimeoutSecHelp: 'Time for context collection and the maximum wait for each LiteLLM response, including its body. 1 s = 1000 ms.',
+      assistantMcpTimeoutSecHelp: 'The timeout applies separately to context collection and each LiteLLM response, including its body. Server maximum: {max} s. 1 s = 1000 ms.',
       assistantMcpRange: '{field}: enter a value from {min} to {max} with at most three decimal places.',
       assistantMcpCatalog: 'MCP catalog',
       assistantMcpCatalogCounts: 'Classes: {classes}. Domains: {domains}. Matching classes: {matchedClasses}. Selected classes: {selectedClasses}. Selected domains: {selectedDomains}.',
@@ -13115,7 +13117,7 @@ function dynamicPagesClientScript() {
       assistantMcpMaxContextKb: 'Максимальный размер контекста, КБ',
       assistantMcpMaxContextKbHelp: 'Максимальный объём контекста CMDBuild для помощника. 1 КБ = 1000 байт. Лимит действует на размер, а не на число классов или доменов.',
       assistantMcpTimeoutSec: 'Время ожидания MCP и LLM, с',
-      assistantMcpTimeoutSecHelp: 'Время на сбор контекста и максимальное ожидание каждого ответа LiteLLM, включая его тело. 1 с = 1000 мс.',
+      assistantMcpTimeoutSecHelp: 'Время отсчитывается отдельно для сбора контекста и для каждого ответа LiteLLM, включая его тело. Максимум на сервере: {max} с. 1 с = 1000 мс.',
       assistantMcpRange: '«{field}»: укажите значение от {min} до {max}, не более трёх знаков после запятой.',
       assistantMcpCatalog: 'Каталог MCP',
       assistantMcpCatalogCounts: 'Классов: {classes}. Доменов: {domains}. Подходящих классов: {matchedClasses}. Выбрано классов: {selectedClasses}. Выбрано доменов: {selectedDomains}.',
@@ -15580,11 +15582,15 @@ function dynamicPagesClientScript() {
     var config = normalizeRuntimeConfigForEditor(state.config && state.config.runtimeConfig || defaultRuntimeConfig());
     var configured = Number(config && config.assistant && config.assistant.mcp && config.assistant.mcp.timeoutMs);
     var fallback = Number(defaultRuntimeConfig().assistant.mcp.timeoutMs) || 10000;
-    var cap = Math.max(1000, Number(boot.assistantMcpCaps && boot.assistantMcpCaps.timeoutMs || 60000) || 60000);
+    var cap = assistantTimeoutCapMs();
     var backendTimeout = Math.max(1000, Math.min(Number.isInteger(configured) && configured > 0 ? configured : fallback, cap));
     var grace = Math.max(1000, Number(boot.assistantTimeoutGraceMs || 5000) || 5000);
     var phases = Math.max(1, Math.min(2, Number(backendPhases || 1) || 1));
     return backendTimeout * phases + grace;
+  }
+
+  function assistantTimeoutCapMs() {
+    return Math.max(1000, Number(boot.assistantMcpCaps?.timeoutMs) || 300000);
   }
 
   function assistantDiagramRequestAttemptCount(kind) {
@@ -15621,9 +15627,10 @@ function dynamicPagesClientScript() {
     // The backend uses its authoritative runtime configuration. Base the UI
     // deadline on the absolute cap so a stale editor value cannot cancel a
     // valid retry before LiteLLM's own deadline.
-    var backendTimeout = Math.max(1000, Number(boot.assistantMcpCaps && boot.assistantMcpCaps.timeoutMs || 60000) || 60000);
+    var backendTimeout = assistantTimeoutCapMs();
     var grace = Math.max(1000, Number(boot.assistantTimeoutGraceMs || 5000) || 5000);
-    return backendTimeout * assistantDiagramMappingStageAttemptCount(stage) + grace;
+    // Mapping reads the MCP catalog before the single LiteLLM call.
+    return backendTimeout * (1 + assistantDiagramMappingStageAttemptCount(stage)) + grace;
   }
 
   function assistantDiagramMappingStageText(stage, retryKind) {
@@ -16702,7 +16709,7 @@ function dynamicPagesClientScript() {
     { key: 'maxContextBytes', id: 'cmdp-assistant-mcp-max-context-kb', label: 'assistantMcpMaxContextKb',
       min: 1024, max: boot.assistantMcpCaps?.maxContextBytes || 1048576 },
     { key: 'timeoutMs', id: 'cmdp-assistant-mcp-timeout-sec', label: 'assistantMcpTimeoutSec',
-      min: 1000, max: boot.assistantMcpCaps?.timeoutMs || 60000 }
+      min: 1000, max: assistantTimeoutCapMs() }
   ];
 
   function assistantMcpRangeError(field, detail) {
@@ -22714,7 +22721,8 @@ function dynamicPagesClientScript() {
         '<input id="cmdp-assistant-mcp-tools" aria-describedby="cmdp-assistant-mcp-tools-help" value="' + escapeHtml(splitToolList(mcp.allowedTools).join(', ')) + '"></div>',
       assistantMcpLimitFields.map(function (field) {
         return renderNumberSetting(field.id, field.label, field.label + 'Help', mcp[field.key] / 1000, {
-          min: field.min / 1000, max: field.max / 1000, step: 0.001, positionedHelp: true
+          min: field.min / 1000, max: field.max / 1000, step: 0.001, positionedHelp: true,
+          help: t(field.label + 'Help', { max: field.max / 1000 })
         });
       }).join(''),
       renderNumberSetting('cmdp-assistant-semantic-plan-checkpoint-ttl-sec', 'assistantSemanticPlanCheckpointTtlSec', 'assistantSemanticPlanCheckpointTtlSecHelp', semanticPlan.checkpointTtlSec || 900, { min: 60 }),
@@ -38536,8 +38544,9 @@ function dynamicPagesClientScript() {
     renderDesigner();
 
     function requestSemanticPlanStage(stage) {
+      // The plan stage may rebuild a missing MCP checkpoint before calling LiteLLM.
       return request(apiPrefix + '/assistant/object-flow/semantic-plan?root=' + encodeURIComponent(state.root || 'Cst_QueryTool'), {
-        method: 'POST', timeoutMs: assistantRequestTimeoutMs(1),
+        method: 'POST', timeoutMs: assistantRequestTimeoutMs(stage === 'context' ? 1 : 2),
         action: 'assistant.semanticPlan', phase: stage,
         owner: operationOwner,
         body: {
@@ -46943,7 +46952,10 @@ function assistantConfigurationLimitDiagnostics(runtimeConfig = {}) {
   const source = runtimeConfig.assistant || {};
   const tokens = assistantLimitConfigValue('maxTokens', source.llm?.maxTokens, 16384, ASSISTANT_LLM_MAX_TOKENS_ABSOLUTE,
     { clampedBy: 'CMDP_ASSISTANT_LLM_MAX_TOKENS_ABSOLUTE', tool: 'assistant.llm' });
-  const details = [{ ...tokens.detail, settingPath: 'assistant.llm.maxTokens' }];
+  const details = [
+    { ...tokens.detail, settingPath: 'assistant.llm.maxTokens' },
+    { ...assistantTimeoutLimit(source.mcp?.timeoutMs).detail, settingPath: 'assistant.mcp.timeoutMs' }
+  ];
   const policy = normalizeAssistantDiagnosticsPolicy(source.diagnostics, ASSISTANT_DIAGNOSTICS_CAPS);
   for (const [key, fallback] of Object.entries(DEFAULT_ASSISTANT_DIAGNOSTICS)) {
     const envKey = `CMDP_ASSISTANT_DIAGNOSTICS_${key.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}_ABSOLUTE`;
@@ -47021,6 +47033,13 @@ function readAssistantConfigPatch(value) {
   errors.push(...validateAssistantConfigurationNumbers({ assistant: patch }), ...validateAssistantResponseFormat({ assistant: patch }));
   for (const [section, fields] of Object.entries(patch)) {
     for (const [key, value] of Object.entries(fields)) {
+      if (section === 'mcp' && key === 'timeoutMs') {
+        if (!Number.isSafeInteger(value) || value < 1000 || value > ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE) {
+          errors.push({ path: `${path}.mcp.timeoutMs`, min: 1000, max: ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE,
+            message: `MCP and LLM timeout must be an integer between 1000 and ${ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE} ms.` });
+        }
+        continue;
+      }
       if (key === 'maxTokens' || !/^(?:max|timeoutMs$|checkpointTtlSec$|version$)/.test(key)) continue;
       if (Number.isSafeInteger(value) && value >= 1) continue;
       errors.push({ path: `${path}.${section}.${key}`, message: 'The setting must be a positive safe integer.' });
@@ -50577,6 +50596,11 @@ function normalizeToolListServer(value) {
   return String(value || '').split(',').map((item) => item.trim()).filter(Boolean);
 }
 
+function assistantTimeoutLimit(value) {
+  return assistantLimitConfigValue('timeoutMs', value, DEFAULT_ASSISTANT_MCP_TIMEOUT_MS,
+    ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE, { min: 1000, clampedBy: 'CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE' });
+}
+
 function normalizeAssistantRuntimeConfig(runtimeConfig) {
   const raw = runtimeConfig && typeof runtimeConfig === 'object' && !Array.isArray(runtimeConfig) ? runtimeConfig : {};
   const rawAssistant = raw.assistant && typeof raw.assistant === 'object' && !Array.isArray(raw.assistant) ? raw.assistant : {};
@@ -50620,13 +50644,7 @@ function normalizeAssistantRuntimeConfig(runtimeConfig) {
     ASSISTANT_MCP_MAX_CONTEXT_BYTES_ABSOLUTE,
     { min: 1024, clampedBy: 'CMDP_ASSISTANT_MCP_MAX_CONTEXT_BYTES_ABSOLUTE' }
   );
-  const timeoutMsConfig = assistantLimitConfigValue(
-    'timeoutMs',
-    mcp.timeoutMs,
-    DEFAULT_ASSISTANT_MCP_TIMEOUT_MS,
-    ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE,
-    { min: 1000, clampedBy: 'CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE' }
-  );
+  const timeoutMsConfig = assistantTimeoutLimit(mcp.timeoutMs);
   const checkpointTtlSecConfig = assistantLimitConfigValue(
     'semanticPlanCheckpointTtlSec',
     Object.prototype.hasOwnProperty.call(rawSemanticPlan, 'checkpointTtlSec') ? rawSemanticPlan.checkpointTtlSec : undefined,
@@ -53318,7 +53336,10 @@ async function callLiteLLM(messages, runtimeConfig, options = {}) {
   const metadata = assistantCallMetadata(options);
   const startedAt = Date.now();
   const diagnosticSpan = startAssistantSpan('litellm', options.operation || 'chat/completions', { method: 'POST', path: 'chat/completions' });
-  if (diagnosticSpan) diagnosticSpan.metadata = { limits: assistantConfig.llm.limitConfig, responseFormat, ...metadata };
+  if (diagnosticSpan) diagnosticSpan.metadata = {
+    limits: { ...assistantConfig.llm.limitConfig, timeoutMs: assistantConfig.mcp.limitConfig.timeoutMs },
+    responseFormat, ...metadata
+  };
   let cancelledByCaller = Boolean(externalSignal && externalSignal.aborted);
   let timedOut = false;
   const abortFromCaller = () => {
@@ -53463,6 +53484,8 @@ async function callLiteLLM(messages, runtimeConfig, options = {}) {
       logWarn('assistant.litellm.timeout', {
         requestId: currentRequestId(),
         timeoutMs,
+        absoluteCap: ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE,
+        requested: assistantConfig.mcp.limitConfig.timeoutMs.requested,
         settingPath: 'assistant.mcp.timeoutMs',
         configuredLimit: assistantConfig.mcp.timeoutMs,
         elapsedMs: Date.now() - startedAt,
@@ -53480,7 +53503,7 @@ async function callLiteLLM(messages, runtimeConfig, options = {}) {
         limit: timeoutMs, timeout: true,
         reason: 'assistant.mcp.timeoutMs'
       });
-      const timeoutError = new Error(`LiteLLM request timed out after ${timeoutMs}ms. Limit: assistant.mcp.timeoutMs (configured ${limit.rawConfigured}ms, effective ${timeoutMs}ms). Change MCP timeout in Runtime settings and retry.`);
+      const timeoutError = new Error(`LiteLLM request timed out after ${timeoutMs}ms. Limit: assistant.mcp.timeoutMs (configured ${limit.rawConfigured}ms, effective ${timeoutMs}ms). Check the MCP and LLM timeout in Assistant settings and retry.`);
       timeoutError.statusCode = 504;
       timeoutError.code = 'assistant_timeout';
       timeoutError.diagnostics = { limits: [{ ...limit, settingPath: 'assistant.mcp.timeoutMs', elapsedMs, stage: metadata.assistantPhase || 'llmResponse' }] };

@@ -76,7 +76,7 @@ test('Assistant browser deadline follows the configured MCP timeout with backend
   assert.ok(proxySource.includes('/assistant/diagram-import/interpret'), 'Diagram interpretation endpoint is missing.');
   assert.ok(proxySource.includes('/assistant/diagram-import/map-selections'), 'Diagram mapping endpoint is missing.');
   const semanticRouteStart = proxySource.indexOf('/assistant/object-flow/semantic-plan');
-  assert.match(proxySource.slice(semanticRouteStart, semanticRouteStart + 600), /timeoutMs: assistantRequestTimeoutMs\(1\)/);
+  assert.match(proxySource.slice(semanticRouteStart, semanticRouteStart + 600), /timeoutMs: assistantRequestTimeoutMs\(stage === 'context' \? 1 : 2\)/);
   const flowRouteStart = proxySource.indexOf('/assistant/object-flow/plan');
   assert.match(proxySource.slice(flowRouteStart, flowRouteStart + 900), /timeoutMs: assistantRequestTimeoutMs\(1\)/);
   assert.match(proxySource.slice(flowRouteStart, flowRouteStart + 900), /resumeId: resume\.resumeId/);
@@ -118,6 +118,27 @@ test('Assistant browser deadline follows the configured MCP timeout with backend
   assert.equal((proxySource.match(/request\(apiPrefix \+ '\/draft\/preview/g) || []).length, 0, 'Draft preview must not use the generic 15s browser request helper.');
 });
 
+test('Assistant deadlines budget each sequential phase and honor the deployment cap', () => {
+  const start = proxySource.indexOf('function assistantRequestTimeoutMs(backendPhases)');
+  const end = proxySource.indexOf('function assistantDiagramMappingStageText(', start);
+  const config = (timeoutMs) => ({ assistant: { mcp: { timeoutMs } } });
+  const client = {
+    boot: { assistantMcpCaps: { timeoutMs: 300000 }, assistantTimeoutGraceMs: 5000 },
+    state: { config: { runtimeConfig: config(120000) } },
+    defaultRuntimeConfig: () => config(10000),
+    normalizeRuntimeConfigForEditor: (runtime) => runtime
+  };
+  vm.runInNewContext(proxySource.slice(start, end), client);
+  assert.equal(client.assistantRequestTimeoutMs(1), 125000);
+  assert.equal(client.assistantRequestTimeoutMs(2), 245000);
+  assert.equal(client.assistantDiagramMappingStageTimeoutMs('roles'), 605000);
+  client.state.config.runtimeConfig = config(300000);
+  assert.equal(client.assistantRequestTimeoutMs(client.assistantDiagramRequestAttemptCount('interpret')), 605000);
+  client.boot.assistantMcpCaps.timeoutMs = 45000;
+  assert.equal(client.assistantRequestTimeoutMs(1), 50000);
+  assert.equal(client.assistantDiagramMappingStageTimeoutMs('topology'), 95000);
+});
+
 test('D2 mapping keeps one LiteLLM call inside each nginx-bounded HTTP stage', () => {
   const mappingStageStart = proxySource.indexOf("if (input.kind === 'mapping') {");
   const mappingStageEnd = proxySource.indexOf('async function createAssistantDiagramMappingRolesDraft', mappingStageStart);
@@ -131,6 +152,9 @@ test('D2 mapping keeps one LiteLLM call inside each nginx-bounded HTTP stage', (
   assert.match(proxySource, /const ASSISTANT_DIAGRAM_MAPPING_STAGE_AUTO_RETRIES = 1/);
   assert.match(proxySource, /const ASSISTANT_DIAGRAM_MAPPING_STAGE_CORRECTION_RETRIES = 2/);
   assert.match(envExampleSource, /CMDP_NGINX_CUSTOM_API_READ_TIMEOUT=70s/);
+  assert.match(envExampleSource, /CMDP_NGINX_ASSISTANT_READ_TIMEOUT=660s/);
+  assert.match(envExampleSource, /CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE=300000/);
+  assert.match(nginxSource, /proxy_read_timeout \$\{CMDP_NGINX_ASSISTANT_READ_TIMEOUT\}/);
   assert.match(nginxSource, /proxy_read_timeout \$\{CMDP_NGINX_CUSTOM_API_READ_TIMEOUT\}/);
 });
 

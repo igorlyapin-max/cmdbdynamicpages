@@ -49,7 +49,9 @@ cp .env.example .env
 - `CMDP_TLS_CA_FILE_HOST` и `CMDP_TLS_CA_FILE` - optional private-CA PEM bundle для CMDBuild, Redis и LiteLLM. Первый указывает существующий readable host file, второй - его фиксированный путь внутри container `/run/certs/cmdbdynamicpages-ca.pem`. Задать оба значения или оставить оба пустыми, если system trust достаточен;
 - `CMDBDYNAMIC_REDIS_PASSWORD_FILE_HOST` - host path к secret file от PAM/platform;
 - `CMDBDYNAMICPAGES_CSRF_SECRET` - stable external secret из approved secret source;
-- `CMDP_NGINX_CUSTOM_API_READ_TIMEOUT` - timeout для `proxy_read_timeout` и `proxy_send_timeout` только в nginx location `/cmdbuild/custom-api/`; default `70s`. Он должен быть больше максимальной одной LiteLLM-попытки (`60000 ms`) и transport grace. D2 mapping повторяется отдельным checkpointed HTTP-запросом и не требует увеличения этого timeout;
+- `CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE=300000` - верхний предел backend в миллисекундах для каждого этапа MCP и каждого вызова LLM, а не значение для всех корней;
+- `CMDP_NGINX_ASSISTANT_READ_TIMEOUT=660s` - время ожидания ответа в комплектном Nginx только для префикса `/cmdbuild/custom-api/assistant/` и точного пути `/cmdbuild/custom-api/mcp`;
+- `CMDP_NGINX_CUSTOM_API_READ_TIMEOUT=70s` - прежний таймаут для остальных маршрутов `/cmdbuild/custom-api/`;
 - `CMDP_EXECUTION_MAX_ROWS_ABSOLUTE` (2000) и `CMDP_LARGE_TABLE_MAX_ROWS` (10000) задают начальные значения порога перехода на страницы и числа карточек в выборке. Для изменения достаточно сохранить настройки в Designer;
 - технические пределы `CMDP_REPORT_SCAN_CAP`, `CMDP_REPORT_RESULT_CAP`, `CMDP_REPORT_REST_CAP`, `CMDP_REPORT_RELATIONS_CAP`, `CMDP_REPORT_CATALOG_CAP`, `CMDP_REPORT_TRAVERSAL_CAP` описаны в [инструкции развёртывания](deployment-guide.ru.md#лимиты-строк-отчёта). После изменения окружения пересоздайте backend;
 - `CMDP_DRAFT_PREVIEW_TIMEOUT_MS` - общий deadline draft preview в Designer; default `60000` ms, допустимый диапазон `1000-300000` ms. Он включает CSRF/browser request и весь server-side deterministic execution. При поздней ошибке diagram-only preview возвращает безопасный partial preview успешно завершившихся этапов и trace, но не считается успешным preview;
@@ -344,21 +346,40 @@ docker compose --env-file .env -f docker-compose.runtime.yml up -d --no-deps --f
 
 ### 3. Включить Assistant в Designer
 
-В «Runtime-настройки» для нужного технического корня откройте LLM-настройки:
+В Designer для нужного технического корня откройте «Настройки помощника»:
 
 1. Включите «Включить генерацию черновиков LLM для этого технического корня»
    (`assistant.llm.enabled=true`).
 2. Проверьте «Базовый URL LiteLLM» и «Модель LiteLLM» по примеру выше.
-3. Сохраните runtime-настройки. Для этих изменений перезапуск не нужен.
+3. Сохраните настройки помощника. Для этих изменений перезапуск не нужен.
 
 `CMDP_ASSISTANT_ENABLED` является deprecated/no-op: изменение этой env-переменной
 не включает Assistant. По умолчанию LLM выключен. Таймауты и лимиты имеют
 значения по умолчанию; для первоначального подключения менять их не требуется.
-`assistant.mcp.timeoutMs` (1000-60000 ms) задаёт общий бюджет этапа сбора
-MCP-контекста и отдельно timeout одной LiteLLM-попытки, несмотря на имя MCP.
-При исчерпании context budget новые MCP-чтения не запускаются, частичный
-контекст сопровождается предупреждением. `CMDP_ASSISTANT_TIMEOUT_MS` не поддерживается.
-Не увеличивайте timeout или лимиты каталога автоматически при ошибке.
+
+#### Время ожидания MCP и LLM
+
+`assistant.mcp.timeoutMs` задаёт общий бюджет всех чтений одного этапа MCP и
+отдельный бюджет той же длины на каждый вызов LiteLLM. По умолчанию это
+**10 секунд** (`10000` мс). При исчерпании бюджета MCP новые чтения не запускаются,
+о неполном контексте помощник предупреждает. `CMDP_ASSISTANT_TIMEOUT_MS` не поддерживается.
+
+При обновлении проверьте два независимых ограничения:
+
+1. В Compose верхний предел по умолчанию вырос с 60 до 300 секунд
+   (`CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE=300000`). Если в окружении явно
+   задано `60000`, предел останется 60 секунд. Чтобы поднять его, измените
+   это значение и пересоздайте backend.
+2. Сохранённые значения не меняются. Чтобы увеличить сохранённые 60 секунд,
+   в разделе «Настройки помощника» измените поле «Время ожидания MCP и LLM, с»
+   на `120` или `180` и сохраните. Перезапуск для этого не нужен.
+
+Один POST может включать до двух последовательных этапов. Браузер добавляет
+5 секунд на весь POST: при 300 секундах на этап это до 605 секунд. Сверьте
+таймауты внешнего прокси для всего POST и LiteLLM для одного вызова.
+Не увеличивайте лимиты автоматически при ошибке. Для длинных цепочек D2
+отдельно проверьте [срок действия предложения](deployment-guide.ru.md#время-ожидания-помощника):
+увеличение таймаута не продлевает TTL.
 
 #### Budget генерации и временный capture
 
@@ -497,13 +518,14 @@ session-bound TTL checkpoint: успешный `roles` сохраняется п
 Порядок действий оператора: подготовить доступную модель у выбранного провайдера,
 загрузить один из конфигов в LiteLLM, подготовить env и secret mount BFF,
 пересоздать backend при изменении deployment settings, затем включить и сохранить
-LLM в Runtime-настройках. Никакие примеры выше не включают LLM автоматически.
+LLM в разделе «Настройки помощника». Никакие примеры выше не включают LLM автоматически.
 
 После настройки оператор может выполнить следующий запрос с синтетическим
 текстом из backend container. Команда читает ключ из mounted file и выводит
 только HTTP status и факт наличия ответа, без ключа и текста ответа. Она вызывает
 модель, поэтому подчиняется лимитам и учету запросов шлюза. Проверяются deployment
-URL и модель; отдельно проверьте их совпадение с сохраненными Runtime-настройками.
+URL и модель; отдельно проверьте их совпадение с сохранёнными настройками помощника.
+Собственный таймаут команды (60 секунд) не зависит от настроек помощника.
 Не включайте shell tracing (`set -x`), `curl -v` или вывод секретных файлов.
 
 ```bash
@@ -561,7 +583,7 @@ CMDP_SYSLOG_HOST=collector.example.local docker compose --env-file .env.example 
 docker compose -f docker-compose.nginx.yml config
 ```
 
-Bundled nginx использует штатную template processing entrypoint image `nginx:1.27-alpine`: конфигурация монтируется в `/etc/nginx/templates/default.conf.template`, а Compose передает `CMDP_NGINX_PUBLIC_HOST=localhost:8088`, `CMDP_NGINX_PUBLIC_PROTO=http` и `CMDP_NGINX_CUSTOM_API_READ_TIMEOUT=70s` по умолчанию. Эти local defaults совпадают с `CMDP_PUBLIC_ORIGIN=http://localhost:8088`. Не монтировать этот файл напрямую в `/etc/nginx/conf.d/default.conf`, иначе template variable не будет подставлена.
+Bundled nginx использует штатную template processing entrypoint image `nginx:1.27-alpine`: конфигурация монтируется в `/etc/nginx/templates/default.conf.template`, а Compose передает `CMDP_NGINX_PUBLIC_HOST=localhost:8088`, `CMDP_NGINX_PUBLIC_PROTO=http`, `CMDP_NGINX_CUSTOM_API_READ_TIMEOUT=70s` и `CMDP_NGINX_ASSISTANT_READ_TIMEOUT=660s` по умолчанию. Эти local defaults совпадают с `CMDP_PUBLIC_ORIGIN=http://localhost:8088`. Не монтировать этот файл напрямую в `/etc/nginx/conf.d/default.conf`, иначе template variable не будет подставлена.
 
 Перед production start проверить уже реальный `.env`:
 
@@ -620,11 +642,11 @@ npm run container:verify -- --image cmdbdynamicpages:verified-local --require-cl
 ```bash
 scripts/build-gkm-base-images.sh \
   --node-tag registry.gkm.local/gkm/node:20-alpine-ca \
-  --go-tag registry.gkm.local/gkm/golang:1.25.11-alpine-ca \
+  --go-tag registry.gkm.local/gkm/golang:1.26.12-alpine-ca \
   --ca-dir /secure/customer-ca \
   --apk-repositories /secure/apk-repositories
 docker push registry.gkm.local/gkm/node:20-alpine-ca
-docker push registry.gkm.local/gkm/golang:1.25.11-alpine-ca
+docker push registry.gkm.local/gkm/golang:1.26.12-alpine-ca
 ```
 
 Без wrapper подготовка использует те же два `docker build`; context должен содержать только `customer-ca/` и `apk-repositories`, подготовленные из защищённых operator inputs:
@@ -640,9 +662,9 @@ docker build -f deploy/gkm-base-images/Dockerfile.node \
   --build-arg CUSTOM_CA_REQUIRED=true --build-arg APK_REPOSITORIES_REQUIRED=true \
   --tag registry.gkm.local/gkm/node:20-alpine-ca "$GKM_CONTEXT"
 docker build -f deploy/gkm-base-images/Dockerfile.go \
-  --build-arg BASE_IMAGE=golang:1.25.11-alpine@sha256:523c3effe300580ed375e43f43b1c9b091b68e935a7c3a92bfcc4e7ed55b18c2 \
+  --build-arg BASE_IMAGE=golang:1.26.12-alpine@sha256:d34389256c71ba781b9caf896befc399bc5327885fe91de8d3edf449a6c04b2c \
   --build-arg CUSTOM_CA_REQUIRED=true --build-arg APK_REPOSITORIES_REQUIRED=true \
-  --tag registry.gkm.local/gkm/golang:1.25.11-alpine-ca "$GKM_CONTEXT"
+  --tag registry.gkm.local/gkm/golang:1.26.12-alpine-ca "$GKM_CONTEXT"
 ```
 
 `--ca-dir` необязателен, но при его указании должен содержать хотя бы один PEM-encoded `.crt` или `.pem`; один файл содержит ровно один certificate, а цепочка передаётся отдельными файлами. `--apk-repositories` необязателен и должен содержать Alpine repositories. Перед pull/push private registry Docker daemon хоста должен доверять CA registry: trust внутри base image не заменяет этот prerequisite.
@@ -653,7 +675,7 @@ docker build -f deploy/gkm-base-images/Dockerfile.go \
 docker build \
   --target gkm-runtime \
   --build-arg GKM_NODE_BASE_IMAGE=registry.gkm.local/gkm/node:20-alpine-ca \
-  --build-arg GKM_GO_BASE_IMAGE=registry.gkm.local/gkm/golang:1.25.11-alpine-ca \
+  --build-arg GKM_GO_BASE_IMAGE=registry.gkm.local/gkm/golang:1.26.12-alpine-ca \
   --tag registry.gkm.local/gkm/cmdbdynamicpages:local \
   .
 ```
@@ -663,7 +685,7 @@ docker build \
 ```bash
 scripts/build-gkm-runtime.sh \
   --node-base-image registry.gkm.local/gkm/node:20-alpine-ca \
-  --go-base-image registry.gkm.local/gkm/golang:1.25.11-alpine-ca \
+  --go-base-image registry.gkm.local/gkm/golang:1.26.12-alpine-ca \
   --tag registry.gkm.local/gkm/cmdbdynamicpages:local
 ```
 
@@ -676,7 +698,7 @@ docker run --rm --entrypoint cat registry.gkm.local/gkm/cmdbdynamicpages:local \
 
 В JSON должны быть `"provenance":"unverified-local"`, `"revision":"unknown"` и непустой `runtimeManifestSha256`. `gkm-runtime` не принимает release provenance arguments. Для проверяемого CI/release image используется отдельный target `gkm-runtime-canonical` через `scripts/container-image.mjs`; CI публикует его как `registry/.../cmdbdynamicpages:gkm-<release-tag>` наряду с обычным verified `:<release-tag>`. Это не процедура ручной сборки заказчика.
 
-Prepared base images обязаны сохранять поддерживаемые OS family, package manager, CPU architecture, Node/Go ABI и пользователя `node`; они содержат CA trust store и конфигурацию package repository/mirror. Product Dockerfile не копирует customer CA, registry credentials или repository configuration, но после `FROM` устанавливает собственные утилиты, необходимые для загрузки D2 (`curl`, `tar`). Для этого проекта команды используют `apk`; миграция на другое семейство ОС требует отдельного изменения Dockerfile.
+Prepared base images должны сохранять поддерживаемые OS family, CPU architecture, Node/Go ABI, пользователя `node` и CA trust store. Образ Go должен иметь доступ к разрешённому источнику Go-модулей и проверке их контрольных сумм. В обычной и GKM-сборке `scripts/build-d2-tools.sh` собирает D2 и импортёр из одного графа зависимостей, проверяет модули и версии в обоих бинарниках. Готовый архив D2 из GitHub больше не скачивается.
 
 Build-time trust, registry daemon trust и runtime trust различны. Runtime mount `CMDP_TLS_CA_FILE` остаётся отдельным контрактом: entrypoint передаёт его в `NODE_EXTRA_CA_CERTS`. Если mount не задан, inherited `NODE_EXTRA_CA_CERTS` prepared Node base image не перезаписывается.
 

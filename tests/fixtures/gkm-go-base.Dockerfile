@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=golang:1.25.11-alpine@sha256:523c3effe300580ed375e43f43b1c9b091b68e935a7c3a92bfcc4e7ed55b18c2
+ARG BASE_IMAGE=golang:1.26.12-alpine@sha256:d34389256c71ba781b9caf896befc399bc5327885fe91de8d3edf449a6c04b2c
 FROM ${BASE_IMAGE}
 
 RUN apk add --no-cache ca-certificates && update-ca-certificates

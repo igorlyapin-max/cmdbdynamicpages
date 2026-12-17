@@ -209,6 +209,9 @@ paths:
                   cmdp_health_ready 1
         "500":
           description: Ошибка формирования метрик
+          content:
+            text/plain:
+              schema: { type: string }
   /cmdbuild/custom-api/cache/status:
     get:
       x-flow-id: OAPI0
@@ -240,6 +243,10 @@ paths:
                 $ref: "#/components/schemas/LoggingStatus"
         "401":
           description: Cookie CMDBuild-Authorization отсутствует
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
   /cmdbuild/custom-api/session:
     get:
       x-flow-id: OAPI2
@@ -254,8 +261,16 @@ paths:
                 $ref: "#/components/schemas/SessionProbeResponse"
         "401":
           description: Cookie CMDBuild-Authorization отсутствует
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
         "502":
           description: sessions/current вернул не-2xx, включая истёкшую сессию
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionProbeResponse"
   /cmdbuild/custom-api/model/catalog:
     get:
       x-flow-id: OAPI3
@@ -307,10 +322,24 @@ paths:
       responses:
         "200":
           description: Метаданные класса
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelClassResponse"
         "403":
           description: Доступ запрещён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ModelClassResponse"
         "404":
           description: Класс не найден
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/ModelClassResponse"
+                  - $ref: "#/components/schemas/BackendError"
   /cmdbuild/custom-api/model/classes/{className}/attributes:
     get:
       x-flow-id: OAPI6
@@ -321,6 +350,29 @@ paths:
       responses:
         "200":
           description: Список атрибутов
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, cmdbuildStatus, className, data, meta]
+                properties:
+                  success: { type: boolean }
+                  cmdbuildStatus: { type: integer }
+                  className: { type: string }
+                  data:
+                    type: array
+                    x-cmdp-unbounded-reason: "Возвращаются все видимые атрибуты класса из CMDBuild без пагинации."
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        description: { type: string }
+                        type: { type: string, nullable: true }
+                        active: { type: boolean, nullable: true }
+                        inherited: { type: boolean, nullable: true }
+                        mandatory: { type: boolean, nullable: true }
+                        permissions: { type: object, additionalProperties: { type: boolean } }
+                  meta: { type: object, nullable: true }
   /cmdbuild/custom-api/model/domains:
     get:
       x-flow-id: OAPI7
@@ -349,6 +401,30 @@ paths:
       responses:
         "200":
           description: Список доменов
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, cmdbuildStatus, detailsIncluded, data, meta]
+                properties:
+                  success: { type: boolean }
+                  cmdbuildStatus: { type: integer }
+                  detailsIncluded: { type: boolean }
+                  data:
+                    type: array
+                    description: Размер страницы запроса к CMDBuild ограничен 500 доменами.
+                    maxItems: 500
+                    items:
+                      type: object
+                      nullable: true
+                      properties:
+                        name: { type: string }
+                        description: { type: string }
+                        source: { type: string, nullable: true }
+                        destination: { type: string, nullable: true }
+                        cardinality: { type: string, nullable: true }
+                        detailErrorStatus: { type: integer }
+                  meta: { type: object, nullable: true }
   /cmdbuild/custom-api/auth/permission-scope:
     get:
       x-flow-id: OAPI8
@@ -357,6 +433,55 @@ paths:
       responses:
         "200":
           description: Диагностические хэши доступной модели и статусы endpoints
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, cmdbuildStatus, generatedAt, session, permissionScope, capabilities, counts, limits, currentRole, roles, readableClasses, domains, warnings]
+                properties:
+                  success: { type: boolean }
+                  cmdbuildStatus: { type: object, additionalProperties: { type: integer } }
+                  generatedAt: { type: string, format: date-time }
+                  session: { $ref: "#/components/schemas/SanitizedSession" }
+                  permissionScope:
+                    type: object
+                    properties:
+                      scopeHashLevel: { type: string }
+                      visibleModelHash: { type: string }
+                      userScopeHash: { type: string }
+                      recommendedResultCacheScope: { type: string, enum: [per-user] }
+                      safeForSharedResultCache: { type: boolean, enum: [false] }
+                      reason: { type: string }
+                  capabilities: { type: object, additionalProperties: { type: boolean } }
+                  counts: { type: object, additionalProperties: { type: integer } }
+                  limits: { type: object }
+                  currentRole: { $ref: "#/components/schemas/SanitizedRole" }
+                  roles:
+                    type: array
+                    description: Одна страница ролей CMDBuild с limit=100.
+                    maxItems: 100
+                    items: { $ref: "#/components/schemas/SanitizedRole" }
+                  readableClasses:
+                    type: array
+                    x-cmdp-unbounded-reason: "Размер выборки определяется maxClasses и настраиваемым пределом каталога CMDBuild."
+                    items: { type: object }
+                  domains:
+                    type: array
+                    x-cmdp-unbounded-reason: "Размер выборки определяется maxDomains и настраиваемым пределом каталога CMDBuild."
+                    items: { type: object }
+                  warnings:
+                    type: object
+                    properties:
+                      attributeErrors:
+                        type: array
+                        x-cmdp-unbounded-reason: "По одной ошибке на проверенный класс; число классов зависит от maxAttributeClasses и конфигурации."
+                        items:
+                          type: object
+                          properties:
+                            className: { type: string }
+                            cmdbuildStatus: { type: integer }
+                      sharedCacheDisabled: { type: boolean }
+                      rowLevelPermissionsNotProven: { type: boolean }
   /cmdbuild/custom-api/csrf:
     get:
       x-flow-id: OAPI9
@@ -393,6 +518,10 @@ paths:
       responses:
         "200":
           description: Состояние технической схемы
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TechnicalSchemaResponse"
   /cmdbuild/custom-api/schema/parents:
     get:
       x-flow-id: OAPI11
@@ -401,6 +530,24 @@ paths:
       responses:
         "200":
           description: Список родительских классов
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, cmdbuildStatus, parents]
+                properties:
+                  success: { type: boolean }
+                  cmdbuildStatus: { type: integer }
+                  parents:
+                    type: array
+                    x-cmdp-unbounded-reason: "К выборке с настраиваемым пределом классов добавляется корневой Class, затем удаляются дубликаты."
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string }
+                        description: { type: string }
+                        parent: { type: string, nullable: true }
+                        prototype: { type: boolean }
   /cmdbuild/custom-api/schema/preview:
     post:
       x-flow-id: OAPI12
@@ -418,8 +565,16 @@ paths:
       responses:
         "200":
           description: План схемы без изменений в CMDBuild
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TechnicalSchemaResponse"
         "403":
           description: Проверка CSRF не пройдена
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
   /cmdbuild/custom-api/schema/bootstrap:
     post:
       x-flow-id: OAPI13
@@ -437,8 +592,18 @@ paths:
       responses:
         "200":
           description: Первичное создание схемы завершено
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TechnicalSchemaResponse"
         "403":
           description: Проверка CSRF или административных привилегий не пройдена
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/BackendError"
+                  - $ref: "#/components/schemas/TechnicalSchemaResponse"
   /cmdbuild/custom-api/config:
     get:
       x-flow-id: OAPI14
@@ -471,6 +636,10 @@ paths:
                   - $ref: "#/components/schemas/CachePolicyResponse"
         "403":
           description: Недостаточно прав на настройки кэша.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
     put:
       x-flow-id: OAPI15
       tags: [config]
@@ -586,12 +755,28 @@ paths:
                   - $ref: "#/components/schemas/CachePolicyResponse"
         "400":
           description: Недопустимый scope, корень diagnostics или тело запроса
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           description: Сессия CMDBuild недействительна либо истекла
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeSessionError"
         "403":
           description: Не пройдена проверка origin, CSRF-токена, права admin_classes_modify или доступа к карточке конфигурации
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "409":
           description: Ревизия настроек кэша устарела. Обновите настройки перед повторным сохранением.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
         "422":
@@ -602,6 +787,10 @@ paths:
                 $ref: "#/components/schemas/RuntimeConfigInvalidResponse"
         "502":
           description: Чтение или запись конфигурации в CMDBuild не подтверждены
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
   /cmdbuild/custom-api/assistant/object-flow/plan:
     post:
       x-flow-id: OAPI16
@@ -630,10 +819,22 @@ paths:
                 $ref: "#/components/schemas/AssistantObjectFlowPlanResponse"
         "401":
           description: Сессия CMDBuild недействительна либо истекла
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeSessionError"
         "403":
           description: Не пройдена CSRF-проверка или шаблон недоступен для чтения
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "409":
           description: Сохранённый шаблон изменился до формирования предложения
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
         "422":
@@ -644,8 +845,19 @@ paths:
                 $ref: "#/components/schemas/AssistantObjectFlowPlanResponse"
         "429":
           description: Достигнут лимит выполнения операций редактирования
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           description: Assistant выключен либо LiteLLM не настроен
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssistantSemanticPlanErrorResponse"
   /cmdbuild/custom-api/assistant/object-flow/semantic-plan:
     post:
       x-flow-id: OAPI17
@@ -669,16 +881,81 @@ paths:
       responses:
         "200":
           description: Семантический план готов
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, action, semanticPlan, canApply, explanation, warnings, diagnostics, resume]
+                properties:
+                  success: { type: boolean, enum: [true] }
+                  action: { type: string, enum: [assistant-object-flow-semantic-plan] }
+                  semanticPlan:
+                    type: object
+                    required: [version, blocks, explanation, warnings]
+                    properties:
+                      version: { type: integer, enum: [1] }
+                      blocks:
+                        type: array
+                        description: Один контракт на каждый именованный блок исходного intent.
+                        maxItems: 32
+                        items:
+                          type: object
+                          required: [id, name, summary, resultContract]
+                          properties:
+                            id: { type: string }
+                            name: { type: string }
+                            summary: { type: string }
+                            resultContract: { type: object }
+                            warnings: { $ref: "#/components/schemas/SemanticPlanWarnings" }
+                      explanation: { type: string }
+                      warnings: { $ref: "#/components/schemas/SemanticPlanWarnings" }
+                  canApply: { type: boolean }
+                  explanation: { type: string }
+                  warnings: { $ref: "#/components/schemas/SemanticPlanWarnings" }
+                  diagnostics: { type: object, additionalProperties: true }
+                  resume:
+                    anyOf:
+                      - $ref: "#/components/schemas/SemanticPlanCheckpointSummary"
+                      - { type: object, nullable: true, enum: [null] }
         "202":
           description: Контрольная точка ограниченного контекста готова для этапа plan
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, action, checkpoint, canApply, diagnostics]
+                properties:
+                  success: { type: boolean, enum: [true] }
+                  action: { type: string, enum: [assistant-object-flow-semantic-plan-context] }
+                  checkpoint: { $ref: "#/components/schemas/SemanticPlanCheckpointSummary" }
+                  canApply: { type: boolean }
+                  diagnostics: { type: object, additionalProperties: true }
         "400":
           description: Некорректный запрос, ссылка на шаблон либо изменения редактора
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           description: Сессия CMDBuild недействительна либо истекла
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeSessionError"
         "403":
           description: Проверка CSRF не пройдена либо сохранённый шаблон недоступен для чтения
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "409":
           description: Изменился сохранённый шаблон либо идентификационные данные контрольной точки
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/AssistantSemanticPlanErrorResponse"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
         "413":
           description: Ограниченный контекст либо контрольная точка превышает настроенные лимиты
           content:
@@ -695,10 +972,27 @@ paths:
                 $ref: "#/components/schemas/AssistantSemanticPlanErrorResponse"
         "429":
           description: Достигнут лимит выполнения операций редактирования
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "502":
           description: Ошибка LiteLLM либо подготовки контекста MCP
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/AssistantSemanticPlanErrorResponse"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           description: Assistant выключен либо LiteLLM не настроен
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssistantSemanticPlanErrorResponse"
         "504":
           description: Превышен таймаут этапа семантического плана; выполнение можно продолжить
           content:
@@ -738,14 +1032,30 @@ paths:
                 $ref: "#/components/schemas/ObjectFlowApplyResponse"
         "401":
           description: Сессия CMDBuild недействительна либо истекла
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeSessionError"
         "403":
           description: Не пройдена CSRF-проверка или шаблон недоступен для чтения
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "409":
           description: Черновик редактора либо сохранённый шаблон изменился до применения
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
         "422":
           description: Проверяемый поток не прошёл детерминированную валидацию либо компиляцию
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
   /cmdbuild/custom-api/mcp:
     post:
       x-flow-id: OAPI19
@@ -808,6 +1118,10 @@ paths:
                 $ref: "#/components/schemas/McpJsonRpcResponse"
         "403":
           description: Проверка CSRF либо same-origin не пройдена
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
   /cmdbuild/custom-api/templates:
     get:
       x-flow-id: OAPI20
@@ -841,6 +1155,15 @@ paths:
       responses:
         "201":
           description: Шаблон создан
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/TemplateResponse"
+                  - type: object
+                    required: [success, cmdbuildStatus, root, className, template, versionLog, executionValidation]
+                    properties:
+                      cmdbuildStatus: { type: integer }
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
         "422":
@@ -861,6 +1184,10 @@ paths:
                 $ref: "#/components/schemas/TemplateResponse"
         "404":
           description: Шаблон не найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
     put:
       x-flow-id: OAPI23
       tags: [templates]
@@ -904,6 +1231,10 @@ paths:
                 $ref: "#/components/schemas/TemplateMutationResponse"
         "403":
           description: Нет Template update permission или не пройдена CSRF-проверка
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "409":
           description: Шаблон изменился после загрузки или после Prepare замены
           content:
@@ -934,6 +1265,7 @@ paths:
                       message: { type: string }
                       issues:
                         type: array
+                        x-cmdp-unbounded-reason: "При замене шаблона сервер объединяет ошибки целевого каталога и исполнимости Spec; для одного поля возможно несколько замечаний."
                         items:
                           $ref: "#/components/schemas/TemplateTransferIssue"
         "502":
@@ -960,6 +1292,10 @@ paths:
                 $ref: "#/components/schemas/TemplateMutationResponse"
         "403":
           description: Не подтверждено право удаления шаблона или не пройдена CSRF-проверка
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "502":
           $ref: "#/components/responses/TemplateMutationFailed"
         "503":
@@ -974,6 +1310,43 @@ paths:
       responses:
         "200":
           description: Список версий
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, cmdbuildStatus, root, className, templateCode, data, meta]
+                properties:
+                  success: { type: boolean }
+                  cmdbuildStatus: { type: integer }
+                  root: { type: string }
+                  className: { type: string }
+                  templateCode: { type: string }
+                  data:
+                    type: array
+                    description: Страница версий по убыванию номера, limit не более 1000.
+                    maxItems: 1000
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          oneOf:
+                            - type: integer
+                            - type: string
+                        code: { type: string }
+                        description: { type: string }
+                        templateCode: { type: string }
+                        version: { type: number, nullable: true }
+                        spec: { type: object, nullable: true }
+                        changedBy: { type: string }
+                        changedAt: { type: string, nullable: true }
+                        changeComment: { type: string }
+                  meta:
+                    type: object
+                    required: [total, start, limit]
+                    properties:
+                      total: { type: integer }
+                      start: { type: integer }
+                      limit: { type: integer, maximum: 1000 }
   /cmdbuild/custom-api/templates/{code}/validate:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
@@ -987,6 +1360,10 @@ paths:
       responses:
         "200":
           description: Результат проверки
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TemplateValidationResponse"
   /cmdbuild/custom-api/templates/{code}/preview:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
@@ -1002,6 +1379,16 @@ paths:
       responses:
         "200":
           description: Результат предварительного просмотра
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/RuntimeJsonResult"
+                  - type: object
+                    required: [success, action, template, params, result, cache]
+                    properties:
+                      action: { type: string, enum: [preview] }
+                      cache: { type: object, nullable: true }
   /cmdbuild/custom-api/templates/{code}/run:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
@@ -1067,6 +1454,12 @@ paths:
           $ref: "#/components/responses/RuntimeRunResult"
         "400":
           description: Недопустимый root, параметры или определение шаблона
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSourceReadError"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
@@ -1083,6 +1476,10 @@ paths:
                   - $ref: "#/components/schemas/RuntimeClassAccessUnconfirmed"
         "502":
           description: Для динамической оболочки не удалось подтвердить настройки выполнения
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           $ref: "#/components/responses/RuntimeRunStorageUnavailable"
     post:
@@ -1109,12 +1506,22 @@ paths:
           $ref: "#/components/responses/RuntimeRunResult"
         "400":
           description: Недопустимый root, параметры или определение шаблона
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSourceReadError"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404":
           description: Шаблон не найден в выбранном root
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "422":
           description: Зависимости отчёта не подтверждены по метаданным
           content:
@@ -1158,14 +1565,51 @@ paths:
                   action: { type: string, enum: [clear-template-cache] }
                   mode: { type: string, enum: [dynamicUser, staticSnapshot] }
                   message: { type: string }
-        "400": { description: Недопустимые параметры, версия или настройки публикации }
+        "400":
+          description: Недопустимые параметры, версия или настройки публикации
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
-        "403": { description: Нет права изменения шаблона, доступа к данным либо корректного CSRF }
-        "404": { description: Не найден шаблон или статический снимок для этих параметров }
-        "409": { description: Шаблон или снимок изменился во время операции }
-        "422": { description: 'Неполный результат или вызов другого отчёта (snapshot_report_call_unsupported); прежний снимок не заменён.' }
-        "503": { description: Операция с хранилищем не подтверждена }
+        "403":
+          description: Нет права изменения шаблона, доступа к данным либо корректного CSRF
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "404":
+          description: Не найден шаблон или статический снимок для этих параметров
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "409":
+          description: Шаблон или снимок изменился во время операции
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/TemplateVersionConflict"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
+        "422":
+          description: 'Неполный результат или вызов другого отчёта (snapshot_report_call_unsupported); прежний снимок не заменён.'
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSnapshotLimitError"
+                  - $ref: "#/components/schemas/RuntimeSourceReadError"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
+        "503":
+          description: Операция с хранилищем не подтверждена
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSnapshotReadError"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
   /cmdbuild/custom-api/templates/{code}/publish:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
@@ -1198,18 +1642,40 @@ paths:
                   publishBaseline: { type: string, pattern: "^[0-9a-f]{64}$" }
         "400":
           description: Недопустимые параметры или настройки публикации
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSelectorParameterConflict"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404":
           description: Шаблон не найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "409":
           description: Отзыв прежней публикации требует сверки
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "422":
           description: 'Шаблон вызывает другой отчёт; требуется динамический режим (snapshot_report_call_unsupported).'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "502":
           description: Не удалось прочитать сохранённый шаблон
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
     post:
@@ -1258,8 +1724,24 @@ paths:
           headers:
             X-Request-ID:
               $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/RuntimeJsonResult"
+                  - type: object
+                    required: [success, action, template, params, result, cache]
+                    properties:
+                      action: { type: string, enum: [publish] }
+                      cache: { type: object, nullable: true }
         "400":
           description: Недопустимый root, параметры или настройки публикации
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSourceReadError"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           description: Cookie издателя отсутствует
           headers:
@@ -1298,6 +1780,10 @@ paths:
                       message: { type: string }
         "502":
           description: Не удалось прочитать шаблон, Runtime settings (report_runtime_config_unavailable) или данные отчёта; снимок не заменён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           $ref: "#/components/responses/RuntimeSnapshotWriteUnavailable"
         "504":
@@ -1340,15 +1826,40 @@ paths:
                   available: { type: boolean, enum: [true] }
                   mode: { type: string, enum: [personal, shared] }
                   snapshotRevision: { type: string, pattern: "^[a-f0-9]{64}$" }
-        "400": { description: Недопустимые технический root или параметры }
+        "400":
+          description: Недопустимые технический root или параметры
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
           $ref: "#/components/responses/RuntimeAccessDenied"
-        "404": { description: Доступный актуальный снимок не найден }
-        "409": { description: Обновление текущего снимка недоступно }
-        "422": { description: 'Общее обновление отчёта с вызовами запрещено (snapshot_report_call_unsupported).' }
-        "502": { description: Не удалось прочитать шаблон или подтвердить право публикации (template_permission_check_failed) }
+        "404":
+          description: Доступный актуальный снимок не найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "409":
+          description: Обновление текущего снимка недоступно
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "422":
+          description: 'Общее обновление отчёта с вызовами запрещено (snapshot_report_call_unsupported).'
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "502":
+          description: Не удалось прочитать шаблон или подтвердить право публикации (template_permission_check_failed)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
     post:
@@ -1400,13 +1911,28 @@ paths:
                 properties:
                   mode: { type: string, enum: [personal, shared] }
                   result: { type: object }
-        "400": { description: Недопустимые технический root, параметры или тело }
+        "400":
+          description: Недопустимые технический root, параметры или тело
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
           $ref: "#/components/responses/RuntimeAccessDenied"
-        "404": { description: Доступный актуальный снимок не найден }
-        "409": { description: Режим, сохранённый шаблон или исходный снимок изменился либо версия источника больше не актуальна }
+        "404":
+          description: Доступный актуальный снимок не найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "409":
+          description: Режим, сохранённый шаблон или исходный снимок изменился либо версия источника больше не актуальна
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "422":
           description: Превышен лимит, не подтверждена полнота либо общее обновление шаблона с вызовом отчёта недоступно
           content:
@@ -1422,9 +1948,21 @@ paths:
                     properties:
                       reason: { type: string, enum: [snapshot_refresh_incomplete, snapshot_report_call_unsupported] }
                       message: { type: string }
-        "429": { description: Достигнут предел параллельных вычислений }
+        "429":
+          description: Достигнут предел параллельных вычислений
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "502":
           description: Не удалось проверить право публикации (template_permission_check_failed), прочитать Runtime settings (report_runtime_config_unavailable) или данные отчёта; снимок не заменён
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           $ref: "#/components/responses/RuntimeSnapshotWriteUnavailable"
         "504":
@@ -1484,7 +2022,16 @@ paths:
                 properties:
                   success: { type: boolean, enum: [true] }
                   accepted: { type: boolean }
-        "400": { description: Невалидный ID или квитанция }
+        "400":
+          description: Невалидный ID или квитанция
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, code]
+                properties:
+                  success: { type: boolean, enum: [false] }
+                  code: { type: string, enum: [open_diagnostic_invalid_root, open_diagnostic_invalid_id, refresh_diagnostic_invalid_id, open_diagnostic_invalid_receipt, refresh_diagnostic_invalid_receipt] }
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
@@ -1521,7 +2068,12 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/RuntimeTablePage"
-        "400": { description: Некорректные параметры запроса }
+        "400":
+          description: Некорректные параметры запроса
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
@@ -1540,8 +2092,23 @@ paths:
                   recoverable: { type: boolean }
         "422":
           $ref: "#/components/responses/RuntimeTableBudgetExceeded"
-        "429": { description: Заняты слоты выполнения }
-        "504": { description: Превышен таймаут выполнения }
+        "429":
+          description: Заняты слоты выполнения
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "504":
+          description: Превышен таймаут выполнения
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSnapshotDeadlineError"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
     post:
       x-flow-id: OAPI65
       tags: [runtime]
@@ -1558,20 +2125,57 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/RuntimeTablePage"
-        "400": { description: Некорректные параметры страницы или фильтра }
+        "400":
+          description: Некорректные параметры страницы или фильтра
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
           $ref: "#/components/responses/RuntimeAccessDenied"
         "404":
           $ref: "#/components/responses/RuntimeViewerNotFound"
-        "409": { description: Требуется открыть таблицу заново }
-        "413": { description: Тело запроса больше 1 МиБ }
-        "415": { description: Требуется application/json }
+        "409":
+          description: Требуется открыть таблицу заново
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "413":
+          description: Тело запроса больше 1 МиБ
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/InputCollectionLimitError"
+                  - $ref: "#/components/schemas/BackendError"
+        "415":
+          description: Требуется application/json
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
         "422":
           $ref: "#/components/responses/RuntimeTableBudgetExceeded"
-        "429": { description: Заняты слоты выполнения }
-        "504": { description: Превышен таймаут выполнения }
+        "429":
+          description: Заняты слоты выполнения
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "504":
+          description: Превышен таймаут выполнения
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSnapshotDeadlineError"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
   /cmdbuild/custom-api/public-snapshots/{code}/table-page:
     parameters:
       - $ref: "#/components/parameters/TemplateCode"
@@ -1597,11 +2201,36 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/RuntimeTablePage"
-        "400": { description: Некорректные параметры запроса }
-        "403": { description: Скачивание CSV не разрешено в этом снимке (csv_export_disabled) }
-        "404": { description: Таблица или снимок не опубликованы }
-        "409": { description: Снимок изменился, требуется перечитать отчёт }
-        "422": { description: Нельзя выгрузить неполный результат }
+        "400":
+          description: Некорректные параметры запроса
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "403":
+          description: Скачивание CSV не разрешено в этом снимке (csv_export_disabled)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "404":
+          description: Таблица или снимок не опубликованы
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "409":
+          description: Снимок изменился, требуется перечитать отчёт
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "422":
+          description: Нельзя выгрузить неполный результат
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
     post:
@@ -1618,13 +2247,50 @@ paths:
       responses:
         "200":
           $ref: "#/components/responses/RuntimeTablePage"
-        "400": { description: Некорректные параметры страницы или фильтра }
-        "403": { description: Источник запроса или скачивание CSV не разрешены }
-        "404": { description: Таблица или снимок не опубликованы }
-        "409": { description: Снимок изменился, требуется перечитать отчёт }
-        "413": { description: Тело запроса больше 1 МиБ }
-        "415": { description: Требуется application/json }
-        "422": { description: Нельзя выгрузить неполный результат }
+        "400":
+          description: Некорректные параметры страницы или фильтра
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "403":
+          description: Источник запроса или скачивание CSV не разрешены
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "404":
+          description: Таблица или снимок не опубликованы
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "409":
+          description: Снимок изменился, требуется перечитать отчёт
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
+        "413":
+          description: Тело запроса больше 1 МиБ
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/InputCollectionLimitError"
+                  - $ref: "#/components/schemas/BackendError"
+        "415":
+          description: Требуется application/json
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
+        "422":
+          description: Нельзя выгрузить неполный результат
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
   /cmdbuild/custom-api/public-snapshots/{code}/run:
@@ -1661,10 +2327,22 @@ paths:
               schema: { type: string }
         "400":
           description: Недопустимый root, код или формат snapshotParams
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "403":
           description: Публичный снимок не разрешает скачивание D2
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "404":
           description: Запрошенный D2 source недоступен
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           $ref: "#/components/responses/RuntimeSnapshotStorageUnavailable"
   /cmdbuild/custom-api/draft/validate:
@@ -1684,6 +2362,15 @@ paths:
       responses:
         "200":
           description: Результат проверки
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/TemplateValidationResponse"
+                  - type: object
+                    required: [action]
+                    properties:
+                      action: { type: string, enum: [validate] }
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
   /cmdbuild/custom-api/draft/diagram-import/analyze:
@@ -2248,12 +2935,17 @@ paths:
                   success: { type: boolean, enum: [true] }
                   data:
                     type: array
+                    maxItems: 100
                     items:
                       $ref: "#/components/schemas/ClientLogEntry"
         "401":
           $ref: "#/components/responses/CookieMissing"
         "403":
           description: Только при clear=1 отсутствует same-origin заголовок либо CSRF
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
     post:
       x-flow-id: L0
       x-supported: false
@@ -2299,12 +2991,17 @@ paths:
                   success: { type: boolean, enum: [true] }
                   data:
                     type: array
+                    maxItems: 100
                     items:
                       $ref: "#/components/schemas/ProxyLogEntry"
         "401":
           $ref: "#/components/responses/CookieMissing"
         "403":
           description: Только при clear=1 отсутствует same-origin заголовок либо CSRF
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
   /cmdbuild/custom-api/session-probe:
     get:
       x-flow-id: OAPI41
@@ -2322,6 +3019,10 @@ paths:
           $ref: "#/components/responses/CookieMissing"
         "502":
           description: Неуспех sessions/current, включая upstream 401/403
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionProbeResponse"
   /cmdbuild/custom-api/model/domains/{domainName}:
     get:
       x-flow-id: OAPI42
@@ -2351,8 +3052,21 @@ paths:
           $ref: "#/components/responses/CookieMissing"
         "404":
           description: Некорректный route с пустым именем либо дополнительным slash
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
         "502":
           description: CMDBuild вернул не-2xx, в том числе upstream 403/404; domain=null
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, cmdbuildStatus, domain]
+                properties:
+                  success: { type: boolean, enum: [false] }
+                  cmdbuildStatus: { type: integer }
+                  domain: { type: object, nullable: true, enum: [null] }
   /cmdbuild/custom-api/classes-probe:
     get:
       x-flow-id: OAPI43
@@ -2383,6 +3097,24 @@ paths:
           $ref: "#/components/responses/CookieMissing"
         "502":
           description: CMDBuild вернул не-2xx
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, receivedCmdbuildCookie, forwardedAs, cmdbuildStatus, firstClass]
+                properties:
+                  success: { type: boolean, enum: [false] }
+                  receivedCmdbuildCookie: { type: boolean, enum: [true] }
+                  forwardedAs: { type: string, enum: [CMDBuild-Authorization header] }
+                  cmdbuildStatus: { type: integer }
+                  firstClass:
+                    type: object
+                    nullable: true
+                    properties:
+                      name: { type: string }
+                      description: { type: string }
+                      canRead: { type: boolean }
+                      canCreate: { type: boolean }
   /cmdbuild/custom-api/health/live:
     get:
       x-flow-id: H0
@@ -2449,6 +3181,9 @@ paths:
           headers:
             Location:
               schema: { type: string, enum: [/cmdbuild/dynamicpages/ui/designer] }
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          x-cmdp-no-body: true
         "401":
           $ref: "#/components/responses/UiSessionRequired"
   /cmdbuild/dynamicpages/ui/designer:
@@ -2528,6 +3263,14 @@ paths:
               schema: { type: string }
         "400":
           description: Недопустимый root, код шаблона или параметры run
+          content:
+            text/html:
+              schema: { type: string }
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSourceReadError"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           $ref: "#/components/responses/RuntimeSessionRequired"
         "403":
@@ -2543,6 +3286,10 @@ paths:
                 $ref: "#/components/schemas/RuntimePermissionDenied"
         "404":
           description: Не найден защищённый шаблон или D2 source выбранного результата
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "503":
           description: Не удалось прочитать опубликованный снимок.
           headers:
@@ -2556,6 +3303,18 @@ paths:
                 $ref: "#/components/schemas/RuntimeSnapshotReadError"
         default:
           description: Прочая ошибка выполнения; см. соответствующий API-контракт
+          content:
+            text/html:
+              schema: { type: string }
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSelectorParameterConflict"
+                  - $ref: "#/components/schemas/RuntimeClassAccessUnconfirmed"
+                  - $ref: "#/components/schemas/RuntimeSnapshotDeadlineError"
+                  - $ref: "#/components/schemas/RuntimeSnapshotLimitError"
+                  - $ref: "#/components/schemas/RuntimeSourceReadError"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
   /cmdbuild/custom-api/assistant/diagnostics/status:
     get:
       x-flow-id: OAPI48
@@ -2785,16 +3544,36 @@ paths:
                 $ref: "#/components/schemas/TemplateTransferExportResponse"
         "400":
           description: Некорректный JSON, root, template или Spec
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           description: Нет действительной CMDBuild session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeSessionError"
         "403":
           description: Недостаточно прав либо CSRF/same-origin не пройдены
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
         "415":
           description: Требуется application/json
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
         "502":
           description: Ошибка CMDBuild upstream
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
   /cmdbuild/custom-api/template-transfer/prepare:
     post:
       x-flow-id: OAPI57
@@ -2846,20 +3625,50 @@ paths:
                 $ref: "#/components/schemas/TemplateTransferPrepareResponse"
         "400":
           description: Некорректные JSON, format/version/checksum/security, Spec или overrides; template не возвращается
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeSelectorParameterConflict"
+                  - $ref: "#/components/schemas/OperationErrorResponse"
         "401":
           description: Нет действительной CMDBuild session
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RuntimeSessionError"
         "403":
           description: Недостаточно create/update/read permissions либо CSRF/same-origin не пройдены
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "404":
           description: Шаблон назначения replace не найден
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "409":
           description: Code нового шаблона занят либо baseline baseSpecHash устарел
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
         "413":
           $ref: "#/components/responses/InputCollectionLimit"
         "415":
           description: Требуется application/json
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackendError"
         "502":
           description: Ошибка CMDBuild upstream
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OperationErrorResponse"
 components:
   responses:
     RuntimeTableBudgetExceeded:
@@ -2974,6 +3783,7 @@ components:
                   label: { type: string }
               items:
                 type: array
+                maxItems: 100
                 items:
                   type: object
                   oneOf:
@@ -3004,6 +3814,7 @@ components:
                           target: { type: string, enum: [self, blank] }
               groupIds:
                 type: array
+                maxItems: 100
                 items: { type: string }
     AssistantDiagnosticsStatus:
       description: Состояние capture; available/caps добавляются только status GET; no-store
@@ -3378,6 +4189,7 @@ components:
                   selections, view, sort и direction. search, offset и limit не применяются.
               selections:
                 type: array
+                maxItems: 32
                 items:
                   type: array
                   minItems: 2
@@ -3566,6 +4378,7 @@ components:
               filtered: { type: boolean }
               columnFilters:
                 type: array
+                x-cmdp-unbounded-reason: "Viewer принимает по одному фильтру на видимую колонку. Число колонок зависит от отчёта; POST ограничен 1048576 байтами, а не лимитом коллекций редактора."
                 x-input-collection-policy: viewer-query
                 description: По одному условию на видимую колонку. Вхождение без учёта регистра и точный выбор по отображаемому тексту.
                 items:
@@ -3577,6 +4390,7 @@ components:
                     contains: { type: string, maxLength: 256 }
                     values:
                       type: array
+                      x-cmdp-unbounded-reason: "Viewer проверяет тип каждого значения, включая пустые строки. Действует общий бюджет POST 1048576 байт, отдельного ограничения числа значений нет."
                       x-input-collection-policy: viewer-query
                       description: Пустая строка соответствует пустой ячейке. Пустой массив не выбирает ни одной строки.
                       items: { type: string }
@@ -3601,6 +4415,123 @@ components:
               bypassRefreshCooldown:
                 type: boolean
   schemas:
+    OperationErrorResponse:
+      type: object
+      description: Ошибка операции. При отказе проверки Spec вместо message возможны только errors и данные шаблона.
+      required: [success]
+      properties:
+        success: { type: boolean, enum: [false] }
+        requestId: { type: string }
+        root: { type: string }
+        className: { type: string }
+        permissionDenied: { type: boolean }
+        permissionDeniedText: { type: string }
+        action: { type: string }
+        code: { type: string }
+        reason: { type: string }
+        message: { type: string }
+        cmdbuildStatus: { type: integer }
+        recoverable: { type: boolean }
+        retryAfterSec: { type: integer }
+        template: { $ref: "#/components/schemas/TemplateCard" }
+        errors:
+          type: array
+          x-cmdp-unbounded-reason: "Число замечаний зависит от проверяемого Spec и этапов валидации; отдельного ограничения выдачи нет."
+          items: { type: object, additionalProperties: true }
+        diagnostics:
+          type: object
+          additionalProperties: true
+          properties:
+            assistantTrace: { $ref: "#/components/schemas/AssistantDiagnosticReference" }
+            snapshotStorage: { $ref: "#/components/schemas/RuntimeSnapshotStorageDiagnostics" }
+            limits:
+              type: array
+              x-cmdp-unbounded-reason: "Состав зависит от операции: настройки возвращают все ограниченные поля, а выполнение отчёта использует собственный бюджет диагностики."
+              items:
+                anyOf:
+                  - $ref: "#/components/schemas/RuntimeConfigLimitDetail"
+                  - $ref: "#/components/schemas/RuntimeSnapshotLimitEntry"
+                  - { type: object, additionalProperties: true }
+            omittedCount: { type: integer, minimum: 0 }
+    ModelClassResponse:
+      type: object
+      required: [success, cmdbuildStatus, className, class]
+      properties:
+        success: { type: boolean }
+        cmdbuildStatus: { type: integer }
+        className: { type: string }
+        class:
+          type: object
+          nullable: true
+          properties:
+            name: { type: string }
+            description: { type: string }
+            parent: { type: string, nullable: true }
+            type: { type: string, nullable: true }
+            active: { type: boolean }
+            prototype: { type: boolean }
+            permissions: { type: object, additionalProperties: { type: boolean } }
+    TechnicalSchemaResponse:
+      type: object
+      required: [success, schema]
+      properties:
+        success: { type: boolean }
+        rootCause: { type: object, nullable: true }
+        schema:
+          type: object
+          required: [root, ready, status, createMissing, mode, summary, classes]
+          properties:
+            root: { type: string }
+            rootParent: { type: string }
+            rootDescription: { type: string }
+            prefix: { type: string }
+            classNames: { type: object, additionalProperties: { type: string } }
+            ready: { type: boolean }
+            status: { type: string }
+            createMissing: { type: boolean }
+            mode: { type: string, enum: [preview, bootstrap] }
+            destructiveUpdatesAllowed: { type: boolean, enum: [false] }
+            rootCause: { type: object, nullable: true }
+            summary: { type: object, additionalProperties: { type: integer } }
+            classes: { $ref: "#/components/schemas/TechnicalSchemaEntries" }
+            actions: { $ref: "#/components/schemas/TechnicalSchemaEntries" }
+            missing: { $ref: "#/components/schemas/TechnicalSchemaEntries" }
+            inaccessible: { $ref: "#/components/schemas/TechnicalSchemaEntries" }
+            errors: { $ref: "#/components/schemas/TechnicalSchemaEntries" }
+            conflicts: { $ref: "#/components/schemas/TechnicalSchemaEntries" }
+    TechnicalSchemaEntries:
+      type: array
+      x-cmdp-unbounded-reason: "Проверка возвращает все элементы плана и результаты операций по классам и атрибутам без постраничного ограничения."
+      items: { type: object, additionalProperties: true }
+    TemplateValidationResponse:
+      type: object
+      required: [success, template, errors]
+      properties:
+        success: { type: boolean, enum: [true] }
+        template:
+          type: object
+          properties:
+            code: { type: string }
+            description: { type: string }
+            active: { type: boolean, nullable: true }
+        errors:
+          type: array
+          description: При наличии ошибок проверка возвращает HTTP 400.
+          maxItems: 0
+          items: { type: object }
+    SemanticPlanCheckpointSummary:
+      type: object
+      required: [resumeId, stage, mcpContextReused, checkpointTtlSec, expiresAt]
+      properties:
+        resumeId: { type: string }
+        stage: { type: string, enum: [mcpContextReady, completed] }
+        mcpContextReused: { type: boolean }
+        checkpointTtlSec: { type: integer, minimum: 1 }
+        expiresAt: { type: string, format: date-time }
+    SemanticPlanWarnings:
+      type: array
+      x-cmdp-unbounded-reason: "Предупреждения собираются из контекста MCP, плана и его блоков с удалением дублей, без ограничения числа сообщений."
+      items: { type: string }
     RuntimeSnapshotReadError:
       type: object
       required: [success, reason, code, message, diagnostics]
@@ -3733,6 +4664,7 @@ components:
                 parameter: { type: string }
                 tables:
                   type: array
+                  maxItems: 50000
                   minItems: 2
                   items: { type: string }
     RuntimeSnapshotLimitError:
@@ -3832,6 +4764,7 @@ components:
         rowLimitMode: { type: string, enum: [ordinary, paged] }
         rowLimitCauses:
           type: array
+          maxItems: 2  # stepLimit и одна причина ограничения режима
           minItems: 1
           uniqueItems: true
           items: { type: string, enum: [stepLimit, runtimeMaximum, ordinaryCeiling, pagedCeiling] }
@@ -4039,10 +4972,12 @@ components:
             status: { type: string, enum: [ready, needsAttention] }
             issues:
               type: array
+              x-cmdp-unbounded-reason: "Проверка переноса собирает замечания по шагам, путям и зависимостям шаблона; лимит чтений каталога не ограничивает число замечаний."
               items:
                 $ref: "#/components/schemas/TemplateTransferIssue"
             environmentReferences:
               type: array
+              x-cmdp-unbounded-reason: "Обход Spec добавляет ссылки на окружение для найденных URL, классов и справочников; в одном элементе может быть несколько ссылок."
               items:
                 $ref: "#/components/schemas/TemplateTransferReference"
             summary: { type: object, additionalProperties: true }
@@ -4235,11 +5170,13 @@ components:
           properties:
             limits:
               type: array
+              maxItems: 7  # maxTokens, timeoutMs и пять настроек диагностики
               description: Только clamped settings; пустой массив при отсутствии clamp
               items:
                 $ref: "#/components/schemas/RuntimeConfigLimitDetail"
         warnings:
           type: array
+          maxItems: 7  # одно предупреждение на каждое ограничение
           items: { type: string }
         effectiveAssistantDiagnostics:
           $ref: "#/components/schemas/AssistantDiagnosticsPolicy"
@@ -4267,6 +5204,7 @@ components:
         message: { type: string }
         errors:
           type: array
+          x-cmdp-unbounded-reason: "Валидация возвращает ошибки по переданным ключам настроек, включая неизвестные имена и попытки изменить вычисляемые поля."
           items:
             type: object
             properties:
@@ -4352,6 +5290,7 @@ components:
           properties:
             spans:
               type: array
+              x-cmdp-unbounded-reason: "На каждый span резервируется минимум 512 байт из настраиваемого maxTraceBytes; верхний предел бюджета задаёт развёртывание."
               description: Metadata GET исключает request/response; span GET и export возвращают доступные bounded тела
               items:
                 $ref: "#/components/schemas/AssistantDiagnosticSpan"
@@ -4489,6 +5428,7 @@ components:
           additionalProperties: true
         tables:
           type: array
+          maxItems: 50000
           items:
             type: object
             properties:
@@ -4500,6 +5440,7 @@ components:
                 type: string
               columns:
                 type: array
+                x-cmdp-unbounded-reason: "При отсутствии явной проекции сервер берёт колонки результата шага, включая поля связанных источников. Лимит входного списка колонок к ним неприменим."
                 items:
                   type: object
                   properties:
@@ -4509,6 +5450,7 @@ components:
                       type: string
               rows:
                 type: array
+                maxItems: 50000
                 items:
                   oneOf:
                     - type: object
@@ -4537,12 +5479,14 @@ components:
                 type: boolean
         diagrams:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/RuntimeDiagram"
         emptyText:
           type: string
         sourceCache:
           type: array
+          maxItems: 16
           description: Диагностика отдельных чтений источника при построении динамического результата, без параметров запроса или карточек.
           items:
             type: object
@@ -4607,6 +5551,7 @@ components:
           additionalProperties: true
         nodes:
           type: array
+          maxItems: 2000
           items:
             type: object
             properties:
@@ -4620,6 +5565,7 @@ components:
                 type: string
         edges:
           type: array
+          maxItems: 4000
           items:
             type: object
             properties:
@@ -4631,6 +5577,7 @@ components:
                 type: string
         warnings:
           type: array
+          x-cmdp-unbounded-reason: "Построитель добавляет предупреждения о пропущенных объектах, подстановках и рендеринге D2; лимиты узлов и рёбер относятся только к выведенным объектам."
           items:
             type: string
         truncated:
@@ -4787,10 +5734,12 @@ components:
           type: string
         warnings:
           type: array
+          x-cmdp-unbounded-reason: "План объединяет предупреждения модели и нормализации Object Flow. У ответа модели есть бюджет байтов, но нет квоты на предупреждения."
           items:
             type: string
         errors:
           type: array
+          x-cmdp-unbounded-reason: "В ответ 422 попадают ошибки проверки Spec, семантического плана или черновика Object Flow. Один шаг может дать несколько ошибок."
           items:
             $ref: "#/components/schemas/AssistantProposalError"
         diagnostics:
@@ -5343,6 +6292,7 @@ components:
               enum: [json, text]
             targets:
               type: array
+              maxItems: 2
               items:
                 type: string
                 enum: [stdout, syslog]
@@ -5356,6 +6306,7 @@ components:
                   type: boolean
                 levels:
                   type: array
+                  maxItems: 2
                   items:
                     type: string
                     enum: [Basic, Verbose]
@@ -5368,10 +6319,12 @@ components:
                       type: string
             redactHeaders:
               type: array
+              x-cmdp-unbounded-reason: "Список формируется из уникальных имён в CMDP_LOG_REDACT_HEADERS; число имён задаёт оператор."
               items:
                 type: string
             redactQuery:
               type: array
+              x-cmdp-unbounded-reason: "Список формируется из уникальных имён в CMDP_LOG_REDACT_QUERY; число параметров задаёт оператор."
               items:
                 type: string
             syslog:
@@ -5506,6 +6459,7 @@ components:
         message: { type: string }
         errors:
           type: array
+          x-cmdp-unbounded-reason: "Активация возвращает все блокирующие ошибки проверки каталога, исполнимости или источников шаблона, без постраничной выдачи."
           items:
             $ref: "#/components/schemas/TemplateTransferIssue"
     TemplateMutationResponse:
@@ -5549,6 +6503,7 @@ components:
           description: rejected означает подтверждённый отказ MSET; unknown означает, что результат отправленной команды не доказан.
         blockingOperationIds:
           type: array
+          maxItems: 2  # старый и новый код шаблона при переименовании
           items: { type: string, format: uuid }
         incidentId: { type: string, format: uuid }
         timeoutMs: { type: number, minimum: 0 }
@@ -5572,6 +6527,7 @@ components:
               type: string
             templates:
               type: array
+              maxItems: 1000
               items:
                 $ref: "#/components/schemas/TemplateCard"
     TemplateVersionConflict:
@@ -5666,6 +6622,7 @@ components:
               $ref: "#/components/schemas/AssistantDiagnosticReference"
         errors:
           type: array
+          maxItems: 1
           items:
             type: object
             additionalProperties: false
@@ -5746,9 +6703,11 @@ components:
           description: Идентификатор текущего tenant в формате CMDBuild
         availableTenants:
           type: array
+          x-cmdp-unbounded-reason: "Передаются доступные текущей сессии арендаторы из ответа CMDBuild sessions/current без локального ограничения количества."
           items: {}
         availableRoles:
           type: array
+          x-cmdp-unbounded-reason: "Передаются доступные текущей сессии роли из CMDBuild sessions/current, а не страница каталога ролей."
           items: {}
         multigroup: { type: boolean }
         sessionType: { type: string }
@@ -5803,9 +6762,11 @@ components:
             editorPermissionStrategy: { type: string, enum: [cmdbuild-class-crud] }
             notes:
               type: array
+              maxItems: 3
               items: { type: string }
         roles:
           type: array
+          maxItems: 100
           items:
             $ref: "#/components/schemas/SanitizedRole"
         currentRole:
@@ -6091,20 +7052,24 @@ components:
           type: boolean
         unresolved:
           type: array
+          x-cmdp-unbounded-reason: "Диагностика частичного применения объединяет нерешённые привязки структуры, связанных данных и топологии; одному элементу может соответствовать несколько записей."
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
         omissions:
           type: array
+          x-cmdp-unbounded-reason: "При частичном применении сервер регистрирует пропуски привязок и их зависимостей, а не только исходные элементы D2."
           items:
             type: object
             additionalProperties: true
         repairs:
           type: array
+          x-cmdp-unbounded-reason: "Частичное применение регистрирует исправления отдельных полей и правил привязки; число исправлений на размещение не фиксировано."
           items:
             type: object
             additionalProperties: true
         warnings:
           type: array
+          x-cmdp-unbounded-reason: "Ответ включает предупреждения импортёра из предложения и дополнительное предупреждение при частичном применении; число сообщений импортёра не ограничено отдельно."
           items:
             type: string
     DiagramImportDiagnostics:
@@ -6139,6 +7104,7 @@ components:
           type: string
         errors:
           type: array
+          x-cmdp-unbounded-reason: "Обработчики импорта возвращают подробности ошибок разбора D2, структуры и проверок сопоставления; единого ограничения числа ошибок нет."
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
     AssistantDiagramImportInterpretRequest:
@@ -6184,6 +7150,7 @@ components:
           enum: [assistant-diagram-import-interpret]
         decisions:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/DiagramImportSemanticProposal"
         models:
@@ -6192,10 +7159,12 @@ components:
           type: string
         warnings:
           type: array
+          x-cmdp-unbounded-reason: "Интерпретация возвращает предупреждения из ответа модели и проверки семантики ролей; бюджет ответа задан в байтах, а не в числе сообщений."
           items:
             type: string
         errors:
           type: array
+          maxItems: 0  # успешная интерпретация
           items:
             $ref: "#/components/schemas/AssistantProposalError"
         diagnostics:
@@ -6263,19 +7232,23 @@ components:
           enum: [assistant-diagram-import-map-selections]
         mappings:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/DiagramSelectionMapping"
         endpointProfiles:
           type: array
+          x-cmdp-unbounded-reason: "Сервер объединяет сохранённые профили и профили, полученные из Notes и привязок, по паре размещение-поле. Одно размещение может иметь много полей."
           description: Детерминированные правила сравнения размещений, полученные из явных D2 Notes и сохранённых совместимых сопоставлений редактора.
           items:
             $ref: "#/components/schemas/DiagramImportEndpointProfile"
         relationRules:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/DiagramImportRelationRule"
         connectionUnresolved:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
         structureTree:
@@ -6288,10 +7261,12 @@ components:
           type: string
         warnings:
           type: array
+          x-cmdp-unbounded-reason: "Сопоставление объединяет предупреждения по размещениям, топологии и проверке модели без общей квоты на сообщения."
           items:
             type: string
         errors:
           type: array
+          maxItems: 0  # успешное сопоставление
           items:
             $ref: "#/components/schemas/AssistantProposalError"
         diagnostics:
@@ -6321,10 +7296,12 @@ components:
           type: string
         warnings:
           type: array
+          x-cmdp-unbounded-reason: "Промежуточный ответ содержит предупреждения этапа сопоставления из черновика Assistant; ограничение хранимого checkpoint не задаёт их число в ответе."
           items:
             type: string
         errors:
           type: array
+          maxItems: 0  # принятый промежуточный результат
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
         diagnostics:
@@ -6377,6 +7354,7 @@ components:
           $ref: "#/components/schemas/DiagramImportStructureTree"
         unresolved:
           type: array
+          x-cmdp-unbounded-reason: "Диагностика подписанного предложения возвращается вместе с ним как output-data. Проверка структурных коллекций не ограничивает число замечаний по привязкам."
           x-input-collection-policy: output-data
           description: Диагностика подписанного предложения, не структурная входная коллекция; guard не ограничивает этот вывод.
           items:
@@ -6784,6 +7762,7 @@ components:
           pattern: "^[a-f0-9]{64}$"
         fieldCatalog:
           type: array
+          x-cmdp-unbounded-reason: "Общий каталог полей ограничивается бюджетом maxBytes; каждое посещённое состояние может добавить несколько полей разного размера."
           description: Типизированные определения доступных полей; stages[].typedFields ссылаются на них по id.
           items:
             $ref: "#/components/schemas/AssistantFieldDefinition"
@@ -6791,6 +7770,7 @@ components:
           $ref: "#/components/schemas/AssistantFieldContextDiagnostics"
         stages:
           type: array
+          maxItems: 150000  # selections + operations либо selections + blocks + setOperations
           items:
             $ref: "#/components/schemas/AssistantDataSemanticStage"
     AssistantDataSemanticStage:
@@ -6829,30 +7809,37 @@ components:
           type: string
         columns:
           type: array
+          x-cmdp-unbounded-reason: "Колонки этапа включают служебные поля и проекции исходных этапов с префиксами. При объединении источников они выходят за пределы одной входной коллекции."
           items:
             type: string
         readableFields:
           type: array
+          x-cmdp-unbounded-reason: "Читаемые поля объединяют колонки этапа, разрешённые атрибуты класса и пути из каталога. Их число зависит от схемы CMDBuild."
           items:
             type: string
         typedFields:
           type: array
+          x-cmdp-unbounded-reason: "Ссылки на типизированные поля формируются для источников этапа. Бюджет контекста применяется к определениям полей, а не к числу ссылок."
           items:
             $ref: "#/components/schemas/AssistantTypedFieldRef"
         rules:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantDataSemanticRule"
         assistantBlockIds:
           type: array
+          maxItems: 50000
           items:
             type: string
         lineageAliases:
           type: array
+          maxItems: 150000  # не более одной ссылки на этап из трёх коллекций по 50000
           items:
             type: string
         lineageLabels:
           type: array
+          maxItems: 150000  # не более одной подписи на этап из трёх коллекций по 50000
           items:
             type: string
         relationSource:
@@ -6869,6 +7856,7 @@ components:
               type: string
             structuredFields:
               type: array
+              x-cmdp-unbounded-reason: "Поля источника связи получаются из вычисленных колонок предыдущего этапа, включая унаследованные проекции зависимостей."
               items:
                 type: string
         connection:
@@ -6887,6 +7875,7 @@ components:
               type: string
         cardSources:
           type: array
+          x-cmdp-unbounded-reason: "Источники карточек наследуются по графу этапов; сопоставление и объединение могут включать обе ветви с разными префиксами."
           items:
             $ref: "#/components/schemas/AssistantDataCardSource"
     AssistantDataCardSource:
@@ -6945,6 +7934,7 @@ components:
           enum: [one, many]
         hops:
           type: array
+          maxItems: 5
           items:
             $ref: "#/components/schemas/AssistantFieldHop"
         evidence:
@@ -6998,6 +7988,7 @@ components:
           type: boolean
         missingClasses:
           type: array
+          maxItems: 50000
           items:
             type: string
         perClassByteBudget:
@@ -7043,14 +8034,17 @@ components:
           pattern: "^[a-f0-9]{64}$"
         roles:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantD2StructuralRole"
         placements:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantD2StructuralPlacement"
         connections:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantD2StructuralConnection"
     AssistantD2StructuralRole:
@@ -7073,6 +8067,7 @@ components:
           type: string
         elementKeys:
           type: array
+          maxItems: 50000
           items:
             type: string
     AssistantD2StructuralPlacement:
@@ -7104,6 +8099,7 @@ components:
           enum: ["", structural, stage, parentCard]
         allowedMaterialization:
           type: array
+          maxItems: 2
           items:
             type: string
             enum: [structural, stage, parentCard]
@@ -7124,11 +8120,13 @@ components:
           $ref: "#/components/schemas/DiagramEdgeAggregation"
         supportedModes:
           type: array
+          maxItems: 3
           items:
             type: string
             enum: [relationCard, attributeEndpoints, deterministicEndpoints]
         exampleLabels:
           type: array
+          x-cmdp-unbounded-reason: "Модель собирает уникальные подписи примеров для класса связи. По числу классов связи нельзя определить число подписей в переданных правилах."
           items:
             type: string
     AssistantD2SemanticModel:
@@ -7147,6 +8145,7 @@ components:
           pattern: "^[a-f0-9]{64}$"
         roles:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantD2SemanticRole"
     AssistantD2SemanticRole:
@@ -7179,10 +8178,12 @@ components:
           pattern: "^[a-f0-9]{64}$"
         placements:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantD2BindingPlacement"
         connections:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantD2BindingConnection"
     AssistantD2BindingPlacement:
@@ -7257,10 +8258,12 @@ components:
           pattern: "^[a-f0-9]{64}$"
         requirements:
           type: array
+          x-cmdp-unbounded-reason: "Реестр разбивает текст бизнес-блоков и Notes размещений и связей на отдельные требования. Число фрагментов на источник не фиксировано."
           items:
             $ref: "#/components/schemas/AssistantRequirement"
         warnings:
           type: array
+          x-cmdp-unbounded-reason: "Предупреждения создаются по конфликтующим группам директив из текстовых требований, а не по числу элементов диаграммы."
           items:
             $ref: "#/components/schemas/AssistantRequirementWarning"
     AssistantRequirement:
@@ -7298,6 +8301,7 @@ components:
           type: string
         overriddenBy:
           type: array
+          x-cmdp-unbounded-reason: "Для требования роли перечисляются все переопределяющие его директивы размещения. В Notes допускается несколько таких директив."
           items:
             type: string
             pattern: "^req_[a-f0-9]{64}$"
@@ -7318,6 +8322,7 @@ components:
           type: string
         requirementIds:
           type: array
+          x-cmdp-unbounded-reason: "Конфликт ссылается на все активные требования одной группы директив. Состав группы определяется разбором текста Notes."
           items:
             type: string
             pattern: "^req_[a-f0-9]{64}$"
@@ -7335,6 +8340,7 @@ components:
           enum: [false]
         entries:
           type: array
+          x-cmdp-unbounded-reason: "Покрытие содержит запись на каждое требование реестра; один текстовый источник может породить несколько требований."
           items:
             $ref: "#/components/schemas/AssistantRequirementCoverageEntry"
     AssistantRequirementCoverageEntry:
@@ -7350,6 +8356,7 @@ components:
           enum: [compiled, unresolved, conflict]
         evidenceRefs:
           type: array
+          maxItems: 1
           minItems: 1
           items:
             $ref: "#/components/schemas/AssistantRequirementEvidenceRef"
@@ -7403,6 +8410,7 @@ components:
           minimum: 0
         unresolved:
           type: array
+          maxItems: 100000  # до 50000 размещений и 50000 связей
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
     AssistantDiagramMappingCheckpoint:
@@ -7497,14 +8505,17 @@ components:
           $ref: "#/components/schemas/AssistantDiagramCoverageCount"
         unresolved:
           type: array
+          maxItems: 100000  # до 50000 размещений и 50000 связей
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
         missingMappings:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
         missingConnectionMappings:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
     AssistantSemanticPlanErrorResponse:
@@ -7521,6 +8532,7 @@ components:
           type: string
         errors:
           type: array
+          x-cmdp-unbounded-reason: "Семантическое планирование возвращает подробности ошибок входного Spec или проверки плана, включая несколько замечаний для одного блока."
           items:
             type: object
             additionalProperties: true
@@ -7570,10 +8582,12 @@ components:
           type: string
         errors:
           type: array
+          x-cmdp-unbounded-reason: "Ответ объединяет диагностику этапа Assistant и ошибки проверок ролей, структуры или топологии. Для одной привязки возможны несколько ошибок."
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
         warnings:
           type: array
+          x-cmdp-unbounded-reason: "При неуспешном сопоставлении возвращаются накопленные предупреждения черновика и повторных попыток, без отдельной квоты сообщений."
           items:
             type: string
         retryable:
@@ -7589,14 +8603,17 @@ components:
           type: boolean
         mappings:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/DiagramSelectionMapping"
         relationRules:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/DiagramImportRelationRule"
         connectionUnresolved:
           type: array
+          maxItems: 50000
           items:
             $ref: "#/components/schemas/AssistantDiagramIssue"
         structureTree:

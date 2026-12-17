@@ -1,7 +1,8 @@
-"""Offline request-only collection contracts, paired with shared runtime literals."""
+"""Offline input, output and operation contracts for owned and consumed APIs."""
 
 from copy import deepcopy
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -18,7 +19,10 @@ from aa_contracts import (  # noqa: E402
     runtime_input_limits,
     schema_references,
     validate,
+    validate_array_bounds,
     validate_input_contracts,
+    validate_owned_operations,
+    validate_responses,
 )
 
 
@@ -37,6 +41,38 @@ class InputContractTests(unittest.TestCase):
 
     def test_shipped_owned_and_consumed_contracts(self):
         self.assertGreater(validate(ROOT), 0)
+
+    def test_unbounded_array_exceptions_match_the_documented_fields(self):
+        def exceptions(node, pointer="#"):
+            if isinstance(node, list):
+                for index, child in enumerate(node):
+                    yield from exceptions(child, f"{pointer}/{index}")
+            if isinstance(node, dict):
+                if "x-cmdp-unbounded-reason" in node:
+                    self.assertEqual(node.get("type"), "array", pointer)
+                    yield pointer
+                for key, child in node.items():
+                    escaped = str(key).replace("~", "~0").replace("/", "~1")
+                    yield from exceptions(child, f"{pointer}/{escaped}")
+
+        registry = (ROOT / "docs/aspm-remediation.ru.md").read_text(encoding="utf-8")
+        documented = re.findall(r"^\| ([BCL]) \| [^|]+ \| `(#[^`]+)` \|$", registry, re.M)
+        contracts = {
+            "B": self.spec,
+            "C": read_spec(ROOT / "aa/openapi/cmdbuild-consumed.openapi.yaml"),
+            "L": read_spec(ROOT / "aa/openapi/litellm-consumed.openapi.yaml"),
+        }
+        self.assertCountEqual(documented, [
+            (name, pointer) for name, spec in contracts.items() for pointer in exceptions(spec)
+        ])
+
+    def test_consumed_message_limit_is_not_an_owned_authoring_limit(self):
+        spec = read_spec(ROOT / "aa/openapi/litellm-consumed.openapi.yaml")
+        messages = spec["components"]["schemas"]["ChatCompletionRequest"]["properties"]["messages"]
+        validator = Draft4Validator(messages)
+        item = {"role": "system", "content": "instruction"}
+        self.assertTrue(validator.is_valid([item] * 8))
+        self.assertFalse(validator.is_valid([item] * 9))
         self.assertGreater(self.check_contracts(), 0)
 
     def test_table_view_is_only_valid_for_the_rows_operation(self):
@@ -104,7 +140,8 @@ class InputContractTests(unittest.TestCase):
             consumed = root / "aa/openapi/cmdbuild-consumed.openapi.yaml"
             document = read_spec(consumed)
             document["components"]["schemas"]["UnboundedExternalInput"] = {
-                "type": "array", "items": {"type": "object"}
+                "type": "array", "items": {"type": "object"},
+                "x-cmdp-unbounded-reason": "External contract without our authoring limits."
             }
             operation = next(
                 operation for item in document["paths"].values()
@@ -238,6 +275,50 @@ class InputContractTests(unittest.TestCase):
         operation = self.spec["paths"]["/cmdbuild/custom-api/public-snapshots/{code}/run"]["get"]
         self.assertEqual(operation["security"], [])
         self.assertGreater(self.check_contracts(), 0)
+
+    def test_public_operations_are_explicit_exceptions(self):
+        validate_owned_operations(self.spec)
+        route = self.spec["paths"]["/cmdbuild/custom-api/config"]["get"]
+        for auth in ([], [{}], [{"cmdbuildCookie": []}, {}], [{"csrfHeader": []}]):
+            route["security"] = auth
+            with self.subTest(auth=auth), self.assertRaises(ValueError):
+                validate_owned_operations(self.spec)
+        self.spec["paths"]["/cmdbuild/dynamicpages/ui/run/{code}"]["get"]["security"] = []
+        del route["security"]
+        with self.assertRaisesRegex(ValueError, "optional session"):
+            validate_owned_operations(self.spec)
+
+    def test_nested_output_arrays_require_bounds_or_a_reason(self):
+        nested = {"type": "array", "items": {"type": "string"}}
+        response = {"oneOf": [{"properties": {"data": nested}}]}
+        for bad in ({}, {"maxItems": True}, {"maxItems": -1}, {"x-cmdp-unbounded-reason": " "}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "maxItems"):
+                validate_array_bounds({"oneOf": [{"properties": {"data": nested | bad}}]})
+        nested["maxItems"] = 100
+        validate_array_bounds(response)
+        del nested["maxItems"]
+        nested["x-cmdp-unbounded-reason"] = "One warning per metadata item."
+        validate_array_bounds(response)
+        with self.assertRaisesRegex(ValueError, "maxItems"):
+            validate_array_bounds({"responses": {"default": {"schema": nested | {"maxItems": 1}}}})
+        with self.assertRaisesRegex(ValueError, "maxItems"):
+            validate_array_bounds({"properties": {"default": {"type": "array"}}})
+
+    def test_response_contract_follows_refs_and_checks_all_media(self):
+        response = self.spec["paths"]["/health/live"]["get"]["responses"]
+        response["200"] = {"$ref": "#/components/responses/UiShell"}
+        body = self.spec["components"]["responses"]["UiShell"]
+        body["content"]["application/json"] = {}
+        with self.assertRaisesRegex(ValueError, "missing response schema"):
+            validate_responses(self.spec)
+        body["x-cmdp-no-body"] = True
+        with self.assertRaisesRegex(ValueError, "unexpected bodyless"):
+            validate_responses(self.spec)
+        del body["x-cmdp-no-body"]
+        body.clear()
+        body.update(response["200"])
+        with self.assertRaisesRegex(ValueError, "cyclic"):
+            validate_responses(self.spec)
 
 
 if __name__ == "__main__":

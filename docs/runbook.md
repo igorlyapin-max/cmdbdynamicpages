@@ -245,6 +245,13 @@ or extend its deadline or existing trace retention. RuntimeConfig stores no acti
 Diagnostics deployment ceilings are listed in the [admin guide](CONTAINER_DEPLOYMENT_ADMIN_GUIDE.md#budget-генерации-и-временный-capture).
 Capture byte quotas do not increase the LLM request/response byte limits.
 
+**Assistant still times out after 60 seconds.** Check the phase and effective
+`assistant.mcp.timeoutMs` in diagnostics. A saved 60 seconds in **Assistant settings**
+and an explicit `CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE=60000` in the backend
+environment are independent. The new default ceiling does not change either one.
+For an upstream `504`, check the external proxy's timeout for the whole POST and
+LiteLLM's timeout per call. See [Assistant timeouts](deployment-guide.md#assistant-timeouts).
+
 `assistant.llm.maxTokens` defaults to `16384`; every Assistant LiteLLM request sends
 its effective value as `max_tokens`, bounded by deployment ceiling
 `CMDP_ASSISTANT_LLM_MAX_TOKENS_ABSOLUTE=131072`. Recreate the backend after env changes.
@@ -307,7 +314,7 @@ docker compose -f docker-compose.nginx.yml config --quiet
 docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' cmdbdynamicpages-nginx
 ```
 
-The `/etc/nginx/templates/default.conf.template` requires `CMDP_NGINX_PUBLIC_HOST`, `CMDP_NGINX_PUBLIC_PROTO`, and `CMDP_NGINX_CUSTOM_API_READ_TIMEOUT`. `unknown "cmdp_nginx_public_host" variable` means nginx was not created through the supported Compose entrypoint or was created without its complete environment. Restore only nginx with `npm run nginx:dev`; it recreates that container with the same `network_mode: host` and port `8088`, without touching the backend, Redis, or CMDBuild. Then check `GET http://localhost:8088/health/live`, `GET http://localhost:8088/health/ready`, and `GET http://localhost:8088/cmdbuild/ui/`.
+The `/etc/nginx/templates/default.conf.template` requires `CMDP_NGINX_PUBLIC_HOST`, `CMDP_NGINX_PUBLIC_PROTO`, `CMDP_NGINX_CUSTOM_API_READ_TIMEOUT`, and `CMDP_NGINX_ASSISTANT_READ_TIMEOUT`. `unknown "cmdp_nginx_public_host" variable` means nginx was not created through the supported Compose entrypoint or was created without its complete environment. Restore only nginx with `npm run nginx:dev`; it recreates that container with the same `network_mode: host` and port `8088`, without touching the backend, Redis, or CMDBuild. Then check `GET http://localhost:8088/health/live`, `GET http://localhost:8088/health/ready`, and `GET http://localhost:8088/cmdbuild/ui/`.
 
 Useful endpoints:
 

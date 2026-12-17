@@ -15,7 +15,7 @@ EOF
 }
 
 node_base_image='node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293'
-go_base_image='golang:1.25.11-alpine@sha256:523c3effe300580ed375e43f43b1c9b091b68e935a7c3a92bfcc4e7ed55b18c2'
+go_base_image='golang:1.26.12-alpine@sha256:d34389256c71ba781b9caf896befc399bc5327885fe91de8d3edf449a6c04b2c'
 node_tag=''
 go_tag=''
 ca_dir=''

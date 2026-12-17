@@ -72,6 +72,14 @@ paths:
           description: >
             Не-2xx. 400/401/403 значимы для проверки сессии; для health probe
             также 3xx/4xx означает HTTP-доступность, 5xx означает недоступность.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpstreamError"
+            text/plain:
+              schema: { type: string }
+            text/html:
+              schema: { type: string }
   /classes:
     get:
       x-flow-id: OAPI101
@@ -92,6 +100,7 @@ paths:
                   success: { type: boolean }
                   data:
                     type: array
+                    x-cmdp-unbounded-reason: "Запрошенный limit зависит от типа каталога, параметров вызова и настроек контура."
                     items:
                       $ref: "#/components/schemas/Class"
                   meta:
@@ -132,6 +141,14 @@ paths:
           $ref: "#/components/responses/ClassItem"
         "404":
           description: Класс отсутствует; schema preview/bootstrap использует этот статус
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpstreamError"
+            text/plain:
+              schema: { type: string }
+            text/html:
+              schema: { type: string }
         default:
           $ref: "#/components/responses/UpstreamFailure"
   /classes/{className}/attributes:
@@ -186,6 +203,14 @@ paths:
           $ref: "#/components/responses/AttributeItem"
         "404":
           description: Атрибут отсутствует, schema preview/bootstrap фиксирует missing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpstreamError"
+            text/plain:
+              schema: { type: string }
+            text/html:
+              schema: { type: string }
         default:
           $ref: "#/components/responses/UpstreamFailure"
   /domains:
@@ -207,6 +232,7 @@ paths:
                 properties:
                   data:
                     type: array
+                    x-cmdp-unbounded-reason: "Размер страницы доменов задаёт конкретный потребитель через limit."
                     items:
                       $ref: "#/components/schemas/Domain"
                   meta:
@@ -262,6 +288,7 @@ paths:
                 properties:
                   data:
                     type: array
+                    maxItems: 100
                     items:
                       $ref: "#/components/schemas/Role"
         default:
@@ -301,6 +328,10 @@ paths:
       responses:
         "2XX":
           description: Endpoint доступен с текущей сессией; содержимое data не используется
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusEnvelope"
         default:
           $ref: "#/components/responses/UpstreamFailure"
   /groups:
@@ -317,6 +348,10 @@ paths:
       responses:
         "2XX":
           description: Endpoint доступен с текущей сессией; содержимое data не используется
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusEnvelope"
         default:
           $ref: "#/components/responses/UpstreamFailure"
   /classes/{className}/cards:
@@ -347,6 +382,7 @@ paths:
                 properties:
                   data:
                     type: array
+                    x-cmdp-unbounded-reason: "Разные операции чтения карточек используют свои limit и start, единого числа записей нет."
                     items:
                       $ref: "#/components/schemas/Card"
                   meta:
@@ -414,6 +450,10 @@ paths:
       responses:
         "2XX":
           description: Удаление принято; JSON тело может отсутствовать
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusEnvelope"
         default:
           $ref: "#/components/responses/UpstreamFailure"
   /classes/{className}/cards/{cardId}/relations:
@@ -436,6 +476,7 @@ paths:
                 properties:
                   data:
                     type: array
+                    x-cmdp-unbounded-reason: "Размер списка зависит от лимита обхода связей вызывающего отчёта."
                     items:
                       $ref: "#/components/schemas/Relation"
         default:
@@ -459,6 +500,7 @@ paths:
                 properties:
                   data:
                     type: array
+                    maxItems: 100000
                     items:
                       type: object
                       properties:
@@ -508,6 +550,7 @@ paths:
                 properties:
                   data:
                     type: array
+                    x-cmdp-unbounded-reason: "Значения читаются страницами либо в режиме service согласно сценарию потребителя."
                     items:
                       type: object
                       properties:
@@ -581,6 +624,14 @@ components:
         statusCode, json (null при parse failure) и text; конкретный owned
         обработчик решает, вернуть upstream status, 502 либо диагностический
         probe. Сетевой timeout/ошибка соединения вообще не является HTTP ответом.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/UpstreamError"
+        text/plain:
+          schema: { type: string }
+        text/html:
+          schema: { type: string }
     ClassItem:
       description: Метаданные класса в data
       content:
@@ -608,6 +659,7 @@ components:
             properties:
               data:
                 type: array
+                maxItems: 1000
                 items:
                   $ref: "#/components/schemas/Attribute"
               meta:
@@ -621,6 +673,7 @@ components:
             properties:
               data:
                 type: array
+                x-cmdp-unbounded-reason: "Число типов определяется каталогом и параметром limit конкретного вызова."
                 items:
                   type: object
                   properties:
@@ -639,6 +692,19 @@ components:
               data:
                 $ref: "#/components/schemas/Card"
   schemas:
+    StatusEnvelope:
+      type: object
+      description: Необязательное JSON-тело. Клиент использует только HTTP-статус.
+      properties:
+        success: { type: boolean }
+      additionalProperties: true
+    UpstreamError:
+      type: object
+      description: Известные поля ошибки при наличии JSON. Конкретная форма зависит от версии CMDBuild.
+      properties:
+        success: { type: boolean }
+        message: { type: string }
+      additionalProperties: true
     ListMeta:
       type: object
       properties:
@@ -657,8 +723,14 @@ components:
         locale: { type: string }
         role: { type: string }
         tenant: {}
-        availableRoles: { type: array, items: {} }
-        availableTenants: { type: array, items: {} }
+        availableRoles:
+          type: array
+          x-cmdp-unbounded-reason: "Список ролей формирует CMDBuild в ответе сессии, без отдельной пагинации."
+          items: {}
+        availableTenants:
+          type: array
+          x-cmdp-unbounded-reason: "Список арендаторов формирует CMDBuild в ответе сессии, без отдельной пагинации."
+          items: {}
         rolePrivileges:
           type: object
           properties:
@@ -716,8 +788,14 @@ components:
         description: { type: string }
         source: { type: string }
         destination: { type: string }
-        sources: { type: array, items: { type: string } }
-        destinations: { type: array, items: { type: string } }
+        sources:
+          type: array
+          x-cmdp-unbounded-reason: "Все классы исходной стороны домена возвращает CMDBuild в метаданных домена."
+          items: { type: string }
+        destinations:
+          type: array
+          x-cmdp-unbounded-reason: "Все классы целевой стороны домена возвращает CMDBuild в метаданных домена."
+          items: { type: string }
         cardinality: { type: string }
         descriptionDirect: { type: string }
         descriptionInverse: { type: string }

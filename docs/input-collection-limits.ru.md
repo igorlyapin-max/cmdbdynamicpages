@@ -110,13 +110,16 @@ python3 -B scripts/aa_contracts.py
 python3 -B -m unittest discover -s tests/aa -p 'test_input_contracts.py'
 ```
 
-Валидатор разбирает YAML, начинает обход только с operation request bodies,
+Проверка лимитов входных коллекций начинает обход только с operation request bodies,
 следует локальным `$ref` и composition-схемам, проверяет структурные массивы,
 opaque full-spec policy и 413. Defaults/caps сверяются с литералами
 `INPUT_COLLECTION_DEFAULT_LIMITS` / `INPUT_COLLECTION_ABSOLUTE_LIMITS` и
 предметными caps общего `scripts/input-collection-limits.mjs`, без импорта
 backend, чтения env, запуска runtime или вызовов LLM. Consumed specifications
-не получают owned-input требования. `security: []` остаётся допустимой явной
+не получают owned-input требования. Отдельно проверяются схемы ответов и
+обоснования массивов без maxItems во всех трёх контрактах, а также точный
+список анонимных операций нашего API. См. [реестр ASPM](aspm-remediation.ru.md).
+`security: []` остаётся допустимой явной
 границей публичного доступа. Legacy для прежнего `dependsOn` не поддержана
 и не запланирована.
 

@@ -15,6 +15,19 @@ METHODS = {"get", "post", "put", "patch", "delete", "head", "options"}
 FLOW = re.compile(r"(?:OAPI|AAPI|IF|L|M|H)(?:0|[1-9][0-9]*)\Z")
 SPECS = ["aa/openapi.yaml", "aa/openapi/cmdbuild-consumed.openapi.yaml", "aa/openapi/litellm-consumed.openapi.yaml"]
 
+# Intentional anonymous operations, documented in docs/aspm-remediation.ru.md.
+PUBLIC_OPERATIONS = {
+    ("get", prefix + "/health/" + probe)
+    for prefix in ("", "/cmdbuild/custom-api")
+    for probe in ("live", "ready", "redis")
+} | {
+    ("get", "/metrics"),
+    ("get", "/cmdbuild/custom-api/cache/status"),
+    ("get", "/cmdbuild/custom-api/public-snapshots/{code}/run"),
+    ("get", "/cmdbuild/custom-api/public-snapshots/{code}/table-page"),
+    ("post", "/cmdbuild/custom-api/public-snapshots/{code}/table-page"),
+}
+
 
 class UniqueLoader(yaml.SafeLoader):
     pass
@@ -76,6 +89,76 @@ def local_reference(ref: str, document: dict) -> dict:
     if not isinstance(target, dict):
         raise ValueError(f"OpenAPI ref is not an object: {ref}")
     return target
+
+
+def validate_array_bounds(value: object, location: str = "#") -> None:
+    """Inspect each definition in place, including inline and reusable responses."""
+    if isinstance(value, list):
+        for index, child in enumerate(value):
+            validate_array_bounds(child, f"{location}/{index}")
+    if not isinstance(value, dict):
+        return
+    if value.get("type") == "array":
+        limit = value.get("maxItems")
+        reason = value.get("x-cmdp-unbounded-reason")
+        if "maxItems" in value:
+            minimum = value.get("minItems", 0)
+            if type(limit) is not int or type(minimum) is not int or not 0 <= minimum <= limit:
+                raise ValueError(f"{location}: invalid maxItems")
+            if "x-cmdp-unbounded-reason" in value:
+                raise ValueError(f"{location}: maxItems conflicts with unbounded reason")
+        elif not isinstance(reason, str) or not reason.strip():
+            raise ValueError(f"{location}: missing maxItems or x-cmdp-unbounded-reason")
+    for key, child in value.items():
+        if key in {"example", "examples", "default", "enum"} and not location.endswith(("/responses", "/properties")):
+            continue
+        validate_array_bounds(child, f"{location}/{key}")
+
+
+def validate_owned_operations(document: dict) -> None:
+    cookie = {"cmdbuildCookie": []}
+    if document.get("security") != [cookie]:
+        raise ValueError("owned API must require the session cookie by default")
+    public = set()
+    for path, method, operation in operations(document):
+        label = f"{method.upper()} {path}"
+        auth = operation.get("security", document["security"])
+        if (method, path) == ("get", "/cmdbuild/dynamicpages/ui/run/{code}"):
+            if auth != [{}, cookie]:
+                raise ValueError(f"{label}: expected optional session for published snapshots")
+        elif auth == []:
+            public.add((method, path))
+        elif not isinstance(auth, list) or not all(
+            isinstance(rule, dict) and rule.get("cmdbuildCookie") == [] for rule in auth
+        ):
+            raise ValueError(f"{label}: expected authenticated operation")
+    if public != PUBLIC_OPERATIONS:
+        raise ValueError(f"anonymous operations changed: {sorted(public ^ PUBLIC_OPERATIONS)}")
+
+
+def validate_responses(document: dict) -> None:
+    for path, method, operation in operations(document):
+        label = f"{method.upper()} {path}"
+        for status, response in operation.get("responses", {}).items():
+            seen = set()
+            while "$ref" in response:
+                ref = response["$ref"]
+                if ref in seen:
+                    raise ValueError(f"{label}: cyclic response reference {ref}")
+                seen.add(ref)
+                response = local_reference(ref, document)
+            if response.get("x-cmdp-no-body") is True:
+                if (method, path, str(status)) != ("get", "/cmdbuild/dynamicpages/ui", "302") or (
+                    "Location" not in response.get("headers", {}) or "content" in response
+                ):
+                    raise ValueError(f"{label} {status}: unexpected bodyless response")
+                continue
+            content = response.get("content")
+            if not isinstance(content, dict) or not content or not all(
+                isinstance(media, dict) and isinstance(media.get("schema"), dict) and media["schema"]
+                for media in content.values()
+            ):
+                raise ValueError(f"{label} {status}: missing response schema")
 
 
 def request_schemas(document: dict) -> Iterator[tuple[str, str, str, dict]]:
@@ -241,6 +324,9 @@ def validate(root: Path) -> int:
         references(document, document)
         if name == "aa/openapi.yaml":
             validate_input_contracts(document)
+            validate_owned_operations(document)
+        validate_array_bounds(document)
+        validate_responses(document)
         if not document.get("servers"):
             raise ValueError(f"{name}: missing servers/port contract")
         for path, method, operation in operations(document):

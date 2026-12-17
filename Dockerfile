@@ -5,29 +5,9 @@ ARG BUILD_PROVENANCE=unverified-local
 ARG RUNTIME_MANIFEST_SHA256=unknown
 ARG SOURCE_URL=https://github.com/igorlyapin-max/cmdbdynamicpages
 ARG GKM_NODE_BASE_IMAGE=node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293
-ARG GKM_GO_BASE_IMAGE=golang:1.25.11-alpine@sha256:523c3effe300580ed375e43f43b1c9b091b68e935a7c3a92bfcc4e7ed55b18c2
+ARG GKM_GO_BASE_IMAGE=golang:1.26.12-alpine@sha256:d34389256c71ba781b9caf896befc399bc5327885fe91de8d3edf449a6c04b2c
 
-FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS d2
-
-ARG D2_VERSION=0.7.1
-ARG TARGETARCH
-
-USER root
-
-RUN set -eux; \
-  apk add --no-cache ca-certificates curl tar; \
-  case "${TARGETARCH:-amd64}" in \
-    amd64) d2_arch="linux-amd64"; d2_sha256="eb172adf59f38d1e5a70ab177591356754ffaf9bebb84e0ca8b767dfb421dad7" ;; \
-    arm64) d2_arch="linux-arm64"; d2_sha256="ce3a0b985a8f91335a826c254b3a88736fd81afcdd08b58f6c749d2add6864b0" ;; \
-    *) echo "Unsupported D2 TARGETARCH=${TARGETARCH:-}"; exit 1 ;; \
-  esac; \
-  curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 180 -o /tmp/d2.tar.gz "https://github.com/terrastruct/d2/releases/download/v${D2_VERSION}/d2-v${D2_VERSION}-${d2_arch}.tar.gz"; \
-  echo "${d2_sha256}  /tmp/d2.tar.gz" | sha256sum -c -; \
-  tar -xzf /tmp/d2.tar.gz -C /tmp; \
-  install -m 0755 "/tmp/d2-v${D2_VERSION}/bin/d2" /usr/local/bin/d2; \
-  /usr/local/bin/d2 --version
-
-FROM golang:1.25.11-alpine@sha256:523c3effe300580ed375e43f43b1c9b091b68e935a7c3a92bfcc4e7ed55b18c2 AS d2-import-builder
+FROM golang:1.26.12-alpine@sha256:d34389256c71ba781b9caf896befc399bc5327885fe91de8d3edf449a6c04b2c AS d2-import-builder
 
 WORKDIR /src
 
@@ -40,7 +20,8 @@ RUN set -eu; \
   exit 1
 
 COPY cmd/cmdp-d2-import ./cmd/cmdp-d2-import
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/cmdp-d2-import ./cmd/cmdp-d2-import
+COPY scripts/build-d2-tools.sh ./scripts/
+RUN sh scripts/build-d2-tools.sh /out
 
 FROM d2-import-builder AS d2-import-test
 
@@ -91,7 +72,7 @@ RUN mkdir -p /run/certs \
 LABEL org.opencontainers.image.title="cmdbdynamicpages" \
       org.opencontainers.image.source="${SOURCE_URL}"
 
-COPY --from=d2 --chown=node:node /usr/local/bin/d2 /usr/local/bin/d2
+COPY --from=d2-import-builder --chown=node:node /out/d2 /usr/local/bin/d2
 COPY --from=d2-import-builder --chown=node:node /out/cmdp-d2-import /usr/local/bin/cmdp-d2-import
 COPY --from=runtime-source --chown=node:node /source/package.json /source/VERSION ./
 COPY --from=runtime-source --chown=node:node /source/src ./src
@@ -153,26 +134,6 @@ USER node
 
 # Prepared customer base profile: selected base images own CA trust and package
 # repository configuration. Product stages still install their own utilities.
-FROM ${GKM_NODE_BASE_IMAGE} AS gkm-d2
-
-ARG D2_VERSION=0.7.1
-ARG TARGETARCH
-
-USER root
-
-RUN set -eux; \
-  apk add --no-cache curl tar; \
-  case "${TARGETARCH:-amd64}" in \
-    amd64) d2_arch="linux-amd64"; d2_sha256="eb172adf59f38d1e5a70ab177591356754ffaf9bebb84e0ca8b767dfb421dad7" ;; \
-    arm64) d2_arch="linux-arm64"; d2_sha256="ce3a0b985a8f91335a826c254b3a88736fd81afcdd08b58f6c749d2add6864b0" ;; \
-    *) echo "Unsupported D2 TARGETARCH=${TARGETARCH:-}"; exit 1 ;; \
-  esac; \
-  curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 180 -o /tmp/d2.tar.gz "https://github.com/terrastruct/d2/releases/download/v${D2_VERSION}/d2-v${D2_VERSION}-${d2_arch}.tar.gz"; \
-  echo "${d2_sha256}  /tmp/d2.tar.gz" | sha256sum -c -; \
-  tar -xzf /tmp/d2.tar.gz -C /tmp; \
-  install -m 0755 "/tmp/d2-v${D2_VERSION}/bin/d2" /usr/local/bin/d2; \
-  /usr/local/bin/d2 --version
-
 FROM ${GKM_GO_BASE_IMAGE} AS gkm-d2-import-builder
 
 USER root
@@ -188,7 +149,8 @@ RUN set -eu; \
   exit 1
 
 COPY cmd/cmdp-d2-import ./cmd/cmdp-d2-import
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/cmdp-d2-import ./cmd/cmdp-d2-import
+COPY scripts/build-d2-tools.sh ./scripts/
+RUN sh scripts/build-d2-tools.sh /out
 
 FROM ${GKM_NODE_BASE_IMAGE} AS gkm-runtime-source
 
@@ -238,7 +200,7 @@ RUN mkdir -p /run/certs \
 LABEL org.opencontainers.image.title="cmdbdynamicpages" \
       org.opencontainers.image.source="${SOURCE_URL}"
 
-COPY --from=gkm-d2 --chown=node:node /usr/local/bin/d2 /usr/local/bin/d2
+COPY --from=gkm-d2-import-builder --chown=node:node /out/d2 /usr/local/bin/d2
 COPY --from=gkm-d2-import-builder --chown=node:node /out/cmdp-d2-import /usr/local/bin/cmdp-d2-import
 COPY --from=gkm-runtime-source --chown=node:node /source/package.json /source/VERSION ./
 COPY --from=gkm-runtime-source --chown=node:node /source/src ./src

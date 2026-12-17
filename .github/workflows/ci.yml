@@ -27,7 +27,7 @@ jobs:
       - name: Setup Go for D2 Pilot tests
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.25.11'
+          go-version: '1.26.12'
 
       - name: Install architecture artifact validators
         run: |
@@ -64,7 +64,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.25.11'
+          go-version: '1.26.12'
 
       - name: Test D2 importer
         run: go test ./cmd/cmdp-d2-import

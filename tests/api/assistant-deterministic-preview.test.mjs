@@ -1065,6 +1065,7 @@ for (const [phase, responseOptions] of [
   ['headers', { flow: {}, delayMs: 1200 }],
   ['body', { streamResponse: { contentBytes: 4, chunkBytes: 1, delayMs: 400 } }]
 ]) test(`LiteLLM timeout follows the configured MCP timeout during ${phase}`, async (t) => {
+  const capped = phase === 'headers';
   const llm = await startLiteLlmStub(t, responseOptions);
   const mock = await startMockCmdbuild(t, {
     configCards: [{
@@ -1075,7 +1076,7 @@ for (const [phase, responseOptions] of [
       RuntimeConfigJson: JSON.stringify({
         assistant: {
           llm: { enabled: true, baseUrl: llm.origin, model: 'unit-test-model' },
-          mcp: { enabled: false, timeoutMs: 1000 }
+          mcp: { enabled: false, timeoutMs: capped ? 120000 : 1000 }
         }
       })
     }]
@@ -1084,6 +1085,7 @@ for (const [phase, responseOptions] of [
   const backend = await startBackend(t, backendPort, mock.origin, {
     LITELLM_API_KEY: 'unit-test-key',
     CMDP_LITELLM_ALLOWED_BASE_URLS: llm.origin,
+    ...(capped ? { CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE: '1000' } : {}),
     CMDP_LOG_LEVEL: 'info'
   });
   const backendOrigin = `http://127.0.0.1:${backendPort}`;
@@ -1109,6 +1111,8 @@ for (const [phase, responseOptions] of [
   assert.match(response.json.message, /assistant\.mcp\.timeoutMs/);
   assert.equal(response.json.diagnostics.limits[0].settingPath, 'assistant.mcp.timeoutMs');
   assert.equal(response.json.diagnostics.limits[0].effectiveLimit, 1000);
+  assert.equal(response.json.diagnostics.limits[0].absoluteCap, capped ? 1000 : 300000);
+  assert.equal(response.json.diagnostics.limits[0].requested, capped ? 120000 : 1000);
   assert.equal(response.json.diagnostics.limits[0].stage, 'semanticPlan');
   assert.equal(response.json.diagnostics.limits[0].timeout, true);
   assert.ok(response.json.diagnostics.limits[0].elapsedMs >= 850);

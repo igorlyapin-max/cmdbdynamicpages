@@ -321,6 +321,9 @@ test('capture stores safe ingress, metadata excludes bodies, full spans/export r
     assert.equal(llm.metadata.usage.total_tokens, 42);
     assert.equal(llm.metadata.limits.maxTokens.requested, 4567);
     assert.equal(llm.metadata.limits.maxTokens.effectiveLimit, 4567);
+    assert.equal(llm.metadata.limits.timeoutMs.requested, 10000);
+    assert.equal(llm.metadata.limits.timeoutMs.effectiveLimit, 10000);
+    assert.equal(llm.metadata.limits.timeoutMs.absoluteCap, 300000);
     assert.equal(llm.metadata.responseFormat, 'json_object');
     assert.ok(llm.metadata.parseError);
     assert.equal(llm.metadata.parseError.reason, 'SyntaxError');
@@ -1579,7 +1582,7 @@ test('scoped Assistant settings patch preserves other settings, diagnostics and 
   const otherRoot = structuredClone(f.configCards.get('Cst_QueryTool'));
   const assistant = {
     llm: { model: 'scoped-report-model', maxTokens: 7654, responseFormat: 'prompt', allowedBaseUrls: ['ignored'] },
-    mcp: { maxClasses: 123, maxContextBytes: 24000 },
+    mcp: { maxClasses: 123, maxContextBytes: 24000, timeoutMs: 300000 },
     semanticPlan: { checkpointTtlSec: 600 },
     prompt: { system: 'Scoped system prompt' },
     diagnostics: { captureDurationSec: 0 }, extension: 'ignored'
@@ -1590,7 +1593,7 @@ test('scoped Assistant settings patch preserves other settings, diagnostics and 
   assert.equal(updated.json.config.description, 'Settings for ' + root);
   assert.deepEqual(JSON.parse(card.RuntimeConfigJson), { ...stored, assistant: {
     ...stored.assistant, llm: { ...stored.assistant.llm, model: assistant.llm.model, maxTokens: 7654, responseFormat: 'prompt' },
-    mcp: { ...stored.assistant.mcp, maxContextBytes: 24000 }, semanticPlan: assistant.semanticPlan,
+    mcp: { ...stored.assistant.mcp, maxContextBytes: 24000, timeoutMs: 300000 }, semanticPlan: assistant.semanticPlan,
     prompt: { ...stored.assistant.prompt, system: assistant.prompt.system }
   } });
   assert.deepEqual(f.configCards.get('Cst_QueryTool'), otherRoot);
@@ -1604,7 +1607,8 @@ test('scoped Assistant settings patch preserves other settings, diagnostics and 
   expired = true;
   assert.equal((await save(assistant, { session: expiringSession, csrf: csrf.json.token })).status, 401);
   for (const invalid of [null, {}, { diagnostics: diagnosticsPolicy }, { llm: [] },
-    { llm: { maxTokens: 0 } }, { llm: { responseFormat: 'invalid' } }, { mcp: { timeoutMs: 0 } }]) {
+    { llm: { maxTokens: 0 } }, { llm: { responseFormat: 'invalid' } }, { mcp: { timeoutMs: 0 } },
+    { mcp: { timeoutMs: 999 } }, { mcp: { timeoutMs: 300001 } }]) {
     const result = await save(invalid);
     assert.equal(result.status, 422, JSON.stringify(result.json));
     assert.equal(result.json.code, 'runtime_config_invalid');

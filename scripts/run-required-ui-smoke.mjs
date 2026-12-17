@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -277,7 +278,7 @@ try {
       CMDBUILD_ORIGIN: `http://127.0.0.1:${cmdbuildPort}`,
       CMDBUILD_LOGIN_ORIGIN: `http://127.0.0.1:${cmdbuildPort}`,
       CMDBUILD_USERNAME: 'ui-fixture',
-      CMDBUILD_PASSWORD: 'ui-fixture',
+      CMDBUILD_PASSWORD: randomUUID(),
       CMDBDYNAMIC_E2E_VISIBLE_COLUMNS_FIXTURE: '1',
       CMDBDYNAMIC_E2E_REQUIRED: '1'
     }

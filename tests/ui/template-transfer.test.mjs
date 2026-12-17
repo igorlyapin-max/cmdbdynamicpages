@@ -956,6 +956,7 @@ for (const locale of ['ru', 'en']) {
         await tooltip.waitFor();
         await visible(tooltip);
         assert.ok((await tooltip.innerText()).includes(units));
+        if (input === timeout) assert.match(await tooltip.innerText(), ru ? /Максимум на сервере: 300 с/ : /Server maximum: 300 s/);
         await help.press('Escape');
         await tooltip.waitFor({ state: 'hidden' });
       }
@@ -971,7 +972,7 @@ for (const locale of ['ru', 'en']) {
       await invalid(context, '12.0001', ru ? /трёх знаков/ : /three decimal places/);
       await context.fill('65.537');
       await invalid(timeout, '0,999', ru ? /Время ожидания MCP и LLM.*от 1/ : /MCP and LLM timeout.*from 1/);
-      await invalid(timeout, '60.001', ru ? /до 60/ : /to 60/);
+      await invalid(timeout, '300.001', ru ? /до 300/ : /to 300/);
       await invalid(timeout, '1e3', ru ? /трёх знаков/ : /three decimal places/);
       await timeout.fill('12.501');
       const submit = async (expected) => {
@@ -991,13 +992,14 @@ for (const locale of ['ru', 'en']) {
       await enabled.uncheck();
       await tools.fill('cmdbuild_model_summary, cmdbuild_relation_hints');
       await context.fill('1,025');
-      await timeout.fill('10.007');
-      await submit({ enabled: false, allowedTools: ['cmdbuild_model_summary', 'cmdbuild_relation_hints'], maxContextBytes: 1025, timeoutMs: 10007 });
+      const savedSeconds = ru ? '300' : '120.007';
+      await timeout.fill(savedSeconds);
+      await submit({ enabled: false, allowedTools: ['cmdbuild_model_summary', 'cmdbuild_relation_hints'], maxContextBytes: 1025, timeoutMs: ru ? 300000 : 120007 });
       assert.equal(writes.length, 3);
       await page.reload();
       await visible(context);
       assert.equal(await context.inputValue(), '1.025');
-      assert.equal(await timeout.inputValue(), '10.007');
+      assert.equal(await timeout.inputValue(), savedSeconds);
       assert.equal(await enabled.isChecked(), false);
       assert.equal(await tools.inputValue(), 'cmdbuild_model_summary, cmdbuild_relation_hints');
     });

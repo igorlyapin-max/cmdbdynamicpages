@@ -16,6 +16,7 @@
 | Собственный API | [openapi.yaml](openapi.yaml) | OpenAPI |
 | Потребляемый CMDBuild REST | [cmdbuild-consumed.openapi.yaml](openapi/cmdbuild-consumed.openapi.yaml) | OpenAPI |
 | Потребляемый LiteLLM API | [litellm-consumed.openapi.yaml](openapi/litellm-consumed.openapi.yaml) | OpenAPI |
+| Разбор замечаний ASPM, решения и проверки | [aspm-remediation.ru.md](../docs/aspm-remediation.ru.md) | Markdown |
 | HealthCheck | [healthcheck-map.md](healthcheck-map.md) | [healthcheck-map.xlsx](xlsx/healthcheck-map.xlsx) |
 | Метрики | [metrics-map.md](metrics-map.md) | [metrics-map.xlsx](xlsx/metrics-map.xlsx) |
 | Секреты | [secrets-map.md](secrets-map.md) | [secrets-rotation-map.xlsx](xlsx/secrets-rotation-map.xlsx) |

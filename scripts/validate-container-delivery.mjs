@@ -39,6 +39,8 @@ const requiredEnv = [
   'CMDBDYNAMIC_HEALTH_REDIS_REQUIRED',
   'CMDBDYNAMICPAGES_CSRF_SECRET',
   'CMDP_NGINX_CUSTOM_API_READ_TIMEOUT',
+  'CMDP_NGINX_ASSISTANT_READ_TIMEOUT',
+  'CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE',
   'CMDP_REPORT_SCAN_CAP', 'CMDP_REPORT_RESULT_CAP', 'CMDP_REPORT_REST_CAP',
   'CMDP_REPORT_RELATIONS_CAP', 'CMDP_REPORT_CATALOG_CAP', 'CMDP_REPORT_TRAVERSAL_CAP',
   'CMDP_CATALOG_CACHE_TTL_SEC',
@@ -164,6 +166,9 @@ requiredEnv.forEach((name) => {
 requireEnvValue('PROXY_HOST', '127.0.0.1');
 requireEnvValue('CMDBDYNAMIC_REDIS_URL', 'rediss://redis.example.local:6380/0');
 requireEnvValue('CMDP_LOG_TARGET', 'stdout');
+requireEnvValue('CMDP_NGINX_CUSTOM_API_READ_TIMEOUT', '70s');
+requireEnvValue('CMDP_NGINX_ASSISTANT_READ_TIMEOUT', '660s');
+requireEnvValue('CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE', '300000');
 requireEnvValue('CMDP_REPORT_CATALOG_CAP', '50000');
 requireEnvValue('CMDP_CATALOG_CACHE_TTL_SEC', '900');
 requireEnvValue('CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE', '5000');
@@ -201,6 +206,7 @@ requireText('docker-compose.runtime.yml', 'target: /run/certs/cmdbdynamicpages-c
 requireText('docker-compose.runtime.yml', 'CMDP_LITELLM_ALLOWED_BASE_URLS', 'LiteLLM base URL allowlist wiring');
 requireText('docker-compose.runtime.yml', 'CMDP_ASSISTANT_LLM_MAX_REQUEST_BYTES_ABSOLUTE: ${CMDP_ASSISTANT_LLM_MAX_REQUEST_BYTES_ABSOLUTE:-2097152}', 'LiteLLM absolute request cap wiring');
 requireText('docker-compose.runtime.yml', 'CMDP_ASSISTANT_LLM_MAX_RESPONSE_BYTES_ABSOLUTE: ${CMDP_ASSISTANT_LLM_MAX_RESPONSE_BYTES_ABSOLUTE:-4194304}', 'LiteLLM absolute response cap wiring');
+requireText('docker-compose.runtime.yml', 'CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE: ${CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE:-300000}', 'MCP and LiteLLM phase timeout ceiling');
 requireText('docker-compose.runtime.yml', 'CMDP_REPORT_CATALOG_CAP: ${CMDP_REPORT_CATALOG_CAP-50000}', 'shared catalog ceiling');
 requireText('docker-compose.runtime.yml', 'CMDP_CATALOG_CACHE_TTL_SEC: ${CMDP_CATALOG_CACHE_TTL_SEC:-900}', 'session catalog cache TTL');
 requireText('docker-compose.runtime.yml', 'CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE: ${CMDP_ASSISTANT_MCP_MAX_CLASSES_ABSOLUTE:-5000}', 'MCP class output ceiling');
@@ -216,6 +222,19 @@ requireText('docker-compose.nginx.yml', '/etc/nginx/templates/default.conf.templ
 requireText('docker-compose.nginx.yml', 'CMDP_NGINX_PUBLIC_HOST: "${CMDP_NGINX_PUBLIC_HOST:-localhost:8088}"', 'local public host default wiring');
 requireText('docker-compose.nginx.yml', 'CMDP_NGINX_PUBLIC_PROTO: "${CMDP_NGINX_PUBLIC_PROTO:-http}"', 'local public protocol default wiring');
 requireText('docker-compose.nginx.yml', 'CMDP_NGINX_CUSTOM_API_READ_TIMEOUT: "${CMDP_NGINX_CUSTOM_API_READ_TIMEOUT:-70s}"', 'custom API timeout default wiring');
+requireText('docker-compose.nginx.yml', 'CMDP_NGINX_ASSISTANT_READ_TIMEOUT: "${CMDP_NGINX_ASSISTANT_READ_TIMEOUT:-660s}"', 'Assistant and MCP timeout default wiring');
+const nginxTemplate = 'nginx/cmdbdynamicpages.conf';
+requireText(nginxTemplate, 'proxy_read_timeout ${CMDP_NGINX_CUSTOM_API_READ_TIMEOUT};', 'regular API timeout');
+requireText(nginxTemplate, 'proxy_read_timeout ${CMDP_NGINX_ASSISTANT_READ_TIMEOUT};', 'Assistant and MCP timeout');
+const nginxConfig = read(nginxTemplate);
+for (const route of ['custom-api', 'dynamicpages']) {
+  const path = '/cmdbuild/' + route + '/';
+  const block = nginxConfig.split('location ' + path + ' {')[1]?.split('\n  }')[0] || '';
+  if (!block.includes('proxy_set_header Upgrade "";') || !block.includes('proxy_set_header Connection close;') ||
+      /\$(?:http_upgrade|connection_upgrade)\b/.test(block)) {
+    failures.push(nginxTemplate + ': expected HTTP-only forwarding for ' + path);
+  }
+}
 requireText('docker-compose.nginx.yml', 'nginx -t && test -s /var/run/nginx.pid && kill -0 $$(cat /var/run/nginx.pid)', 'nginx config and master-process healthcheck');
 rejectPattern('docker-compose.nginx.yml', /\bwget\b/, 'nginx HTTP healthcheck client');
 requireText('nginx/cmdbdynamicpages.conf', 'proxy_set_header Host ${CMDP_NGINX_PUBLIC_HOST};', 'explicit public Host forwarding');
@@ -235,8 +254,15 @@ rejectPattern('scripts/verify-platform-log-route.sh', /--insecure|\s-k(?:\s|$)/,
 requireText('Dockerfile', 'PROXY_HOST=127.0.0.1', 'loopback proxy host default');
 requireText('Dockerfile', 'CMDP_LOG_TARGET=stdout', 'stdout-first production log target');
 requireText('Dockerfile', `path:'/health/live'`, 'Docker liveness healthcheck');
-requireText('Dockerfile', 'd2-v${D2_VERSION}', 'pinned D2 binary download');
-requireText('Dockerfile', 'sha256sum -c -', 'D2 checksum validation');
+requireText('go.mod', 'oss.terrastruct.com/d2 v0.7.1', 'pinned D2 source');
+requireText('scripts/build-d2-tools.sh', 'go mod verify', 'module checksum verification');
+requireText('scripts/build-d2-tools.sh', 'go version -m', 'binary dependency verification');
+requireText('tests/fixtures/run-pinned-d2.sh', 'sh scripts/build-d2-tools.sh', 'test the shipped D2 build');
+for (const prefix of ['', 'gkm-']) {
+  for (const binary of ['d2', 'cmdp-d2-import']) {
+    requireText('Dockerfile', `COPY --from=${prefix}d2-import-builder --chown=node:node /out/${binary} /usr/local/bin/${binary}`, 'shared D2 build');
+  }
+}
 requireText('Dockerfile', 'ARG APP_VERSION=unknown', 'unverified local application version build argument');
 requireText('Dockerfile', 'ARG APP_VERSION', 'runtime application version build argument');
 requireText('Dockerfile', 'ARG VCS_REF=unknown', 'unverified local Git revision build argument');
@@ -246,7 +272,7 @@ requireText('Dockerfile', 'FROM d2-import-builder AS d2-import-test', 'D2 import
 requireText('Dockerfile', 'RUN go test ./cmd/cmdp-d2-import', 'D2 importer test target command');
 requireText('Dockerfile', 'for attempt in 1 2 3', 'bounded Go module download retry');
 requirePattern('Dockerfile', /^FROM node:20-alpine@sha256:[0-9a-f]{64}(?:\s|$)/m, 'digest-pinned Node base image');
-requirePattern('Dockerfile', /^FROM golang:1\.25\.11-alpine@sha256:[0-9a-f]{64}(?:\s|$)/m, 'digest-pinned patched Go base image');
+requirePattern('Dockerfile', /^FROM golang:1\.26\.12-alpine@sha256:[0-9a-f]{64}(?:\s|$)/m, 'digest-pinned patched Go base image');
 requireDigestPinnedReferences('Dockerfile', /^FROM\s+((?:node|golang):[^\s]+)(?:\s|$)/gmi, 'Node or Go base image references');
 requireText('Dockerfile', 'AS runtime-source-manifest-manual', 'manual runtime source manifest build stage');
 requireText('Dockerfile', 'AS runtime-source-manifest-canonical', 'canonical runtime source manifest build stage');
@@ -257,10 +283,8 @@ requireText('Dockerfile', 'AS gkm-runtime', 'manual prepared-base GKM runtime ta
 requireText('Dockerfile', 'AS runtime-manual', 'default manual runtime image target');
 requireText('Dockerfile', 'ARG GKM_NODE_BASE_IMAGE=', 'prepared Node base pre-FROM argument');
 requireText('Dockerfile', 'ARG GKM_GO_BASE_IMAGE=', 'prepared Go base pre-FROM argument');
-requireText('Dockerfile', 'FROM ${GKM_NODE_BASE_IMAGE} AS gkm-d2', 'prepared Node D2 stage');
 requireText('Dockerfile', 'FROM ${GKM_GO_BASE_IMAGE} AS gkm-d2-import-builder', 'prepared Go importer stage');
-requireText('Dockerfile', 'apk add --no-cache curl tar', 'product-specific D2 utility installation');
-rejectPattern('Dockerfile', /FROM \$\{GKM_NODE_BASE_IMAGE\} AS gkm-d2[\s\S]*?apk add --no-cache ca-certificates/, 'prepared-base CA package installation');
+rejectPattern('Dockerfile', /apk add .*ca-certificates/, 'prepared-base CA package installation');
 requireText('Dockerfile', 'COPY src ./src', 'runtime manifest src source copy');
 requireText('Dockerfile', 'COPY scripts ./scripts', 'runtime manifest scripts source copy');
 requireText('Dockerfile', 'COPY cmd/cmdp-d2-import ./cmd/cmdp-d2-import', 'runtime manifest D2 importer source copy');
@@ -450,7 +474,7 @@ requireText('.github/workflows/ci.yml', 'actions/upload-artifact@ea165f8d65b6e75
 requireText('.github/workflows/ci.yml', 'dist/cmdbdynamicpages-custompage.zip', 'GitHub custom page artifact path');
 requireText('.github/workflows/ci.yml', 'bash scripts/nginx-test.sh', 'GitHub nginx template gate');
 requireText('.github/workflows/ci.yml', 'go test ./cmd/cmdp-d2-import', 'D2 importer test gate');
-requireText('.github/workflows/ci.yml', "go-version: '1.25.11'", 'patched Go toolchain gate');
+requireText('.github/workflows/ci.yml', "go-version: '1.26.12'", 'patched Go toolchain gate');
 requireText('.github/workflows/ci.yml', 'govulncheck@v1.6.0', 'current Go vulnerability scanner gate');
 requireText('.github/workflows/ci.yml', 'npm run test:ui:required', 'required browser UI gate');
 requireText('.github/workflows/ci.yml', 'git status --porcelain --untracked-files=all', 'clean checkout proof before verified build');
@@ -480,7 +504,7 @@ requireText('.gitlab-ci.yml', 'govulncheck@v1.6.0', 'current GitLab Go vulnerabi
 requireText('.gitlab-ci.yml', 'npm run test:ui:required', 'required browser UI gate');
 requirePattern('.gitlab-ci.yml', /^\s*image:\s*node:20@sha256:[0-9a-f]{64}\s*$/m, 'digest-pinned Node test image');
 requirePattern('.gitlab-ci.yml', /^\s*image:\s*node:20-bookworm@sha256:[0-9a-f]{64}\s*$/m, 'digest-pinned Node browser image');
-requirePattern('.gitlab-ci.yml', /^\s*image:\s*golang:1\.25\.11-alpine@sha256:[0-9a-f]{64}\s*$/m, 'digest-pinned patched Go test image');
+requirePattern('.gitlab-ci.yml', /^\s*image:\s*golang:1\.26\.12-alpine@sha256:[0-9a-f]{64}\s*$/m, 'digest-pinned patched Go test image');
 requirePattern('.gitlab-ci.yml', /^\s*image:\s*docker:27-cli@sha256:[0-9a-f]{64}\s*$/m, 'digest-pinned Docker CLI image');
 requirePattern('.gitlab-ci.yml', /^\s*- name:\s*docker:27-dind@sha256:[0-9a-f]{64}\s*$/m, 'digest-pinned Docker DinD service image');
 requireDigestPinnedReferences('.gitlab-ci.yml', /^\s*(?:image:|- name:)\s*((?:node|golang|docker):\S+)\s*$/gm, 'GitLab Node, Go, or Docker image references');

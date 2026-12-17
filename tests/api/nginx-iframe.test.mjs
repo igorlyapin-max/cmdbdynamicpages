@@ -10,14 +10,13 @@ const cookieJar = process.env.CMDBUILD_COOKIE_JAR || '/tmp/cmdbuild-ui-cookie.tx
 const runtimeTemplate = process.env.CMDBDYNAMIC_E2E_TEMPLATE || 'ProbeClassesByAttributeType';
 const runtimeAttrType = process.env.CMDBDYNAMIC_E2E_ATTR_TYPE || 'reference';
 const cookieHeader = process.env.CMDBUILD_COOKIE_HEADER || readCookieJar(cookieJar);
+const config = fs.readFileSync('nginx/cmdbdynamicpages.conf', 'utf8');
 const nginxCompose = fs.readFileSync('docker-compose.nginx.yml', 'utf8');
 const nginxDevScript = fs.readFileSync('scripts/nginx-dev.sh', 'utf8');
 const nginxAvailable = await canReach(`${nginxOrigin}/health/live`);
 const skipWhenUnavailable = nginxAvailable ? false : `nginx same-origin front did not return healthy /health/live at ${nginxOrigin}`;
 
 test('nginx config exposes only cmdbdynamicpages routes on the same origin', () => {
-  const config = fs.readFileSync('nginx/cmdbdynamicpages.conf', 'utf8');
-
   assert.match(config, /listen\s+8088;/);
   assert.match(config, /limit_req_zone\s+\$binary_remote_addr\s+zone=cmdp_api:/);
   assert.match(config, /limit_req_status\s+429;/);
@@ -38,6 +37,46 @@ test('nginx config exposes only cmdbdynamicpages routes on the same origin', () 
   assert.doesNotMatch(config, /\$http_host/);
   assert.doesNotMatch(config, /proxy_set_header X-Forwarded-Proto \$scheme;/);
   assert.doesNotMatch(config, /3000|13000|13001|18080/);
+});
+
+function projectLocation(path) {
+  const block = config.split('location ' + path + ' {')[1]?.split('\n  }')[0];
+  assert.ok(block, path);
+  return block;
+}
+
+test('nginx project HTTP routes suppress Upgrade and nested routes inherit all forwarding headers', () => {
+  for (const path of ['/cmdbuild/custom-api/', '/cmdbuild/dynamicpages/']) {
+    const [parent, ...children] = projectLocation(path).split(/^\s*location\s+/m);
+    assert.ok(parent.includes('proxy_pass http://127.0.0.1:8093' + path + ';'));
+    for (const [name, value] of [
+      ['Host', '${CMDP_NGINX_PUBLIC_HOST}'], ['X-Forwarded-Host', '${CMDP_NGINX_PUBLIC_HOST}'],
+      ['X-Forwarded-Proto', '${CMDP_NGINX_PUBLIC_PROTO}'], ['Upgrade', '""'], ['Connection', 'close']
+    ]) {
+      const entries = [...parent.matchAll(new RegExp('proxy_set_header\\s+' + name + '\\s+([^;]+);', 'gi'))];
+      assert.deepEqual(entries.map((entry) => entry[1]), [value], path + ' ' + name);
+    }
+    // A single proxy_set_header in a child would replace the entire inherited header set.
+    for (const child of children) assert.doesNotMatch(child, /\bproxy_set_header\b/i);
+  }
+});
+
+test('only Assistant subpaths and the exact MCP endpoint extend the inherited API read timeout', () => {
+  const api = projectLocation('/cmdbuild/custom-api/');
+  const standard = api.split('    location ')[0];
+  assert.match(standard, /limit_req zone=cmdp_api burst=30 nodelay;/);
+  assert.match(standard, /proxy_read_timeout \$\{CMDP_NGINX_CUSTOM_API_READ_TIMEOUT\};/);
+  assert.match(standard, /proxy_send_timeout \$\{CMDP_NGINX_CUSTOM_API_READ_TIMEOUT\};/);
+  const longRead = 'proxy_read_timeout ${CMDP_NGINX_ASSISTANT_READ_TIMEOUT};';
+  assert.equal(config.split(longRead).length - 1, 2);
+  for (const [match, path, extended] of [['', 'assistant/', true], ['= ', 'mcp', true], ['= ', 'assistant', false]]) {
+    const uri = '/cmdbuild/custom-api/' + path;
+    const child = api.split('    location ' + match + uri + ' {')[1]?.split('\n    }')[0];
+    assert.ok(child, uri);
+    assert.ok(child.includes('proxy_pass http://127.0.0.1:8093' + uri + ';'));
+    assert.equal(child.includes(longRead), extended);
+    assert.doesNotMatch(child, /limit_req|proxy_send_timeout|proxy_buffering|client_max_body_size/);
+  }
 });
 
 test('nginx compose pins public forwarding defaults and probes only nginx itself', () => {

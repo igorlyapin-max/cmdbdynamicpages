@@ -8,6 +8,8 @@ services:
       CMDP_NGINX_PUBLIC_HOST: "${CMDP_NGINX_PUBLIC_HOST:-localhost:8088}"
       CMDP_NGINX_PUBLIC_PROTO: "${CMDP_NGINX_PUBLIC_PROTO:-http}"
       CMDP_NGINX_CUSTOM_API_READ_TIMEOUT: "${CMDP_NGINX_CUSTOM_API_READ_TIMEOUT:-70s}"
+      # Assistant and MCP only: two 300 s phases plus transport margin.
+      CMDP_NGINX_ASSISTANT_READ_TIMEOUT: "${CMDP_NGINX_ASSISTANT_READ_TIMEOUT:-660s}"
     volumes:
       - ./nginx/cmdbdynamicpages.conf:/etc/nginx/templates/default.conf.template:ro
     healthcheck:
