@@ -2238,6 +2238,30 @@ for (const locale of ['ru', 'en']) {
 }
 
 for (const locale of ['en', 'ru']) {
+  test(`Viewer keeps noCache=1 and its tooltip across consecutive manual refreshes (${locale})`, async () => {
+    let version = 0;
+    await withViewer({ kind: 'dynamic', locale, noCache: true, respond({ params }) {
+      assert.equal(params.noCache, '1');
+      if (params.refresh === '1') version++;
+      return shellPayload(undefined, [{ ...ordinary, rows: [{ value: 'Version ' + version }] }], {
+        cache: { noCache: true, enabled: false, allowManualRefresh: true, status: version ? 'refresh' : 'bypass',
+          resultStatus: 'bypass', reason: 'disabled', sourceStatus: 'bypass', sourceReason: 'disabled' }
+      });
+    } }, async (page) => {
+      const button = page.locator('[data-action="runtime-refresh"]');
+      const tooltip = page.locator('[data-runtime-cache-tooltip]');
+      for (let i = 0; i <= 2; i++) {
+        await page.getByText('Version ' + i, { exact: true }).waitFor();
+        await button.focus();
+        assert.equal(await button.isEnabled(), true);
+        await assertVisibleInWidth(tooltip, 1280);
+        assert.match(await tooltip.innerText(), locale === 'ru' ? /открыт с параметром noCache=1/ : /opened with the noCache=1 parameter/);
+        assert.equal(await page.locator('[data-runtime-cache-notice]').count(), 0);
+        if (i < 2) await button.press('Enter');
+      }
+    });
+  });
+
   test(`Viewer refresh stays available after bypass and announces uncached success (${locale})`, async () => {
     const release = deferred();
     const ru = locale === 'ru';
@@ -4366,15 +4390,93 @@ for (const revisionChanged of [false, true]) {
   });
 }
 
+const sharedSnapshotCache = (snapshotRevision, status) => ({
+  scope: 'staticSnapshot', status, enabled: true, sharedAcrossUsers: true, backend: 'redis',
+  key: 'a'.repeat(16), publishedAt: '2026-11-26T06:00:00Z', specHash: 'c'.repeat(64), paramsHash: 'any', snapshotRevision
+});
+
+for (const [locale, width, message, reloadLabel] of [
+  ['ru', 390, 'Снимок обновлён для всех пользователей. Данные на экране не заменены, поскольку изменились условия просмотра.', 'Перечитать снимок'],
+  ['en', 1280, 'The snapshot was updated for all users. The displayed data was not replaced because the viewing conditions changed.', 'Reload snapshot']
+]) {
+  test('shared refresh preserves changed Viewer controls after a delayed POST: ' + locale, async () => {
+    const before = 'a'.repeat(64);
+    const after = 'b'.repeat(64);
+    const post = deferred();
+    let revision = before;
+    let readRevision = before;
+    const snapshot = (snapshotRevision, published) => shellPayload({ kind: 'public', snapshotRevision }, [all], {
+      snapshotFound: true, action: published ? 'refresh-snapshot' : 'run', mode: 'shared', template: { code: 'Report', active: true },
+      cache: sharedSnapshotCache(snapshotRevision, published ? 'snapshot-published' : 'snapshot-hit')
+    });
+    await withViewer({ kind: 'public', snapshotRefreshSessionPresent: true, locale, viewport: { width, height: 840 }, async respond(call) {
+      if (call.path.endsWith('/refresh-snapshot')) {
+        if (call.method === 'GET') return { available: true, mode: 'shared', snapshotRevision: revision };
+        await post.promise;
+        revision = after;
+        return { headers: capturedRefreshHeaders, body: snapshot(after, true) };
+      }
+      const q = call.query;
+      if (!q) return snapshot(readRevision, false);
+      return rowPage(q, [q.snapshotRevision === after ? 'New row' : q.sort || q.search ? 'Current row' : 'Old row']);
+    } }, async (page, calls) => {
+      const refresh = page.locator('[data-action="snapshot-refresh"]');
+      const reload = page.getByRole('button', { name: reloadLabel, exact: true });
+      const status = page.locator('[data-snapshot-status]');
+      const current = page.getByRole('cell', { name: 'Current row', exact: true });
+      await page.getByText('Old row', { exact: true }).waitFor();
+      page.once('dialog', (dialog) => dialog.accept());
+      await Promise.all([
+        page.waitForRequest((request) => request.method() === 'POST' && request.url().includes('/refresh-snapshot?')),
+        refresh.click()
+      ]);
+      if (locale === 'ru') await page.locator('[data-large-row-search]').fill('row');
+      else await action(page, 'sort').click();
+      await current.waitFor();
+      const receipt = waitForRefreshReceipt(page);
+      post.resolve();
+      await receipt;
+      const notice = await status.innerText();
+      assert.ok(notice.startsWith(message), notice);
+      await assertVisibleInWidth(status, width);
+      await assertVisibleInWidth(current, width);
+      await assertVisibleInWidth(reload, width);
+      assert.equal(await reload.innerText(), reloadLabel);
+      assert.equal(await refresh.isDisabled(), true);
+      assert.equal(await action(page, 'sort').isDisabled(), true);
+      assert.equal(await page.locator('[data-large-row-search]').isDisabled(), true);
+      assert.equal(await page.locator('[data-action="check-current-snapshot"]').count(), 0);
+      const primary = calls.find(({ method, path }) => method === 'POST' && path.endsWith('/refresh-snapshot'));
+      assert.equal(primary.body.expectedSnapshotRevision, before);
+      assertRefreshReceipt(calls, primary, 'display_preserved', 'snapshot', 'snapshot_view_changed', primary);
+      assert.equal(calls.some(({ query }) => query?.snapshotRevision === after), false);
+
+      // A stale read must not unlock another write against the old revision.
+      await reload.click();
+      await status.filter({ hasText: locale === 'ru' ? 'Шаблон или снимок изменился' : 'The template or snapshot changed' }).waitFor();
+      await assertVisibleInWidth(current, width);
+      assert.equal(await refresh.isDisabled(), true);
+      readRevision = after;
+      await reload.click();
+      await assertVisibleInWidth(page.getByRole('cell', { name: 'New row', exact: true }), width);
+      await refresh.waitFor();
+      assert.equal(await refresh.isEnabled(), true);
+      assert.equal(await action(page, 'sort').isEnabled(), true);
+      assert.deepEqual(calls.filter(({ path }) => path.endsWith('/run')).map(({ method }) => method), ['GET', 'GET', 'GET']);
+      const rows = calls.filter(({ query }) => query?.op === 'rows').map(({ query }) => query);
+      assert.deepEqual(rows.map((q) => q.snapshotRevision), [before, before, after]);
+      assert.deepEqual(rows[2], { ...rows[1], snapshotRevision: after });
+      assert.deepEqual(calls.filter(({ path }) => path.endsWith('/refresh-snapshot')).map(({ method }) => method),
+        ['GET', 'POST', 'GET']);
+    }).finally(() => post.resolve());
+  });
+}
+
 test('shared refresh keeps Rows mode and changes table page size but not option size', async () => {
   const before = 'a'.repeat(64);
   const after = 'b'.repeat(64);
   const pendingRows = deferred();
   let capabilityRevision = before;
-  const cache = (snapshotRevision, status) => ({
-    scope: 'staticSnapshot', status, enabled: true, sharedAcrossUsers: true, backend: 'redis',
-    key: 'a'.repeat(16), publishedAt: '2026-11-26T06:00:00Z', specHash: 'c'.repeat(64), paramsHash: 'any', snapshotRevision
-  });
   await withViewer({ kind: 'public', snapshotRefreshSessionPresent: true, async respond(call) {
     if (call.path.endsWith('/csrf')) return { success: true, token: 'fixture' };
     if (call.path.endsWith('/refresh-snapshot')) {
@@ -4382,12 +4484,12 @@ test('shared refresh keeps Rows mode and changes table page size but not option 
       capabilityRevision = after;
       return { headers: capturedRefreshHeaders, body: shellPayload({ kind: 'public', snapshotRevision: after, pageSize: 2 }, [grouped(keyed)], {
         snapshotFound: true, action: 'refresh-snapshot', mode: 'shared', template: { code: 'Report', active: true },
-        cache: cache(after, 'snapshot-published')
+        cache: sharedSnapshotCache(after, 'snapshot-published')
       }) };
     }
     const q = call.query;
     if (!q) return shellPayload({ kind: 'public', snapshotRevision: before, pageSize: 3 }, [grouped(keyed)], {
-      snapshotFound: true, action: 'run', cache: cache(before, 'snapshot-hit')
+      snapshotFound: true, action: 'run', cache: sharedSnapshotCache(before, 'snapshot-hit')
     });
     if (q.op === 'options') return { items: [{ key: 'item', label: 'Item' }], total: 1, offset: 0, limit: q.limit };
     if (q.view === 'rows') {

@@ -338,7 +338,7 @@ test('verified hour rolls by Redis minute, deduplicates scan pages and ranks 20 
       'm:100:resultHits:' + label, '3', 'm:100:bytes:' + label, '200',
       'm:100:bytes:' + other, '299', 'm:100:writeFailures:' + other, '4']],
     [101, '0', ['m:42:hits', '2', 'm:101:resultMisses:' + label, '2', 'm:101:bytes:' + label, '100',
-      'm:101:refreshes:' + label, '1', 'm:101:failure:unexpected', '2', 'm:101:rebuilds', '3',
+      'm:101:refreshes:' + label, '1', 'm:101:failure:unexpected', '2', 'm:101:failure:policy_changed', '1', 'm:101:rebuilds', '3',
       ...Array.from({ length: 25 }, (_, i) => ['m:101:bytes:' + JSON.stringify(['Root', 'T' + i]), String(i + 1)]).flat()]]
   ];
   const hour = await getVerifiedCacheHour(async (args) => {
@@ -348,8 +348,8 @@ test('verified hour rolls by Redis minute, deduplicates scan pages and ranks 20 
   }, verifiedNamespace);
   assert.equal(hour.hits, 2);
   assert.equal(hour.rebuilds, 3);
-  assert.equal(hour.writeFailures, 9);
-  assert.deepEqual(hour.failures, { version_capacity: 7, other: 2 });
+  assert.equal(hour.writeFailures, 10);
+  assert.deepEqual(hour.failures, { version_capacity: 7, policy_changed: 1, other: 2 });
   assert.equal(hour.templates.length, 20);
   assert.deepEqual(hour.templates[0], { root: 'Root', templateCode: 'Code:1', runs: 6,
     hits: 3, misses: 2, bytes: 300, writeFailures: 0 });
@@ -366,6 +366,10 @@ test('verified counters never transmit parameters or count cached bytes on hits'
   };
   await countVerifiedResult(command, verifiedNamespace, true, { root: 'R', templateCode: 'Test',
     params: { name: 'private' }, bytes: 92, refresh: true, failure: 'unknown', sourceFailures: 4 });
+  await countVerifiedResult(async (args) => {
+    assert.deepEqual(args.slice(4), ['resultMisses', '["R","Test"]', 0, 'policy_changed', 1, '']);
+    return 1;
+  }, verifiedNamespace, false, { root: 'R', templateCode: 'Test', failure: 'policy_changed' });
 });
 
 // Short TTL tests must not spend their entire lifetime starting docker exec
@@ -665,6 +669,8 @@ test('real Redis: verified-v2 tracks the last TTL expiry, counts refresh separat
   assert.equal(hour.refreshes, 1);
   assert.deepEqual(hour.failures, { result_too_large: 1 });
   assert.deepEqual(hour.templates, [{ ...detail, runs: 3, hits: 1, misses: 1, bytes: 552, writeFailures: 1 }]);
+  await countVerifiedResult(redisCli, namespace, false, { ...detail, failure: 'policy_changed' });
+  assert.deepEqual((await getVerifiedCacheHour(redisCli, namespace)).failures, { result_too_large: 1, policy_changed: 1 });
   const fields = (await redisCli(['HKEYS', stats])).filter((key) => key.startsWith('m:'));
   assert.ok((await redisCli(['HPTTL', stats, 'FIELDS', fields.length, ...fields])).every((ttl) => ttl > 0 && ttl <= 3600000));
   await redisCli(['SET', stats, 'wrong-type', 'EX', 60]);

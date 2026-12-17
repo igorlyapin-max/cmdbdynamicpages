@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createReportCellComparator, createViewerFilters } from '../../scripts/report-table-pages.mjs';
 import { createViewerFilterControls, viewerFilterStyles } from '../../scripts/viewer-filter-controls.mjs';
+import { createModelControls } from '../../src/special-renderers/cmdb-model-controls.mjs';
+import { modelViewStyles } from '../../src/special-renderers/cmdb-model-styles.mjs';
 import { reportCsvChunks, reportCsvFilename } from '../../scripts/report-csv.mjs';
 
 function functionSource(source, name) {
@@ -21,7 +23,8 @@ export function bindViewLargeExecutionHelpers(proxySource) {
     'renderViewLargeExecutionHelpers'
   ];
   return Function('createReportCellComparator', 'reportCsvChunks', 'reportCsvFilename', 'createViewerFilters', 'createViewerFilterControls', 'viewerFilterStyles',
+    'createModelControls', 'modelViewStyles',
     helpers.map((name) => functionSource(proxySource, name)).join('\n') +
     '\nreturn renderViewLargeExecutionHelpers;')(createReportCellComparator, reportCsvChunks, reportCsvFilename,
-      createViewerFilters, createViewerFilterControls, viewerFilterStyles);
+      createViewerFilters, createViewerFilterControls, viewerFilterStyles, createModelControls, modelViewStyles);
 }

@@ -51,7 +51,8 @@ test('cmdbBuildView renderer builds minimal html from CMDBuild metadata', async 
   }
   assert.doesNotMatch(html, /cmdp-build-nav/);
   assert.match(html, /<details id="cmdp-build-class-Asset"[^>]* data-cmdp-model-class [^>]*><summary data-cmdp-model-class-title><span class="pill">1<\/span>/);
-  assert.match(html, /<div data-cmdp-model-children><details id="cmdp-build-class-Router"[^>]* data-cmdp-model-class [^>]*><summary data-cmdp-model-class-title><span class="pill">1\.1<\/span>[\s\S]*?<\/details><\/div><\/details>/);
+  assert.match(html, /<button type="button" data-model-expand aria-expanded="false"/);
+  assert.match(html, /<\/details><div data-cmdp-model-children hidden><div data-model-branch="2"><details id="cmdp-build-class-Router"[^>]* data-cmdp-model-class [^>]*><summary data-cmdp-model-class-title><span class="pill">1\.1<\/span>/);
   assert.match(html, /<input type="checkbox" data-cmdp-model-inherited-toggle>/);
   assert.match(html, /<tr data-result-row [^>]* data-cmdp-model-inherited hidden><td><code>InheritedCode<\/code>/);
   assert.match(html, /<div data-cmdp-model-help><template>&lt;\/template&gt;&lt;img src=x&gt; &amp; &quot;quoted&quot;<\/template><\/div>/);
@@ -174,7 +175,7 @@ test('cmdbBuildView joins later parents and domains after 500 rows before filter
   assert.equal(result.trace[0].restCalls, 1 + pages.length + 2 + domains.length + 1);
   assert.equal(result.meta.classes, 2);
   assert.equal(result.meta.domains, 1);
-  assert.match(result.html, /id="cmdp-build-class-Asset"[\s\S]*data-cmdp-model-children><details id="cmdp-build-class-Router"/);
+  assert.match(result.html, /id="cmdp-build-class-Asset"[\s\S]*data-cmdp-model-children hidden><div data-model-branch="2"><details id="cmdp-build-class-Router"/);
   assert.match(result.html, /href="#cmdp-build-domain-AssetRouter"/);
   assert.doesNotMatch(result.html, /Other0|catalog is incomplete/);
   assertLocalLinksResolve(result.html);

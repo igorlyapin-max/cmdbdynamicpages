@@ -329,7 +329,14 @@ Execution modes are the same as for ordinary templates:
 
 The `CmdbBuildView` template is treated as protected/system: the Designer hides deletion and the backend rejects `DELETE` for that special template kind. A stale `protected` flag on ordinary DSL templates is ignored and removed during save. Settings are edited in the Designer `CMDBuild model view` section, and the runtime appearance is rendered with the project's compact/minimal visual style instead of the heavier standalone UI from `../cmdbuild`.
 
-Section counts and attribute links navigate to classes, domains, and lookup types inside the current report. Collapsing a superclass also collapses its subclasses. Inherited attributes are hidden in subclasses by default; the report checkbox shows them without changing the template. Help retains formatting and HTML tables but not executable content. Refresh or republish an older static snapshot to use the new markup.
+- `Classes` initially shows only root classes. Use `1`, `2`, …, `All` to set the visible depth. Click the arrow to expand subclasses or the class name to open its attributes and `Related domains` independently.
+- `Domains` groups by `Source` with all groups collapsed by default. Switch to `Destination` or turn grouping off. Expanding a group builds rows from the loaded catalog. For a domain in multiple groups, `Related domains` opens the originating class's group when available. Sorting keeps the attributes under the selected row.
+- Section counts combine text search and column filters and show matches against the total. A domain in multiple groups counts once. Ancestors displayed only for navigation do not count as matches.
+- Text search covers the loaded model. Inherited attributes are hidden in subclasses by default. Enable `Show inherited attributes` to display and search them without changing the template. Section counts and attribute links reveal their targets without additional requests.
+- In the tables for class attributes, domains, domain attributes and lookup values, click a column header to cycle through ascending, descending and original order. Each column filter supports substring matching, selection from a list of values (including blanks) and reset.
+- Help retains formatting and HTML tables but not executable content.
+
+Refresh or republish an existing `staticSnapshot` once to get the new controls. The `dynamicUser` cache version updates automatically.
 
 ## Editor Permissions
 

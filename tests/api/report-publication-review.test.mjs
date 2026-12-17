@@ -4845,6 +4845,50 @@ test('class proof preserves target columns, copied projections and IPv4 results 
   }
 });
 
+test('ordinary noCache=1 runs keep the template refresh policy and reread only for the current viewer', async (t) => {
+  const spec = { version: 1, cache: { allowManualRefresh: true }, steps: [SELECT], result: { tables: [TABLE] } };
+  let reads = 0;
+  const mock = await upstream(t, { Report: spec, Locked: { ...spec, cache: { allowManualRefresh: false } } },
+    ({ pathname }, token) => {
+      if (pathname.endsWith('/classes/Asset')) return token === 'denied' ? { status: 403 }
+        : { data: { name: 'Asset', active: true, _can_read: true } };
+      if (pathname.endsWith('/Asset/cards')) return { data: rows('row-' + ++reads) };
+    });
+  const request = await backend(t, mock, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = (query, code = 'Report', token = 'reader') =>
+    request('/templates/' + code + '/run?cmdpTableShell=1' + query, { token });
+  const warm = await run('');
+  assert.equal(warm.json.cache.status, 'miss');
+  for (const [index, status] of ['bypass', 'refresh', 'refresh'].entries()) {
+    const response = await run('&noCache=1' + (index ? '&refresh=1' : ''));
+    assert.equal(response.status, 200);
+    const { cache, result } = response.json;
+    assert.equal(cache?.allowManualRefresh, true);
+    assert.equal(cache.noCache, true);
+    assert.equal(cache.enabled, false);
+    assert.equal(cache.status, status);
+    assert.equal(cache.resultStatus, 'bypass');
+    assert.equal(cache.sourceStatus, 'bypass');
+    assert.equal(cache.reason, 'disabled');
+    assert.equal(cache.nextRefreshAllowedAt, undefined);
+    assert.equal(result.tables[0].rows[0].Code, 'row-' + (index + 2));
+  }
+  const other = await run('', 'Report', 'different-reader');
+  assert.equal(other.json.cache.status, 'hit');
+  assert.equal(other.json.cache.noCache, undefined);
+  assert.deepEqual(other.json.result.tables, warm.json.result.tables);
+  const denied = await run('&noCache=1&refresh=1', 'Report', 'denied');
+  assert.equal(denied.status, 403);
+  assert.equal(denied.json.result, undefined);
+  assert.equal(reads, 4);
+  for (const query of ['&noCache=1', '&noCache=1&refresh=1&forceRefresh=1']) {
+    const locked = await run(query, 'Locked');
+    assert.equal(locked.status, 200);
+    assert.equal(locked.json.cache.allowManualRefresh, false);
+    assert.equal(locked.json.cache.status, 'bypass');
+  }
+});
+
 test('ordinary reports honor global result limits on cold and warm reads', async (t) => {
   const spec = { version: 1, cache: { scopeMode: 'permissionOnly' }, steps: [SELECT], result: { tables: [TABLE] } };
   const cacheLimits = { maxEntryMiB: 1, maxSourceMiB: 16, maxEntries: 110, maxDependencies: 500, maxResultMiB: 16 };

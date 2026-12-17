@@ -330,13 +330,14 @@ const hosts = { type: 'expandRelations', purpose: 'objectMatching', as: 'hosts',
   domain: 'RunsAt', targetClass: 'Site', direction: 'source', distinct: true };
 const admins = { ...hosts, as: 'admins', from: 'hosts', domain: 'ManagedBy', targetClass: 'Contact' };
 const viewColumn = (path) => ({ path, as: path, multiMode: 'join', separator: ', ', emptyRow: true });
+const anchoredTarget = { ...select, as: 'targets', from: 'items', className: 'Target' };
+const targetClasses = [entry('Asset'), entry('Target'), entry('Contact')];
 
 test('a prefixed target attribute is not a driver copy unless the driver produces that key', async () => {
-  const target = { ...select, as: 'targets', from: 'items', className: 'Target' };
-  const setup = { classes: [entry('Asset'), entry('Target')] };
+  const target = anchoredTarget;
   const output = { name: target.as, columns: ['Code', 'Source_Zone'] };
   const template = spec([select, target], output);
-  const prove = (mode, Asset, Target, report = template) => fixture({ ...setup, attrs: { Asset, Target } }).run(report, {}, mode);
+  const prove = (mode, Asset, Target, report = template) => fixture({ classes: targetClasses, attrs: { Asset, Target } }).run(report, {}, mode);
   for (const mode of ['permissionOnly', 'visibilityHash']) {
     const code = field('Code');
     const zone = field('Source_Zone');
@@ -356,6 +357,93 @@ test('a prefixed target attribute is not a driver copy unless the driver produce
       else assert.deepEqual(restricted.hiddenColumnsByTable, { targets: ['Source_Zone'] });
       const sorted = spec([select, target], { ...output, sortColumn: 'Source_Zone' });
       assert.deepEqual(await prove(mode, asset, targets, sorted), structuralDenied);
+    }
+  }
+});
+
+test('a prefixed target reference proves each segment on selection and viewComposer rows', async () => {
+  const path = 'Source_Owner.Description';
+  const view = { type: 'enrichRows', purpose: 'viewComposer', from: anchoredTarget.as, as: 'view', columns: [viewColumn(path)] };
+  const steps = [select, anchoredTarget, view];
+  const owner = field('Source_Owner', { type: 'reference', targetClass: 'Contact' });
+  const attrs = { Target: [field('Code'), owner], Contact: [field('Code', denied), field('Description')] };
+  const output = { name: view.as, columns: ['Code', path] };
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const prove = (data, plan = steps, table = output) =>
+      fixture({ classes: targetClasses, attrs: data }).run(spec(plan, table), {}, mode);
+    for (const plan of [[select, anchoredTarget], [select, { ...anchoredTarget, columns: [path] }], steps]) {
+      const table = { ...output, name: plan.at(-1).as };
+      const proof = await prove(attrs, plan, table);
+      assert.deepEqual(proof.executionSpec, spec(plan, table));
+      assert.deepEqual(proof.fields, [['Contact', 'Description', true, false], ['Target', 'Code', true, false],
+        ['Target', 'Source_Owner', true, false]]);
+    }
+    const classes = targetClasses.map((item) => item.name === 'Contact' ? entry('Contact', denied) : item);
+    assert.deepEqual(await fixture({ classes, attrs }).run(spec(steps, output), {}, mode),
+      { ok: false, reason: 'access_denied', denied: true });
+    const expanded = { ...view, columns: [{ ...viewColumn(path), multiMode: 'rows' }] };
+    for (const restricted of [{ ...attrs, Target: [field('Code'), { ...owner, ...denied }] },
+      { ...attrs, Contact: [field('Description', denied)] }]) {
+      const blocked = await prove(restricted);
+      if (mode === 'permissionOnly') assert.deepEqual(blocked, { ok: false, reason: 'display_fields_unconfirmed', denied: true });
+      else {
+        assert.deepEqual(blocked.hiddenColumnsByTable, { view: [path] });
+        assert.deepEqual(blocked.executionSpec.steps[2].columns, []);
+        const cache = reportSourceAccess(blocked).classes.get('Target');
+        assert.equal(cache.accepts({ _Source_Owner_description: 'restricted' }), false);
+      }
+      assert.deepEqual(await prove(restricted, [select, anchoredTarget, expanded]), structuralDenied);
+    }
+    const ambiguous = { ...attrs, Asset: [field('Owner')] };
+    assert.equal((await prove(ambiguous)).reason, 'field_path_unconfirmed');
+    assert.equal((await prove(ambiguous, [select, { ...anchoredTarget, columns: [path] }],
+      { ...output, name: anchoredTarget.as })).reason, 'field_path_unconfirmed');
+  }
+});
+
+test('unused driver collisions do not grant access or block an independent target projection', async () => {
+  const template = spec([select, anchoredTarget], { ...table, name: anchoredTarget.as });
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    for (const flag of [undefined, denied, { _can_read: undefined }]) {
+      const attrs = { Asset: [field('Zone', flag)], Target: [field('Code'), field('Source_Zone', flag)] };
+      const proof = await fixture({ classes: targetClasses, attrs }).run(template, {}, mode);
+      assert.deepEqual(proof.executionSpec, template);
+      assert.deepEqual(proof.fields, [['Target', 'Code', true, false]]);
+      assert.equal(proof.partial, false);
+      if (flag) {
+        const access = reportSourceAccess(proof);
+        assert.deepEqual(access.classes.get('Asset').project({ Zone: 'hidden' }), {});
+        assert.deepEqual(access.classes.get('Target').project({ Code: 'ok', Source_Zone: 'hidden' }), { Code: 'ok' });
+      }
+    }
+  }
+});
+
+test('ambiguous copies fail closed through projections, downstream inputs and implicit cell identities', async () => {
+  const steps = [select, anchoredTarget];
+  const output = { ...table, name: anchoredTarget.as };
+  const next = { ...select, from: anchoredTarget.as, as: 'next', className: 'Contact' };
+  const filter = { type: 'filterRows', from: anchoredTarget.as, as: 'filtered', filters: [{ column: 'Source_Zone', op: 'exists' }] };
+  const match = { type: 'matchRows', from: 'items', with: anchoredTarget.as, as: 'matched',
+    rules: [{ leftColumn: 'Code', rightColumn: 'Code' }], rightPrefix: 'Right_' };
+  const link = { mode: 'link', urlTemplate: '/${row.Source_Zone}' };
+  const attrs = { Asset: [field('Code'), field('Zone')], Target: [field('Code'), field('Source_Zone')] };
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const reject = async (plan, data = attrs) => {
+      const proof = await fixture({ classes: targetClasses, attrs: data }).run(plan, {}, mode);
+      assert.deepEqual(proof, { ok: false, reason: 'field_path_unconfirmed', denied: false });
+      assert.equal(reportSourceAccess(proof), null);
+    };
+    await reject(spec([select, { ...anchoredTarget, columns: [{ path: 'Source_Zone', as: 'ZoneLabel' }] }], output));
+    await reject(spec([select, { ...anchoredTarget, filters: [{ path: 'Source_Zone', op: 'exists' }] }], output));
+    await reject(spec(steps, { ...output, presentation: { columnLinks: { Code: link } } }));
+    await reject(spec([...steps, filter], { ...output, name: filter.as }));
+    await reject(spec([...steps, next], { name: next.as, columns: ['Source_Source_Zone'] }));
+    await reject(spec([...steps, { ...next, filters: [{ path: 'Code', valueColumn: 'Source_Zone' }] }],
+      { ...output, name: next.as }));
+    await reject(spec([...steps, match], { name: match.as, columns: ['Right_Source_Zone'] }));
+    for (const key of ['_id', 'Id', 'Type']) {
+      await reject(spec(steps, output), { Asset: [field(key)], Target: [field('Code'), field('Source_' + key)] });
     }
   }
 });

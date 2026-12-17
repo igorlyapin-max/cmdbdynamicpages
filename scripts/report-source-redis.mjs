@@ -303,7 +303,7 @@ async function putVerifiedSource(redisCommand, hash, id, record, freshUntil, ret
 }
 
 const WRITE_REASONS = new Set(['capacity_entries', 'capacity_bytes', 'entry_too_large', 'version_capacity',
-  'version_unconfirmed', 'source_reference_limit', 'result_too_large', 'expired', 'redis_unavailable', 'unavailable']);
+  'version_unconfirmed', 'policy_changed', 'source_reference_limit', 'result_too_large', 'expired', 'redis_unavailable', 'unavailable']);
 
 function validTemplateLabel(value) {
   return isNonEmptyString(value) && value.length <= 256 && !/\p{Cc}/u.test(value);

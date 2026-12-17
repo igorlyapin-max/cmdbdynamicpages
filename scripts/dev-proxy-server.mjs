@@ -22,6 +22,8 @@ import {
   validateCmdbBuildViewSpec
 } from '../src/special-renderers/cmdb-build-view.mjs';
 import { initializeCmdbModelView } from '../src/special-renderers/cmdb-model-view-client.mjs';
+import { createModelControls } from '../src/special-renderers/cmdb-model-controls.mjs';
+import { modelViewStyles } from '../src/special-renderers/cmdb-model-styles.mjs';
 import { compatibleReportExport, reportFunctionRows, validateReportFunctions } from './report-functions.mjs';
 import {
   compileObjectFlowToSpec,
@@ -10102,9 +10104,10 @@ function extractDesignerSection(pathname, requestUrl) {
 }
 
 function renderViewLargeExecutionHelpers(part) {
-  if (part === 'styles') return viewerFilterStyles;
+  if (part === 'styles') return viewerFilterStyles + modelViewStyles;
   return [
     createReportCellComparator, reportCsvChunks, reportCsvFilename, createViewerFilters, createViewerFilterControls,
+    createModelControls,
     readStepOrParam, normalizeStringList, normalizePathColumnSpecs, normalizeComposeColumns, composeRightAlias, reportLookupOrigins,
     buildMatchRowsColumnMapping, buildRightColumnMapping, normalizeRowOperationKeys, reportClosedOutputFields,
     operationInputAliases, executionScopeFromAliases, isRawObjectGroupTableNameServer, visibleRuntimeResultTables,
@@ -10366,7 +10369,12 @@ function dynamicPagesClientScript() {
   'use strict';
   var boot = window.CMDP_BOOT || {};
   var currentSnapshotViewer = window.location.hash === '#cmdp-current-snapshot';
-  var initializeCmdbModelView = (${initializeCmdbModelView.toString()});
+  function mountModelView(view, initialHash) {
+    (${initializeCmdbModelView.toString()})(view, {
+      initialHash: initialHash, createControls: createModelControls,
+      viewer: { language: state.language, viewerFilters, viewerColumnButton, viewerFilterBar, bindViewerFilters, syncViewerFilters }
+    });
+  }
   var uiRequestDiagnostics = (${createUiRequestDiagnostics.toString()})();
   var apiPrefix = boot.apiPrefix || '/cmdbuild/custom-api';
   var app = document.getElementById('app');
@@ -10564,6 +10572,7 @@ function dynamicPagesClientScript() {
       cacheFailure_entry_too_large: 'Source entry too large',
       cacheFailure_version_capacity: 'Version count limit',
       cacheFailure_version_unconfirmed: 'Version not confirmed',
+      cacheFailure_policy_changed: 'Cache settings changed while the report was running',
       cacheFailure_source_reference_limit: 'Source reference limit',
       cacheFailure_result_too_large: 'Result too large',
       cacheFailure_redis_unavailable: 'Redis unavailable',
@@ -12123,6 +12132,7 @@ function dynamicPagesClientScript() {
       runtimeSnapshotPublished: 'Snapshot published',
       runtimeCacheRefreshWait: 'Refresh is available in {time}',
       runtimeCacheRefreshReady: 'Refresh is available',
+      runtimeCacheBypassedByUrl: 'The cache is not used. The report was opened with the noCache=1 parameter.',
       runtimeCacheRefreshUnavailable: 'Could not confirm the refresh. The displayed data was not replaced.',
       runtimeRefreshChildrenFailed: 'The refresh was confirmed, but refreshed results could not be loaded. The displayed data was not replaced.',
       runtimeRefreshCancelled: 'Refresh cancelled. The refresh did not replace the displayed data.',
@@ -12133,6 +12143,7 @@ function dynamicPagesClientScript() {
       snapshotRefreshConfirm: 'Replace the snapshot for everyone, including public link readers, with the data visible to you?',
       snapshotRefreshedPersonal: 'Personal result. The shared snapshot has not changed.',
       snapshotRefreshedShared: 'Shared snapshot updated.',
+      snapshotRefreshedViewChanged: 'The snapshot was updated for all users. The displayed data was not replaced because the viewing conditions changed.',
       snapshotRefreshConflict: 'The template or snapshot changed. Reload the snapshot and try again.',
       snapshotRefreshPublishDenied: 'Replacing the shared snapshot requires permission to publish this report.',
       snapshotRefreshPublishCheckFailed: 'Could not verify permission to replace the shared snapshot.',
@@ -12579,6 +12590,7 @@ function dynamicPagesClientScript() {
       cacheFailure_entry_too_large: 'Слишком большая запись источника',
       cacheFailure_version_capacity: 'Лимит числа версий',
       cacheFailure_version_unconfirmed: 'Версия не подтверждена',
+      cacheFailure_policy_changed: 'Настройки кэша изменились во время выполнения отчёта',
       cacheFailure_source_reference_limit: 'Лимит ссылок на источники',
       cacheFailure_result_too_large: 'Слишком большой результат',
       cacheFailure_redis_unavailable: 'Redis недоступен',
@@ -14138,6 +14150,7 @@ function dynamicPagesClientScript() {
       runtimeSnapshotPublished: 'Снимок опубликован',
       runtimeCacheRefreshWait: 'Обновление доступно через {time}',
       runtimeCacheRefreshReady: 'Обновление доступно',
+      runtimeCacheBypassedByUrl: 'Кэш не используется. Отчёт открыт с параметром noCache=1.',
       runtimeCacheRefreshUnavailable: 'Не удалось подтвердить обновление. Данные на экране не заменены.',
       runtimeRefreshChildrenFailed: 'Обновление подтверждено, но не удалось загрузить новые результаты. Данные на экране не заменены.',
       runtimeRefreshCancelled: 'Обновление отменено. Оно не заменило данные на экране.',
@@ -14148,6 +14161,7 @@ function dynamicPagesClientScript() {
       snapshotRefreshConfirm: 'Заменить снимок для всех, включая читателей публичной ссылки, данными, доступными вам?',
       snapshotRefreshedPersonal: 'Личный результат. Общий снимок не изменён.',
       snapshotRefreshedShared: 'Общий снимок обновлён.',
+      snapshotRefreshedViewChanged: 'Снимок обновлён для всех пользователей. Данные на экране не заменены, поскольку изменились условия просмотра.',
       snapshotRefreshConflict: 'Шаблон или снимок изменился. Перечитайте снимок и повторите попытку.',
       snapshotRefreshPublishDenied: 'Для замены общего снимка нужны права на публикацию этого отчёта.',
       snapshotRefreshPublishCheckFailed: 'Не удалось проверить право на замену общего снимка.',
@@ -14603,6 +14617,7 @@ function dynamicPagesClientScript() {
     result: null,
     runtimeRefreshInProgress: false,
     snapshotRefreshMode: '',
+    snapshotReloadRequired: false,
     snapshotRevision: '',
     snapshotCache: null,
     runtimeSnapshotCheck: null,
@@ -22763,7 +22778,7 @@ function dynamicPagesClientScript() {
 
   function renderCacheFailures(hour, format) {
     var reasons = ['capacity_entries', 'capacity_bytes', 'entry_too_large', 'version_capacity', 'version_unconfirmed',
-      'source_reference_limit', 'result_too_large', 'redis_unavailable', 'expired', 'unavailable', 'other'];
+      'policy_changed', 'source_reference_limit', 'result_too_large', 'redis_unavailable', 'expired', 'unavailable', 'other'];
     var items = reasons.filter(function (reason) {
       var count = hour.failures?.[reason];
       return validCacheCount(count) && count > 0;
@@ -24187,7 +24202,7 @@ function dynamicPagesClientScript() {
     restoreManualDraftFields();
     app.querySelectorAll('[data-visualization-row-detail]').forEach(syncSubtableColumnControl);
     updateManualDraftStatus();
-    app.querySelectorAll('[data-cmdp-model-view]').forEach(function (view) { initializeCmdbModelView(view); });
+    app.querySelectorAll('[data-cmdp-model-view]').forEach(function (view) { mountModelView(view); });
     restoreRuntimeSettingsFields();
     mountCachePanel();
     syncViewComposerColumnOrderControls();
@@ -31175,7 +31190,9 @@ function dynamicPagesClientScript() {
     function line(label, value) {
       if (value) html.push('<span>' + escapeHtml(t(label)) + ': ' + escapeHtml(value) + '</span>');
     }
-    if (details) {
+    if (cache.noCache) {
+      html.push('<span>' + escapeHtml(t('runtimeCacheBypassedByUrl')) + '</span>');
+    } else if (details) {
       line(runtimeCacheResultLabel(body), details.label);
       line('runtimeCacheResultMode', details.scope);
       line('runtimeCacheReason', details.reason);
@@ -31186,7 +31203,7 @@ function dynamicPagesClientScript() {
         html.push('<span data-runtime-cache-live-expires>' + escapeHtml(runtimeCacheExpiryText(Date.parse(details.expires), now)) + '</span>');
       }
     }
-    line('runtimeCacheConfiguredMode', runtimeCacheConfiguredLabel(cache.configuredScopeMode));
+    if (!cache.noCache) line('runtimeCacheConfiguredMode', runtimeCacheConfiguredLabel(cache.configuredScopeMode));
     if (boot.openId) line('runtimeOpenId', boot.openId);
     if (cache.resultScopeReason === 'paged_viewer') html.push('<span>' + escapeHtml(t('runtimeCachePaged')) + '</span>');
     html.push('<div data-runtime-table-cache-status></div><div data-runtime-table-cache-timing></div>');
@@ -41340,6 +41357,7 @@ function dynamicPagesClientScript() {
         frame = 0;
         var height = header.offsetHeight;
         var bottom = header.hasAttribute('data-collapsed') ? 0 : header.getBoundingClientRect().bottom;
+        app.querySelector('.cmdp-build-toolbar')?.style.setProperty('--model-top', Math.max(0, bottom) + 'px');
         header.style.setProperty('--viewer-header-height', height + 'px');
         var offsets = Array.from(app.querySelectorAll('[data-viewer-rows]'), function (rows) {
           var rect = rows.getBoundingClientRect();
@@ -41471,7 +41489,7 @@ function dynamicPagesClientScript() {
       (soleTable && soleTable.viewInSnapshotToolbar ? renderLargeTableViewControl(soleTable, 0) : '') +
       (viewerHeader ? '' : snapshotStatus) + '</div>' : '';
     var title = result.json?.template?.description || result.json?.template?.code || boot.templateCode;
-    var notStored = viewerHeader && !snapshot && cache && runtimeResultStatus(cache) === 'bypass';
+    var notStored = viewerHeader && !snapshot && cache && !cache.noCache && runtimeResultStatus(cache) === 'bypass';
     app.innerHTML = (viewerHeader ? '<div class="runtime-viewer-header" data-viewer-header><h1>' + escapeHtml(title) + '</h1>' +
       snapshotActions + renderRuntimeCacheControl(result) + (snapshot ? '' : csv) + '</div>' : snapshotActions) +
       (csv || cancelledCsv ? '<div role="status" data-viewer-csv-status>' +
@@ -41483,7 +41501,7 @@ function dynamicPagesClientScript() {
       renderRuntimeResult(result, runtimeLargeTables, viewerHeader);
     mountViewerHeader();
     app.querySelectorAll('[data-cmdp-model-view]').forEach(function (view) {
-      initializeCmdbModelView(view, { initialHash: window.location.hash });
+      mountModelView(view, window.location.hash);
     });
     if (result.json?.tableView?.kind === 'dynamic') {
       var body = result.json.result;
@@ -41700,12 +41718,34 @@ function dynamicPagesClientScript() {
     return tables;
   }
 
+  function requireSnapshotReload() {
+    // Keep the displayed rows, but retire every operation that uses their revision.
+    state.snapshotReloadRequired = true;
+    var reload = app.querySelector('[data-action="snapshot-reload"]');
+    reload.classList.remove('runtime-cache-button');
+    reload.textContent = t('snapshotReload');
+    dismissViewerMenu();
+    runtimeLargeTables.forEach(function (item) {
+      if (item.view.kind !== 'public') return;
+      item.viewExpired = true;
+      closeLargeTablePicker(item, false);
+      largeTableStop(item, 'rows');
+      item.node.querySelector('[data-large-rows]').removeAttribute('aria-busy');
+      var status = item.node.querySelector('[data-large-status]');
+      if (status.textContent === t('largeTableLoading')) status.textContent = '';
+      item.node.querySelectorAll('[data-large-action], [data-large-row-search], [data-viewer-column-filter], [data-filter-list], [data-filter-clear]')
+        .forEach(function (control) { control.disabled = true; });
+      syncLargeTableViewControl(item);
+    });
+  }
+
   function updateSnapshotActions() {
     var refresh = app.querySelector('[data-action="snapshot-refresh"]');
     if (!refresh) return;
-    refresh.hidden = !state.snapshotRefreshMode;
+    refresh.hidden = !state.snapshotRefreshMode || state.snapshotReloadRequired;
     refresh.textContent = t(state.snapshotRefreshMode === 'shared' ? 'snapshotRefreshShared' : 'snapshotRefreshPersonal');
-    refresh.disabled = state.runtimeRefreshInProgress || Boolean(state.runtimeSnapshotCheck && !state.runtimeSnapshotCheck.confirmed);
+    refresh.disabled = state.runtimeRefreshInProgress || state.snapshotReloadRequired ||
+      Boolean(state.runtimeSnapshotCheck && !state.runtimeSnapshotCheck.confirmed);
     app.querySelector('[data-action="snapshot-reload"]').disabled = state.runtimeRefreshInProgress;
   }
 
@@ -41768,13 +41808,14 @@ function dynamicPagesClientScript() {
   }
 
   function refreshOpenSnapshot(reload) {
-    if (state.runtimeRefreshInProgress || !reload && !state.snapshotRefreshMode) return;
+    if (state.runtimeRefreshInProgress || !reload && (!state.snapshotRefreshMode || state.snapshotReloadRequired)) return;
     if (state.runtimeSnapshotCheck && !state.runtimeSnapshotCheck.confirmed) {
       if (reload) return checkCurrentSnapshot();
       return;
     }
     var mode = state.snapshotRefreshMode;
     var shared = !reload && mode === 'shared';
+    var sharedConfirmed = false;
     if (shared && !window.confirm(t('snapshotRefreshConfirm'))) return;
     state.runtimeRefreshInProgress = true;
     syncViewerCsvRefresh();
@@ -41802,7 +41843,14 @@ function dynamicPagesClientScript() {
         clearDeniedRuntimeViewer(result, refresh?.id, true);
         return reportViewerRefresh(refresh, 'access_denied', viewerRefreshFailureReason(result, error));
       }
-      var unknown = shared && primary && !cancelled && snapshotMutationOutcomeUnknown(result, diagnostic, 'refresh-snapshot');
+      if (sharedConfirmed && state.snapshotRevision === target.snapshotRevision) {
+        requireSnapshotReload();
+        if (cancelled && controls !== viewerRefreshControls()) {
+          snapshotStatus(t('snapshotRefreshedViewChanged'), false, null, refresh.id);
+          return reportViewerRefresh(refresh, 'display_preserved', 'snapshot_view_changed');
+        }
+      }
+      var unknown = shared && !sharedConfirmed && primary && !cancelled && snapshotMutationOutcomeUnknown(result, diagnostic, 'refresh-snapshot');
       if (unknown) renderCheck(target);
       var rendering = refresh?.phase === 'render';
       var message = cancelled ? t('runtimeRefreshCancelled') : unknown ? t('snapshotRefreshOutcomeUnknown') :
@@ -41833,9 +41881,16 @@ function dynamicPagesClientScript() {
       if (!result.ok || reload && !result.json) {
         return handleFailure(result, result.diagnostic);
       }
+      if (reload && state.snapshotReloadRequired) {
+        var revision = publicSnapshotRevision(result, target.code);
+        if (!revision || revision === target.snapshotRevision || result.json.tableView && result.json.tableView.snapshotRevision !== revision) {
+          return snapshotStatus(t('snapshotRefreshConflict'), true, result.diagnostic);
+        }
+      }
       var prepared;
       if (refresh) {
         validateSnapshotMutationResponse(result, 'refresh-snapshot', target);
+        sharedConfirmed = shared;
         prepared = await prepareSnapshotRefresh(result, refresh, controls);
         if (!accessIsCurrent()) return reportViewerRefresh(refresh, 'access_denied', 'none');
         refresh.phase = 'render';
@@ -41844,6 +41899,7 @@ function dynamicPagesClientScript() {
       }
       result.downloadMode = !reload && mode === 'personal' ? 'personal' : 'public';
       renderRuntimeIntoApp(result, false, prepared);
+      if (reload) state.snapshotReloadRequired = false;
       reportViewerRefresh(refresh, 'display_replaced', 'none');
       if (reload || shared) updateSnapshotCapability(result, refresh?.id);
       if (!reload) snapshotStatus(t(result.downloadMode === 'personal' ? 'snapshotRefreshedPersonal' : 'snapshotRefreshedShared'));
@@ -47891,7 +47947,7 @@ function runtimeCacheKeyParts(root, template, params, sessionData, executionOpti
     keyPayload.sourceCacheProof = REPORT_SOURCE_CACHE_PROOF;
   }
   if (dependencyMap?.relationSensitive) keyPayload.relationFence = 1;
-  if (isCmdbBuildViewSpec(template.spec)) keyPayload.modelViewHtmlVersion = 3;
+  if (isCmdbBuildViewSpec(template.spec)) keyPayload.modelViewHtmlVersion = 4;
   if (keyPayload.scopeMode === 'visibilityHash' || visibilityFallback ||
     normalizeTemplateCacheConfig(template.spec, runtimeCacheConfig).scopeMode === 'visibilityHash') keyPayload.visibilityProof = 2;
   if (cacheScope !== 'endpoint') keyPayload.userScopeHash = userScopeHash;
@@ -76327,7 +76383,7 @@ const REPORT_REFRESH_BROWSER_OUTCOMES = new Set([
   'display_replaced', 'display_preserved', 'display_cleared', 'display_unconfirmed', 'access_denied', 'cancelled', 'refresh_wait'
 ]);
 const REPORT_REFRESH_BROWSER_PHASES = new Set(['run', 'options', 'dependents', 'rows', 'snapshot', 'render']);
-const REPORT_REFRESH_BROWSER_REASONS = new Set(['http_error', 'network_error', 'request_timeout', 'unexpected_response', 'none']);
+const REPORT_REFRESH_BROWSER_REASONS = new Set(['http_error', 'network_error', 'request_timeout', 'unexpected_response', 'snapshot_view_changed', 'none']);
 const MAX_BROWSER_TIMING_MS = 2_147_483_647;
 const REPORT_REFRESH_REASON_CODES = new Set([
   'cmdbuild_session_invalid', 'technical_schema_access_denied', 'data_access_denied', 'runtime_cache_unavailable',
@@ -81010,13 +81066,19 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
           });
         }
         // A live re-read acknowledges refresh without claiming a cache write.
-        if (templateAction === 'run' && cacheDisabled && refreshRequested && result &&
-            (forceRefreshRequested || normalizeTemplateCacheConfig(template.spec, runtimeConfig).allowManualRefresh)) {
-          if (snapshotExecutionIncomplete(result)) {
+        if (templateAction === 'run' && cacheDisabled && result) {
+          const { allowManualRefresh, scopeMode } = normalizeTemplateCacheConfig(template.spec, runtimeConfig);
+          const refresh = forceRefreshRequested || refreshRequested && allowManualRefresh;
+          if (refresh && snapshotExecutionIncomplete(result)) {
             throw snapshotStoreError('snapshot_refresh_incomplete', 'The report did not complete; the result was not refreshed.', 422);
           }
-          cache = { ...cache, status: forceRefreshRequested ? 'force-refresh' : 'refresh',
-            resultStatus: 'bypass', reason: 'disabled', sourceStatus: 'bypass', sourceReason: 'disabled' };
+          const ordinaryViewer = runtimeReadOnly && !dynamicShell && !jsonOutput && !d2Output;
+          if (ordinaryViewer || refresh) {
+            cache = { ...cache,
+              ...(ordinaryViewer ? { noCache: true, enabled: false, configuredScopeMode: scopeMode, allowManualRefresh } : {}),
+              status: forceRefreshRequested ? 'force-refresh' : refresh ? 'refresh' : 'bypass',
+              resultStatus: 'bypass', reason: 'disabled', sourceStatus: 'bypass', sourceReason: 'disabled' };
+          }
         }
         if (templateAction !== 'publish' && result) result = withReportPublication(template.spec, result);
         if (templateAction !== 'publish' && !jsonOutput && !d2Output && result) {

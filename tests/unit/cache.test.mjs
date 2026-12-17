@@ -123,7 +123,7 @@ test('only CMDB model view adds the HTML renderer version to the runtime cache k
   const keyPayload = (spec) => runtimeCacheKeyParts('Cst_QueryTool', { code: 'Template', spec }, {}, { username: 'alice' },
     executionOptions, runtimeCache, normalizeTemplateCacheConfig(spec, runtimeCache), dependencyMapWithHash(spec), {}).keyPayload;
 
-  assert.equal(keyPayload({ version: 1, kind: 'cmdbBuildView' }).modelViewHtmlVersion, 3);
+  assert.equal(keyPayload({ version: 1, kind: 'cmdbBuildView' }).modelViewHtmlVersion, 4);
   assert.equal(keyPayload(baseSpec).modelViewHtmlVersion, undefined);
 });
 

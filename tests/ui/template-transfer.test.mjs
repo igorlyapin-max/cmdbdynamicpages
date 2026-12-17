@@ -1208,7 +1208,7 @@ for (const locale of ['ru', 'en']) {
         minutes: 60, hits: 0, misses: 5, resultHits: 42, resultMisses: 21, evictions: 4, expired: 5,
         removals: 6, rebuilds: 3, writeFailures: 24, templates, failures: {
           capacity_entries: 1, capacity_bytes: 2, entry_too_large: 1, version_capacity: 1, version_unconfirmed: 1,
-          source_reference_limit: 1, result_too_large: 1, redis_unavailable: 12, expired: 1, unavailable: 1, other: 2
+          source_reference_limit: 1, result_too_large: 1, redis_unavailable: 12, expired: 1, unavailable: 1, policy_changed: 1, other: 1
         }
       } };
     await withFullDesigner({ locale, viewport, section: 'diagnostics', runtimeConfig: defaultRuntimeConfig(),
@@ -1232,6 +1232,8 @@ for (const locale of ['ru', 'en']) {
       assert.match(text, ru ? /Прочие вытеснения по квотам\s+6/ : /Other quota evictions\s+6/);
       assert.match(text, ru ? /Пересборки\s+3/ : /Rebuilds\s+3/);
       assert.match(text, ru ? /Redis недоступен\s+12/ : /Redis unavailable\s+12/);
+      assert.match(text, ru ? /Настройки кэша изменились во время выполнения отчёта\s+1/ :
+        /Cache settings changed while the report was running\s+1/);
       assert.match(text, ru ? /Лимит объёма кэша\s+2/ : /Cache size limit\s+2/);
       assert.doesNotMatch(text, /cacheFailure_|cacheUsage|NaN|undefined/);
       assert.equal(await table.locator('b').count(), 0);

@@ -307,8 +307,8 @@ async function loadDomains(cmdbuildExecRequest, readCatalog, issues, includedNam
       propagateCatalogAccessError(error);
       issues.push({ catalog: 'domainDetail', owner: domainName, reason: 'read_failed' });
     }
-    const sourceNames = detail.sources || (detail.source ? [detail.source] : []);
-    const destinationNames = detail.destinations || (detail.destination ? [detail.destination] : []);
+    const sourceNames = endpointNames(detail.sources, detail.source);
+    const destinationNames = endpointNames(detail.destinations, detail.destination);
     if (![...sourceNames, ...destinationNames].some((name) => includedNames.has(name))) continue;
     const attributes = await loadAttributes(readCatalog, 'domains', 'domainAttributes', domainName, translations, showSystemAttributes);
     domains.push({
@@ -424,7 +424,7 @@ function renderCatalogIssues(issues) {
 
 function renderModelSection(id, title, content, unavailable) {
   const notice = unavailable ? `${title} unavailable.` : `No ${id} found.`;
-  return `<section id="cmdp-build-${id}" class="cmdp-build-section" data-cmdp-model-section><h2>${title}</h2>` +
+  return `<section id="cmdp-build-${id}" class="cmdp-build-section" data-cmdp-model-section><div data-model-heading><h2>${title}</h2></div>` +
     (content || `<div class="notice">${notice}</div>`) + '</section>';
 }
 
@@ -433,31 +433,37 @@ function renderClasses(classes, anchors, unavailable) {
   const ancestors = [];
   for (const item of classes) {
     while (ancestors.length && ancestors.at(-1).item.hierarchyLevel >= item.hierarchyLevel) ancestors.pop();
-    const node = { item, children: [] };
+    const node = { item, depth: ancestors.length + 1, children: [] };
     (ancestors.at(-1)?.children || roots).push(node);
     ancestors.push(node);
   }
-  const renderNode = ({ item, children }) => renderClassPanel(item, anchors, children.map(renderNode).join(''));
+  const renderNode = (node) => renderClassPanel(node, anchors, node.children.map(renderNode).join(''));
   return renderModelSection('classes', 'Classes', roots.map(renderNode).join(''), unavailable);
 }
 
-function renderClassPanel(classItem, anchors, childrenHtml) {
+function renderClassPanel({ item: classItem, children, depth }, anchors, childrenHtml) {
   const attributes = classItem.attributes || [];
-  const filterText = (classItem.relatedDomains || []).flatMap((domain) => [domain.displayName, domain.name]).join(' ');
+  const related = classItem.relatedDomains || [];
+  const filterText = [classItem.description, ...related.flatMap((domain) => [domain.displayName, domain.name])].join(' ');
   return [
-    `<details id="${attr(classItem.anchor)}" class="cmdp-build-panel" data-cmdp-model-class data-result-row data-filter-text="${attr(filterTextValue(filterText))}" open>`,
+    `<div data-model-branch="${depth}">`,
+    childrenHtml ? `<button type="button" data-model-expand aria-expanded="false" aria-label="Subclasses: ${attr(classItem.displayName)}"></button>` : '',
+    `<details id="${attr(classItem.anchor)}" class="cmdp-build-panel" data-cmdp-model-class data-result-row data-filter-text="${attr(filterTextValue(filterText))}">`,
     '<summary data-cmdp-model-class-title>',
     classItem.hierarchyPath ? `<span class="pill">${htmlEscape(classItem.hierarchyPath)}</span>` : '',
     `<span class="cmdp-build-title">${htmlEscape(classItem.displayName)}</span>`,
-    `<code>${htmlEscape(classItem.name)}</code>`,
+    classItem.name === classItem.displayName ? '' : `<code>${htmlEscape(classItem.name)}</code>`,
     classItem.prototype ? '<span class="pill">Superclass</span>' : '',
-    classItem.parent ? `<span class="muted">Parent: ${htmlEscape(classItem.parentDisplayName || classItem.parent)}</span>` : '',
+    '<span data-model-counts>',
+    `<span data-model-attributes>${classItem.attributes === null ? '?' : attributes.filter((item) => !item.inherited).length}</span>`,
+    `<span data-model-subclasses>${children.length}</span><span data-model-relations>${related.length}</span></span>`,
     '</summary>',
     attributes.length ? renderAttributeTable(attributes, anchors, true) :
       `<div class="muted">${classItem.attributes === null ? 'Attributes unavailable.' : 'No attributes.'}</div>`,
-    classItem.relatedDomains && classItem.relatedDomains.length ? renderClassDomainList(classItem.relatedDomains) : '',
-    childrenHtml ? `<div data-cmdp-model-children>${childrenHtml}</div>` : '',
-    '</details>'
+    related.length ? renderClassDomainList(related) : '',
+    '</details>',
+    childrenHtml ? `<div data-cmdp-model-children hidden>${childrenHtml}</div>` : '',
+    '</div>'
   ].join('');
 }
 
@@ -502,7 +508,7 @@ function renderDomains(domains, anchors, unavailable) {
       id: domain.anchor,
       filterText: [searchContext(domain), ...(domain.attributes || []).map(attributeFilterText)].join(' '),
       cells: [
-        `${title}<span class="muted">${htmlEscape(domain.name)}</span>`,
+        domain.displayName === domain.name ? title : `${title} <span class="muted">${htmlEscape(domain.name)}</span>`,
         renderClassLinks(domain.sourceLinks),
         renderClassLinks(domain.destinationLinks),
         htmlEscape(domain.cardinality || ''),
@@ -528,18 +534,19 @@ function renderLookups(lookupTables, unavailable) {
     const values = lookup.values === null
       ? '<div class="muted">Values unavailable.</div>'
       : lookup.values.length
-        ? renderTable(['Value', 'Code', 'Active'], lookup.values.map((value) => [
+        ? renderTable(['Value', 'Code', 'Active'], lookup.values.map((value) => ({ level: value.level, cells: [
           `<span style="padding-left:${value.level * 16}px">${htmlEscape(value.description)}</span>`,
           `<code>${htmlEscape(value.code || '')}</code>`,
           value.active === true ? 'Yes' : value.active === false ? 'No' : ''
-        ]))
+        ] })))
         : '<div class="muted">No values.</div>';
     const filterText = [
       lookup.parent,
       lookup.speciality,
       (lookup.usages || []).flatMap((item) => [item.classDisplayName, item.className, item.attributeDisplayName, item.attributeName]).join(' ')
     ].join(' ');
-    return `<details id="${attr(lookup.anchor)}" class="cmdp-build-panel" data-result-row data-filter-text="${attr(filterTextValue(filterText))}"><summary><span class="cmdp-build-title">${htmlEscape(lookup.displayName)}</span><code>${htmlEscape(lookup.name)}</code></summary>${usage}${values}</details>`;
+    const code = lookup.displayName === lookup.name ? '' : `<code>${htmlEscape(lookup.name)}</code>`;
+    return `<details id="${attr(lookup.anchor)}" class="cmdp-build-panel" data-result-row data-filter-text="${attr(filterTextValue(filterText))}"><summary><span class="cmdp-build-title">${htmlEscape(lookup.displayName)}</span>${code}</summary>${usage}${values}</details>`;
   }).join('');
   return renderModelSection('lookups', 'Lookups', content, unavailable);
 }
@@ -549,15 +556,20 @@ function renderTable(headers, rows) {
     headers.map((header) => `<th>${htmlEscape(header)}</th>`).join('') +
     '</tr></thead><tbody>' +
     rows.map((row) => {
-      const { cells, id, inherited, filterText } = Array.isArray(row) ? { cells: row } : row;
+      const { cells, id, inherited, filterText, level } = row;
       const text = filterText === undefined ? filterTextValue(cells.join(' ')) : filterText.replace(/\s+/g, ' ').trim().toLowerCase();
-      return `<tr${id ? ` id="${attr(id)}"` : ''} data-result-row data-filter-text="${attr(text)}"${inherited ? ' data-cmdp-model-inherited hidden' : ''}>${cells.map((cell) => `<td>${cell}</td>`).join('')}</tr>`;
+      return `<tr${id ? ` id="${attr(id)}"` : ''} data-result-row data-filter-text="${attr(text)}"${level == null ? '' : ` data-model-level="${level}"`}${inherited ? ' data-cmdp-model-inherited hidden' : ''}>${cells.map((cell) => `<td>${cell}</td>`).join('')}</tr>`;
     }).join('') +
     '</tbody></table></div>';
 }
 
+function endpointNames(names, fallback) {
+  const unique = Array.isArray(names) ? [...new Set(names.filter(Boolean))] : [];
+  return unique.length || !fallback ? unique : [fallback];
+}
+
 function renderClassLinks(items) {
-  return `<div class="cmdp-build-links">${(items || []).map((item) => item.anchor
+  return `<div class="cmdp-build-links" data-model-endpoints="${attr(JSON.stringify(items.map((item) => item.name)))}">${items.map((item) => item.anchor
     ? `<a href="#${attr(item.anchor)}">${htmlEscape(item.displayName)}</a>`
     : `<span>${htmlEscape(item.displayName || item.name)}</span>`).join('')}</div>`;
 }

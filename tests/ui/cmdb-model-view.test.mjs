@@ -14,6 +14,7 @@ const viewerPath = '/cmdbuild/dynamicpages/ui/run/' + code;
 const viewerQuery = '?lang=en&fixture=keep%20this%26that';
 const snapshotHash = '#cmdp-current-snapshot';
 const leafId = 'cmdp-build-class-FixtureLeaf';
+const domainId = 'cmdp-build-domain-FixtureLink';
 const classTitle = 'summary[data-cmdp-model-class-title]';
 const startup = "  updateChrome();\n  setupLanguageSelector();\n  if (boot.mode === 'runtime') loadRuntime();\n  else loadDesigner();";
 
@@ -44,38 +45,56 @@ const help = [
   '<p style="background-image:url(/fixture-help-probe)" onclick="window.modelHelpRan = true">Click guidance</p>'
 ].join('');
 
-function modelFixture({ snapshot, incomplete, domainsUnavailable }) {
+function modelFixture({ snapshot, incomplete, domainsUnavailable, sourceCount = 2 }) {
   const spec = defaultCmdbBuildViewSpec();
   if (snapshot) spec.publish.mode = 'staticSnapshot';
   const wideHelp = '<table><caption>Fixture measurement history</caption><tr>' +
     Array.from({ length: 12 }, (_, index) => `<th>Measurement ${index + 1}</th>`).join('') + '</tr><tr>' +
     Array.from({ length: 12 }, (_, index) => `<td>Fixture value ${index + 1}</td>`).join('') + '</tr></table>';
   const template = { id: 1, active: true, code, description: 'Model browser fixture', spec };
-  const domain = { name: 'FixtureLink', source: 'FixtureOther', destination: 'FixtureLeaf' };
+  const extra = Array.from({ length: sourceCount - 2 }, (_, i) => 'Source' + i);
+  const domains = [
+    { name: 'FixtureLink', source: 'FixtureOther', destination: 'FixtureLeaf', cardinality: '1:N' },
+    { name: 'FixturePeer', source: 'FixtureOther', destination: 'FixtureBranch', cardinality: '1:1' },
+    { name: 'FixtureMulti', sources: ['FixtureBranch', 'FixtureRoot', ...extra], destinations: ['FixtureNode', 'FixtureOther'], cardinality: '1:N' }
+  ];
+  const domainAttributes = {
+    FixtureLink: [{ name: 'EdgeWeightToken', type: 'integer' }],
+    FixtureMulti: [{ name: 'MultiWeightToken', type: 'integer' }],
+    FixturePeer: []
+  };
   const attributes = (name) => `${rest}/classes/${name}/attributes?scope=service&limit=1000`;
   const metadata = new Map([
     [rest + '/translations?scope=service&limit=100000', []],
     [rest + '/classes?limit=500&detailed=true', [
       { name: 'FixtureRoot', prototype: true },
       { name: 'FixtureBranch', parent: 'FixtureRoot', prototype: true },
-      { name: 'FixtureLeaf', parent: 'FixtureBranch' },
-      { name: 'FixtureOther' }
+      { name: 'FixtureNode', parent: 'FixtureBranch', prototype: true },
+      { name: 'FixtureLeaf', parent: 'FixtureNode' },
+      { name: 'FixtureOther' },
+      ...extra.map((name) => ({ name }))
     ]],
+    ...extra.map((name) => [attributes(name), []]),
     [attributes('FixtureRoot'), [{ name: 'FixtureOrigin', type: 'string' }]],
     [attributes('FixtureBranch'), []],
+    [attributes('FixtureNode'), []],
     [attributes('FixtureLeaf'), [
       { name: 'FixtureOrigin', type: 'string', inherited: true },
       { name: 'FixtureStatus', type: 'lookup', lookupType: 'FixtureLookup' },
       { name: 'DeepSearchToken', type: 'string', help: snapshot ? wideHelp : help }
     ]],
     [attributes('FixtureOther'), []],
-    [rest + '/domains?limit=500', [domain]],
-    [rest + '/domains/FixtureLink', domain],
-    [rest + '/domains/FixtureLink/attributes?scope=service&limit=1000', [{ name: 'EdgeWeightToken', type: 'integer' }]],
+    [rest + '/domains?limit=500', domains],
+    ...domains.flatMap((domain) => [
+      [rest + '/domains/' + domain.name, domain],
+      [rest + '/domains/' + domain.name + '/attributes?scope=service&limit=1000', domainAttributes[domain.name]]
+    ]),
     [rest + '/lookup_types?limit=1000', [{ name: 'FixtureLookup', parent: 'LookupParentToken' }]],
     [rest + '/lookup_types/FixtureLookup/values?scope=service&limit=1000', [
       { _id: 1, description: 'LookupValueToken', code: 'first' },
-      { _id: 2, description: 'Other lookup value', code: 'second' }
+      { _id: 2, description: 'Other lookup value', code: 'second' },
+      { _id: 3, description: 'Device 10', code: 'x', parent: 1 },
+      { _id: 4, description: 'Device 2', code: 'y', parent: 1 }
     ]]
   ]);
   async function execute() {
@@ -97,8 +116,11 @@ function modelFixture({ snapshot, incomplete, domainsUnavailable }) {
   return { template, execute };
 }
 
-async function withModelShell(mode, run, { snapshot = false, snapshotHtml, viewport, incomplete = false, domainsUnavailable = false } = {}) {
-  const { template, execute } = modelFixture({ snapshot, incomplete, domainsUnavailable });
+async function withModelShell(mode, run, {
+  snapshot = false, snapshotHtml, viewport, incomplete = false, domainsUnavailable = false, sourceCount,
+  hash = snapshot ? snapshotHash : '#' + leafId
+} = {}) {
+  const { template, execute } = modelFixture({ snapshot, incomplete, domainsUnavailable, sourceCount });
   const response = await execute();
   if (snapshot) Object.assign(response, {
     action: 'run', snapshotFound: true,
@@ -146,13 +168,17 @@ async function withModelShell(mode, run, { snapshot = false, snapshotHtml, viewp
       return route.abort();
     });
     try {
-      await page.goto(origin + path + (isDesigner ? '?lang=en' : viewerQuery + (snapshot ? snapshotHash : '#' + leafId)));
+      await page.goto(origin + path + (isDesigner ? '?lang=en' : viewerQuery + hash));
       if (isDesigner) {
         await page.evaluate(([template, config]) => window.seedModelTemplate(template, config), [template, defaultRuntimeConfig()]);
         await page.locator('[data-action="visualize-editor"]').click();
       }
       const root = page.locator('[data-cmdp-model-view]');
       await root.waitFor({ state: 'visible' });
+      page.on('request', (request) => {
+        const url = new URL(request.url());
+        if (url.pathname !== api + '/client-log') unexpected.push(`after mount: ${request.method()} ${url.pathname}`);
+      });
       await run({ page, root, requests });
     } finally {
       assert.deepEqual(errors, [], 'browser errors');
@@ -163,16 +189,62 @@ async function withModelShell(mode, run, { snapshot = false, snapshotHtml, viewp
   }
 }
 
-test('Viewer mounts the CMDB model, preserves the URL on link activation and filters nested disclosures and inherited attributes', async () => {
+test('Viewer controls four levels of subclasses independently of class attributes', async () => {
+  await withModelShell('runtime', async ({ root, requests }) => {
+    const parent = root.locator('details#cmdp-build-class-FixtureRoot');
+    const originAttribute = parent.getByRole('cell', { name: 'FixtureOrigin', exact: true });
+    const expand = root.locator('[data-model-branch] > button[data-model-expand][aria-label*="FixtureRoot"]');
+    const children = root.locator('#cmdp-build-class-FixtureRoot + [data-cmdp-model-children]');
+    const depth = (level) => root.locator(`button[data-model-depth="${level}"]`).click();
+    const sort = root.locator('[data-model-class-sort]');
+    const visibleClasses = () => root.locator('details[data-cmdp-model-class]:visible')
+      .evaluateAll((nodes) => nodes.map((node) => node.id.replace('cmdp-build-class-Fixture', '')));
+
+    assert.deepEqual(await visibleClasses(), ['Other', 'Root']);
+    assert.equal(await expand.getAttribute('aria-expanded'), 'false');
+    await parent.locator(classTitle).click();
+    await originAttribute.waitFor({ state: 'visible' });
+    assert.equal(await children.isVisible(), false, 'opening attributes does not expand subclasses');
+    await expand.press('Enter');
+    assert.equal(await expand.getAttribute('aria-expanded'), 'true');
+    assert.equal(await children.isVisible(), true);
+    assert.equal(await originAttribute.isVisible(), true, 'expanding subclasses leaves attributes open');
+    await parent.locator(classTitle).click();
+    assert.equal(await originAttribute.isVisible(), false);
+    assert.equal(await children.isVisible(), true, 'closing attributes leaves subclasses visible');
+
+    await depth(2);
+    assert.deepEqual(await visibleClasses(), ['Other', 'Root', 'Branch']);
+    await depth(3);
+    assert.deepEqual(await visibleClasses(), ['Other', 'Root', 'Branch', 'Node']);
+    await depth(4);
+    assert.deepEqual(await visibleClasses(), ['Other', 'Root', 'Branch', 'Node', 'Leaf']);
+    await depth(1);
+    assert.deepEqual(await visibleClasses(), ['Other', 'Root']);
+    await depth('all');
+    assert.deepEqual(await visibleClasses(), ['Other', 'Root', 'Branch', 'Node', 'Leaf']);
+    assert.equal(await root.locator('details[data-cmdp-model-class][open]').count(), 0);
+    await sort.click();
+    await sort.click();
+    assert.deepEqual(await visibleClasses(), ['Root', 'Branch', 'Node', 'Leaf', 'Other'], 'sorting moves the entire branch');
+    await sort.click();
+    await expand.click();
+    assert.deepEqual(await visibleClasses(), ['Other', 'Root']);
+    assert.equal(requests.length, 1);
+  }, { hash: '' });
+});
+
+test('Viewer follows class anchors and restores branches, attributes and counts after search', async () => {
   await withModelShell('runtime', async ({ page, root, requests }) => {
-    const parent = root.locator('details[data-cmdp-model-class]#cmdp-build-class-FixtureRoot');
-    const branch = parent.locator(':scope > [data-cmdp-model-children] > details[data-cmdp-model-class]#cmdp-build-class-FixtureBranch');
-    const leaf = branch.locator(':scope > [data-cmdp-model-children] > details[data-cmdp-model-class]#' + leafId);
+    const branch = root.locator('button[data-model-expand][aria-label*="FixtureBranch"]');
+    const leaf = root.locator('details[data-cmdp-model-class]#' + leafId);
     const leafTitle = leaf.locator(':scope > ' + classTitle);
     const nativeAttribute = leaf.getByRole('cell', { name: 'DeepSearchToken', exact: true });
     const inherited = leaf.locator('tr[data-cmdp-model-inherited]').filter({ hasText: 'FixtureOrigin' });
     const showInherited = root.locator('input[type="checkbox"][data-cmdp-model-inherited-toggle]');
     const search = root.locator('input[data-result-filter]');
+    const classes = root.locator('a[href="#cmdp-build-classes"]');
+    const domains = root.locator('a[href="#cmdp-build-domains"]');
     const leafTitleFocused = () => leafTitle.evaluate((node) => node === node.ownerDocument.activeElement);
 
     await nativeAttribute.waitFor({ state: 'visible' });
@@ -181,26 +253,39 @@ test('Viewer mounts the CMDB model, preserves the URL on link activation and fil
     assert.equal(await inherited.getAttribute('hidden'), '');
     assert.equal(await showInherited.isChecked(), false);
 
-    await parent.locator(':scope > ' + classTitle).click();
+    await leafTitle.click();
+    await root.locator('button[data-model-depth="1"]').click();
     assert.equal(await leafTitle.isVisible(), false);
-    const classLink = root.locator('#cmdp-build-domains a[href="#' + leafId + '"]');
+    await root.locator('[data-model-groups="expand"]').click();
+    const classLink = root.locator('tr#' + domainId + ' a[href="#' + leafId + '"]');
     await classLink.click();
     await nativeAttribute.waitFor({ state: 'visible' });
     assert.equal(await leafTitleFocused(), true);
     assert.equal(new URL(page.url()).search, viewerQuery);
+    assert.equal(new URL(page.url()).hash, '#' + leafId);
 
-    await branch.locator(':scope > ' + classTitle).click();
+    await leafTitle.click();
+    await branch.click();
     assert.equal(await leafTitle.isVisible(), false);
+    const classCount = await classes.innerText();
+    const domainCount = await domains.innerText();
     await search.fill('  deepsearchtoken  ');
     await nativeAttribute.waitFor({ state: 'visible' });
+    assert.equal(await branch.getAttribute('aria-expanded'), 'true');
+    assert.match(await classes.innerText(), /\b1\s*\/\s*5\b/, 'ancestors are context, not additional matches');
+    assert.match(await domains.innerText(), /\b0\s*\/\s*3\b/);
     const box = await nativeAttribute.boundingBox();
     assert.ok(box?.width > 0 && box.height > 0);
     assert.equal(await leaf.getByText('FixtureStatus', { exact: true }).isVisible(), false, 'class index must not show unrelated attributes');
     assert.equal(await root.locator('#cmdp-build-domains').isVisible(), false);
     assert.equal(await root.locator('#cmdp-build-lookups').isVisible(), false);
     assert.equal(await root.locator('details[data-cmdp-model-class]#cmdp-build-class-FixtureOther').isVisible(), false);
-    await search.fill('');
+    await search.clear();
     assert.equal(await leafTitle.isVisible(), false, 'clearing search restores the collapsed branch');
+    assert.equal(await branch.getAttribute('aria-expanded'), 'false');
+    assert.equal(await leaf.getAttribute('open'), null, 'the previously closed attributes stay closed');
+    assert.equal(await classes.innerText(), classCount);
+    assert.equal(await domains.innerText(), domainCount);
 
     await search.fill('FixtureOrigin');
     assert.equal(await leafTitle.isVisible(), false, 'hidden inherited attributes do not match search');
@@ -214,13 +299,272 @@ test('Viewer mounts the CMDB model, preserves the URL on link activation and fil
   });
 });
 
+function visibleDomains(root) {
+  // Include secondary endpoint occurrences, but not attribute rows inside the nested tables.
+  return root.locator('#cmdp-build-domains > .table-wrap > table > tbody > tr[data-result-row]:visible')
+    .evaluateAll((rows) => rows.map((row) => row.cells[0].textContent.trim().replace(/^Fixture/, '')));
+}
+
+test('Viewer shows each endpoint group but keeps a single anchor and attribute panel per domain', async () => {
+  await withModelShell('runtime', async ({ root, requests }) => {
+    const groups = root.locator('[data-model-group-toggle]:visible');
+    const group = (name) => root.locator('[data-model-group-toggle][aria-label="' + name + '"]');
+    const expand = root.locator('[data-model-groups="expand"]');
+    const collapse = root.locator('[data-model-groups="collapse"]');
+    const source = root.locator('[data-model-group="source"]');
+    const destination = root.locator('[data-model-group="destination"]');
+    const flat = root.locator('[data-model-group="flat"]');
+    const multi = root.locator('tr#cmdp-build-domain-FixtureMulti');
+    const multiDetails = root.locator('details#cmdp-build-domain-FixtureMulti-attributes');
+    const multiLink = root.locator('tr a[href="#cmdp-build-domain-FixtureMulti-attributes"]:visible');
+    const attribute = multiDetails.getByRole('cell', { name: 'MultiWeightToken', exact: true });
+
+    assert.equal(await source.getAttribute('aria-pressed'), 'true');
+    assert.equal(await groups.count(), 3);
+    assert.deepEqual(await visibleDomains(root), [], 'Source groups start collapsed');
+    await group('FixtureOther').click();
+    assert.deepEqual(await visibleDomains(root), ['Link', 'Peer']);
+    await group('FixtureOther').click();
+    await group('FixtureRoot').click();
+    assert.deepEqual(await visibleDomains(root), ['Multi']);
+    assert.equal(await multi.isVisible(), false, 'the primary FixtureBranch occurrence is still collapsed');
+    await multiLink.click();
+    await attribute.waitFor({ state: 'visible' });
+    await expand.click();
+    assert.deepEqual((await visibleDomains(root)).sort(), ['Link', 'Multi', 'Multi', 'Peer']);
+    assert.equal(await multiLink.count(), 2);
+    assert.equal(await multi.count(), 1);
+    assert.equal(await multiDetails.count(), 1);
+    assert.deepEqual(await multi.getByRole('link').allTextContents(), ['FixtureMulti', 'FixtureNode', 'FixtureOther']);
+    await collapse.click();
+    assert.deepEqual(await visibleDomains(root), []);
+    assert.equal(await attribute.isVisible(), false);
+
+    await destination.click();
+    assert.equal(await groups.count(), 4);
+    await group('FixtureLeaf').press('Enter');
+    assert.deepEqual(await visibleDomains(root), ['Link']);
+    await expand.click();
+    assert.deepEqual((await visibleDomains(root)).sort(), ['Link', 'Multi', 'Multi', 'Peer']);
+    assert.deepEqual(await multi.getByRole('link').allTextContents(), ['FixtureMulti', 'FixtureBranch', 'FixtureRoot']);
+    await flat.click();
+    assert.equal(await groups.count(), 0);
+    assert.deepEqual(await visibleDomains(root), ['Link', 'Multi', 'Peer']);
+    assert.deepEqual(await multi.getByRole('link').allTextContents(),
+      ['FixtureMulti', 'FixtureBranch', 'FixtureRoot', 'FixtureNode', 'FixtureOther']);
+    await source.click();
+    assert.equal(await groups.count(), 3);
+    assert.equal(await multi.count(), 1, 'regrouping retains one canonical domain anchor');
+    assert.equal(requests.length, 1);
+  });
+});
+
+test('Related domains focus the originating endpoint and keep details there when sorting', async () => {
+  await withModelShell('runtime', async ({ root, requests }) => {
+    const domains = root.locator('#cmdp-build-domains');
+    for (const [mode, name] of [['source', 'FixtureRoot'], ['destination', 'FixtureOther']]) {
+      await domains.locator('[data-model-group="' + mode + '"]').click();
+      const panel = root.locator('#cmdp-build-class-' + name);
+      await panel.locator('summary').click();
+      await panel.locator('.cmdp-build-related a[href="#cmdp-build-domain-FixtureMulti"]').press('Enter');
+      const selected = domains.locator('[data-model-group-toggle][aria-expanded="true"]');
+      assert.deepEqual(await selected.evaluateAll((nodes) => nodes.map((node) => node.title)), [name]);
+      const target = domains.locator('tr[data-model-target]');
+      assert.equal(await target.evaluate((el) => el === document.activeElement), true);
+      await target.getByRole('link', { name: 'FixtureMulti' }).click();
+      await domains.locator('[data-model-groups="expand"]').click();
+      const detail = domains.locator('#cmdp-build-domain-FixtureMulti-attributes');
+      for (let pass = 0; pass < 3; pass++) {
+        await domains.locator('thead').first().locator('[data-model-sort="0"]').click();
+        assert.equal(await detail.isVisible(), true);
+        assert.equal(await detail.evaluate((el) => {
+          let row = el.closest('[data-model-detail]').previousElementSibling;
+          while (row && !row.querySelector('[data-model-group-toggle]')) row = row.previousElementSibling;
+          return row?.querySelector('[data-model-group-toggle]').title;
+        }), name);
+      }
+      await detail.locator('summary').click();
+    }
+    assert.equal(requests.length, 1);
+  });
+});
+
+test('Domains materialize only visible columns and scale linearly with the number of Source endpoints', async (t) => {
+  let previous;
+  for (const sourceCount of [50, 100, 200]) {
+    await withModelShell('runtime', async ({ root, requests }) => {
+      const domains = root.locator('#cmdp-build-domains');
+      const size = () => domains.locator('*').count();
+      const collapsed = await size();
+      const links = domains.locator('tr a[href="#cmdp-build-domain-FixtureMulti-attributes"]');
+      assert.equal(await links.count(), 0);
+      assert.equal(await domains.locator('[data-model-group-toggle]').count(), sourceCount + 1);
+      await domains.locator('[data-model-groups="expand"]').click();
+      assert.equal(await links.count(), sourceCount);
+      const expanded = await size();
+      assert.equal(await domains.locator('td[hidden] a').count(), 0);
+      assert.equal(await domains.locator('tr#cmdp-build-domain-FixtureMulti').count(), 1);
+      await domains.locator('[data-model-groups="collapse"]').click();
+      await domains.locator('[data-model-groups="expand"]').click();
+      assert.equal(await size(), expanded);
+      if (previous) {
+        assert.ok(collapsed <= previous.collapsed * 2);
+        assert.ok(expanded <= previous.expanded * 2);
+      }
+      previous = { collapsed, expanded };
+      await domains.locator('[data-model-group="flat"]').click();
+      t.diagnostic(JSON.stringify({ sourceCount, collapsed, expanded, flat: await size() }));
+      assert.equal(requests.length, 1);
+    }, { sourceCount });
+  }
+});
+
+test('Summary counts use the intersection of search and filters, not visible ancestor or filter panels', async () => {
+  await withModelShell('runtime', async ({ page, root }) => {
+    const search = root.locator('input[data-result-filter]');
+    const menu = page.locator('.viewer-filter-menu');
+    const empty = root.locator('[data-cmdp-model-no-matches]');
+    for (const [key, total, scope, query, column, value] of [
+      ['classes', 5, '#' + leafId, 'DeepSearchToken', '0', 'Status'],
+      ['lookups', 1, '#cmdp-build-lookup-FixtureLookup', 'Device 2', '1', 'x'],
+      ['domains', 3, '#cmdp-build-domains > .table-wrap', 'EdgeWeightToken', '0', 'peer']
+    ]) {
+      const container = root.locator(scope);
+      const summary = root.locator('.cmdp-build-summary a[href="#cmdp-build-' + key + '"]');
+      const count = async (n) => assert.ok((await summary.innerText()).endsWith(n + ' / ' + total));
+      await search.fill(query);
+      await count(1);
+      await container.locator('[data-viewer-column-filter="' + column + '"]').first().click();
+      await menu.locator('[data-filter-contains]').fill(value);
+      await menu.locator('[data-filter-apply]').click();
+      await count(0);
+      await empty.waitFor({ state: 'visible' });
+      await container.locator('[data-model-remove="' + column + '"]').click();
+      await count(1);
+      assert.equal(await empty.isVisible(), false);
+      await search.clear();
+    }
+  });
+});
+
+test('Viewer sorts domain rows with their attributes and combines local Viewer filters', async () => {
+  await withModelShell('runtime', async ({ page, root, requests }) => {
+    const domains = root.locator('#cmdp-build-domains');
+    const header = domains.locator('thead').first();
+    const sort = header.locator('[data-model-sort="0"]');
+    const source = header.locator('[data-viewer-column-filter="1"]');
+    const cardinality = header.locator('[data-viewer-column-filter="3"]');
+    const menu = page.locator('.viewer-filter-menu[role="dialog"]');
+    const link = domains.locator('tr#' + domainId);
+    const details = domains.locator('details#' + domainId + '-attributes');
+    const attribute = details.getByRole('cell', { name: 'EdgeWeightToken', exact: true });
+
+    await root.locator('[data-model-group="flat"]').click();
+    await sort.click();
+    assert.deepEqual(await visibleDomains(root), ['Link', 'Multi', 'Peer']);
+    await sort.click();
+    assert.deepEqual(await visibleDomains(root), ['Peer', 'Multi', 'Link']);
+    await link.getByRole('link', { name: 'FixtureLink', exact: true }).click();
+    await attribute.waitFor({ state: 'visible' });
+    assert.equal(await domains.locator('tr#' + domainId + ' + tr details#' + domainId + '-attributes').count(), 1);
+    await sort.click();
+    assert.deepEqual(await visibleDomains(root), ['Link', 'Multi', 'Peer']);
+    assert.equal(await attribute.isVisible(), true);
+
+    await source.click();
+    await menu.locator('[data-filter-contains]').fill('fixtureother');
+    await menu.locator('[data-filter-apply]').click();
+    assert.deepEqual(await visibleDomains(root), ['Link', 'Peer'], 'Destination alone cannot satisfy a Source filter');
+    await cardinality.click();
+    await menu.locator('[data-filter-all]').uncheck();
+    await menu.locator('[data-filter-option][value="1:N"]').check();
+    await menu.locator('[data-filter-apply]').click();
+    assert.deepEqual(await visibleDomains(root), ['Link']);
+    assert.equal(await source.getAttribute('aria-pressed'), 'true');
+    assert.equal(await cardinality.getAttribute('aria-pressed'), 'true');
+    await source.click();
+    await menu.locator('[data-reset]').click();
+    assert.deepEqual(await visibleDomains(root), ['Link', 'Multi']);
+
+    const leaf = root.locator('details#' + leafId);
+    await leaf.locator('[data-viewer-column-filter="0"]').click();
+    await menu.locator('[data-filter-contains]').fill('status');
+    await menu.locator('[data-filter-apply]').click();
+    assert.equal(await leaf.getByRole('cell', { name: 'FixtureStatus', exact: true }).isVisible(), true);
+    assert.equal(await leaf.getByRole('cell', { name: 'DeepSearchToken', exact: true }).isVisible(), false);
+    assert.deepEqual(await visibleDomains(root), ['Link', 'Multi'], 'attribute and domain filters are independent');
+    await leaf.locator('[data-filter-clear]').click();
+    await leaf.getByRole('cell', { name: 'DeepSearchToken', exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await cardinality.getAttribute('aria-pressed'), 'true');
+
+    await root.locator('[data-cmdp-model-inherited-toggle]').check();
+    await root.locator('[data-model-reset]').click();
+    assert.equal(await root.locator('[data-cmdp-model-inherited-toggle]').isChecked(), false);
+    assert.equal(await cardinality.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(await visibleDomains(root), ['Link', 'Multi', 'Peer']);
+    assert.equal(requests.length, 1, 'sorting, facets, filtering and reset stay local');
+  });
+});
+
+test('Viewer keeps the lookup path for matching children and sorts within each parent', async () => {
+  await withModelShell('runtime', async ({ page, root, requests }) => {
+    const lookup = root.locator('details#cmdp-build-lookup-FixtureLookup');
+    await lookup.locator('summary').click();
+    const sort = lookup.locator('[data-model-sort="0"]');
+    const values = () => lookup.locator('tbody > tr:visible > td:first-child').allTextContents();
+    await sort.click();
+    assert.deepEqual(await values(), ['LookupValueToken', 'Device 2', 'Device 10', 'Other lookup value']);
+    await sort.click();
+    assert.deepEqual(await values(), ['Other lookup value', 'LookupValueToken', 'Device 10', 'Device 2']);
+    await lookup.locator('[data-viewer-column-filter="1"]').click();
+    const menu = page.locator('.viewer-filter-menu');
+    await menu.locator('[data-filter-contains]').fill('x');
+    await menu.locator('[data-filter-apply]').click();
+    assert.deepEqual(await values(), ['LookupValueToken', 'Device 10']);
+    await lookup.locator('[data-model-remove="1"]').click();
+    await root.locator('input[data-result-filter]').fill('Device 2');
+    assert.deepEqual(await values(), ['LookupValueToken', 'Device 2']);
+    assert.equal(requests.length, 1);
+  });
+});
+
+test('Related domain navigation removes only filters that hide the target and keeps nested filters independent', async () => {
+  await withModelShell('runtime', async ({ page, root, requests }) => {
+    const domains = root.locator('#cmdp-build-domains');
+    const head = domains.locator('thead').first();
+    const menu = page.locator('.viewer-filter-menu');
+    const filter = async (scope, column, value) => {
+      await scope.locator('[data-viewer-column-filter="' + column + '"]').click();
+      await menu.locator('[data-filter-contains]').fill(value);
+      await menu.locator('[data-filter-apply]').click();
+    };
+    await filter(head, 3, '1:N');
+    await filter(head, 0, 'Multi');
+    assert.deepEqual(await visibleDomains(root), ['Multi', 'Multi']);
+    assert.match(await root.locator('a[href="#cmdp-build-domains"]').innerText(), /1\s*\/\s*3/);
+    await root.locator('#' + leafId + ' .cmdp-build-related a').click();
+    const target = domains.locator('#' + domainId);
+    await target.waitFor({ state: 'visible' });
+    assert.equal(await head.locator('[data-viewer-column-filter="0"]').getAttribute('aria-pressed'), 'false');
+    assert.equal(await head.locator('[data-viewer-column-filter="3"]').getAttribute('aria-pressed'), 'true');
+    await target.getByRole('link', { name: 'FixtureLink' }).click();
+    const detail = domains.locator('#' + domainId + '-attributes');
+    await filter(detail, 1, 'absent');
+    assert.equal(await detail.getByText('EdgeWeightToken').isVisible(), false);
+    assert.equal(await target.isVisible(), true);
+    await detail.locator('[data-model-remove="1"]').click();
+    await detail.getByText('EdgeWeightToken').waitFor({ state: 'visible' });
+    assert.equal(requests.length, 1);
+  });
+});
+
 test('Viewer shows catalog evidence and reveals matching values and domain attributes in collapsed panels', async () => {
   await withModelShell('runtime', async ({ page, root, requests }) => {
     const notice = root.getByRole('status').filter({ hasText: 'CMDBuild model catalog is incomplete.' });
-    await notice.getByText('Domains: 1 of 501 returned (limit: 500); catalog limit exceeded.', { exact: true }).waitFor();
+    await notice.getByText('Domains: 3 of 501 returned (limit: 500); catalog limit exceeded.', { exact: true }).waitFor();
     const search = root.locator('input[data-result-filter]');
     const lookup = root.locator('details#cmdp-build-lookup-FixtureLookup');
-    const details = root.locator('details#cmdp-build-domain-FixtureLink-attributes');
+    const details = root.locator('details#' + domainId + '-attributes');
     const attribute = details.getByRole('cell', { name: 'EdgeWeightToken', exact: true });
     const value = lookup.getByRole('cell', { name: 'LookupValueToken', exact: true });
     assert.equal(await value.isVisible(), false, 'lookup initially collapsed');
@@ -237,13 +581,17 @@ test('Viewer shows catalog evidence and reveals matching values and domain attri
     await value.waitFor({ state: 'visible' });
     await search.fill('edgeweighttoken');
     await attribute.waitFor({ state: 'visible' });
+    assert.deepEqual(await visibleDomains(root), ['Link']);
     assert.equal(await lookup.isVisible(), false);
     assert.equal(await notice.isVisible(), true, 'search cannot hide the completeness warning');
     await search.clear();
     assert.equal(await value.isVisible(), false, 'clearing search restores lookup disclosure');
     assert.equal(await attribute.isVisible(), false, 'clearing search restores domain disclosure');
+    assert.deepEqual(await visibleDomains(root), [], 'clearing search restores collapsed groups');
 
-    const link = root.locator('#cmdp-build-domain-FixtureLink').getByRole('link', { name: 'FixtureLink', exact: true });
+    await root.locator('[data-model-groups="expand"]').click();
+    assert.equal(await attribute.isVisible(), false, 'expanding a group does not open domain attributes');
+    const link = root.locator('tr#' + domainId).getByRole('link', { name: 'FixtureLink', exact: true });
     await link.press('Enter');
     await attribute.waitFor({ state: 'visible' });
     assert.equal(await details.locator('summary').evaluate((node) => node.ownerDocument.activeElement === node), true);
@@ -268,7 +616,7 @@ test('Viewer distinguishes an unavailable section from no search matches', async
     await noMatches.waitFor({ state: 'visible' });
     assert.equal(await unavailable.isVisible(), false);
     assert.equal(await root.getByText('Domains: could not be read.').isVisible(), true);
-    await root.getByRole('link', { name: 'Domains: Unavailable' }).click();
+    await root.locator('a[href="#cmdp-build-domains"]').click();
     await unavailable.waitFor({ state: 'visible' });
     assert.equal(await search.inputValue(), '');
     assert.equal(await noMatches.isVisible(), false);
@@ -344,8 +692,8 @@ test('Published snapshot supports keyboard navigation to a related domain and ke
     assert.equal(dimensions.pageScrollDelta, 0, 'scrolling Help does not scroll the page horizontally');
 
     const domainLink = leaf.locator(':scope > .cmdp-build-related').getByRole('link', { name: 'FixtureLink', exact: true });
-    const domainRow = root.locator('#cmdp-build-domains tr#cmdp-build-domain-FixtureLink');
-    assert.equal(await domainRow.getAttribute('hidden'), '', 'the active class filter hides the domain row');
+    const domainRow = root.locator('#cmdp-build-domains tr#' + domainId);
+    assert.equal(await domainRow.isVisible(), false, 'the active class filter hides the domain row');
     await domainLink.press('Enter');
     await domainRow.waitFor({ state: 'visible' });
     assert.equal(await domainRow.evaluate((node) => node.ownerDocument.activeElement === node), true);
@@ -355,6 +703,9 @@ test('Published snapshot supports keyboard navigation to a related domain and ke
       return row.bottom > viewport.offsetTop && row.top < viewport.offsetTop + viewport.height;
     }, undefined, { timeout: 5000 });
     assert.equal(await search.inputValue(), '', 'following the link reveals the filtered target row');
+    await domainRow.getByRole('link', { name: 'FixtureLink' }).press('Enter');
+    await root.getByText('EdgeWeightToken', { exact: true }).waitFor({ state: 'visible' });
+    assert.equal(await root.locator('#cmdp-build-domains > .table-wrap').evaluate((node) => node.scrollLeft), 0);
     assert.equal(new URL(page.url()).search, viewerQuery);
     assert.equal(new URL(page.url()).hash, snapshotHash);
     assert.equal(requests.length, 1, 'the snapshot uses one public GET and navigation needs no reload');

@@ -430,6 +430,18 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       const binding = oneOf(step, [key, paramKey]);
       return binding === paramKey ? parameter(step[binding]) : step[binding];
     };
+    const hasTargetField = (source, field) => source.names.some((name) => classes.get(name).has(field));
+    const proveTargetPath = (source, path, structural) => {
+      if (source.copied && !CARD_ROW.has(path) && path.startsWith(source.prefix)) {
+        // A target reference starts at its first attribute. Driver paths, in
+        // contrast, are materialized as complete keys and cannot be traversed.
+        const head = path.split('.', 1)[0];
+        if (source.copied.has(path) || source.copied.has(head) || !hasTargetField(source, head)) {
+          fail('field_path_unconfirmed');
+        }
+      }
+      return pathProof(source.names, path, structural);
+    };
     const resolveColumn = async (source, field, structural) => {
       if (typeof field !== 'string' || !field) unsupported('invalid_path');
       if (source.inputs) {
@@ -445,8 +457,11 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         if (!source.reportFields.has(field)) fail('field_path_unconfirmed');
         return true;
       }
-      if (source.copied?.has(field)) return resolveColumn(source.driver, source.copied.get(field), structural);
-      if (source.projections.has(field)) return pathProof(source.names, source.projections.get(field), structural);
+      if (source.copied?.has(field)) {
+        if (source.ambiguous.has(field)) fail('field_path_unconfirmed');
+        return resolveColumn(source.driver, source.copied.get(field), structural);
+      }
+      if (source.projections.has(field)) return proveTargetPath(source, source.projections.get(field), structural);
       if (source.relation && ['SourceCode', 'SourceDescription'].includes(field)) {
         return resolveColumn(source.driver, field.slice('Source'.length), structural);
       }
@@ -454,14 +469,12 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         return pathProof(source.names, field === 'RelatedClass' ? 'Class' : '_id', structural);
       }
       if (source.relation && RELATION_FIELDS.has(field)) return true;
-      // A prefix alone does not establish provenance. Actual copies were
-      // resolved above, and copyDriverColumns rejects target collisions.
-      if (source.copied && !CARD_ROW.has(field) && field.startsWith(source.prefix) &&
-          !source.names.some((name) => classes.get(name).has(field))) fail('field_path_unconfirmed');
       if (source.relation && (!fieldName(field) || !source.fetchRelated && !CARD_ROW.has(field))) {
+        // A missing copy must not fall back to execution without a proof.
+        if (source.copied && field.startsWith(source.prefix)) fail('field_path_unconfirmed');
         unsupported('unavailable_relation_column', 'columns');
       }
-      return pathProof(source.names, field, structural);
+      return proveTargetPath(source, field, structural);
     };
     const knownColumn = (source, field) => fieldName(field) || source.inputs?.has(field) || source.copied?.has(field) ||
       source.projections?.has(field) || source.reportFields?.has(field);
@@ -487,7 +500,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           if (step.type !== 'selectCards' || op !== 'matches' || !['regexExpression', 'regex'].includes(input) ||
               typeof filter[input] !== 'string' || filter.skipIfParamMissing ||
               filter[input].replace(/\$\{param\.[A-Za-z_][A-Za-z0-9_]*\}/g, '').includes('${')) unsupported('invalid_filter', 'regexExpression');
-          await pathProof(source.names, field, true);
+          await proveTargetPath(source, field, true);
           continue;
         }
         const previous = PREVIOUS_FIELD_KEYS.includes(input) ? [filter[input]]
@@ -504,7 +517,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
             if (!fieldName(previous[0])) unsupported('invalid_filter', input);
             await resolveColumn(anchor, previous[0], true);
           }
-          await pathProof(source.names, field, true);
+          await proveTargetPath(source, field, true);
           continue;
         }
         if (input === 'valueExpression') {
@@ -526,7 +539,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         if (rows) {
           if (!knownColumn(source, field)) unsupported('invalid_filter', 'column');
           await resolveColumn(source, field, true);
-        } else await pathProof(source.names, field, true);
+        } else await proveTargetPath(source, field, true);
       }
     };
     const scalar = (value) => typeof value === 'string' || typeof value === 'boolean' || Number.isFinite(value);
@@ -565,14 +578,13 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           unsupported('invalid_projection', key);
         }
         const existing = source.copied?.has(field) || source.relation && RELATION_ROW.has(field);
-        if (field !== path && (existing || CARD_FIELDS.has(field) ||
-            source.names.some((name) => classes.get(name).has(field)))) fail('field_path_unconfirmed');
+        if (field !== path && (existing || CARD_FIELDS.has(field) || hasTargetField(source, field))) fail('field_path_unconfirmed');
         // buildRelationResultRow only adds derived paths from string entries;
         // direct attributes already exist, and Designer objects still require proof.
         if (!existing && (!source.relation || typeof value === 'string' && (path.includes('.') || path.includes('{')))) {
           source.projections.set(field, path);
         }
-        if (await (existing ? resolveColumn(source, field, false) : pathProof(source.names, path, false))) keep.push(value);
+        if (await (existing ? resolveColumn(source, field, false) : proveTargetPath(source, path, false))) keep.push(value);
         else { partial = true; removedProjection = true; }
       }
       if (keep.length) output[key] = structuredClone(keep);
@@ -602,13 +614,16 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (!fieldName(prefix)) unsupported('invalid_prefix', 'sourcePrefix');
       if (!driver || step.includeSource === false) return;
       const copied = new Map();
+      const ambiguous = new Set();
       for (const key of rowColumns(driver)) {
         if (key.startsWith('__') || source.relation && CARD_ROW.has(key)) continue;
         const column = prefix + key;
-        // Display values and raw values are written in different orders. A
-        // collision with a card or metadata key has no unique provenance.
-        if (CARD_FIELDS.has(column) || CARD_ROW.has(column) || RELATION_ROW.has(column) ||
-            source.names.some((name) => classes.get(name).has(column))) fail('field_path_unconfirmed');
+        if (CARD_FIELDS.has(column) || CARD_ROW.has(column) || RELATION_ROW.has(column)) fail('field_path_unconfirmed');
+        if (hasTargetField(source, column.split('.', 1)[0])) {
+          // prefixedRowKeys reads identity keys even outside the projection.
+          if (/(?:Class|Id|[._](?:class|id|Type|_type))$/.test(column)) fail('field_path_unconfirmed');
+          ambiguous.add(column);
+        }
         copied.set(column, key);
         if (copied.size > MAX_PROOF_COLUMNS) unsupported('column_limit', 'sourcePrefix');
       }
@@ -617,7 +632,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           source.identities.set(prefix + key, { id: prefix + id, names });
         }
       }
-      Object.assign(source, { driver, prefix, copied });
+      Object.assign(source, { driver, prefix, copied, ambiguous });
       evidence.push(['copy', step.from, prefix]);
     };
     const provePairs = async (left, right, pairs) => {
@@ -717,8 +732,8 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         const anchor = step.from === undefined ? undefined : aliases.get(step.from);
         if (step.from !== undefined && !anchor) fail('field_path_unconfirmed');
         source = cardSource(await branch(operand(step, 'className', 'classNameParam')));
-        await proveFilters(step, source, anchor);
         copyDriverColumns(source, anchor, step);
+        await proveFilters(step, source, anchor);
         await addProjections(step, output, source, ['columns', 'cardColumns', 'outputColumns']);
       } else if (step.type === 'filterRows') {
         only(step, [...BASIC_STEP, 'from', 'filters', 'where', 'filterJoin']);
@@ -761,10 +776,9 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
               (emptyRow !== undefined && typeof emptyRow !== 'boolean') ||
               (source.projections?.has(path) && source.projections.get(path) !== path)) fail('field_path_unconfirmed');
           seen.add(path);
-          // viewComposer can materialize a path on the current target card.
-          // Do not reinterpret an unmaterialized prefixed input as a target path.
+          // Only exact driver copies are already materialized on this row.
           if (source.projections && (!source.relation || source.fetchRelated) && !source.copied?.has(path) &&
-              !(source.copied && path.startsWith(source.prefix)) && (path.includes('.') || path.includes('{'))) {
+              (path.includes('.') || path.includes('{'))) {
             source.projections.set(path, path);
           }
           // Row expansion or omission changes the population and is not display-only.
@@ -880,6 +894,8 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       const source = aliases.get(table.name);
       if (!source || visibleColumns.has(table.name)) unsupported('invalid_table', 'name');
       if (!Array.isArray(table.columns) || !table.columns.length) unsupported('implicit_columns', 'columns');
+      // A missing display grant must not mask an ambiguous output later in the table.
+      if (table.columns.some((column) => source.ambiguous?.has(column))) fail('field_path_unconfirmed');
       await provePresentation(table, source);
       if (table.presentation) {
         only(table.presentation, [...TABLE_PRESENTATION, 'largeTable'], 'display_fields_unconfirmed');

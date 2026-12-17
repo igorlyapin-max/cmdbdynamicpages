@@ -1,4 +1,4 @@
-export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
+export function initializeCmdbModelView(root, { initialHash = '', createControls, viewer } = {}) {
   if (root.dataset.cmdpModelReady === 'true') return;
   root.dataset.cmdpModelReady = 'true';
   const doc = root.ownerDocument;
@@ -59,7 +59,8 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
   const panelsInfo = new Map(panels.map((panel) => [panel, {
     parent: panel.parentElement.closest(panelSelector),
     section: panel.closest(sectionSelector),
-    heading: normalize([...panel.querySelector(':scope > summary').childNodes].map((node) => node.textContent).join(' ')),
+    heading: normalize([...panel.querySelector(':scope > summary').childNodes]
+      .filter((node) => !node.matches?.('[data-model-counts]')).map((node) => node.textContent).join(' ')),
     context: normalize([panel.dataset.filterText ?? panel.dataset.cmdpModelSearchContext ?? '', label(panel.querySelector(':scope > .cmdp-build-related'))].join(' '))
   }]));
   const rows = [...root.querySelectorAll('[data-result-row]')].filter((node) => !panelsInfo.has(node)).map((node) => ({
@@ -69,6 +70,7 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
   }));
   const anchors = new Map([...root.querySelectorAll('[id]')].map((node) => [node.id, node]));
   let disclosureBeforeSearch = null;
+  const controls = root.querySelector('[data-model-heading]') ? createControls(root, viewer, applyFilter, anchors) : null;
 
   function applyFilter() {
     const query = normalize(search?.value || '');
@@ -99,44 +101,59 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
         visibleRows.add(row.node);
         visibleSections.add(row.section);
         if (row.panel) shown.add(row.panel);
-        let ancestor = row.node.parentElement.closest('[data-result-row]');
+        let ancestor = !controls && row.node.parentElement.closest('[data-result-row]');
         while (ancestor && root.contains(ancestor) && !panelsInfo.has(ancestor)) {
           visibleRows.add(ancestor);
           ancestor = ancestor.parentElement.closest('[data-result-row]');
         }
       }
     }
+    controls?.filterRows(visibleRows);
     for (let index = panels.length - 1; index >= 0; index--) {
       const panel = panels[index];
       const { parent } = panelsInfo.get(panel);
       if (shown.has(panel) && parent) shown.add(parent);
     }
-    for (const { node } of rows) node.hidden = !visibleRows.has(node);
+    for (const { node } of rows) {
+      const hide = !visibleRows.has(node);
+      if (node.hidden !== hide) node.hidden = hide;
+    }
     for (const panel of panels) {
       panel.hidden = Boolean(query) && !shown.has(panel);
       if (query && !panel.hidden) panel.open = true;
     }
     for (const section of sections) section.hidden = Boolean(query) && !visibleSections.has(section);
-    if (noMatches) noMatches.hidden = !query || sections.some((section) => !section.hidden);
+    const hasResults = controls?.update(query, shown, visibleRows);
+    if (noMatches) noMatches.hidden = hasResults ?? (!query || sections.some((section) => !section.hidden));
   }
 
-  function navigate(hash) {
+  function navigate(hash, link) {
     if (!hash.startsWith('#cmdp-build-')) return false;
     let id;
     try { id = decodeURIComponent(hash.slice(1)); } catch { return false; }
-    const target = anchors.get(id);
+    let target = anchors.get(id);
     if (!target) return false;
-    if (target.closest('[hidden]') && search?.value) {
+    if (search?.value && (controls ? controls.excluded(target) : target.closest('[hidden]'))) {
       search.value = '';
       applyFilter();
     }
+    const revealed = controls?.reveal(target, link);
+    if (revealed === false) return true;
+    target = revealed || target;
     for (let node = target; node && node !== root; node = node.parentElement) {
       if (node.localName === 'details') node.open = true;
     }
-    const focus = target.querySelector(':scope > summary, :scope > h2') || target;
+    const focus = target.querySelector(':scope > summary, :scope > h2, :scope > [data-model-heading] > h2') || target;
     if (!focus.matches('summary')) focus.tabIndex = -1;
     focus.focus({ preventScroll: true });
-    focus.scrollIntoView({ block: 'nearest' });
+    focus.scrollIntoView({ block: 'center', inline: 'nearest' });
+    // Align the domain name, not the indented attribute summary, on narrow screens.
+    const domains = focus.closest('#cmdp-build-domains > .table-wrap');
+    if (domains) domains.scrollLeft = 0;
+    if (controls) {
+      root.querySelector('[data-model-target]')?.removeAttribute('data-model-target');
+      focus.setAttribute('data-model-target', '');
+    }
     return true;
   }
 
@@ -149,7 +166,8 @@ export function initializeCmdbModelView(root, { initialHash = '' } = {}) {
     if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
       event.shiftKey || event.altKey) return;
     const link = event.target.closest?.('a[href^="#cmdp-build-"]');
-    if (link && root.contains(link) && navigate(link.getAttribute('href'))) event.preventDefault();
+    if (link && root.contains(link) && navigate(link.getAttribute('href'), link)) event.preventDefault();
   });
+  if (controls) applyFilter();
   if (initialHash) navigate(initialHash);
 }
