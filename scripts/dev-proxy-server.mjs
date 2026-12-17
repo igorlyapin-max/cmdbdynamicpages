@@ -23,6 +23,7 @@ import {
 } from '../src/special-renderers/cmdb-build-view.mjs';
 import { initializeCmdbModelView } from '../src/special-renderers/cmdb-model-view-client.mjs';
 import { createModelControls } from '../src/special-renderers/cmdb-model-controls.mjs';
+import { createViewerRestore } from './viewer-restore.mjs';
 import { modelViewStyles } from '../src/special-renderers/cmdb-model-styles.mjs';
 import { compatibleReportExport, reportFunctionRows, validateReportFunctions } from './report-functions.mjs';
 import {
@@ -635,7 +636,7 @@ function sanitizeHeaders(headers) {
 
 function isReportViewerPath(pathname) {
   return pathname.startsWith(DYNAMIC_UI_PREFIX + '/run/') || pathname.startsWith(BACKEND_PREFIX + '/') &&
-    /^\/(templates|public-snapshots)\/[^/]+\/(run|table-page|refresh-snapshot|refresh-diagnostics)$/.test(pathname.slice(BACKEND_PREFIX.length));
+    /^\/(templates|public-snapshots)\/[^/]+\/(run|table-page|refresh-snapshot|refresh-diagnostics|open-diagnostics)$/.test(pathname.slice(BACKEND_PREFIX.length));
 }
 
 function sanitizeRequestPath(requestUrl) {
@@ -1238,14 +1239,18 @@ function attachHttpRequestLogging(req, res, requestUrl) {
   const openId = req.headers['x-cmdp-open-id'];
   if (viewerRequest && typeof openId === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(openId)) {
     req.cmdpOpenId = openId;
+    if (req.method === 'GET' && requestUrl.pathname.startsWith(BACKEND_PREFIX + '/') && requestUrl.pathname.endsWith('/run') &&
+        !req.headers['x-cmdp-refresh-id'] && requestUrl.searchParams.get('refresh') !== '1') {
+      req.cmdpOpenReason = req.headers['x-cmdp-open-reason'] === 'discard' ? 'discard' : 'normal';
+    }
   }
   const requestId = truncateText(req.headers['x-request-id'] || crypto.randomUUID(), 120);
   req.cmdpRequestId = requestId;
   const startedAt = Date.now();
   if (viewerRequest) {
     req.cmdpRequestStartedAt = startedAt;
-    // Preserve proxy correlation, but never put arbitrary header text in a capture.
-    req.cmdpReportRequestId = reportHttpRequestId(requestId);
+    // Retries share X-Request-ID. Each discard attempt needs its own capture and receipt key.
+    req.cmdpReportRequestId = req.cmdpOpenReason === 'discard' ? crypto.randomUUID() : reportHttpRequestId(requestId);
     if (req.cmdpReportRequestId !== requestId && !res.headersSent) {
       res.setHeader('x-cmdp-report-request-id', req.cmdpReportRequestId);
     }
@@ -1254,6 +1259,7 @@ function attachHttpRequestLogging(req, res, requestUrl) {
   if (!res.headersSent) res.setHeader('x-request-id', requestId);
   const common = {
     requestId,
+    ...(req.cmdpOpenReason ? { reportOpenReason: req.cmdpOpenReason } : {}),
     ...(viewerRequest && req.cmdpReportRequestId !== requestId ? { reportRequestId: req.cmdpReportRequestId } : {}),
     method: req.method || '',
     path: sanitizeRequestPath(requestUrl),
@@ -1277,6 +1283,9 @@ function attachHttpRequestLogging(req, res, requestUrl) {
     const fields = {
       ...common,
       ...(req.cmdpOpenId ? { reportOpenId: req.cmdpOpenId } : {}),
+      ...(req.cmdpRestore ? { reportOpenReason: 'discard', reportRestoreRunRequestId: req.cmdpRestore.httpRequestId,
+        reportRestoreOutcome: req.cmdpRestore.outcome,
+        reportRestoreCount: req.cmdpRestore.count, reportRestoreReasons: req.cmdpRestore.reasons } : {}),
       ...(res.cmdpReportRefresh?.refreshId ? { reportRefreshId: res.cmdpReportRefresh.refreshId } : {}),
       statusCode,
       durationMs: Date.now() - startedAt
@@ -10107,7 +10116,7 @@ function renderViewLargeExecutionHelpers(part) {
   if (part === 'styles') return viewerFilterStyles + modelViewStyles;
   return [
     createReportCellComparator, reportCsvChunks, reportCsvFilename, createViewerFilters, createViewerFilterControls,
-    createModelControls,
+    createModelControls, createViewerRestore, reportRestoreSummary,
     readStepOrParam, normalizeStringList, normalizePathColumnSpecs, normalizeComposeColumns, composeRightAlias, reportLookupOrigins,
     buildMatchRowsColumnMapping, buildRightColumnMapping, normalizeRowOperationKeys, reportClosedOutputFields,
     operationInputAliases, executionScopeFromAliases, isRawObjectGroupTableNameServer, visibleRuntimeResultTables,
@@ -10369,9 +10378,9 @@ function dynamicPagesClientScript() {
   'use strict';
   var boot = window.CMDP_BOOT || {};
   var currentSnapshotViewer = window.location.hash === '#cmdp-current-snapshot';
-  function mountModelView(view, initialHash) {
-    (${initializeCmdbModelView.toString()})(view, {
-      initialHash: initialHash, createControls: createModelControls,
+  function mountModelView(view, initialHash, restoredState) {
+    return (${initializeCmdbModelView.toString()})(view, {
+      initialHash: initialHash, restoredState: restoredState, createControls: createModelControls,
       viewer: { language: state.language, viewerFilters, viewerColumnButton, viewerFilterBar, bindViewerFilters, syncViewerFilters }
     });
   }
@@ -12111,6 +12120,8 @@ function dynamicPagesClientScript() {
       truncated: 'truncated',
       loadingDesigner: 'Loading designer...',
       runningTemplate: 'Running template...',
+      restoringTemplate: 'Restoring report after the browser discarded this tab...',
+      restoreBlockFailed: 'Could not restore this block. Its data was not displayed.',
       runtimeSessionInvalid: 'Your CMDBuild session has expired. Sign in and reopen the report.',
       runtimeSessionUnavailable: 'Unable to verify the CMDBuild session. Try reopening the report later.',
       runtimeTemplateAccessDenied: 'Your role cannot read the saved report template.',
@@ -14129,6 +14140,8 @@ function dynamicPagesClientScript() {
       truncated: 'обрезано',
       loadingDesigner: 'Загрузка дизайнера...',
       runningTemplate: 'Выполняется шаблон...',
+      restoringTemplate: 'Восстановление отчёта после выгрузки вкладки браузером...',
+      restoreBlockFailed: 'Не удалось восстановить блок. Его данные не показаны.',
       runtimeSessionInvalid: 'Сессия CMDBuild истекла. Войдите снова и откройте отчёт.',
       runtimeSessionUnavailable: 'Не удалось проверить сессию CMDBuild. Повторите открытие отчёта позже.',
       runtimeTemplateAccessDenied: 'Текущая роль не может прочитать сохранённый шаблон отчёта.',
@@ -15258,6 +15271,8 @@ function dynamicPagesClientScript() {
         body: body,
         contentType: response.headers && response.headers.get ? response.headers.get('Content-Type') || '' : '',
         serverRequestId: serverId,
+        viewerContext: response.headers?.get?.('X-CMDP-Viewer-Context'),
+        ...(response.headers?.get?.('X-CMDP-Open-Captured') === '1' ? { openCaptured: true } : {}),
         retryAfter: response.headers && response.headers.get ? response.headers.get('Retry-After') || '' : '',
         requestId: serverId || String(requestContext && requestContext.requestId || '')
       };
@@ -15509,6 +15524,9 @@ function dynamicPagesClientScript() {
     if (options.refreshId) fetchOptions.headers['X-CMDP-Refresh-ID'] = options.refreshId;
     else if (boot.openId && (path.startsWith(apiPrefix + '/templates/') || path.startsWith(apiPrefix + '/public-snapshots/'))) {
       fetchOptions.headers['X-CMDP-Open-ID'] = boot.openId;
+      if (method === 'GET' && discardedOpen && path.split('?')[0].endsWith('/run')) {
+        fetchOptions.headers['X-CMDP-Open-Reason'] = 'discard';
+      }
     }
     if (options.tablePage) fetchOptions.headers['X-CMDP-Page-Timeout-Ms'] = String(timeoutMs);
     if (options.body !== undefined) {
@@ -31547,6 +31565,8 @@ function dynamicPagesClientScript() {
   }
 
   function renderResultDiagram(diagram, toolbarHtml, d2DownloadHref) {
+    var openDiagram = '<div class="result-table-wrap" data-result-diagram="' + escapeHtml(diagram.name || diagram.viewerBlock || '') +
+      '"><div class="result-table-header"><div class="result-table-title"><h3>';
     var nodes = Array.isArray(diagram.nodes) ? diagram.nodes.filter(function (node) { return node && node.id; }) : [];
     var edges = Array.isArray(diagram.edges) ? diagram.edges.filter(function (edge) { return edge && edge.source && edge.target; }) : [];
     var title = diagram.title || diagram.name || t('visualizationDiagramDefaultTitle');
@@ -31556,7 +31576,7 @@ function dynamicPagesClientScript() {
     var svgContract = renderDiagramSvgContract(diagram);
     var aggregationDetails = renderDiagramAggregationDetailsClient(diagram);
     if (!nodes.length) {
-      return '<div class="result-table-wrap" data-result-diagram><div class="result-table-header"><div class="result-table-title"><h3>' +
+      return openDiagram +
         escapeHtml(title) + '</h3></div>' + toolbar +
         '</div>' + (d2Svg || d2Notice + '<div class="notice">' + escapeHtml(diagram.emptyText || DEFAULT_EMPTY_RESULT_TEXT) + '</div>') + svgContract + aggregationDetails + '</div>';
     }
@@ -31564,7 +31584,7 @@ function dynamicPagesClientScript() {
       var renderedWarnings = Array.isArray(diagram.warnings) && diagram.warnings.length
         ? '<div class="notice">' + escapeHtml(diagram.warnings.join(' ')) + '</div>'
         : '';
-      return '<div class="result-table-wrap" data-result-diagram><div class="result-table-header"><div class="result-table-title"><h3>' +
+      return openDiagram +
         escapeHtml(title) + '</h3></div>' + toolbar + '</div>' + d2Svg + svgContract + renderedWarnings + aggregationDetails + '</div>';
     }
     var diagramGroups = Array.isArray(diagram.groups) ? diagram.groups.filter(function (group) { return group && group.id; }) : [];
@@ -31628,7 +31648,7 @@ function dynamicPagesClientScript() {
     var fallbackSvg = '<svg role="img" aria-label="' + escapeHtml(title) + '" width="' + width + '" height="' + height + '" viewBox="0 0 ' + width + ' ' + height + '">' +
       '<defs><marker id="cmdp-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="#6b7280"></path></marker></defs>' +
       groupHtml + edgeHtml + nodeHtml + '</svg>';
-    return '<div class="result-table-wrap" data-result-diagram><div class="result-table-header"><div class="result-table-title"><h3>' +
+    return openDiagram +
       escapeHtml(title) + '</h3></div>' + toolbar +
       '</div>' + d2Notice + renderDiagramViewport(fallbackSvg, title) + svgContract + warnings + aggregationDetails + '</div>';
   }
@@ -31650,6 +31670,13 @@ function dynamicPagesClientScript() {
 
   function renderRuntimeViewerBlock(data, diagram, toolbar, result, index) {
     var title = diagram ? data.title || data.name || t('visualizationDiagramDefaultTitle') : resultTableTitle(data);
+    var failure = discardedView?.failures?.get(data);
+    if (failure) {
+      viewerRestore.retain(discardedView, data.name, diagram);
+      return '<div class="result-table-wrap">' + resultTableHeader(title, {}) +
+        '<div class="notice error" role="alert">' + escapeHtml(failure) +
+        ' <button type="button" data-viewer-restore-retry>' + escapeHtml(t('largeTableRetry')) + '</button></div></div>';
+    }
     var content = data.accessUnavailable ? runtimeViewerBlockNotice(title, t('runtimeReportBlockUnavailable')) :
       data.awaitingSelection ? runtimeViewerBlockNotice(title, t('runtimeAwaitingSelection')) : diagram ?
       renderResultDiagram(data, toolbar, runtimeD2DownloadPath(result, data, index)) : renderResultTable(data, toolbar, boot.mode === 'runtime', result);
@@ -31677,8 +31704,10 @@ function dynamicPagesClientScript() {
     var outputMode = resultOutputMode(resultBody);
     var sourceTables = resultBody ? (resultBody.tables || []) : [];
     var tables = outputMode === 'diagrams' ? [] : visibleResultTables(sourceTables);
-    if (pagedTables && pagedTables.length && outputMode !== 'diagrams') {
-      tables = sourceTables.filter(function (table) { return tables.indexOf(table) !== -1 || pagedTables.some(function (item) { return item.table === table; }); });
+    if (pagedTables && (pagedTables.length || discardedView?.failures) && outputMode !== 'diagrams') {
+      tables = sourceTables.filter(function (table) {
+        return tables.includes(table) || discardedView?.failures?.has(table) || pagedTables.some(function (item) { return item.table === table; });
+      });
     }
     var diagrams = outputMode === 'tables' ? [] : visibleResultDiagrams(resultBody ? (resultBody.diagrams || []) : []);
     var cacheHtml = viewerHeader ? '' : renderRuntimeCacheControl(result);
@@ -31982,12 +32011,17 @@ function dynamicPagesClientScript() {
   }
 
   function previousViewerTable(table) {
-    return table.name && viewerTableStates.get(app.querySelector('[data-viewer-table="' + CSS.escape(table.name) + '"]'));
+    return table.name && (viewerTableStates.get(app.querySelector('[data-viewer-table="' + CSS.escape(table.name) + '"]')) ||
+      discardedView?.tables.get(table.name) || (viewerRestore && viewerRestore.failedTable(table.name)));
   }
 
   function viewerTableScope(table, item, tables) {
     return JSON.stringify([table.mode || table.view || 'table', Boolean(item.keyed),
       activeRuntimeSelections(table.viewerSelectors || [], item, tables)]);
+  }
+
+  function viewerScrollState(table) {
+    return { scope: viewerTableScope(table, {}), search: '', columnFilters: [] };
   }
 
   function restoreViewerControls(item, table, columns, presentation, tables) {
@@ -32002,6 +32036,8 @@ function dynamicPagesClientScript() {
       ? previous.columnFilters.filter(function (filter) { return columns.includes(filter.column); }) : [];
     item.sort = previous?.sort && presentation.sortable !== false && columns.includes(previous.sort) ? previous.sort : '';
     item.direction = item.sort ? previous.direction : '';
+    if (discardedView && previous && (item.sort !== previous.sort ||
+        item.columnFilters.length !== previous.columnFilters.length || item.search !== previous.search)) noteViewerRestoreSkip('table');
   }
 
   function localViewerTable(table, columns, readRows) {
@@ -32131,7 +32167,17 @@ function dynamicPagesClientScript() {
         update(0);
       }
       if (local) bindLocalViewerFilters(wrapper, table, local, search);
-      else if (filter) filter.addEventListener('input', function (event) {
+      if (viewerAttributes) {
+        var controls = local || viewerScrollState(table);
+        controls.page = page;
+        if (!local) bindViewerTableState(wrapper, table, controls);
+        var previous = discardedView?.tables.get(table.name);
+        if (previous?.offset && previous.scope === controls.scope) {
+          var offset = Math.floor(Math.min(previous.offset, Math.max(0, matches.length - 1)) / page.limit) * page.limit;
+          if (offset !== previous.offset) noteViewerRestoreSkip('page');
+          update(offset);
+        }
+      } else if (!local && filter) filter.addEventListener('input', function (event) {
         event.stopPropagation();
         search();
       });
@@ -32256,6 +32302,13 @@ function dynamicPagesClientScript() {
       if (local) {
         viewerAttributes += bindOrdinaryViewerFilters(table, local);
         tableHtml += '<div class="runtime-large-message" role="status" data-local-empty hidden>' + escapeHtml(t('largeTableNoRows')) + '</div>';
+      } else if (viewerAttributes) {
+        var id = 'cmdp-local-grid-' + (++autoPageSequence);
+        viewerAttributes += ' id="' + id + '"';
+        queueMicrotask(function () {
+          var wrapper = document.getElementById(id)?.closest('[data-result-table]');
+          if (wrapper) bindViewerTableState(wrapper, table, viewerScrollState(table));
+        });
       }
       if (viewerAttributes) tableHtml = '<div' + viewerAttributes + '>' + tableHtml + '</div>';
     }
@@ -40284,6 +40337,79 @@ function dynamicPagesClientScript() {
   var runtimeDependentsRequest = null;
   var runtimeSelectionOrder = 0;
   var runtimeDynamicRefresh = null;
+  var discardedOpen = boot.mode === 'runtime' && document.wasDiscarded === true;
+  var discardedView;
+  var restoreReasons = new Set();
+  var runtimeModel;
+  var viewerRestore = boot.mode === 'runtime' && createViewerRestore({
+    app: app, tableStates: viewerTableStates, filters: viewerFilters, discarded: discardedOpen,
+    captureModel: function () { return runtimeModel?.capture(); },
+    setScale: setDiagramViewportScale, note: noteViewerRestoreSkip
+  });
+  if (viewerRestore && window.history && 'scrollRestoration' in window.history) window.history.scrollRestoration = 'manual';
+
+  function noteViewerRestoreSkip(reason) {
+    restoreReasons.add(reason);
+  }
+
+  function finishDiscardedOpen(result, outcome, count) {
+    if (!discardedOpen) return;
+    discardedOpen = false;
+    reportViewerRestore(result, { outcome: outcome, count: count || 0, reasons: Array.from(restoreReasons) });
+  }
+
+  async function openRuntimeResult(result) {
+    if (!result.ok || !result.json?.result || result.json.snapshotFound === false || runtimeViewerAccessInvalidated(result)) {
+      noteViewerRestoreSkip(runtimeViewerAccessInvalidated(result) ? 'access' : 'request');
+      finishDiscardedOpen(result, 'failed');
+      if (runtimeViewerAccessInvalidated(result)) return clearDeniedRuntimeViewer(result);
+      return renderRuntimeIntoApp(result);
+    }
+    var session = state.session || {};
+    var context = [runtimeRoot(), boot.templateCode, Object.entries(state.runParams).sort(), result.downloadMode,
+      result.json.cache?.scope === 'staticSnapshot', session.userId, session.username, session.role,
+      session.tenant, session.multigroup];
+    discardedView = await viewerRestore.read(context, result.viewerContext);
+    var saved = discardedView;
+    var prepared;
+    if (saved?.tables.size && result.json.tableView) {
+      try {
+        prepared = await prepareDiscardedTables(result);
+      } catch (error) {
+        discardedView = saved = null;
+        if (error.refreshResponse && runtimeViewerAccessInvalidated(error.refreshResponse)) {
+          noteViewerRestoreSkip('access');
+          finishDiscardedOpen(result, 'failed');
+          return clearDeniedRuntimeViewer(error.refreshResponse);
+        }
+        noteViewerRestoreSkip('request');
+        finishDiscardedOpen(result, 'failed');
+        throw error;
+      }
+    }
+    try {
+      renderRuntimeIntoApp(result, false, prepared);
+      // Ordinary grids bind in microtasks, before their first paint.
+      await Promise.resolve();
+    } finally {
+      discardedView = null;
+    }
+    if (!saved) {
+      finishDiscardedOpen(result, 'skipped');
+      return;
+    }
+    viewerRestore.watch();
+    requestAnimationFrame(function () {
+      var count = 0;
+      try { count = viewerRestore.layout(saved); } catch { noteViewerRestoreSkip('invalid'); }
+      if (saved.model) {
+        if (!runtimeModel || runtimeModel.restorationSkipped) noteViewerRestoreSkip('model');
+        else count++;
+      }
+      finishDiscardedOpen(result, restoreReasons.size ? 'partial' : 'restored', count);
+      viewerRestore.start();
+    });
+  }
 
   function activeRuntimeSelections(selectors, except, tables) {
     return (tables || runtimeLargeTables).filter(function (item) {
@@ -40718,6 +40844,7 @@ function dynamicPagesClientScript() {
   }
 
   function renderLargeTableRows(item, page) {
+    if (viewerRestore) viewerRestore.schedule();
     item.scope = viewerTableScope(item.table, item);
     if (item.view.kind === 'dynamic' && typeof page.viewId === 'string' && page.viewId) item.viewId = page.viewId;
     if (item.view.kind === 'dynamic' && item.selection && page.selectedOption?.key === item.selection.key &&
@@ -41247,6 +41374,10 @@ function dynamicPagesClientScript() {
   }
 
   document.addEventListener('click', function (event) {
+    if (event.target.closest?.('[data-viewer-restore-retry]') && viewerRestore && !state.runtimeRefreshInProgress) {
+      if (viewerRestore.retry()) loadRuntime(false);
+      return;
+    }
     if (event.target.closest?.('[data-viewer-dependents-retry]')) refreshRuntimeDependents();
     var path = event.composedPath();
     var choose = event.target.closest && event.target.closest('[data-large-action="choose"]');
@@ -41286,7 +41417,7 @@ function dynamicPagesClientScript() {
     });
   }
 
-  function prepareRuntimeLargeTables(result, restoringDynamic, refreshing) {
+  function prepareRuntimeLargeTables(result, restoringDynamic, refreshing, unavailableOnRestore) {
     var payload = result.ok && result.json || {};
     var view = payload.tableView;
     var body = payload.result || {};
@@ -41302,7 +41433,7 @@ function dynamicPagesClientScript() {
       var keyed = presentation.largeTable.mode === 'key';
       var grouped = Array.isArray(presentation.largeTable.groupKeys) && presentation.largeTable.groupKeys.length > 0;
       var previous = previousViewerTable(table);
-      var selection = keyed && previous?.keyed ? previous.selection : null;
+      var selection = keyed && previous?.keyed && !unavailableOnRestore?.has(table.name) ? previous.selection : null;
       var rowView = grouped && (view.kind !== 'dynamic' || refreshing) && previous?.rowView === 'rows' ? 'rows' : 'summary';
       return {
         table: table, presentation: presentation, view: view, keyed: keyed, grouped: grouped, pending: {}, retry: {},
@@ -41315,9 +41446,27 @@ function dynamicPagesClientScript() {
     });
     // Resolve dependent scopes only after all object selections are known.
     tables.forEach(function (item) {
-      restoreViewerControls(item, item.table, item.table.columns || [], item.presentation, tables);
+      var columns = item.table.columns || [];
+      if (!columns.length) {
+        // An inferred projection is unknown until the index validates the requested fields.
+        var previous = previousViewerTable(item.table);
+        columns = (previous?.columnFilters || []).map(function (filter) { return filter.column; });
+        if (previous?.sort) columns.push(previous.sort);
+      }
+      restoreViewerControls(item, item.table, columns, item.presentation, tables);
     });
     return tables;
+  }
+
+  function clearPreparedSelection(item, refresh) {
+    item.selection = null;
+    item.rowView = 'summary';
+    item.columnFilters = [];
+    item.refreshKeyUnavailable = true;
+    if (!refresh) {
+      item.selectionOrder = 0;
+      item.search = item.sort = item.direction = '';
+    }
   }
 
   function renderViewerReportAccess(access) {
@@ -41474,6 +41623,7 @@ function dynamicPagesClientScript() {
       state.snapshotCache = snapshot ? cache : null;
     }
     runtimeLargeTables = preparedTables || prepareRuntimeLargeTables(result, restoringDynamic);
+    if (viewerRestore) viewerRestore.resetFailures();
     var soleTable = snapshot && runtimeLargeTables.length === 1 && runtimeLargeTables[0];
     if (soleTable && soleTable.grouped) {
       soleTable.viewInSnapshotToolbar = visibleResultTables(result.json.result.tables).every(function (table) { return table === soleTable.table; });
@@ -41500,8 +41650,9 @@ function dynamicPagesClientScript() {
         '<div data-snapshot-diagnostics hidden></div><div data-snapshot-current-check></div>' : '') +
       renderRuntimeResult(result, runtimeLargeTables, viewerHeader);
     mountViewerHeader();
+    runtimeModel = null;
     app.querySelectorAll('[data-cmdp-model-view]').forEach(function (view) {
-      mountModelView(view, window.location.hash);
+      runtimeModel = mountModelView(view, window.location.hash, discardedView?.model);
     });
     if (result.json?.tableView?.kind === 'dynamic') {
       var body = result.json.result;
@@ -41518,6 +41669,10 @@ function dynamicPagesClientScript() {
     });
     updateSnapshotActions();
     initializeDiagramViewports(app);
+    if (viewerRestore) {
+      if (!viewerHeader || result.json.snapshotFound === false || result.downloadMode === 'personal') viewerRestore.clear();
+      else if (!discardedView) viewerRestore.start();
+    }
   }
 
   function viewerRefreshControls() {
@@ -41571,6 +41726,18 @@ function dynamicPagesClientScript() {
       { method: 'POST', refreshId: refresh.id, body: body, timeoutMs: 5000 }).catch(function () {});
   }
 
+  function reportViewerRestore(result, restore) {
+    if (!result?.openCaptured || !result.serverRequestId || boot.openRoute !== 'session' ||
+        !boot.openId || boot.publicRuntime || result.downloadMode === 'public') return;
+    var body = reportRestoreSummary(restore);
+    if (!body) return;
+    result.openCaptured = false;
+    body.httpRequestId = result.serverRequestId;
+    var query = new URLSearchParams({ root: runtimeRoot() });
+    request(apiPrefix + '/templates/' + encodeURIComponent(boot.templateCode) + '/open-diagnostics?' + query.toString(),
+      { method: 'POST', body: body, timeoutMs: 5000 }).catch(function () {});
+  }
+
   function viewerRefreshFailureReason(response, error) {
     if (response) return response.ok ? 'unexpected_response' : 'http_error';
     var code = error?.diagnostic?.code || error?.code;
@@ -41582,7 +41749,8 @@ function dynamicPagesClientScript() {
   }
 
   async function readViewerRefresh(refresh, phase, path, options, validate) {
-    var response = await viewerRefreshRequest(refresh, phase, path, Object.assign({ maxRetries: 0 }, options));
+    var config = Object.assign({ maxRetries: 0 }, options);
+    var response = await (refresh ? viewerRefreshRequest(refresh, phase, path, config) : request(path, config));
     return validatedViewerRefresh(response, validate);
   }
 
@@ -41601,22 +41769,88 @@ function dynamicPagesClientScript() {
       return requestTableData(item, op, query, signal, tables, refresh);
     });
     return validatedViewerRefresh(response, function (response) {
-      return validLargeTablePage(response, op === 'options') && !response.json.incomplete;
+      if (!validLargeTablePage(response, op === 'options') || refresh && response.json.incomplete) return false;
+      if (op === 'options') return true;
+      var columns = response.json.table.columns;
+      return (!params.sort || columns.includes(params.sort)) &&
+        !params.columnFilters?.some(function (filter) { return !columns.includes(filter.column); });
     });
+  }
+
+  async function prepareDiscardedTables(result) {
+    discardedView.failures = new WeakMap();
+    var tables = result.json?.tableView?.kind === 'dynamic'
+      ? await prepareDynamicRefresh(result) : await prepareSnapshotRefresh(result);
+    tables.forEach(function (item) {
+      if (item.refreshKeyUnavailable) noteViewerRestoreSkip('selection');
+      if (item.selection) runtimeSelectionOrder = Math.max(runtimeSelectionOrder, item.selectionOrder);
+    });
+    // A failed block must never mount a grid that would request an unfiltered first page.
+    return tables.filter(function (item) { return !discardedView.failures.has(item.table); });
+  }
+
+  function failRestoredBlocks(error, blocks) {
+    var response = error.refreshResponse;
+    // Manual refresh remains atomic. Revoked access must invalidate the entire view.
+    if (!discardedView || error.unavailableSelector || response && runtimeViewerAccessInvalidated(response)) throw error;
+    var id = response?.requestId || error.diagnostic?.clientRequestId;
+    var detail = viewerDomainFailureText(response) || viewerFailureDetail(response, error, id);
+    noteViewerRestoreSkip('request');
+    blocks.forEach(function (block) {
+      discardedView.failures.set(block, t('restoreBlockFailed') + ' ' + detail.trim());
+    });
+  }
+
+  async function prepareViewerSelection(item, refresh, readPage) {
+    var params = { offset: 0, limit: 10 };
+    if (!refresh) params.key = item.selection.key;
+    var options = await readPage(item, 'options', params);
+    if (refresh) return item.selection;
+    var selected = options.selectedOption;
+    if (selected === null) return null;
+    if (selected?.key !== item.selection.key || typeof selected.label !== 'string') throw new Error(t('diagnosticUnexpectedResponse'));
+    return selected;
+  }
+
+  async function prepareViewerRows(item, refresh, readPage) {
+    var previous = !refresh && previousViewerTable(item.table);
+    var offset = 0;
+    if (previous?.offset) {
+      if (previous.scope === item.scope && Boolean(previous.grouped) === item.grouped &&
+          (previous.rowView || 'summary') === item.rowView) {
+        var pageSize = item.view.pageSize || boot.reportPaging?.defaultSize || 50;
+        offset = Math.floor(previous.offset / pageSize) * pageSize;
+      }
+      if (offset !== previous.offset) noteViewerRestoreSkip('page');
+    }
+    // Dynamic Rows needs a fresh index; only Summary can create one.
+    if (item.view.kind === 'dynamic' && item.rowView === 'rows' && !item.viewId) {
+      var summary = await readPage(item, 'rows', refresh ? largeTableRowParams(item, 0, 'summary') : { offset: 0, limit: 1 });
+      if (typeof summary.viewId !== 'string' || !summary.viewId) throw new Error(t('diagnosticUnexpectedResponse'));
+      item.viewId = summary.viewId;
+    }
+    var page = await readPage(item, 'rows', largeTableRowParams(item, offset, item.rowView));
+    if (offset > 0 && offset >= page.total) {
+      noteViewerRestoreSkip('page');
+      if (item.view.kind === 'dynamic' && page.viewId) item.viewId = page.viewId;
+      var last = Math.max(0, Math.floor((page.total - 1) / page.limit) * page.limit);
+      page = await readPage(item, 'rows', largeTableRowParams(item, last, item.rowView));
+    }
+    item.refreshPage = page;
   }
 
   async function prepareDynamicRefresh(result, controller, refresh, controls) {
     var unavailable = new Set();
-    var warmed = new Set();
+    var warmed = new Map();
     // Restart preparation from the untouched shell so no page or dependent block uses a retired selection.
     while (true) {
       try {
         var tables = await prepareDynamicRefreshAttempt(result, controller, refresh, controls, unavailable, warmed);
-        if (controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+        if (refresh && controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
         return tables;
       } catch (error) {
         if (error.refreshResponse && runtimeViewerAccessInvalidated(error.refreshResponse)) throw error;
-        if (runtimeDynamicRefresh !== controller || controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+        if (refresh && (runtimeDynamicRefresh !== controller || controls !== viewerRefreshControls())) throw viewerRefreshCancelled();
         if (!error.unavailableSelector || unavailable.has(error.unavailableSelector)) throw error;
         unavailable.add(error.unavailableSelector);
       }
@@ -41624,20 +41858,18 @@ function dynamicPagesClientScript() {
   }
 
   async function prepareDynamicRefreshAttempt(result, controller, refresh, controls, unavailable, warmed) {
-    var tables = prepareRuntimeLargeTables(result, false, true);
+    // A discarded page must not reapply controls from a retired dependent scope.
+    if (discardedView && unavailable.size) discardedView.failures = new WeakMap();
+    var tables = prepareRuntimeLargeTables(result, false, true, refresh ? undefined : unavailable);
     tables.forEach(function (item) {
       if (item.table.viewerSelectors?.some(function (name) { return unavailable.has(name); })) item.columnFilters = [];
-      if (!unavailable.has(item.table.name)) return;
-      item.selection = null;
-      item.rowView = 'summary';
-      item.columnFilters = [];
-      item.refreshKeyUnavailable = true;
+      if (unavailable.has(item.table.name)) clearPreparedSelection(item, refresh);
     });
     var body = result.json.result;
     async function read(operation) {
       try {
         var data = await operation;
-        if (runtimeDynamicRefresh !== controller || controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+        if (refresh && (runtimeDynamicRefresh !== controller || controls !== viewerRefreshControls())) throw viewerRefreshCancelled();
         return data;
       } catch (error) {
         if (error.refreshResponse && !runtimeViewerAccessInvalidated(error.refreshResponse)) {
@@ -41647,32 +41879,73 @@ function dynamicPagesClientScript() {
       }
     }
     function readPage(item, op, params) {
-      return read(readViewerRefreshPage(refresh, item, op, params, tables, controller.signal, controls));
+      return read(readViewerRefreshPage(refresh, item, op, params, tables, controller?.signal, controls));
     }
-    var selected = activeRuntimeSelections(tables.map(function (item) { return item.table.name; }), null, tables);
     // Build fresh indexes serially: table-page execution shares the server's per-scope limit.
     for (var item of tables) {
-      if (item.selection && !warmed.has(item.table.name)) {
-        await readPage(item, 'options', { offset: 0, limit: 10 });
-        warmed.add(item.table.name);
+      if (!item.selection) continue;
+      var name = item.table.name;
+      try {
+        if (!warmed.has(name)) warmed.set(name, await prepareViewerSelection(item, refresh, readPage));
+      } catch (error) {
+        failRestoredBlocks(error, [item.table]);
+        item.restoringSelection = true;
+        continue;
       }
+      item.selection = warmed.get(name);
+      if (!item.selection) throw Object.assign(new Error(t('largeTableKeyUnavailable')), { unavailableSelector: name });
     }
 
-    var changed = selected.map(function (entry) { return entry[0]; }).concat(Array.from(unavailable));
+    // Only parameter owners appear in viewerSelectors. Other keys belong to their own table pages.
+    var blocks = (body.tables || []).concat(body.diagrams || []);
+    if (discardedView) {
+      // Do not execute a dependent with a missing selection, even through another selector.
+      var failed = tables.filter(function (item) { return item.restoringSelection; });
+      for (var owner of failed) {
+        blocks.forEach(function (block) {
+          if (discardedView.failures.has(block) || !viewerDependsOn(block, owner.table.name)) return;
+          discardedView.failures.set(block, discardedView.failures.get(owner.table));
+          var dependent = tables.find(function (entry) { return entry.table === block; });
+          if (dependent?.selection) {
+            dependent.restoringSelection = true;
+            failed.push(dependent);
+          }
+        });
+      }
+    }
+    var owners = blocks.flatMap(function (block) {
+      return block?.viewerSelectors || [];
+    });
+    var selected = activeRuntimeSelections(owners, null, tables);
+    // An ordinary open already has the unselected blocks in its shell.
+    var changed = selected.map(function (entry) { return entry[0]; });
+    if (refresh) unavailable.forEach(function (name) {
+      if (owners.includes(name)) changed.push(name);
+    });
     function affected(block) {
-      return block?.viewerBlock && changed.some(function (name) { return viewerDependsOn(block, name); });
+      return block?.viewerBlock && !discardedView?.failures.has(block) && changed.some(function (name) { return viewerDependsOn(block, name); });
     }
     var outputMode = resultOutputMode(body);
     var affectedTables = outputMode === 'diagrams' ? [] : visibleResultTables(body.tables).concat(tables.map(function (item) { return item.table; })).filter(affected);
     var affectedDiagrams = outputMode === 'tables' ? [] : visibleResultDiagrams(body.diagrams).filter(affected);
+    var update;
     if (affectedTables.length || affectedDiagrams.length) {
-      var update = await read(readViewerRefresh(refresh, 'dependents', runtimeDependentsPath(changed, selected),
-        { signal: controller.signal, timeoutMs: reportRequestTimeoutMs(false) }, function (response) { return Boolean(response.json?.result); }));
+      try {
+        update = await read(readViewerRefresh(refresh, 'dependents', runtimeDependentsPath(changed, selected),
+          { signal: controller?.signal, timeoutMs: reportRequestTimeoutMs(false) }, function (response) { return Boolean(response.json?.result); }));
+      } catch (error) {
+        failRestoredBlocks(error, affectedTables.concat(affectedDiagrams));
+      }
+    }
+    if (update) {
       function applyBlocks(original, active, updates) {
         return original?.map(function (block) {
           if (!active.includes(block)) return block;
           var refreshed = updates?.find(function (entry) { return entry.viewerBlock === block.viewerBlock; });
-          if (!refreshed) throw new Error(t('diagnosticUnexpectedResponse'));
+          if (!refreshed) {
+            failRestoredBlocks(new Error(t('diagnosticUnexpectedResponse')), [block]);
+            return block;
+          }
           var item = tables.find(function (entry) { return entry.table === block; });
           if (item) {
             item.table = refreshed;
@@ -41692,14 +41965,12 @@ function dynamicPagesClientScript() {
     }
 
     for (var item of tables) {
-      if (item.awaitingSelection || item.keyed && !item.selection) continue;
-      // Dynamic Rows needs a fresh index; only Summary can create one.
-      if (item.rowView === 'rows' && !item.viewId) {
-        var summary = await readPage(item, 'rows', largeTableRowParams(item, 0, 'summary'));
-        if (typeof summary.viewId !== 'string' || !summary.viewId) throw new Error(t('diagnosticUnexpectedResponse'));
-        item.viewId = summary.viewId;
+      if (item.awaitingSelection || item.keyed && !item.selection || discardedView?.failures.has(item.table)) continue;
+      try {
+        await prepareViewerRows(item, refresh, readPage);
+      } catch (error) {
+        failRestoredBlocks(error, [item.table]);
       }
-      item.refreshPage = await readPage(item, 'rows', largeTableRowParams(item, 0, item.rowView));
     }
     result.json.result = body;
     return tables;
@@ -41707,14 +41978,25 @@ function dynamicPagesClientScript() {
 
   async function prepareSnapshotRefresh(result, refresh, controls) {
     var tables = prepareRuntimeLargeTables(result);
-    for (var item of tables) {
-      if (controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
-      if (item.awaitingSelection || item.keyed && !item.selection) continue;
-      if (item.keyed) await readViewerRefreshPage(refresh, item, 'options', { offset: 0, limit: 10 }, tables);
-      if (controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
-      item.refreshPage = await readViewerRefreshPage(refresh, item, 'rows', largeTableRowParams(item, 0, item.rowView), tables);
+    function readPage(item, op, params) {
+      return readViewerRefreshPage(refresh, item, op, params, tables, undefined, controls);
     }
-    if (controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
+    for (var item of tables) {
+      if (item.awaitingSelection || item.keyed && !item.selection) continue;
+      try {
+        if (item.keyed) {
+          item.selection = await prepareViewerSelection(item, refresh, readPage);
+          if (!item.selection) {
+            clearPreparedSelection(item, refresh);
+            continue;
+          }
+        }
+        await prepareViewerRows(item, refresh, readPage);
+      } catch (error) {
+        failRestoredBlocks(error, [item.table]);
+      }
+    }
+    if (refresh && controls !== viewerRefreshControls()) throw viewerRefreshCancelled();
     return tables;
   }
 
@@ -41928,7 +42210,7 @@ function dynamicPagesClientScript() {
       disposeViewerHeader?.();
       disposeViewerHeader = null;
       if (state.runtimeCountdownTimer) window.clearInterval(state.runtimeCountdownTimer);
-      app.innerHTML = '<div class="notice">' + escapeHtml(t('runningTemplate')) + '</div>';
+      app.innerHTML = '<div class="notice" role="status">' + escapeHtml(t(discardedOpen ? 'restoringTemplate' : 'runningTemplate')) + '</div>';
     } else {
       syncViewerCsvRefresh();
       app.querySelector('[data-runtime-refresh-notice]')?.remove();
@@ -41961,6 +42243,7 @@ function dynamicPagesClientScript() {
           var probe = await request(apiPrefix + '/session', { maxRetries: 0 });
           if (probe.ok && probe.json?.success && probe.json.session) {
             boot.publicRuntime = false;
+            state.session = probe.json.session;
             return loadRuntime(false);
           }
           if (![401, 403].includes(probe.status)) {
@@ -41968,17 +42251,19 @@ function dynamicPagesClientScript() {
             var message = t(expired ? 'runtimeSessionInvalid' : 'runtimeSessionUnavailable');
             if (probe.requestId) message += ' ' + t('runtimeRequestId') + ': ' + probe.requestId + '.';
             state.runtimeRefreshInProgress = false;
+            finishDiscardedOpen(result, 'failed');
             app.innerHTML = renderRuntimeNotice(message + runtimeOpenReference(), '', 'error');
             return;
           }
         }
         result.downloadMode = 'public';
         state.runtimeRefreshInProgress = false;
-        renderRuntimeIntoApp(result);
+        await openRuntimeResult(result);
         updateSnapshotCapability(result);
         startRuntimeCountdown();
       }).catch(function (error) {
         state.runtimeRefreshInProgress = false;
+        finishDiscardedOpen(null, 'failed');
         app.innerHTML = renderRuntimeNotice((error.message || t('diagnosticNetworkFailure')) + runtimeOpenReference(), '', 'error');
       });
     }
@@ -42003,6 +42288,10 @@ function dynamicPagesClientScript() {
       var cache = result.json?.cache;
       if (runtimeViewerAccessInvalidated(result)) {
         finishRefresh();
+        if (!refresh) {
+          noteViewerRestoreSkip('access');
+          finishDiscardedOpen(result, 'failed');
+        }
         clearDeniedRuntimeViewer(result, attempt?.id);
         return reportViewerRefresh(attempt, 'access_denied', viewerRefreshFailureReason(result));
       }
@@ -42038,7 +42327,8 @@ function dynamicPagesClientScript() {
           attempt.httpRequestId = '';
         } else result.refreshId = attempt.id;
       }
-      renderRuntimeIntoApp(result, Boolean(refresh && result.ok), prepared);
+      if (refresh) renderRuntimeIntoApp(result, Boolean(result.ok), prepared);
+      else await openRuntimeResult(result);
       reportViewerRefresh(attempt, result.ok ? 'display_replaced' : 'display_cleared', result.ok ? 'none' : 'http_error');
       if (focusedRefresh) {
         var unavailable = prepared?.find(function (item) { return item.refreshKeyUnavailable; });
@@ -42069,6 +42359,7 @@ function dynamicPagesClientScript() {
         return;
       }
       finishRefresh();
+      finishDiscardedOpen(null, 'failed');
       app.innerHTML = renderRuntimeNotice((error.message || t('diagnosticNetworkFailure')) + runtimeOpenReference(), '', 'error');
     });
   }
@@ -64090,6 +64381,13 @@ async function lookupPublishedSnapshot(res, requestUrl, root, templateCode, send
   }
 }
 
+function setViewerContext(res, root, templateCode, params, session, snapshot) {
+  const account = sanitizeSession(session) || {};
+  const context = [root, templateCode, Object.entries(params).sort(), session ? 'template' : 'public',
+    snapshot, account.userId, account.username, account.role, account.tenant, account.multigroup];
+  res.setHeader('X-CMDP-Viewer-Context', sha256Hex(JSON.stringify(context)));
+}
+
 async function sendPublicSnapshotRun(res, requestUrl, templateCode) {
   const root = requireRuntimeRoot(res, requestUrl);
   if (!root) return;
@@ -64100,6 +64398,9 @@ async function sendPublicSnapshotRun(res, requestUrl, templateCode) {
     return;
   }
   const lookup = await lookupPublishedSnapshot(res, requestUrl, root, templateCode);
+  if (lookup?.snapshot && browserTableShellRequested(requestUrl)) {
+    setViewerContext(res, root, templateCode, lookup.params, null, true);
+  }
   if (lookup) sendPublicSnapshotResult(res, requestUrl, templateCode, lookup);
 }
 
@@ -65224,6 +65525,11 @@ function hasExplicitResultLinks(table) {
 
 function tablePageResult(index, query, snapshotParams) {
   const page = readLargeTablePage(index, query);
+  // Resolve a restored key against the full authorized index, independently of the picker page.
+  if (query.op === 'options' && query.key) {
+    const selected = index.options.find(({ key }) => key === query.key);
+    page.selectedOption = selected ? { key: selected.key, label: selected.label } : null;
+  }
   page.incomplete = Boolean(index.table.truncated);
   const table = page.table;
   const linksResolved = page.groupIds ? index.summaryCellLinksResolved : Boolean(table?.cellLinks);
@@ -76409,9 +76715,24 @@ function reportRefreshDiagnosticId(root, templateCode, authToken, refreshId, kin
   return hash.slice(0, 32).replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5');
 }
 
+function isReportHttpRequestId(id) {
+  return typeof id === 'string' && (REPORT_REFRESH_UUID.test(id) || /^[a-f0-9]{16,64}$/.test(id));
+}
+
 function reportHttpRequestId(value) {
   const id = String(value || '').toLowerCase();
-  return REPORT_REFRESH_UUID.test(id) || /^[a-f0-9]{16,64}$/.test(id) ? id : crypto.randomUUID();
+  return isReportHttpRequestId(id) ? id : crypto.randomUUID();
+}
+
+// Shared with the embedded Viewer. Never forward component state or arbitrary reason text.
+function reportRestoreSummary(input) {
+  const { outcome, count, reasons } = input || {};
+  const allowed = ['storage', 'missing', 'context', 'invalid', 'selection', 'page', 'table', 'diagram',
+    'model', 'access', 'request', 'interrupted'];
+  if (!['restored', 'partial', 'skipped', 'failed'].includes(outcome) ||
+      !Number.isSafeInteger(count) || count < 0 ||
+      !Array.isArray(reasons) || reasons.some((reason) => !allowed.includes(reason))) return null;
+  return { outcome, count, reasons: [...new Set(reasons)] };
 }
 
 // Called only after the shell's backend session has been validated.
@@ -76449,13 +76770,13 @@ function recordViewerOpenShell(req, res, root, templateCode) {
 
 function bindReportRefreshCapture(req, res, url, pageOp) {
   if (!url.pathname.startsWith(BACKEND_PREFIX + '/')) return null;
-  const match = /^\/(templates|public-snapshots)\/([A-Za-z][A-Za-z0-9_]{0,255})\/(run|table-page|refresh-snapshot|refresh-diagnostics)$/
+  const match = /^\/(templates|public-snapshots)\/([A-Za-z][A-Za-z0-9_]{0,255})\/(run|table-page|refresh-snapshot|refresh-diagnostics|open-diagnostics)$/
     .exec(url.pathname.slice(BACKEND_PREFIX.length));
   if (!match) return null;
   const [, collection, templateCode, route] = match;
   // Bind pages only after validating the query. Never keep filter text in the capture.
   if (route === 'table-page' && !['options', 'rows', 'details', 'filterValues'].includes(pageOp)) return null;
-  const receipt = collection === 'templates' && route === 'refresh-diagnostics';
+  const receipt = collection === 'templates' && (route === 'refresh-diagnostics' || route === 'open-diagnostics');
   const refreshId = String(req.headers['x-cmdp-refresh-id'] || '').toLowerCase();
   const ordinary = !refreshId && (route === 'table-page' ||
     req.method === 'GET' && collection === 'templates' && route === 'run');
@@ -76464,7 +76785,15 @@ function bindReportRefreshCapture(req, res, url, pageOp) {
   if (!receipt && !authToken) return null;
   const roots = url.searchParams.getAll('root');
   const root = (roots[0] ?? DEFAULT_TECHNICAL_ROOT).trim();
-  if (roots.length > 1 || !/^[A-Za-z][A-Za-z0-9_]{0,255}$/.test(root)) return receipt ? {} : null;
+  if (roots.length > 1 || !/^[A-Za-z][A-Za-z0-9_]{0,255}$/.test(root)) {
+    if (receipt && route === 'open-diagnostics') return { authToken, invalidRoot: true };
+    return receipt ? {} : null;
+  }
+  if (receipt && route === 'open-diagnostics') {
+    const openId = refreshId ? '' : (req.cmdpOpenId || '').toLowerCase();
+    const parentId = openId && authToken && reportRefreshDiagnosticId(root, templateCode, authToken, openId, 'open-shell');
+    return { root, templateCode, authToken, openId, parentId };
+  }
   const parentId = authToken && REPORT_REFRESH_UUID.test(refreshId)
     ? reportRefreshDiagnosticId(root, templateCode, authToken, refreshId, 'primary') : '';
   if (receipt) return { root, templateCode, authToken, refreshId, parentId };
@@ -76496,6 +76825,12 @@ function bindReportRefreshCapture(req, res, url, pageOp) {
     method: req.method, status, started: Date.now(), serverPhase: phase === 'snapshot' ? 'precondition' : undefined,
     admitted: collection === 'public-snapshots', queue: Promise.resolve(), bytes: 0
   };
+  if (openId && phase === 'run') {
+    capture.openReason = req.cmdpOpenReason;
+    if (capture.openReason === 'discard') {
+      capture.discardRunId = reportRefreshDiagnosticId(root, templateCode, authToken, openId, 'discard-run:' + httpRequestId);
+    }
+  }
   const context = requestContext.getStore();
   if (context) context.cacheDecisions = capture.cacheDecisions = {};
   if (route === 'table-page') {
@@ -76555,6 +76890,7 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
         : outcome === 'commit_unknown' || statusCode === null && capture.serverPhase === 'commit' ? 'unknown' : 'not_replaced';
   const metadata = { phase: capture.phase, serverPhase: capture.serverPhase, method: capture.method, httpRequestId: capture.httpRequestId,
     statusCode, outcome, code, cacheStatus, snapshotMode: capture.snapshotMode, snapshotOutcome };
+  if (capture.openReason) metadata.openReason = capture.openReason;
   if (capture.openId && capture.phase === 'run' && success) {
     if (typeof payload.snapshotFound === 'boolean') metadata.snapshotFound = payload.snapshotFound;
     if (['dynamic', 'public', 'personal'].includes(payload.tableView?.kind)) metadata.tableViewKind = payload.tableView.kind;
@@ -76651,7 +76987,7 @@ function queueReportRefreshRecord(capture, metadata, id, started = capture.start
   const ended = capture.ended ?? Date.now();
   const durationMs = ended - started;
   const terminalStatus = statusCode === null || statusCode >= 400 ||
-    ['rejected', 'display_preserved', 'display_cleared', 'display_unconfirmed', 'access_denied'].includes(metadata.outcome) ? 'error' : 'completed';
+    ['rejected', 'failed', 'display_preserved', 'display_cleared', 'display_unconfirmed', 'access_denied'].includes(metadata.outcome) ? 'error' : 'completed';
   const evidence = {
     refreshOutcome: metadata.outcome, refreshCode: metadata.code, snapshotOutcome: metadata.snapshotOutcome,
     finishedAt: inProgress ? null : new Date(ended).toISOString(), statusCode,
@@ -76681,18 +77017,25 @@ function queueReportRefreshRecord(capture, metadata, id, started = capture.start
   return queueAssistantTraceSave(write);
 }
 
-async function findReportRefreshParent(capture) {
+async function findReportRefreshParent(capture, discardRunId) {
   if (pendingReportRefreshParents >= 64) return false;
   pendingReportRefreshParents += 1;
   try {
-    for (const delay of [0, 125, 125]) {
+    // A restore can finish before both queued writes (shell, then run) reach Redis.
+    for (const delay of discardRunId ? [0, 125, 125, 125, 125] : [0, 125, 125]) {
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       const parent = await assistantDiagnosticsStore.get(capture.root, capture.parentId);
-      if (parent) return parent.requestId === (capture.openId || capture.refreshId) && parent.templateCode === capture.templateCode &&
+      if (!parent) continue;
+      const valid = parent.requestId === (capture.openId || capture.refreshId) && parent.templateCode === capture.templateCode &&
         (capture.openId ? parent.action === 'report-open.shell' && parent.status === 'completed'
           : ['report-refresh.run', 'report-refresh.snapshot'].includes(parent.action)) &&
         parent.captureGeneration === capture.status.captureGeneration && parent.storageEpoch === capture.status.storageEpoch &&
         Date.now() - Date.parse(parent.finishedAt || parent.startedAt) <= 10 * 60_000;
+      if (!valid || !discardRunId) return valid;
+      const run = await assistantDiagnosticsStore.get(capture.root, discardRunId);
+      if (run) return run.action === 'report-open.run' && run.requestId === capture.openId &&
+        run.templateCode === capture.templateCode && Number.isInteger(run.statusCode) &&
+        run.captureGeneration === parent.captureGeneration && run.storageEpoch === parent.storageEpoch;
     }
   } catch {
     logWarn('report.refresh_capture_unavailable', { requestId: capture.refreshId || capture.httpRequestId });
@@ -76702,12 +77045,20 @@ async function findReportRefreshParent(capture) {
   return false;
 }
 
+function reportOpenCaptureCurrent(capture) {
+  const active = assistantCaptureController.snapshot(capture.root);
+  return active?.captureGeneration === capture.status.captureGeneration && active.storageEpoch === capture.status.storageEpoch;
+}
+
 function finishReportRefreshCapture(res, statusCode, payload) {
   const capture = res.cmdpReportRefresh;
   if (!capture?.admitted || capture.finished) return;
   capture.finished = true;
   // Only the evidence, never the full response, survives the parent lookup.
   try {
+    if (capture.discardRunId && statusCode !== null && !res.headersSent && !res.destroyed && reportOpenCaptureCurrent(capture)) {
+      res.setHeader('x-cmdp-open-captured', '1');
+    }
     void saveReportEvidence(capture, reportRefreshServerEvidence(capture, statusCode, payload));
   } catch {
     logWarn('report.refresh_capture_unavailable', { requestId: capture.refreshId || capture.httpRequestId });
@@ -76718,7 +77069,7 @@ async function saveReportEvidence(capture, evidence) {
   try {
     if (!capture.primary && !capture.standalone) {
       if (await findReportRefreshParent(capture)) {
-        void queueReportRefreshRecord(capture, evidence, crypto.randomUUID());
+        void queueReportRefreshRecord(capture, evidence, capture.discardRunId || crypto.randomUUID());
         return;
       }
       if (!capture.openId) return;
@@ -76756,11 +77107,30 @@ async function handleReportRefreshReceipt(req, res, capture) {
   if (!methodAllowed(req, res, 'POST')) return;
   if (!capture.authToken) return sendJson(res, 401, { success: false, code: 'session_required' });
   if (!requireStateChangingRequest(req, res, capture.authToken) || !requireJsonContentType(req, res)) return;
-  if (!capture.parentId) return sendJson(res, 400, { success: false, code: 'refresh_diagnostic_invalid_id' });
+  if (capture.invalidRoot) return sendJson(res, 400, { success: false, code: 'open_diagnostic_invalid_root' });
+  if (!capture.parentId) return sendJson(res, 400, { success: false,
+    code: capture.openId === undefined ? 'refresh_diagnostic_invalid_id' : 'open_diagnostic_invalid_id' });
   const status = REDIS_ENABLED && assistantCaptureController.snapshot(capture.root);
   if (!status || !['Basic', 'Verbose'].includes(status.mode)) return sendJson(res, 202, { success: true, accepted: false });
   const body = await readJsonObjectBody(req, res, 1024);
   if (!body) return;
+  capture.status = status;
+  if (capture.openId) {
+    const summary = reportRestoreSummary(body);
+    if (!summary || !isReportHttpRequestId(body.httpRequestId) ||
+        Object.keys(body).some((key) => !['outcome', 'count', 'reasons', 'httpRequestId'].includes(key))) {
+      return sendJson(res, 400, { success: false, code: 'open_diagnostic_invalid_receipt' });
+    }
+    const { root, templateCode, authToken, openId } = capture;
+    const runId = reportRefreshDiagnosticId(root, templateCode, authToken, openId, 'discard-run:' + body.httpRequestId);
+    if (!await findReportRefreshParent(capture, runId)) return sendJson(res, 202, { success: true, accepted: false });
+    if (!await requireValidBackendSession(authToken, res)) return;
+    if (!reportOpenCaptureCurrent(capture)) return sendJson(res, 202, { success: true, accepted: false });
+    const id = reportRefreshDiagnosticId(root, templateCode, authToken, openId, 'open-browser');
+    req.cmdpRestore = { ...summary, httpRequestId: body.httpRequestId };
+    void queueReportRefreshRecord(capture, { phase: 'browser', openReason: 'discard', ...req.cmdpRestore }, id, Date.now());
+    return sendJson(res, 202, { success: true, accepted: true });
+  }
   const timingFields = ['clientTimeoutMs', 'clientDurationMs'];
   if (Object.keys(body).some((key) => !['outcome', 'phase', 'reason', 'httpRequestId', ...timingFields].includes(key)) ||
     timingFields.some((key) => body[key] !== undefined &&
@@ -76770,7 +77140,6 @@ async function handleReportRefreshReceipt(req, res, capture) {
     body.httpRequestId !== undefined && (typeof body.httpRequestId !== 'string' || !REPORT_REFRESH_UUID.test(body.httpRequestId))) {
     return sendJson(res, 400, { success: false, code: 'refresh_diagnostic_invalid_receipt' });
   }
-  capture.status = status;
   const found = await findReportRefreshParent(capture);
   if (found) {
     if (!await requireValidBackendSession(capture.authToken, res)) return;
@@ -80699,6 +81068,9 @@ async function handleBackendRequest(req, res, requestUrl, publication) {
       if (runtimeAction && publishConfig.mode !== 'staticSnapshot') params = normalizeDynamicInputs(template.spec, params);
       const jsonOutput = templateAction === 'run' && runtimeJsonOutputRequested(requestUrl);
       const session = runSession || await getSessionData(authToken);
+      if (runtimeReadOnly && templateAction === 'run' && !jsonOutput && !d2Output && browserTableShellRequested(requestUrl)) {
+        setViewerContext(res, root, templateCode, params, session.data, publishConfig.mode === 'staticSnapshot');
+      }
       const username = session.data && session.data.username ? session.data.username : '';
       const startedAt = Date.now();
       const pagedShell = templateAction === 'run' && !jsonOutput && (!d2Output || requestUrl.searchParams.has('cmdpTable')) && browserTableShellRequested(requestUrl) &&

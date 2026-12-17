@@ -126,6 +126,7 @@ async function fixture(t, options = {}) {
             if (String(doc.trace.storageEpoch) !== String(read(keys[3]) || '0')) reason = 'storage_epoch';
             else if (Number(argv[8]) <= Date.now()) reason = 'deadline';
             else if (argv[0] === 'begin' && (!control || control.captureGeneration !== doc.trace.captureGeneration)) reason = 'capture_inactive';
+            else if (argv[0] === 'begin' && old) reason = 'already_registered';
             else if (argv[0] === 'save' && !old) reason = 'missing';
             if (reason) result = [0, 0, total(), 0, reason];
             else {
@@ -147,7 +148,7 @@ async function fixture(t, options = {}) {
       }
     });
   });
-  const redisPort = await listen(t, redis);
+  const redisPort = options.redisPort ?? await listen(t, redis);
   const outgoing = [];
   const llm = http.createServer(async (req, res) => {
     let body = '';
@@ -197,6 +198,7 @@ async function fixture(t, options = {}) {
     else if (/\/(Cst|Trace)_QueryTemplate$/.test(path)) data = { _can_create: true, _can_read: true };
     else if (/\/(Cst|Trace)_QueryTemplate\/cards$/.test(path)) {
       await options.templateReadWait?.();
+      status = options.templateReadStatus?.() ?? 200;
       data = options.templates || [];
     }
     else if (path.endsWith('/classes')) data = [{ name: 'Asset', description: 'Asset', _can_read: true, active: true }];
@@ -229,7 +231,8 @@ async function fixture(t, options = {}) {
     CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: options.classAccess ? '1' : '0',
     CMDBDYNAMIC_REDIS_URL: `redis://127.0.0.1:${redisPort}`, CMDBDYNAMIC_REDIS_KEY_PREFIX: `diag-test-${port}`,
     CMDP_INPUT_MAX_COLLECTION_ITEMS: '5000', CMDP_INPUT_MAX_TOTAL_ITEMS: '50000',
-    CMDBDYNAMICPAGES_CSRF_SECRET: 'diagnostic-test-csrf-secret', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: 'warn', CMDP_LOG_FORMAT: 'json',
+    CMDBDYNAMICPAGES_CSRF_SECRET: 'diagnostic-test-csrf-secret', CMDP_LOG_TARGET: 'stdout', CMDP_LOG_LEVEL: options.logLevel || 'warn', CMDP_LOG_FORMAT: 'json',
+    CMDP_DIAGNOSTIC_MODE: options.diagnosticMode || 'off',
     LITELLM_API_KEY: 'diagnostic-test-key', LITELLM_BASE_URL: `http://127.0.0.1:${llmPort}`,
     CMDP_LITELLM_ALLOWED_BASE_URLS: `http://127.0.0.1:${llmPort}`
   }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -663,6 +666,7 @@ test('report open capture links authenticated shell, run, options, rows and depe
       });
       assert.equal(reply.status, 200, JSON.stringify(reply.json));
       assert.equal(reply.headers.get('x-cmdp-refresh-captured'), null);
+      assert.equal(reply.headers.get('x-cmdp-open-captured'), null);
       if (clientId) assert.equal(reply.headers.get('x-request-id'), clientId);
       ids[phase] = reply.headers.get('x-cmdp-report-request-id') || reply.headers.get('x-request-id');
       return reply.json;
@@ -696,13 +700,179 @@ test('report open capture links authenticated shell, run, options, rows and depe
         assert.equal(metadata.statusCode, 200);
         assert.ok(trace.spans[0].durationMs >= 0);
       }
-      if (metadata.phase === 'run') assert.equal(metadata.tableViewKind, 'dynamic');
+      if (metadata.phase === 'run') {
+        assert.equal(metadata.tableViewKind, 'dynamic');
+        assert.equal(metadata.openReason, 'normal');
+      }
       if (metadata.phase === 'rows') assert.equal(Boolean(metadata.execution), mode === 'Verbose');
     }
     assert.deepEqual(await list(ids.rows), []);
     assert.deepEqual(await list(off.openId), []);
     assert.doesNotMatch(JSON.stringify(f.writes), /PrivateOpen|91825641|reader-test-session|request-42/);
   }
+});
+
+test('report open capture links only safe discard receipts to a validated shell and run', async (t) => {
+  const root = 'Trace_QueryTool', code = 'RestoreDiagnostics', session = 'reader-test-session';
+  let expired = false, onSessionRead;
+  const f = await fixture(t, {
+    logLevel: 'info', diagnosticMode: 'Verbose', sessionExpired: (token) => expired && token === session,
+    sessionReadWait: (token) => token === session && onSessionRead?.(),
+    templates: [{ _id: 1, Code: code, Active: true, SpecJson: JSON.stringify(keyedReportSpec('PrivateOpenCard', 'PrivateOpenNote')) }]
+  });
+  const control = (mode, scope = root) => f.request('/assistant/diagnostics/capture?root=' + scope,
+    mode ? { method: 'POST', body: { mode, confirmed: true, durationSec: 60 } } : { method: 'DELETE' });
+  const list = async (id) => (await f.request('/assistant/diagnostics/traces?root=' + root + '&requestId=' + id)).json.traces;
+  const run = (openId, reason = 'discard') => f.request('/templates/' + code + '/run?root=' + root +
+    '&cmdpTableShell=1&note=PrivateOpenNote', { session, headers: { 'X-CMDP-Open-ID': openId,
+      'X-CMDP-Open-Reason': reason, 'X-Request-ID': 'proxy-request-42' } });
+  const receipt = (openId, body, options = {}, scope = root, template = code) =>
+    f.request('/templates/' + template + '/open-diagnostics?root=' + scope + '&note=PrivateOpenNote', {
+      method: 'POST', session, headers: { 'X-CMDP-Open-ID': openId, referer: f.origin + '/?note=PrivateOpenNote' }, body, ...options
+    });
+  const off = await openViewer(f, root, code, session);
+  assert.equal((await run(off.openId)).headers.get('x-cmdp-open-captured'), null);
+  assert.equal((await control('Basic', 'Cst_QueryTool')).status, 200);
+  let last;
+  for (const [mode, outcome, count, reasons] of [
+    ['Basic', 'restored', 2, []], ['Verbose', 'partial', 1, ['selection', 'page', 'table', 'diagram', 'model']],
+    ['Basic', 'skipped', 0, ['storage', 'missing', 'context', 'invalid']], ['Verbose', 'failed', 0, ['access', 'request', 'interrupted']]
+  ]) {
+    assert.equal((await control(mode)).status, 200);
+    const { openId } = await openViewer(f, root, code, session);
+    const reply = await run(openId);
+    assert.equal(reply.status, 200, JSON.stringify(reply.json));
+    assert.equal(reply.headers.get('x-cmdp-open-captured'), '1');
+    assert.equal(reply.headers.get('x-cmdp-refresh-captured'), null);
+    assert.equal(reply.headers.get('x-request-id'), 'proxy-request-42');
+    const httpRequestId = reply.headers.get('x-cmdp-report-request-id');
+    assert.match(httpRequestId, /^[a-f0-9-]{36}$/);
+    const body = { outcome, count, reasons, httpRequestId };
+    const accepted = await receipt(openId, { ...body, reasons: reasons.concat(reasons) });
+    assert.equal(accepted.status, 202);
+    assert.equal(accepted.json.accepted, true);
+    let records;
+    await waitUntil(async () => (records = await list(openId)).length >= 3, 'Missing restore receipt');
+    assert.deepEqual(records.map(({ action }) => action).sort(), ['report-open.browser', 'report-open.run', 'report-open.shell']);
+    for (const { action, id } of records.filter(({ action }) => action !== 'report-open.shell')) {
+      const { trace } = (await f.request('/assistant/diagnostics/traces/' + id + '/export?root=' + root)).json;
+      assert.equal(trace.mode, mode);
+      const [span] = trace.spans;
+      assert.equal(span.metadata.httpRequestId, httpRequestId);
+      assert.equal(span.metadata.openReason, 'discard');
+      if (action === 'report-open.browser') {
+        assert.equal(span.kind, 'browser');
+        assert.equal(trace.status, outcome === 'failed' ? 'error' : 'completed');
+        assert.deepEqual(span.metadata, { phase: 'browser', openReason: 'discard', ...body });
+      }
+    }
+    const log = f.logs().split('\n').filter((line) => line.includes(openId)).map((line) => JSON.parse(line))
+      .find((event) => event.event === 'http.request.finish' && event.path.endsWith('/open-diagnostics'));
+    assert.equal(log.reportOpenReason, 'discard');
+    assert.equal(log.reportRestoreRunRequestId, httpRequestId);
+    assert.equal(log.reportRestoreOutcome, outcome);
+    assert.equal(log.reportRestoreCount, count);
+    assert.deepEqual(log.reportRestoreReasons, reasons);
+    last = { openId, body };
+  }
+  const { openId, body } = last;
+  assert.equal((await receipt(openId, body, { csrf: false })).status, 403);
+  assert.equal((await receipt(openId, body, { session: '', csrf: false })).status, 401);
+  const csrf = await f.request('/csrf', { session });
+  expired = true;
+  assert.equal((await receipt(openId, body, { csrf: csrf.json.token })).status, 401);
+  assert.equal((await run(openId)).headers.get('x-cmdp-open-captured'), null);
+  expired = false;
+  assert.equal((await receipt('bad-id', body)).json.code, 'open_diagnostic_invalid_id');
+  for (const scope of ['', 'Bad-Root', root + '&root=' + root]) {
+    const invalid = await receipt(openId, body, {}, scope);
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.json.code, 'open_diagnostic_invalid_root');
+    assert.equal((await receipt(openId, body, { csrf: false }, scope)).status, 403);
+    assert.equal((await receipt(openId, body, { session: '', csrf: false }, scope)).status, 401);
+  }
+  for (const extra of [{ outcome: 'wrong' }, { count: -1 }, { count: 1.5 }, { count: '2' }, { reasons: 'storage' },
+    { reasons: ['PrivateOpenDetail'] }, { value: 'PrivateOpenValue' }, { httpRequestId: 'PrivateOpenId' }]) {
+    assert.equal((await receipt(openId, { ...body, ...extra })).status, 400);
+  }
+  const normal = await run(openId, 'PrivateOpenReason');
+  assert.equal(normal.headers.get('x-cmdp-open-captured'), null);
+  for (const ignored of [await receipt(openId, { ...body, httpRequestId: normal.headers.get('x-cmdp-report-request-id') }),
+    await receipt(openId, body, { session: 'admin-test-session' }), await receipt(openId, body, {}, 'Cst_QueryTool'),
+    await receipt(openId, body, {}, root, 'Other'), await receipt(off.openId, body)]) {
+    assert.equal(ignored.status, 202);
+    assert.equal(ignored.json.accepted, false);
+  }
+  // Stop between parent lookup and the final CMDBuild session confirmation.
+  onSessionRead = () => control(null);
+  assert.equal((await receipt(openId, body, { csrf: csrf.json.token })).json.accepted, false);
+  onSessionRead = undefined;
+  assert.equal((await control('Basic')).status, 200);
+  assert.equal((await receipt(openId, body)).json.accepted, false);
+  assert.equal((await control(null)).status, 200);
+  assert.equal((await receipt(openId, body)).json.accepted, false);
+  assert.equal((await run(openId)).headers.get('x-cmdp-open-captured'), null);
+  assert.equal(f.logs().split('\n').filter((line) => line.includes(openId) && line.includes('reportRestoreOutcome')).length, 1);
+  assert.doesNotMatch(JSON.stringify(f.writes), /PrivateOpen|test-session|proxy-request-42/);
+  assert.doesNotMatch(f.logs(), /PrivateOpen|reader-test-session/);
+});
+
+test('report open capture keeps both discard attempts on 502 then 200 with the same X-Request-ID', async (t) => {
+  const root = 'Trace_QueryTool', code = 'DiscardRetry', session = 'reader-test-session';
+  const requestId = randomUUID();
+  let unavailable = true;
+  // Optional dedicated, ephemeral Redis on loopback; never use the stand's default port.
+  const redisPort = process.env.CMDP_DIAGNOSTICS_REDIS_TEST_PORT;
+  if (redisPort !== undefined) assert.ok(/^\d+$/.test(redisPort) && Number(redisPort) > 1023 && Number(redisPort) <= 65535 && Number(redisPort) !== 6379);
+  const f = await fixture(t, {
+    redisPort, logLevel: 'info', templateReadStatus: () => unavailable ? 400 : 200,
+    templates: [{ _id: 1, Code: code, Active: true, SpecJson: JSON.stringify(keyedReportSpec('Example', 'Note')) }]
+  });
+  assert.equal((await f.request('/assistant/diagnostics/capture?root=' + root, {
+    method: 'POST', body: { mode: 'Basic', confirmed: true, durationSec: 60 }
+  })).status, 200);
+  const { openId } = await openViewer(f, root, code, session);
+  const run = () => f.request('/templates/' + code + '/run?root=' + root + '&cmdpTableShell=1', {
+    session, headers: { 'X-CMDP-Open-ID': openId, 'X-CMDP-Open-Reason': 'discard', 'X-Request-ID': requestId }
+  });
+  const first = await run();
+  unavailable = false;
+  const second = await run();
+  assert.deepEqual([first.status, second.status], [502, 200]);
+  const ids = [first, second].map(({ headers }) => {
+    assert.equal(headers.get('x-request-id'), requestId);
+    assert.equal(headers.get('x-cmdp-open-captured'), '1');
+    const id = headers.get('x-cmdp-report-request-id');
+    assert.match(id, /^[a-f0-9-]{36}$/);
+    return id;
+  });
+  assert.equal(new Set([requestId, openId, ...ids]).size, 4);
+  const receipt = await f.request('/templates/' + code + '/open-diagnostics?root=' + root, {
+    method: 'POST', session, headers: { 'X-CMDP-Open-ID': openId },
+    body: { outcome: 'restored', count: 1, reasons: [], httpRequestId: ids[1] }
+  });
+  assert.equal(receipt.status, 202);
+  assert.equal(receipt.json.accepted, true);
+  let traces;
+  await waitUntil(async () => {
+    const list = await f.request('/assistant/diagnostics/traces?root=' + root + '&requestId=' + openId);
+    traces = list.json.traces;
+    return traces.length >= 4;
+  }, 'Expected shell, both run attempts and browser receipt');
+  const runs = traces.filter(({ action }) => action === 'report-open.run');
+  assert.equal(runs.length, 2);
+  for (const [index, statusCode] of [502, 200].entries()) {
+    const run = runs.find((trace) => trace.statusCode === statusCode);
+    assert.equal(run.status, index ? 'completed' : 'error');
+    const detail = await f.request('/assistant/diagnostics/traces/' + run.id + '?root=' + root);
+    assert.equal(detail.json.trace.spans[0].metadata.httpRequestId, ids[index]);
+  }
+  const browser = traces.find(({ action }) => action === 'report-open.browser');
+  const detail = await f.request('/assistant/diagnostics/traces/' + browser.id + '?root=' + root);
+  assert.equal(detail.json.trace.spans[0].metadata.httpRequestId, ids[1]);
+  const logs = f.logs().split('\n').filter((line) => line.includes(openId)).map((line) => JSON.parse(line))
+    .filter((event) => event.event === 'http.request.finish' && event.requestId === requestId);
+  assert.deepEqual(logs.map((event) => event.reportRequestId), ids);
 });
 
 test('report open capture records an interrupted shell only after the session is validated', async (t) => {

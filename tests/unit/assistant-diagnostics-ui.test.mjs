@@ -112,6 +112,53 @@ test('trace filters are captured on input and survive status completion and lang
   assert.match(api.render(), /value="draft-template"/);
 });
 
+test('report open outcomes, restored blocks and reasons are localized independently of trace truncation', async (t) => {
+  browser(t);
+  const state = { root: 'Root', language: 'ru', session: { rolePrivileges: { admin_classes_modify: true } } };
+  const traces = ['restored', 'partial', 'skipped', 'failed'].map((refreshOutcome) => ({
+    id: refreshOutcome, action: 'report-open.browser', refreshOutcome
+  }));
+  const reasons = ['storage', 'missing', 'context', 'invalid', 'selection', 'page', 'table', 'diagram', 'model', 'access', 'request', 'interrupted'];
+  const trace = { ...traces[1], spans: [{ kind: 'browser', metadata: { count: 2, reasons } }] };
+  const api = createAssistantDiagnosticsUi({
+    getState: () => state, escapeHtml: String, apiPrefix: '/api',
+    request: async () => ({ ok: true, json: { success: true, traces, trace } })
+  });
+  const action = async (name) => {
+    api.handleAction({ getAttribute: (key) => key === 'data-action' ? 'assistant-debug-' + name : trace.id, closest: () => null });
+    await new Promise(setImmediate);
+  };
+  api.render();
+  await new Promise(setImmediate);
+  await action('search');
+  for (const [language, labels] of [
+    ['ru', ['Вид восстановлен', 'Вид восстановлен частично', 'Открыт исходный вид', 'Не удалось открыть отчёт']],
+    ['en', ['View restored', 'View partially restored', 'Default view opened', 'Report could not be opened']]
+  ]) {
+    state.language = language;
+    const list = api.render();
+    for (const label of labels) assert.ok(list.includes('>' + label + '</td>'), label);
+    assert.doesNotMatch(list, /Запись содержит пропуски|This record contains omissions/);
+  }
+  await action('open');
+  for (const language of ['ru', 'en']) {
+    state.language = language;
+    const markup = api.render();
+    assert.match(markup, language === 'ru' ? /Восстановлено блоков: 2/ : /Blocks restored: 2/);
+    assert.match(markup, language === 'ru' ? /Выбор сброшен · Страница изменена/ : /Selection reset · Page changed/);
+    for (const reason of reasons) {
+      const label = api.text('restoreReasons')[reason];
+      assert.ok(label && label !== reason && markup.includes(label), reason);
+    }
+    assert.doesNotMatch(markup, /Запись содержит пропуски|This record contains omissions/);
+  }
+  trace.diagnostics = { truncated: true };
+  trace.spans[0].metadata.count = 0;
+  await action('open');
+  assert.match(api.render(), /Blocks restored: 0/);
+  assert.match(api.render(), /This record contains omissions/);
+});
+
 test('known pending 404 retries at most five seconds and leaves manual refresh available', async (t) => {
   let now = 0;
   t.mock.method(Date, 'now', () => now);

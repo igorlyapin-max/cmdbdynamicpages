@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createReportCellComparator, createViewerFilters } from '../../scripts/report-table-pages.mjs';
 import { createViewerFilterControls, viewerFilterStyles } from '../../scripts/viewer-filter-controls.mjs';
 import { createModelControls } from '../../src/special-renderers/cmdb-model-controls.mjs';
+import { createViewerRestore } from '../../scripts/viewer-restore.mjs';
 import { modelViewStyles } from '../../src/special-renderers/cmdb-model-styles.mjs';
 import { reportCsvChunks, reportCsvFilename } from '../../scripts/report-csv.mjs';
 
@@ -20,11 +21,11 @@ export function bindViewLargeExecutionHelpers(proxySource) {
     'normalizeRuntimeOutputMode', 'runtimeResultOutputMode', 'publishedReportTables',
     'resultDiagramSourceName', 'normalizeDiagramMappingList', 'diagramMappingSourceName', 'diagramExecutionScope',
     'optionalSelectionParamName', 'isOptionalSelectionParam', 'selectionSkipMissingParam',
-    'renderViewLargeExecutionHelpers'
+    'reportRestoreSummary', 'renderViewLargeExecutionHelpers'
   ];
   return Function('createReportCellComparator', 'reportCsvChunks', 'reportCsvFilename', 'createViewerFilters', 'createViewerFilterControls', 'viewerFilterStyles',
-    'createModelControls', 'modelViewStyles',
+    'createModelControls', 'modelViewStyles', 'createViewerRestore',
     helpers.map((name) => functionSource(proxySource, name)).join('\n') +
     '\nreturn renderViewLargeExecutionHelpers;')(createReportCellComparator, reportCsvChunks, reportCsvFilename,
-      createViewerFilters, createViewerFilterControls, viewerFilterStyles, createModelControls, modelViewStyles);
+      createViewerFilters, createViewerFilterControls, viewerFilterStyles, createModelControls, modelViewStyles, createViewerRestore);
 }

@@ -1,9 +1,12 @@
 // Serialized into both shells. The model is already a complete, authorized HTML document.
-export function createModelControls(root, viewer, refresh, anchors) {
+export function createModelControls(root, viewer, refresh, anchors, noteSkipped) {
   const { language, viewerFilters, viewerColumnButton, viewerFilterBar, bindViewerFilters, syncViewerFilters } = viewer;
   const doc = root.ownerDocument;
   const local = (ru, en) => language === 'ru' ? ru : en;
   const compare = new Intl.Collator(language, { sensitivity: 'base', numeric: true }).compare;
+  const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const isDirection = (value) => value === 1 || value === -1;
+  const strings = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string');
   const search = root.querySelector('[data-result-filter]');
   const inherited = root.querySelector('[data-cmdp-model-inherited-toggle]');
   const make = (tag, parent, text) => {
@@ -97,6 +100,25 @@ export function createModelControls(root, viewer, refresh, anchors) {
     markDepth(value);
     for (const branch of branches) branch.expand(value === 'all' || branch.depth < Number(value));
   }
+  function captureTree(tree) {
+    const open = tree ? tree.open : branches.filter(({ children }) => children && !children.hidden);
+    return { depth: tree ? tree.depth : activeDepth, expanded: open.map(({ panel }) => panel.id) };
+  }
+  function restoreTree(tree) {
+    if (!isRecord(tree)) return noteSkipped();
+    const validDepth = tree.depth === '1' || depthButtons.some((button) => button.dataset.modelDepth === tree.depth);
+    if (!validDepth && tree.depth !== '') noteSkipped();
+    if (!strings(tree.expanded) || tree.expanded.some((id) => !branchByNode.get(anchors.get(id)?.parentElement)?.children)) {
+      noteSkipped();
+    }
+    if (validDepth) {
+      setDepth(tree.depth);
+    } else if (strings(tree.expanded)) {
+      const expanded = new Set(tree.expanded);
+      for (const branch of branches) branch.expand(expanded.has(branch.panel.id));
+      markDepth('');
+    }
+  }
   function next(direction) { return direction === 0 ? 1 : direction === 1 ? -1 : 0; }
   function sortClasses(direction) {
     classDirection = direction;
@@ -111,6 +133,49 @@ export function createModelControls(root, viewer, refresh, anchors) {
   // Keep one set of indexed rows per logical table, even for multi-endpoint domains.
   const tables = [];
   let domains;
+  // Persist the fixed model header keys, never positions in the rendered (possibly grouped) table.
+  function mapFilters(filters, from, to) {
+    if (!Array.isArray(filters) || filters.length > from.length) return [];
+    const result = [];
+    for (const filter of filters) {
+      if (!isRecord(filter)) continue;
+      const column = to[from.indexOf(filter.column)];
+      if (column === undefined || result.some((item) => item.column === column)) continue;
+      const { contains, values, exclude } = filter;
+      if (contains !== undefined && (typeof contains !== 'string' || contains.length > 256)) continue;
+      if (values !== undefined && (!Array.isArray(values) || values.length > 4096 ||
+        !values.every((value) => typeof value === 'string' && value.length <= 4096))) continue;
+      if (exclude !== undefined && (exclude !== true || !values?.length)) continue;
+      if (!contains && !values) continue;
+      result.push({ column, ...(contains && { contains }), ...(values && { values: [...values] }), ...(exclude && { exclude }) });
+    }
+    return result;
+  }
+  function captureTables() {
+    const settings = {};
+    for (const { key, container, filters, columns, labels, sort, direction } of tables) {
+      const { scrollLeft, scrollTop } = container;
+      if (!filters.length && !direction && !scrollLeft && !scrollTop) continue;
+      settings[key] = {
+        ...(filters.length && { filters: mapFilters(filters, columns, labels) }),
+        ...(direction && { sort: labels[sort], direction }),
+        ...(scrollLeft && { scrollLeft }), ...(scrollTop && { scrollTop })
+      };
+    }
+    return settings;
+  }
+  function restoreScroll(settings) {
+    if (!isRecord(settings)) return;
+    for (const { key, container } of tables) {
+      const position = settings[key];
+      if (!isRecord(position)) continue;
+      for (const axis of ['scrollLeft', 'scrollTop']) {
+        const offset = position[axis];
+        if (Number.isFinite(offset) && offset > 0) container[axis] = Math.min(offset, 2 ** 25);
+        else if (offset !== undefined && offset !== 0) noteSkipped();
+      }
+    }
+  }
   for (const table of root.querySelectorAll('table.cmdp-build-table')) {
     const body = table.tBodies[0];
     const headers = [...table.tHead.rows[0].cells];
@@ -128,8 +193,9 @@ export function createModelControls(root, viewer, refresh, anchors) {
         ? [...node.children].map((link) => link.textContent).join(', ') : node.textContent).join(' ').replace(/\s+/g, ' ').trim();
     }
     const container = table.parentElement;
-    const state = { rows, eligible: [], filters: [], sort: -1, direction: 0,
+    const state = { rows, eligible: [], filters: [], sort: -1, direction: 0, container, columns, labels, sortRows,
       panel: table.closest('details'), section: section.id.slice('cmdp-build-'.length) };
+    state.key = state.panel?.id || section.id;
     const match = (input, filters) => viewerFilters.match(input, columns, '', filters, text);
     tables.push(state);
     const parents = new Map();
@@ -170,8 +236,8 @@ export function createModelControls(root, viewer, refresh, anchors) {
     // A domain detail contains another independent table. Never delegate through its tbody.
     bindViewerFilters(head, controller);
     bindViewerFilters(controls, controller);
-    function sortRows(index) {
-      state.direction = index === state.sort ? next(state.direction) : 1;
+    function sortRows(index, direction = index === state.sort ? next(state.direction) : 1) {
+      state.direction = direction;
       state.sort = state.direction ? index : -1;
       headers.forEach((th, i) => {
         const dir = state.sort === i ? state.direction : 0;
@@ -196,7 +262,7 @@ export function createModelControls(root, viewer, refresh, anchors) {
     }
     state.clear = () => {
       state.filters = [];
-      if (state.direction) sortRows(state.sort);
+      if (state.direction) sortRows(state.sort, 0);
     };
     state.filter = (visible) => {
       state.eligible = rows.filter((row) => visible.has(row));
@@ -268,7 +334,12 @@ export function createModelControls(root, viewer, refresh, anchors) {
       body.append(detail);
       record.detail = detail;
       panel.addEventListener('toggle', () => {
-        if (!panel.open) detail.hidden = true;
+        if (panel.open) return;
+        // One panel moves between occurrences. Return to the link in its current host row.
+        if (!detail.hidden && panel.contains(doc.activeElement)) {
+          detail.previousElementSibling?.cells[0]?.querySelector('a')?.focus();
+        }
+        detail.hidden = true;
       });
     }
     function endpoints(row, index) {
@@ -277,7 +348,7 @@ export function createModelControls(root, viewer, refresh, anchors) {
       if (!names.length) return [{ key: '' }];
       return names.map((key, i) => ({ key, link: links.children[i] }));
     }
-    function groupBy(mode) {
+    function groupBy(mode, restoredExpansion = false) {
       groupedBy = mode;
       const index = grouping[mode];
       for (const node of modeButtons) node.setAttribute('aria-pressed', String(node.dataset.modelGroup === mode));
@@ -334,7 +405,7 @@ export function createModelControls(root, viewer, refresh, anchors) {
         }
       }
       body.replaceChildren(fragment);
-      if (searching || state.filters.length) expandAll(true);
+      if (!restoredExpansion && (searching || state.filters.length)) expandAll(true);
       else display();
     }
     // Search, facets and sorting use the original row. Do not duplicate the
@@ -391,10 +462,54 @@ export function createModelControls(root, viewer, refresh, anchors) {
       actions.firstChild.disabled = expandable.every(isExpanded);
       actions.lastChild.disabled = !expandable.some(isExpanded);
     }
+    function restore(saved, query) {
+      if (!isRecord(saved)) {
+        noteSkipped();
+        return false;
+      }
+      if (typeof saved.mode === 'string' && Object.hasOwn(grouping, saved.mode)) groupedBy = saved.mode;
+      else noteSkipped();
+      const valid = new Set(['flat:']);
+      const pending = new Set(Object.keys(isRecord(saved.active) ? saved.active : {}));
+      if (!isRecord(saved.active)) noteSkipped();
+      for (const record of byRow.values()) {
+        const active = record.panel && saved.active?.[record.panel.id];
+        for (const mode of ['source', 'destination']) {
+          for (const endpoint of record[mode]) {
+            const key = mode + ':' + endpoint.key;
+            valid.add(key);
+            if (active === key) {
+              record.activeGroup = key;
+              pending.delete(record.panel.id);
+            }
+          }
+        }
+      }
+      if (pending.size) noteSkipped();
+      function validGroups(keys) {
+        if (!strings(keys)) return noteSkipped();
+        const kept = keys.filter((key) => valid.has(key));
+        if (kept.length !== keys.length) noteSkipped();
+        return new Set(kept);
+      }
+      if (query) searching = validGroups(saved.beforeSearch);
+      const open = validGroups(saved.expanded);
+      if (!open) return false;
+      expanded = open;
+      return true;
+    }
     return {
       state,
+      capture() {
+        const active = {};
+        for (const [panel, record] of byPanel) {
+          if (record.activeGroup && record.activeGroup !== 'flat:') active[panel.id] = record.activeGroup;
+        }
+        return { mode: groupedBy, expanded: [...expanded], active, ...(searching && { beforeSearch: [...searching] }) };
+      },
       order(rows) {
         ordered = rows;
+        if (!groups) return;
         const rank = new Map(rows.map((row, i) => [row, i]));
         for (const group of groups) {
           group.rows.sort((a, b) => rank.get(a.record.row) - rank.get(b.record.row));
@@ -414,7 +529,8 @@ export function createModelControls(root, viewer, refresh, anchors) {
         const record = byPanel.get(target) || byRow.get(target);
         return record && !state.eligible.includes(record.row);
       },
-      update(query, changed, visible) {
+      update(query, changed, visible, saved) {
+        const restoredExpansion = saved !== undefined && restore(saved, query);
         if (query && !searching) searching = new Set(expanded);
         if (!query && searching) {
           expanded = searching;
@@ -426,7 +542,7 @@ export function createModelControls(root, viewer, refresh, anchors) {
             record.panel.hidden = false;
           }
         }
-        if (!groups) groupBy(groupedBy);
+        if (!groups) groupBy(groupedBy, restoredExpansion);
         else if (query && changed) expandAll(true);
         else display();
       },
@@ -470,11 +586,40 @@ export function createModelControls(root, viewer, refresh, anchors) {
     search.focus({ preventScroll: true });
   }
   return {
+    capture() {
+      return {
+        classDirection, tree: captureTree(), tables: captureTables(),
+        ...(savedTree && { treeBeforeSearch: captureTree(savedTree) }),
+        ...(domains && { domains: domains.capture() })
+      };
+    },
+    restore(saved) {
+      if (classSort && isDirection(saved.classDirection)) sortClasses(saved.classDirection);
+      else if (saved.classDirection !== 0) noteSkipped();
+      if (Boolean(domains) !== (saved.domains !== undefined)) noteSkipped();
+      if (search.value.trim()) restoreTree(saved.treeBeforeSearch);
+      if (!isRecord(saved.tables)) return noteSkipped();
+      const pending = new Set(Object.keys(saved.tables));
+      for (const table of tables) {
+        if (!pending.delete(table.key)) continue;
+        const settings = saved.tables[table.key];
+        if (!isRecord(settings)) {
+          noteSkipped();
+          continue;
+        }
+        table.filters = mapFilters(settings.filters, table.labels, table.columns);
+        if (settings.filters !== undefined && (!Array.isArray(settings.filters) || table.filters.length !== settings.filters.length)) noteSkipped();
+        const index = table.labels.indexOf(settings.sort);
+        if (index >= 0 && isDirection(settings.direction)) table.sortRows(index, settings.direction);
+        else if (settings.sort !== undefined || settings.direction !== undefined) noteSkipped();
+      }
+      if (pending.size) noteSkipped();
+    },
     filterRows(visible) {
       domains?.includeDetails(visible);
       for (const table of tables) table.filter(visible);
     },
-    update(query, shown, visibleRows) {
+    update(query, shown, visibleRows, { restore, revealMatches }) {
       if (query && !savedTree) {
         savedTree = { depth: activeDepth, open: branches.filter((item) => item.children && !item.children.hidden) };
       }
@@ -492,11 +637,12 @@ export function createModelControls(root, viewer, refresh, anchors) {
         branch.panel.hidden = false;
         if (branch.arrow) {
           branch.arrow.disabled = !hasChild;
-          if (query) branch.expand(Boolean(hasChild));
+          if (revealMatches) branch.expand(Boolean(hasChild));
         }
       }
-      if (query) markDepth('');
-      domains?.update(query, query !== lastQuery, visibleRows);
+      if (revealMatches) markDepth('');
+      if (restore) restoreTree(restore.tree);
+      domains?.update(query, query !== lastQuery, visibleRows, restore?.domains);
       lastQuery = query;
       // A panel with zero matches must still expose its active filter controls.
       // Count matching panels separately from visible navigation and filter hosts.
@@ -519,6 +665,7 @@ export function createModelControls(root, viewer, refresh, anchors) {
         link.textContent = filtered ? original.replace(/\d+$/, (total) => count + ' / ' + total) : original;
       }
       updateReset();
+      if (restore) restoreScroll(restore.tables);
       return hasResults;
     },
     excluded(target) {

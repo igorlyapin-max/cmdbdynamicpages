@@ -1,5 +1,5 @@
-export function initializeCmdbModelView(root, { initialHash = '', createControls, viewer } = {}) {
-  if (root.dataset.cmdpModelReady === 'true') return;
+export function initializeCmdbModelView(root, { initialHash = '', createControls, viewer, restoredState } = {}) {
+  if (root.dataset.cmdpModelReady === 'true') return root.cmdpModelView;
   root.dataset.cmdpModelReady = 'true';
   const doc = root.ownerDocument;
   const panelSelector = 'details[data-result-row]';
@@ -70,10 +70,33 @@ export function initializeCmdbModelView(root, { initialHash = '', createControls
   }));
   const anchors = new Map([...root.querySelectorAll('[id]')].map((node) => [node.id, node]));
   let disclosureBeforeSearch = null;
-  const controls = root.querySelector('[data-model-heading]') ? createControls(root, viewer, applyFilter, anchors) : null;
+  const controller = { capture };
+  const noteSkipped = () => { controller.restorationSkipped = true; };
+  const refreshTables = () => applyFilter({ preserveDisclosures: true });
+  const controls = root.querySelector('[data-model-heading]') ? createControls(root, viewer, refreshTables, anchors, noteSkipped) : null;
 
-  function applyFilter() {
+  function restorePanels(ids) {
+    if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) return noteSkipped();
+    const open = new Set(ids);
+    for (const panel of panels) if (panel.id) panel.open = open.delete(panel.id);
+    if (open.size) noteSkipped();
+  }
+
+  function capture() {
+    const state = {
+      version: 1, search: search?.value || '', inherited: Boolean(inherited?.checked),
+      panels: panels.filter((panel) => panel.id && panel.open).map((panel) => panel.id),
+      ...controls?.capture()
+    };
+    if (disclosureBeforeSearch) {
+      state.panelsBeforeSearch = panels.filter((panel) => panel.id && disclosureBeforeSearch.get(panel)).map((panel) => panel.id);
+    }
+    return state;
+  }
+
+  function applyFilter({ restore, preserveDisclosures = false } = {}) {
     const query = normalize(search?.value || '');
+    const revealMatches = Boolean(query) && !preserveDisclosures;
     if (query && !disclosureBeforeSearch) {
       disclosureBeforeSearch = new Map(panels.map((panel) => [panel, panel.open]));
     }
@@ -120,10 +143,12 @@ export function initializeCmdbModelView(root, { initialHash = '', createControls
     }
     for (const panel of panels) {
       panel.hidden = Boolean(query) && !shown.has(panel);
-      if (query && !panel.hidden) panel.open = true;
+      if (revealMatches && !panel.hidden) panel.open = true;
     }
+    // Search auto-opens matches, but the user may have closed some of them again.
+    if (restore) restorePanels(restore.panels);
     for (const section of sections) section.hidden = Boolean(query) && !visibleSections.has(section);
-    const hasResults = controls?.update(query, shown, visibleRows);
+    const hasResults = controls?.update(query, shown, visibleRows, { restore, revealMatches });
     if (noMatches) noMatches.hidden = hasResults ?? (!query || sections.some((section) => !section.hidden));
   }
 
@@ -161,13 +186,26 @@ export function initializeCmdbModelView(root, { initialHash = '', createControls
     event.stopPropagation();
     applyFilter();
   });
-  inherited?.addEventListener('change', applyFilter);
+  inherited?.addEventListener('change', () => applyFilter());
   root.addEventListener('click', (event) => {
     if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
       event.shiftKey || event.altKey) return;
     const link = event.target.closest?.('a[href^="#cmdp-build-"]');
     if (link && root.contains(link) && navigate(link.getAttribute('href'), link)) event.preventDefault();
   });
-  if (controls) applyFilter();
-  if (initialHash) navigate(initialHash);
+  if (restoredState && typeof restoredState === 'object' && !Array.isArray(restoredState) && restoredState.version === 1) {
+    if (search && typeof restoredState.search === 'string' && restoredState.search.length <= 4096) search.value = restoredState.search;
+    else noteSkipped();
+    if (inherited && typeof restoredState.inherited === 'boolean') inherited.checked = restoredState.inherited;
+    else if (restoredState.inherited !== false) noteSkipped();
+    if (normalize(search?.value || '')) restorePanels(restoredState.panelsBeforeSearch);
+    controls?.restore(restoredState);
+    applyFilter({ restore: restoredState });
+  } else {
+    if (restoredState !== undefined) noteSkipped();
+    if (controls) applyFilter();
+    if (initialHash) navigate(initialHash);
+  }
+  root.cmdpModelView = controller;
+  return root.cmdpModelView;
 }

@@ -30,6 +30,7 @@ function clientScript() {
     initializeCmdbModelView,
     createUiRequestDiagnostics, createAssistantDiagnosticsUi, coerceReportParameterValue, resolveTemplateParameters, staticSnapshotParamPairs,
     renderViewLargeExecutionHelpers: bindViewLargeExecutionHelpers(source),
+    SNAPSHOT_MISSING_TEXT: 'Страница отсутствует для загрузки',
     DEFAULT_EMPTY_RESULT_TEXT: 'empty', DEFAULT_PERMISSION_DENIED_TEXT: 'denied', DEFAULT_TEMPLATE_CACHE_TTL_SEC, MAX_TEMPLATE_CACHE_TTL_HOURS,
     ...clientVersionConstants(source),
     DEFAULT_ASSISTANT_SYSTEM_PROMPT: 'system', DEFAULT_ASSISTANT_OBJECT_FLOW_PROMPT: 'flow', DEFAULT_ASSISTANT_OBJECT_FLOW_SEMANTIC_PROMPT: 'semantic',
@@ -2448,6 +2449,35 @@ test('Diagnostics resolves report refresh stages from one ID and distinguishes t
     await page.getByText('Проверка прав для кэша отчёта').waitFor();
     assert.equal(await page.getByText('Подтверждение от браузера не получено.').count(), 0);
   });
+});
+
+test('Diagnostics shows partial tab restoration separately from trace truncation', async () => {
+  for (const [language, width, status, details] of [
+    ['ru', 1280, 'Вид восстановлен частично', 'Восстановлено блоков: 2 · Выбор сброшен'],
+    ['en', 390, 'View partially restored', 'Blocks restored: 2 · Selection reset']
+  ]) {
+    const viewport = { width, height: 850 };
+    await withClient(viewport, async ({ page, expectRequest }) => {
+      await page.locator('#cmdp-language').selectOption(language);
+      await openSection(page, 'diagnostics');
+      const endpoint = '/cmdbuild/custom-api/assistant/diagnostics/traces';
+      const trace = { id: 'browser', requestId: 'open', action: 'report-open.browser', refreshOutcome: 'partial', status: 'completed' };
+      const list = expectRequest('GET', endpoint);
+      await page.locator('[data-action="assistant-debug-search"]').click();
+      await list.received;
+      list.respond({ success: true, traces: [trace] });
+      await page.getByRole('cell', { name: status }).waitFor();
+      const detail = expectRequest('GET', endpoint + '/browser');
+      await page.locator('[data-action="assistant-debug-open"][data-trace-id="browser"]').click();
+      await detail.received;
+      detail.respond({ success: true, trace: { ...trace, spans: [{ kind: 'browser', name: trace.action,
+        metadata: { outcome: 'partial', count: 2, reasons: ['selection'] } }] } });
+      const summary = page.getByText(status + ' · ' + details, { exact: true });
+      await summary.scrollIntoViewIfNeeded();
+      await assertVisible(summary, viewport);
+      assert.equal(await page.getByText(/Запись содержит пропуски|This record contains omissions/).count(), 0);
+    });
+  }
 });
 
 test('Diagnostics saves capture policy independently, applies it only after ACK, and retains trace actions', async () => {

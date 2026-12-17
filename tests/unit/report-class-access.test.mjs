@@ -333,6 +333,39 @@ const viewColumn = (path) => ({ path, as: path, multiMode: 'join', separator: ',
 const anchoredTarget = { ...select, as: 'targets', from: 'items', className: 'Target' };
 const targetClasses = [entry('Asset'), entry('Target'), entry('Contact')];
 
+test('an invalid source prefix cannot mask an explicit target attribute denial', async () => {
+  const target = { ...anchoredTarget, sourcePrefix: 'Source.' };
+  const output = { ...table, name: target.as };
+  const attrs = { Target: [field('Code'), field('Area', denied)] };
+  const { run } = fixture({ classes: targetClasses, attrs });
+  const filtered = { ...target, filters: [{ path: 'Area', op: 'exists' }] };
+  assert.deepEqual(await run(spec([select, filtered], output)), structuralDenied);
+  assert.deepEqual(await run(spec([select, target], { ...output, columns: ['Area'] })),
+    { ok: false, denied: true, reason: 'display_fields_unconfirmed' });
+  const driver = fixture({ classes: targetClasses, attrs: { Asset: [field('Area', denied)] } });
+  assert.deepEqual(await driver.run(spec([select, target], { ...output, columns: ['Source.Area'] })),
+    { ok: false, denied: true, reason: 'display_fields_unconfirmed' });
+  const diagnostics = {};
+  const result = await run(spec([select, target], { ...output, columns: ['Source.Code'] }),
+    {}, 'permissionOnly', false, false, diagnostics);
+  assert.deepEqual(result, { ok: false, denied: false, reason: 'unsupported_plan' });
+  assert.deepEqual(diagnostics.planIssue, { issue: 'invalid_prefix', setting: 'sourcePrefix',
+    stepType: 'selectCards', stepAlias: target.as, stepIndex: 1 });
+});
+
+test('a source prefix matching the built-in Id does not require an explicit attribute', async () => {
+  const target = { ...anchoredTarget, sourcePrefix: 'I', filters: [{ path: 'Id', op: 'equals', value: 2 }] };
+  const template = spec([select, target], { ...table, name: target.as });
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    const { run } = fixture({ classes: targetClasses });
+    const proof = await run(template, {}, mode);
+    assert.deepEqual(proof.executionSpec, template);
+    assert.ok(proof.fields.some(([cls, key, allowed, structural]) => cls === 'Target' && key === 'Id' && allowed && structural));
+    const attrs = { Target: [field('Code'), field('Id', denied)] };
+    assert.deepEqual(await fixture({ classes: targetClasses, attrs }).run(template, {}, mode), structuralDenied);
+  }
+});
+
 test('a prefixed target attribute is not a driver copy unless the driver produces that key', async () => {
   const target = anchoredTarget;
   const output = { name: target.as, columns: ['Code', 'Source_Zone'] };
@@ -445,6 +478,27 @@ test('ambiguous copies fail closed through projections, downstream inputs and im
     for (const key of ['_id', 'Id', 'Type']) {
       await reject(spec(steps, output), { Asset: [field(key)], Target: [field('Code'), field('Source_' + key)] });
     }
+  }
+});
+
+test('matching row filters cannot mask ambiguous inputs or outputs behind unsupported_plan', async () => {
+  const target = { ...anchoredTarget, sourcePrefix: 'Asset_' };
+  const attrs = { Asset: [field('Zone')], Target: [field('Code'), field('Asset_Zone')] };
+  const { run } = fixture({ classes: targetClasses, attrs });
+  const filtered = (column, columns) => spec([select, target, { type: 'filterRows', as: 'filtered', from: target.as,
+    filters: [{ column, matchCondition: true, operator: 'contains', value: 'B' }] }], { name: 'filtered', columns });
+  const generated = filtered('Code', ['Asset_Zone']);
+  generated.steps[2].ruleJoin = 'all';
+  Object.assign(generated.steps[2].filters[0], { action: 'include', leftRegex: '', rightRegex: '' });
+  const interrupted = spec([select, target, { type: 'filterRows', as: 'filtered', from: target.as,
+    filters: [{ column: 'Code', op: 'equals', value: 'B', compareAs: 'id' }] }],
+  { name: 'filtered', columns: ['Asset_Zone'] });
+  for (const mode of ['permissionOnly', 'visibilityHash']) {
+    for (const plan of [filtered('Code', ['Code', 'Asset_Zone']), filtered('Asset_Zone', ['Code']), generated, interrupted]) {
+      assert.deepEqual(executionValidationForSpec(plan).errors, []);
+      assert.deepEqual(await run(plan, {}, mode), { ok: false, reason: 'field_path_unconfirmed', denied: false });
+    }
+    assert.equal((await run(filtered('Code', ['Code']), {}, mode)).reason, 'unsupported_plan');
   }
 });
 

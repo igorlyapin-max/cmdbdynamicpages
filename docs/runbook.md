@@ -122,6 +122,45 @@ stages within 10 minutes of opening, in the same capture and session. Use
 `reportOpenId` and `report.open` in backend logs. A successful HTML response
 does not prove that rows loaded. Manual refresh has a separate ID.
 
+#### Returning to a discarded tab
+
+Switching tabs does not run a report. If the browser discarded the document and
+reports `document.wasDiscarded === true` in the Viewer itself (including embeds),
+Viewer reopens the report normally and restores its controls. F5 and new opens
+start from the default view. Access checks, caching and `noCache=1` still apply;
+a cache miss can rerun the report. Public reports read the current published
+snapshot. Viewer never replays manual refresh, publication or CSV downloads.
+
+Tab `sessionStorage` holds search and filter values, sort, selection key, Summary
+or Rows mode, page position, scroll, diagram zoom and CMDB model view settings
+(inheritance, class tree and domain groups), not rows, SVGs or session IDs.
+Select an unavailable object again. Changed parameters or access context,
+missing state or blocked storage start from the default view.
+
+Viewer consumes the previous state at startup, so a failed F5 cannot leave old
+filters for the next discard. The Viewer `/run` response includes an opaque
+`X-CMDP-Viewer-Context` fingerprint of the inputs and access context. This also
+works where Web Crypto is unavailable.
+
+If a page, selection lookup or dependent request fails, affected blocks show an
+error. Independent blocks remain usable. Viewer does not automatically load
+all rows without the requested filters. **Retry** reopens the report with the
+saved filters and current settings of the other blocks. Use F5 to reset them.
+A denial or a change in access during loading clears the entire result.
+
+With capture enabled for a verified session, look for `openReason=discard` in
+`report-open.run` and a `report-open.browser` receipt under the same opening ID.
+Outcomes are `restored`, `partial` (some controls skipped), `skipped` (default
+view) or `failed` (open error). Reasons include `selection` (key unavailable),
+`page` (position adjusted) and `storage` (storage unavailable). No entered values
+are included in the receipt. Public snapshot views do not send receipts.
+
+Partial restoration is distinct from a truncated diagnostic record. The
+details show the number of restored blocks and the reasons for skipped state.
+Each automatic `/run` attempt after discard has its own
+`X-CMDP-Report-Request-ID`, even when `X-Request-ID` is reused. The browser
+receipt refers to the final attempt. Search by opening ID to see all attempts.
+
 - `route=session`: the server received the cookie and checks the session.
   Dynamic reports need no static publication. An empty selection is not a missing snapshot.
 - `route=snapshot`: the public snapshot exists. An explicit current snapshot

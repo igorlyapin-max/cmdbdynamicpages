@@ -6,6 +6,17 @@ export function createAssistantDiagnosticsUi(deps) {
       apply: 'Применить режим', refresh: 'Обновить', clear: 'Удалить записи', search: 'Найти записи', request: 'ID запроса, открытия или обновления', template: 'Шаблон',
       scope: 'Записываются операции Assistant, открытия и обновления отчётов, ошибки загрузки страниц и причины отказа от кэша по правам. В диагностике отчётов нет строк, значений параметров и тел HTTP.',
       openTrace: 'Диагностика открытия отчёта', opening: 'Открытие', shell: 'Загрузка страницы', openRun: 'Выполнение отчёта',
+      openReasons: { normal: 'Обычное открытие', discard: 'Возврат к выгруженной вкладке' },
+      restoreOutcomes: { restored: 'Вид восстановлен', partial: 'Вид восстановлен частично',
+        skipped: 'Открыт исходный вид', failed: 'Не удалось открыть отчёт' },
+      restoredCount: 'Восстановлено блоков',
+      restoreReasons: {
+        storage: 'Хранилище вкладки недоступно', missing: 'Нет сохранённого состояния',
+        context: 'Изменились параметры или контекст доступа', invalid: 'Некорректное сохранённое состояние',
+        selection: 'Выбор сброшен', page: 'Страница изменена', table: 'Часть настроек таблицы пропущена',
+        diagram: 'Настройки диаграммы пропущены', model: 'Настройки модели пропущены',
+        access: 'Нет доступа к данным', request: 'Ошибка запроса', interrupted: 'Восстановление прервано пользователем'
+      },
       access: 'Проверка прав для кэша отчёта',
       details: 'Детали группы', pageTrace: 'Диагностика страницы таблицы', refreshStatus: 'Обновить статус',
       request_timeout: 'Истекло время ожидания браузера',
@@ -32,6 +43,17 @@ export function createAssistantDiagnosticsUi(deps) {
       apply: 'Apply mode', refresh: 'Refresh', clear: 'Delete records', search: 'Find records', request: 'Request ID / Open ID / Refresh ID', template: 'Template',
       scope: 'Captures Assistant operations, report opens and refreshes, table page failures and access-related cache bypasses. Report traces do not store rows, parameter values or HTTP bodies.',
       openTrace: 'Report opening diagnostics', opening: 'Opening', shell: 'Page load', openRun: 'Report execution',
+      openReasons: { normal: 'Normal opening', discard: 'Return to a discarded tab' },
+      restoreOutcomes: { restored: 'View restored', partial: 'View partially restored',
+        skipped: 'Default view opened', failed: 'Report could not be opened' },
+      restoredCount: 'Blocks restored',
+      restoreReasons: {
+        storage: 'Tab storage unavailable', missing: 'No saved state',
+        context: 'Parameters or access context changed', invalid: 'Invalid saved state',
+        selection: 'Selection reset', page: 'Page changed', table: 'Some table settings skipped',
+        diagram: 'Diagram settings skipped', model: 'Model settings skipped',
+        access: 'Data access denied', request: 'Request failed', interrupted: 'Restoration interrupted by user input'
+      },
       access: 'Report cache access check',
       details: 'Group details', pageTrace: 'Table page diagnostics', refreshStatus: 'Refresh status',
       request_timeout: 'Browser timeout',
@@ -76,7 +98,19 @@ export function createAssistantDiagnosticsUi(deps) {
     if (!trace.action.startsWith('report-open.')) return text(stage);
     return text('opening') + ': ' + text(stage === 'run' ? 'openRun' : stage);
   }
-  const reportResult = (trace) => [
+  function restoreResult(trace) {
+    const metadata = trace.spans?.[0]?.metadata;
+    const outcomes = text('restoreOutcomes');
+    const reasons = text('restoreReasons');
+    const outcome = trace.refreshOutcome || metadata?.outcome;
+    const parts = [Object.hasOwn(outcomes, outcome) ? outcomes[outcome] : text('unknown')];
+    if (Number.isSafeInteger(metadata?.count)) parts.push(text('restoredCount') + ': ' + metadata.count);
+    for (const reason of metadata?.reasons || []) {
+      if (Object.hasOwn(reasons, reason)) parts.push(reasons[reason]);
+    }
+    return parts.join(' · ');
+  }
+  const reportResult = (trace) => trace.action === 'report-open.browser' ? restoreResult(trace) : [
     trace.statusCode ? 'HTTP ' + trace.statusCode : '',
     text(trace.refreshOutcome || trace.status || ''),
     trace.snapshotOutcome && trace.snapshotOutcome !== 'not_applicable'
@@ -126,8 +160,12 @@ export function createAssistantDiagnosticsUi(deps) {
     const partial = trace.truncated || trace.capture?.truncated || trace.capture?.omitted || trace.diagnostics?.truncated || trace.diagnostics?.omitted || trace.omissions?.length;
     const title = trace.action?.startsWith('report-open.') ? 'openTrace' : trace.action === 'report-cache.access' ? 'access' :
       trace.action?.startsWith('report-page.') ? 'pageTrace' : reportStage(trace) ? 'reportTrace' : 'trace';
+    const openReason = spans[0]?.metadata?.openReason;
+    const opening = trace.action === 'report-open.browser' ? restoreResult(trace) :
+      trace.action === 'report-open.run' && Object.hasOwn(text('openReasons'), openReason) ? text('openReasons')[openReason] : '';
     return '<section data-assistant-debug-trace="' + e(traceId) + '"><h4>' + e(text(title)) + '</h4>'
       + '<p class="code-inline">' + e(String(trace.requestId || traceId)) + '</p>'
+      + (opening ? '<p>' + e(opening) + '</p>' : '')
       + (partial ? '<p class="notice warning">' + e(text('partial')) + '</p>' : '')
       + (['running', 'in_progress'].includes(trace.status) ? '<p role="status">' + e(text('progress')) + '</p>' : '')
       + '<div class="toolbar"><a class="button" href="' + e(path('traces/' + encodeURIComponent(traceId) + '/export') + query()) + '">' + e(text('download')) + '</a>'

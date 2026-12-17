@@ -2544,6 +2544,329 @@ for (const op of ['options', 'rows']) {
   });
 }
 
+async function reloadDiscarded(page, calls) {
+  // Install only after interacting with the live document. Its pagehide saves the actual state.
+  await page.addInitScript(() => {
+    if (performance.getEntriesByType('navigation')[0]?.type === 'reload') {
+      Object.defineProperty(document, 'wasDiscarded', { value: true });
+    }
+  });
+  calls.length = 0;
+  await page.reload();
+  assert.equal(await page.evaluate(() => document.wasDiscarded), true);
+}
+
+function restoreIndex(version, count = 6, available = true) {
+  const selector = { kind: 'result', source: 'regions', idField: 'id', labelField: 'name', matchField: 'region' };
+  return buildLargeTableIndex({
+    ...keyed, presentation: { largeTable: { mode: 'key', selector, groupKeys: ['value'] } },
+    rows: Array.from({ length: count }, (_, i) => ({ region: 12, value: version + ' row ' + (i + 1) }))
+  }, Array.from({ length: available ? 12 : 11 }, (_, i) => ({ id: i + 1, name: version + ' object ' + (i + 1) })));
+}
+
+async function selectLastObject(page) {
+  const region = page.getByRole('region', { name: keyed.name });
+  await action(region, 'picker').click();
+  await action(region, 'options-next').click();
+  await region.getByRole('button', { name: 'Old object 12', exact: true }).click();
+  await region.getByRole('cell', { name: 'Old row 1', exact: true }).waitFor();
+  return region;
+}
+
+test('discarded Viewer restores the current key, dependent blocks and filtered Rows offset using ordinary noCache reads', async () => {
+  const dependent = { ...ordinary, viewerBlock: 'table-1', viewerSelectors: [keyed.name] };
+  const remote = { ...all, viewerBlock: 'table-2', viewerSelectors: [keyed.name] };
+  const topology = { ...diagram, viewerBlock: 'diagram-1', viewerSelectors: [keyed.name] };
+  const waiting = (block) => ({ ...block, awaitingSelection: true });
+  let index = restoreIndex('Old');
+  let version = 'Old';
+  const key = index.options[11].key;
+  await withViewer({ kind: 'dynamic', noCache: true, respond({ query: q }) {
+    if (!q) {
+      const shell = shellPayload({ kind: 'dynamic', pageSize: 2 }, [grouped(keyed), waiting(dependent), waiting(remote)]);
+      shell.result.diagrams = [waiting(topology)];
+      return shell;
+    }
+    if (q.op === 'dependents') {
+      const blocks = shellPayload({ kind: 'dynamic' }, [{ ...dependent, rows: [{ value: version + ' dependent' }] }, remote]);
+      blocks.result.diagrams = [{ ...topology, nodes: [{ id: '1', label: version + ' diagram' }] }];
+      return blocks;
+    }
+    if (q.table === remote.name) {
+      const total = version === 'Old' ? 4 : 1;
+      return rowPage(q, q.offset < total ? [version + ' remote ' + q.offset] : [], { total, viewId: version + '-remote' });
+    }
+    const page = tablePageResult(index, q);
+    if (q.op === 'rows') page.viewId = version + '-index';
+    return page;
+  } }, async (page, calls) => {
+    const region = await selectLastObject(page);
+    const remoteRegion = page.getByRole('region', { name: remote.name });
+    await action(remoteRegion, 'rows-next').click();
+    await remoteRegion.getByText('Old remote 2').waitFor();
+    const rows = viewButton(viewGroup(region), 'rows', 'Rows');
+    const search = region.getByRole('searchbox', { name: 'Search table' });
+    await rows.click();
+    await region.getByText('Rows: 1–2 of 6', { exact: true }).waitFor();
+    await Promise.all([page.waitForResponse((response) => tableQuery(response.request())?.search === 'row'), search.fill('row')]);
+    await action(region, 'sort').click();
+    await region.locator('[aria-sort="ascending"]').waitFor();
+    await region.locator('[data-viewer-column-filter]').click();
+    await page.locator('[data-filter-contains]').fill('row');
+    await page.locator('[data-filter-apply]').click();
+    await region.locator('[data-viewer-column-filter][aria-pressed="true"]').waitFor();
+    await action(region, 'rows-next').click();
+    await region.getByText('Old row 3').waitFor();
+    version = 'New';
+    index = restoreIndex(version);
+    await reloadDiscarded(page, calls);
+
+    for (const label of ['New row 3', 'New remote 0', 'New dependent', 'New diagram']) {
+      await assertVisibleInWidth(page.getByText(label, { exact: true }), 1280);
+    }
+    assert.equal(await action(region, 'picker').textContent(), 'New object 12');
+    assert.equal(await rows.getAttribute('aria-pressed'), 'true');
+    assert.equal(await search.inputValue(), 'row');
+    assert.ok(calls.every((call) => !call.refreshId && !call.params.refresh && !call.params.forceRefresh));
+    const reads = calls.filter(({ path }) => path.endsWith('/run') || path.endsWith('/table-page'));
+    assert.ok(reads.every(({ params }) => params.noCache === '1'));
+    assert.deepEqual(reads.map(({ query }) => query?.op), [undefined, 'options', 'dependents', 'rows', 'rows', 'rows', 'rows']);
+    const [, options, update, summary, detail, other, corrected] = reads.map(({ query }) => query);
+    assert.equal(options.key, key);
+    assert.deepEqual(update.selections, [[keyed.name, key]]);
+    assert.deepEqual([summary.key, summary.view, summary.viewId], [key, undefined, undefined]);
+    assert.deepEqual([detail.key, detail.view, detail.viewId, detail.offset, detail.search, detail.sort, detail.direction],
+      [key, 'rows', 'New-index', 2, 'row', 'value', 'asc']);
+    assert.equal(detail.columnFilters[0].contains, 'row');
+    assert.deepEqual([other.selections, other.offset, other.viewId], [[[keyed.name, key]], 2, undefined]);
+    assert.deepEqual([corrected.selections, corrected.offset, corrected.viewId], [[[keyed.name, key]], 0, 'New-remote']);
+  });
+});
+
+for (const operation of ['options', 'dependents']) {
+  test('discarded Viewer isolates a failed ' + operation + ' read from independent blocks', async () => {
+    const dependent = { ...ordinary, viewerBlock: 'table-1', viewerSelectors: [keyed.name] };
+    const remote = { ...all, viewerBlock: 'table-2', viewerSelectors: [keyed.name] };
+    const separate = table('Independent', 'all');
+    const index = restoreIndex('Old');
+    let failing = false;
+    await withViewer({ kind: 'dynamic', respond({ query: q }) {
+      if (!q) return shellPayload({ kind: 'dynamic' }, [grouped(keyed), dependent, remote, separate]);
+      if (failing && q.op === operation) {
+        return { status: 422, headers: { 'X-Request-ID': 'failed-block' }, body: { success: false } };
+      }
+      if (q.op === 'dependents') return shellPayload({ kind: 'dynamic' }, [
+        { ...dependent, rows: [{ value: 'Selected value' }] }, remote
+      ]);
+      if (q.table === separate.name) return rowPage(q, ['Independent row']);
+      if (q.table === remote.name) return rowPage(q, [q.selections ? 'Selected page' : 'Unfiltered page']);
+      return tablePageResult(index, q);
+    } }, async (page, calls) => {
+      await selectLastObject(page);
+      await page.getByText('Selected page', { exact: true }).waitFor();
+      failing = true;
+      await reloadDiscarded(page, calls);
+      await page.getByText('Independent row', { exact: true }).waitFor();
+      const errors = page.locator('[role=alert]').filter({ hasText: 'failed-block' });
+      assert.equal(await errors.count(), operation === 'options' ? 3 : 2);
+      assert.equal(await page.getByText('Ordinary row', { exact: true }).count(), 0);
+      assert.equal(calls.some(({ query }) => query?.table === remote.name), false);
+      if (operation === 'options') assert.equal(calls.some(({ query }) => query?.op === 'dependents'), false);
+      failing = false;
+      await errors.first().getByRole('button', { name: 'Retry' }).click();
+      await page.getByText('Selected value', { exact: true }).waitFor();
+      await page.getByText('Selected page', { exact: true }).waitFor();
+      assert.ok(calls.every(call => !call.refreshId && !call.params.refresh));
+    });
+  });
+}
+
+test('discarded Viewer keeps local keys out of dependents on restore and manual refresh', async () => {
+  const local = table('Local', 'key');
+  const dependent = { ...ordinary, viewerBlock: 'table-2', viewerSelectors: [keyed.name] };
+  const keys = { [keyed.name]: 'k_' + 'A'.repeat(43), [local.name]: 'k_' + 'B'.repeat(43) };
+  let version = 'Initial';
+  await withViewer({ kind: 'dynamic', respond({ query: q, params }) {
+    if (!q) return shellPayload({ kind: 'dynamic' }, [keyed, local, { ...dependent, awaitingSelection: true }], {
+      cache: { enabled: true, status: params.refresh === '1' ? 'refresh' : 'ready' }
+    });
+    if (q.op === 'dependents') {
+      return shellPayload({ kind: 'dynamic' }, [{ ...dependent, rows: [{ value: version + ' dependent' }] }]);
+    }
+    if (q.op === 'options') {
+      const option = { key: keys[q.table], label: q.table + ' choice' };
+      return { items: [option], total: 1, offset: 0, limit: q.limit, selectedOption: q.key ? option : undefined };
+    }
+    return rowPage(q, [version + ' ' + q.table], { viewId: q.table });
+  } }, async (page, calls) => {
+    const region = (item) => page.getByRole('region', { name: item.name, exact: true });
+    for (const item of [local, keyed]) {
+      await action(region(item), 'picker').click();
+      await action(region(item), 'option').click();
+      await region(item).getByText('Initial ' + item.name, { exact: true }).waitFor();
+    }
+    await page.getByText('Initial dependent', { exact: true }).waitFor();
+    for (version of ['Restored', 'Refreshed']) {
+      if (version === 'Restored') await reloadDiscarded(page, calls);
+      else {
+        calls.length = 0;
+        await page.locator('[data-action="runtime-refresh"]').click();
+      }
+      await page.getByText(version + ' dependent', { exact: true }).waitFor();
+      const queries = calls.map(({ query }) => query).filter(Boolean);
+      assert.deepEqual(queries.filter((q) => q.op === 'dependents'), [
+        { op: 'dependents', changed: [keyed.name], selections: [[keyed.name, keys[keyed.name]]] }
+      ]);
+      for (const item of [local, keyed]) {
+        assert.equal(await action(region(item), 'picker').textContent(), item.name + ' choice');
+        assert.equal(queries.find((q) => q.op === 'rows' && q.table === item.name).key, keys[item.name]);
+        await region(item).getByText(version + ' ' + item.name, { exact: true }).waitFor();
+      }
+    }
+  });
+});
+
+test('discarded Viewer retains filters and sort when only the page supplies columns', async () => {
+  const index = buildLargeTableIndex({ ...all, rows: [{ value: 'Other' }, { value: 'Match B' }, { value: 'Match A' }] });
+  let changedSchema = false;
+  await withViewer({ kind: 'dynamic', respond({ query, params }) {
+    if (!query) return shellPayload({ kind: 'dynamic', pageSize: 2 }, [{ ...all, columns: [] }], {
+      cache: { enabled: true, status: params.refresh === '1' ? 'refresh' : 'ready' }
+    });
+    if (changedSchema) return { headers: { 'X-Request-ID': 'changed-projection' }, body: rowPage(query, ['Unexpected'], {
+      table: { ...all, columns: ['newField'], rows: [{ newField: 'Unexpected' }] }, viewId: 'changed'
+    }) };
+    return { ...tablePageResult(index, query), viewId: 'actual' };
+  } }, async (page, calls) => {
+    await action(page, 'sort').click();
+    await page.locator('th[aria-sort="ascending"]').waitFor();
+    await page.locator('[data-viewer-column-filter]').click();
+    await page.locator('[data-filter-contains]').fill('Match');
+    await page.locator('[data-filter-apply]').click();
+    await page.locator('[data-viewer-column-filter][aria-pressed="true"]').waitFor();
+    await reloadDiscarded(page, calls);
+    await action(page, 'sort').waitFor();
+    const query = calls.find((call) => call.query?.op === 'rows').query;
+    assert.deepEqual(query.columnFilters, [{ column: 'value', contains: 'Match' }]);
+    assert.equal(query.sort, 'value');
+    assert.equal(query.direction, 'asc');
+    assert.deepEqual(await page.getByRole('cell').allTextContents(), ['Match A', 'Match B']);
+    assert.equal(await page.locator('th').getAttribute('aria-sort'), 'ascending');
+    assert.equal(await page.locator('[data-viewer-column-filter]').getAttribute('aria-pressed'), 'true');
+
+    changedSchema = true;
+    calls.length = 0;
+    await page.locator('[data-action="runtime-refresh"]').click();
+    await page.locator('[data-runtime-refresh-notice="failed"]').waitFor();
+    assert.deepEqual(calls.filter((call) => call.query?.op === 'rows').map((call) => call.query), [query]);
+    assert.deepEqual(await page.getByRole('cell').allTextContents(), ['Match A', 'Match B']);
+    await reloadDiscarded(page, calls);
+    await page.locator('[role=alert]').filter({ hasText: 'changed-projection' }).waitFor();
+    assert.equal(await page.getByText('Unexpected', { exact: true }).count(), 0);
+    assert.deepEqual(calls.filter((call) => call.query?.op === 'rows').map((call) => call.query), [query]);
+  });
+});
+
+test('discarded Viewer aligns the saved offset to the new public page size', async () => {
+  let pageSize = 2;
+  const index = buildLargeTableIndex({ ...all, rows: Array.from({ length: 9 }, (_, i) => ({ value: 'Row ' + (i + 1) })) });
+  await withViewer({ kind: 'public', respond({ query }) {
+    const snapshotRevision = pageSize === 2 ? 'old' : 'new';
+    if (!query) return shellPayload({ kind: 'public', pageSize, snapshotRevision }, [all], {
+      snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision }
+    });
+    return tablePageResult(index, query, {});
+  } }, async (page, calls) => {
+    for (const n of [3, 5]) {
+      await action(page, 'rows-next').click();
+      await page.getByText('Row ' + n, { exact: true }).waitFor();
+    }
+    pageSize = 3;
+    await reloadDiscarded(page, calls);
+    await action(page, 'rows-prev').waitFor();
+    const cells = page.getByRole('cell');
+    assert.deepEqual(await cells.allTextContents(), ['Row 4', 'Row 5', 'Row 6']);
+    await action(page, 'rows-prev').click();
+    await page.getByText('Row 1', { exact: true }).waitFor();
+    assert.deepEqual(await cells.allTextContents(), ['Row 1', 'Row 2', 'Row 3']);
+    await action(page, 'rows-next').click();
+    await page.getByText('Row 4', { exact: true }).waitFor();
+    assert.deepEqual(await cells.allTextContents(), ['Row 4', 'Row 5', 'Row 6']);
+    assert.deepEqual(calls.filter(({ query }) => query).map(({ query }) => [query.offset, query.limit]), [[3, 3], [0, 3], [3, 3]]);
+  });
+});
+
+test('discarded Viewer uses the new public revision and corrects an out-of-range offset only once', async () => {
+  let revision = 'old';
+  let index = restoreIndex('Old');
+  await withViewer({ kind: 'public', viewport: { width: 390, height: 840 }, respond({ query }) {
+    if (!query) return shellPayload({ kind: 'public', snapshotRevision: revision, pageSize: 2 }, [grouped(keyed)], {
+      snapshotFound: true, cache: { scope: 'staticSnapshot', snapshotRevision: revision }
+    });
+    const page = tablePageResult(index, query, {});
+    if (query.op === 'options' && query.key) {
+      assert.deepEqual(page.selectedOption, { key: query.key, label: 'New object 12' });
+      assert.equal(page.items.some(({ key }) => key === query.key), false);
+    }
+    return page;
+  } }, async (page, calls) => {
+    const region = await selectLastObject(page);
+    await viewButton(viewGroup(page), 'rows', 'Rows').click();
+    await region.getByText('Rows: 1–2 of 6', { exact: true }).waitFor();
+    for (const n of [3, 5]) {
+      await action(region, 'rows-next').click();
+      await region.getByText('Old row ' + n).waitFor();
+    }
+    revision = 'new';
+    index = restoreIndex('New', 3);
+    await reloadDiscarded(page, calls);
+    await assertVisibleInWidth(region.getByText('New row 3'), 390);
+    assert.equal(await action(region, 'picker').textContent(), 'New object 12');
+    assert.ok(calls.every((call) => !call.refreshId && call.path.startsWith(api + '/public-snapshots/')));
+    const queries = calls.map(({ query }) => query).filter(Boolean);
+    assert.ok(queries.every((q) => q.snapshotRevision === 'new' && q.key === index.options[11].key && !q.viewId));
+    assert.deepEqual(queries.map((q) => [q.op, q.view, q.offset]),
+      [['options', undefined, 0], ['rows', 'rows', 4], ['rows', 'rows', 2]]);
+  });
+});
+
+for (const kind of ['dynamic', 'public']) {
+  test('discarded Viewer resets a missing ' + kind + ' key without loading unselected rows', async () => {
+    let index = restoreIndex('Old');
+    await withViewer({ kind, respond({ query }) {
+      if (!query) return shellPayload({ kind, pageSize: 2, snapshotRevision: 'rev' }, [grouped(keyed)], { snapshotFound: true });
+      return tablePageResult(index, query, kind === 'public' ? {} : undefined);
+    } }, async (page, calls) => {
+      const region = await selectLastObject(page);
+      index = restoreIndex('New', 0, false);
+      await reloadDiscarded(page, calls);
+      const choose = action(region, 'choose');
+      await assertVisibleInWidth(choose, 1280);
+      assert.equal(await action(region, 'picker').textContent(), 'Select an object');
+      assert.deepEqual(calls.map(({ query }) => query?.op).filter(Boolean), ['options']);
+      await choose.click();
+      await assertVisibleInWidth(action(region, 'option').first(), 1280);
+    });
+  });
+}
+
+for (const status of [401, 403]) {
+  test('discarded Viewer clears the shell after HTTP ' + status + ' during page preparation', async () => {
+    let denied = false;
+    await withViewer({ kind: 'dynamic', respond({ query }) {
+      if (!query) return shellPayload({ kind: 'dynamic' }, [ordinary, all]);
+      return denied ? { status, body: { success: false } } : rowPage(query, ['Initial row']);
+    } }, async (page, calls) => {
+      await page.getByText('Initial row').waitFor();
+      denied = true;
+      await reloadDiscarded(page, calls);
+      await assertVisibleInWidth(page.getByRole('alert'), 1280);
+      assert.equal(await page.locator('[data-result-table]').count(), 0);
+      assert.equal(calls.filter(({ query }) => query?.op === 'rows').length, 1);
+    });
+  });
+}
+
 test('dynamic refresh commits active pages together and clears visible data on table-page access change', async () => {
   const failedPage = deferred();
   const readyPage = deferred();

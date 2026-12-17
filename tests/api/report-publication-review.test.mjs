@@ -5412,6 +5412,49 @@ test('class access skips shared results when the current tenant is unconfirmed',
   assert.equal((await run('confirmed-b')).json.cache.status, 'hit');
 });
 
+test('class access checks prefixed selections before reading cards', async (t) => {
+  const target = { type: 'selectCards', className: 'Target', as: 'targets', from: SELECT.as };
+  const modes = ['permissionOnly', 'privateUser'];
+  const templates = {};
+  for (const scopeMode of modes) {
+    const report = (steps, columns = ['Code']) => ({ version: 1, cache: { scopeMode },
+      steps: [SELECT, ...steps], result: { tables: [{ name: steps.at(-1).as, columns }] } });
+    templates['Denied_' + scopeMode] = report([{ ...target, sourcePrefix: 'Source.', filters: [{ path: 'Area', op: 'exists' }] }]);
+    templates['Ambiguous_' + scopeMode] = report([{ ...target, sourcePrefix: 'Asset_' },
+      { type: 'filterRows', as: 'filtered', from: target.as,
+        filters: [{ column: 'Code', matchCondition: true, operator: 'contains', value: 'B' }] }], ['Code', 'Asset_Zone']);
+    templates['Id_' + scopeMode] = report([{ ...target, sourcePrefix: 'I', filters: [{ path: 'Id', op: 'equals', value: 2 }] }]);
+  }
+  const reads = [];
+  const mock = await upstream(t, templates, ({ pathname }) => {
+    const match = /\/classes\/(Asset|Target)(?:\/(attributes|cards))?$/.exec(pathname);
+    if (!match) return;
+    const [, name, kind] = match;
+    if (!kind) return { data: { name, active: true, _can_read: true } };
+    if (kind === 'attributes') {
+      const fields = name === 'Asset' ? ['Code', 'Zone'] : ['Code', 'Area', 'Asset_Zone'];
+      return { data: fields.map((field) => ({ name: field, type: 'string', active: true, _can_read: field !== 'Area' })) };
+    }
+    reads.push(name);
+    return { data: [name === 'Asset' ? { _id: 1, Code: 'A', Zone: 'North' } : { _id: 2, Code: 'B', Asset_Zone: 'South' }] };
+  });
+  const request = await backend(t, mock, null, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
+  const run = (code) => request('/templates/' + code + '/run?json=true', { token: 'reader' });
+  for (const mode of modes) {
+    const denied = await run('Denied_' + mode);
+    assert.equal(denied.status, 403, JSON.stringify(denied.json));
+    const ambiguous = await run('Ambiguous_' + mode);
+    assert.equal(ambiguous.status, 422, JSON.stringify(ambiguous.json));
+    assert.equal(ambiguous.json.reason, 'report_class_access_unconfirmed');
+  }
+  assert.deepEqual(reads, []);
+  for (const mode of modes) {
+    const allowed = await run('Id_' + mode);
+    assert.equal(allowed.status, 200, JSON.stringify(allowed.json));
+    assert.deepEqual(allowed.json.tables[0].rows, [{ Code: 'B' }]);
+  }
+});
+
 test('class access field cache never serves a full result for a limited field set', async (t) => {
   const both = { ...TABLE, columns: ['Code', 'Description'] };
   const spec = { version: 1, cache: { scopeMode: 'visibilityHash' }, steps: [SELECT], result: { tables: [both] } };
@@ -5463,6 +5506,24 @@ test('class access field cache never serves a full result for a limited field se
   assert.deepEqual(available.json.reportAccess, { unavailableBlocks: 1 });
   assert.deepEqual(available.json.tables.map(({ name, rows }) => [name, rows]), [['items', [{ Code: 'public' }]]]);
   assert.doesNotMatch(JSON.stringify(available.json), /restricted-field-value/);
+});
+
+test('Viewer context is opaque and binds the actual account and inputs, independent of cache and parameter order', async t => {
+  const spec = { version: 1, steps: [SELECT], result: { tables: [PAGED] } };
+  const mock = await upstream(t, { Paged: spec }, () => undefined);
+  const request = await backend(t, mock);
+  async function context(token, params) {
+    const response = await fetch(request.origin + '/cmdbuild/custom-api/templates/Paged/run?' + params,
+      { headers: { cookie: 'CMDBuild-Authorization=' + token } });
+    assert.equal(response.status, 200, await response.text());
+    return response.headers.get('x-cmdp-viewer-context');
+  }
+  const params = 'cmdpTableShell=1&region=North&selected=1';
+  const first = await context('reader', params);
+  assert.match(first, /^[a-f0-9]{64}$/);
+  assert.equal(await context('reader', 'selected=1&region=North&noCache=1&cmdpTableShell=1'), first);
+  assert.notEqual(await context('reader', params.replace('North', 'South')), first);
+  assert.notEqual(await context('other', params), first);
 });
 
 test('Viewer direct URL opens a paged relation report independently of caching and keeps the reason for a bypass', async (t) => {
@@ -7776,6 +7837,9 @@ test('source read publication reuses identical lists across selector and paged p
   assert.equal(published.status, 200, JSON.stringify(published.json));
   const snapshot = await request(`/public-snapshots/${code}/run?cmdpTableShell=1`);
   assert.equal(snapshot.status, 200, JSON.stringify(snapshot.json));
+  const response = await fetch(request.origin + '/cmdbuild/custom-api/public-snapshots/' + code + '/run?cmdpTableShell=1');
+  await response.text();
+  assert.match(response.headers.get('x-cmdp-viewer-context'), /^[a-f0-9]{64}$/);
   const { snapshotRevision } = snapshot.json.tableView;
   assert.equal(snapshotRevision, published.json.cache.snapshotRevision);
   const options = await togglePage(request, 'public-snapshots', code, { op: 'options', snapshotRevision });

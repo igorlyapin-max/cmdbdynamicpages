@@ -222,6 +222,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
   const inheritedFields = new Set();
   let accessIssue;
   let stepIndex;
+  let pendingAmbiguity = false;
   if (diagnostics) delete diagnostics.planIssue;
   try {
     if (!['permissionOnly', 'visibilityHash'].includes(mode)) fail('unsupported_mode');
@@ -243,6 +244,12 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     const stepIndexes = new Map();
     const hidden = new Map();
     const evidence = [];
+    // Session-only execution uses the original plan. Check its field reads
+    // before reporting settings that prevent caching but leave them traceable.
+    let deferredIssue;
+    const deferUnsupported = (issue, setting) => {
+      deferredIssue ??= { issue, setting, stepIndex };
+    };
     let partial = false;
     let removedProjection = false;
     let catalog;
@@ -432,7 +439,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     };
     const hasTargetField = (source, field) => source.names.some((name) => classes.get(name).has(field));
     const proveTargetPath = (source, path, structural) => {
-      if (source.copied && !CARD_ROW.has(path) && path.startsWith(source.prefix)) {
+      if (source.copied && !CARD_ROW.has(path) && !CARD_FIELDS.has(path) && path.startsWith(source.prefix)) {
         // A target reference starts at its first attribute. Driver paths, in
         // contrast, are materialized as complete keys and cannot be traversed.
         const head = path.split('.', 1)[0];
@@ -487,6 +494,11 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (step.filterJoin !== undefined && !joins.includes(step.filterJoin)) unsupported('invalid_filter', 'filterJoin');
       const keys = rows ? ROW_FILTER_KEYS : anchor ? [...FILTER_KEYS, ...PREVIOUS_FIELD_KEYS] : FILTER_KEYS;
       for (const filter of step[key]) {
+        if (rows && filter?.matchCondition === true) {
+          deferUnsupported('unknown_setting', 'matchCondition');
+          await resolveColumn(source, filter.column || filter.field, true);
+          continue;
+        }
         only(filter, keys);
         const op = rows ? normalizeFilterRowsOperator(filter) : filter.op === undefined ? 'equals' : filter.op;
         if (rows ? !op : !SELECT_OPERATORS.has(op)) {
@@ -611,7 +623,11 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     });
     const copyDriverColumns = (source, driver, step) => {
       const prefix = step.sourcePrefix === undefined ? 'Source_' : step.sourcePrefix;
-      if (!fieldName(prefix)) unsupported('invalid_prefix', 'sourcePrefix');
+      if (!fieldName(prefix)) {
+        deferUnsupported('invalid_prefix', 'sourcePrefix');
+        // A literal prefix such as "Source." still identifies exact copies.
+        if (typeof prefix !== 'string' || !prefix) return;
+      }
       if (!driver || step.includeSource === false) return;
       const copied = new Map();
       const ambiguous = new Set();
@@ -623,6 +639,7 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
           // prefixedRowKeys reads identity keys even outside the projection.
           if (/(?:Class|Id|[._](?:class|id|Type|_type))$/.test(column)) fail('field_path_unconfirmed');
           ambiguous.add(column);
+          pendingAmbiguity = true;
         }
         copied.set(column, key);
         if (copied.size > MAX_PROOF_COLUMNS) unsupported('column_limit', 'sourcePrefix');
@@ -736,7 +753,8 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
         await proveFilters(step, source, anchor);
         await addProjections(step, output, source, ['columns', 'cardColumns', 'outputColumns']);
       } else if (step.type === 'filterRows') {
-        only(step, [...BASIC_STEP, 'from', 'filters', 'where', 'filterJoin']);
+        only(step, [...BASIC_STEP, 'from', 'filters', 'where', 'filterJoin', 'ruleJoin']);
+        if (Object.hasOwn(step, 'ruleJoin')) deferUnsupported('unknown_setting', 'ruleJoin');
         source = aliases.get(step.from);
         if (!source) unsupported('missing_source', 'from');
         await proveFilters(step, source);
@@ -1097,6 +1115,11 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
       if (!bindings.length) fail('diagram_access_unconfirmed');
       evidence.push(['diagram', diagram.id, imported.sourceHash, bindings]);
     }
+    pendingAmbiguity = false;
+    if (deferredIssue) {
+      stepIndex = deferredIssue.stepIndex;
+      unsupported(deferredIssue.issue, deferredIssue.setting);
+    }
     // Defer probes until the plan has proved all other grants and endpoint branches.
     if (!accessIssue) {
       for (const domain of domainsNeedingRead) {
@@ -1133,6 +1156,10 @@ export async function prepareReportClassAccess({ spec, params = {}, request, mod
     if (error?.reportLimits || ['report_execution_limit', 'table_result_incomplete', 'draft_preview_timeout',
       'execution_cancelled'].includes(error?.code)) throw error;
     const failure = error?.classProof || { ok: false, reason: 'metadata_unconfirmed', denied: false };
+    // An interrupted proof cannot establish that a collision is unused.
+    if (pendingAmbiguity && !deniedProjection && failure.reason === 'unsupported_plan') {
+      return { ok: false, reason: 'field_path_unconfirmed', denied: false };
+    }
     if (diagnostics && failure.reason === 'unsupported_plan') {
       const step = spec?.steps?.[stepIndex];
       diagnostics.planIssue = {
