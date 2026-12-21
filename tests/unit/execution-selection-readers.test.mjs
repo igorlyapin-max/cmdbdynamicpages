@@ -118,7 +118,7 @@ test('selection follows the server page cap and advances by the cards received, 
     assert.deepEqual(result.rows.map(({ _id }) => _id), cards(Math.min(5, count)).map(({ _id }) => _id));
     assert.equal(result.truncated, count > 5);
     assert.deepEqual(f.requests.slice(1).map(({ start }) => start),
-      count === 3 ? [0, 2] : count === 6 ? [0, 2, 4, 5] : [0, 2, 4]);
+      count === 3 ? [0, 2, 3] : count === 6 ? [0, 2, 4, 5] : [0, 2, 4]);
     assert.deepEqual(f.evidence.map(({ reason }) => reason), count > 5 ? ['limit_exceeded'] : []);
   }
 });
@@ -138,19 +138,23 @@ test('selection rejects inconsistent page metadata, including an empty lookahead
 });
 
 test('strict selection rejects a short count conflict and prioritizes a consistent total above the scan cap', async () => {
-  for (const [meta, reason, total] of [
+  for (const [meta, reason, total, continuation = false] of [
     [{ count: 2 }, 'completeness_unconfirmed', undefined],
     [{ count: 9, total: 1 }, undefined, 1],
-    [{ count: 0 }, undefined, null],
-    [{ total: 2 }, 'completeness_unconfirmed', 2],
+    [{ count: 0 }, undefined, null, true],
+    [{ total: 2 }, 'completeness_unconfirmed', 2, true],
     [{ total: 0 }, 'completeness_unconfirmed', undefined],
     [{ total: 'invalid' }, 'completeness_unconfirmed', undefined],
-    [{ count: 2, total: 3 }, 'limit_exceeded', 3]
+    [{ count: 2, total: 3 }, 'limit_exceeded', 3, true]
   ]) {
-    const f = fixture((path) => path === classesPath ? page([classItem('Asset')], { total: 1 }) : page(cards(1), meta));
+    const f = fixture((path, start) => {
+      if (path === classesPath) return page([classItem('Asset')], { total: 1 });
+      if (start) return page(total === 3 ? cards(1, start) : [], { total });
+      return page(cards(1), meta);
+    });
     assert.equal((await f.run()).truncated, Boolean(reason));
-    assert.equal(f.requests.length, 2);
-    assert.deepEqual(f.evidence.map((item) => [item.reason, item.observed, item.total]), reason ? [[reason, 1, total]] : []);
+    assert.deepEqual(f.requests.slice(1).map(({ start }) => start), continuation ? [0, 1] : [0]);
+    assert.deepEqual(f.evidence.map((item) => [item.reason, item.observed, item.total]), reason ? [[reason, total === 3 ? 2 : 1, total]] : []);
   }
 });
 
@@ -178,7 +182,7 @@ test('strict selection does not probe without a REST slot, or accept a repeated 
   }
 });
 
-test('ordinary selection probes a full count-only page within budget and never returns the extra card', async () => {
+test('ordinary selection probes count-only pages within budget and never returns the extra card', async () => {
   for (const count of [1, 2, 3]) for (const confirmed of [false, true]) {
     const f = fixture((path, start, limit) => {
       if (path === classesPath) return page([classItem('Asset')], { total: 1 });
@@ -189,7 +193,7 @@ test('ordinary selection probes a full count-only page within budget and never r
     assert.equal(result.rows.length, Math.min(2, count));
     assert.equal(result.truncated, count > 2);
     assert.deepEqual(f.requests.slice(1).map(({ start, limit }) => [start, limit]),
-      confirmed || count < 2 ? [[0, 2]] : [[0, 2], [2, 1]]);
+      confirmed ? [[0, 2]] : [[0, 2], [Math.min(count, 2), 1]]);
     assert.deepEqual(f.evidence.map(({ reason }) => reason), count > 2 ? ['limit_exceeded'] : []);
   }
   const capped = fixture((path) => path === classesPath ? page([classItem('Asset')], { total: 1 })

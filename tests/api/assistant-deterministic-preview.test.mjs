@@ -9519,7 +9519,10 @@ test('snapshot reader resolves relation targets past a partial catalog without s
     limitName: 'maxRelationsPerCard', reason: 'completeness_unconfirmed', effectiveLimit: 2, observed: 2, unit: 'relations'
   });
   const relationRequests = mock.requests.filter(({ pathname }) => pathname.endsWith('/ARM/cards/501/relations'));
-  assert.deepEqual(relationRequests.map(({ search }) => new URLSearchParams(search).get('limit')), ['2', '2']);
+  assert.deepEqual(relationRequests.map(({ search }) => {
+    const query = new URLSearchParams(search);
+    return [query.get('limit'), query.get('start')];
+  }), [['2', null], ['2', null], ['1', '2']]);
 
   detailStatus = 403;
   const start = mock.requests.length;
@@ -12626,7 +12629,7 @@ async function startMockCmdbuild(t, options = {}) {
       return;
     }
     if (requestUrl.pathname === '/cmdbuild/services/rest/v3/classes/routerG/cards') {
-      sendJson(res, 200, { data: paginate(requestUrl, routerCards) });
+      sendJson(res, 200, { data: paginate(requestUrl, routerCards), meta: { total: routerCards.length } });
       return;
     }
     if (requestUrl.pathname === '/cmdbuild/services/rest/v3/classes/ARM/cards') {
@@ -12638,7 +12641,8 @@ async function startMockCmdbuild(t, options = {}) {
     const relationsMatch = requestUrl.pathname.match(/^\/cmdbuild\/services\/rest\/v3\/classes\/([^/]+)\/cards\/([^/]+)\/relations$/);
     if (relationsMatch) {
       const key = `${decodeURIComponent(relationsMatch[1])}:${decodeURIComponent(relationsMatch[2])}`;
-      sendJson(res, 200, { data: relationsByCard[key] || [] });
+      const rows = relationsByCard[key] || [];
+      sendJson(res, 200, { data: paginate(requestUrl, rows), meta: { total: rows.length } });
       return;
     }
     const classCardMatch = requestUrl.pathname.match(/^\/cmdbuild\/services\/rest\/v3\/classes\/([^/]+)\/cards\/([^/]+)$/);
@@ -12654,7 +12658,7 @@ async function startMockCmdbuild(t, options = {}) {
     if (genericCardsMatch) {
       const className = decodeURIComponent(genericCardsMatch[1]);
       if (cardsByClass[className]) {
-        sendJson(res, 200, { data: paginate(requestUrl, cardsByClass[className]) });
+        sendJson(res, 200, { data: paginate(requestUrl, cardsByClass[className]), meta: { total: cardsByClass[className].length } });
         return;
       }
     }
@@ -13285,7 +13289,7 @@ async function edgeAggregationApiFixture(t, aggregation = { enabled: true, group
   const code = 'EdgeAggregation';
   const columns = ['Source', 'Target', 'Category', 'Value'];
   const cards = Array.from({ length: 100 }, (_, index) => ({
-    _id: index + 1, Code: `connection-${index + 1}`, Source: 'a', Target: 'b',
+    _id: index + 1, Code: `connection-${index + 1}`, Source: '301', Target: '302',
     Category: index % 2 ? 'B' : 'A', Value: index + 1, PrivatePayload: 'not-selected'
   }));
   const currentSpec = apiObjectFlowSpec([
@@ -13298,8 +13302,8 @@ async function edgeAggregationApiFixture(t, aggregation = { enabled: true, group
     classes: ['SourceObject', 'TargetObject', 'Connection', 'Cst_QueryToolConfig', 'Cst_QueryTemplate'].map((name, index) => ({ _id: index + 1, name, active: true })),
     attributesByClass: { Connection: columns.map((name) => ({ name, type: name === 'Value' ? 'integer' : 'string', active: true, _can_read: true })) },
     cardsByClass: {
-      SourceObject: [{ _id: 'a', Code: 'a', Description: 'Source object' }],
-      TargetObject: [{ _id: 'b', Code: 'b', Description: 'Target object' }], Connection: cards
+      SourceObject: [{ _id: 301, Code: 'a', Description: 'Source object' }],
+      TargetObject: [{ _id: 302, Code: 'b', Description: 'Target object' }], Connection: cards
     }
   });
   const port = await freePort();
@@ -13674,9 +13678,9 @@ test('runtime relation cache isolates users and access contexts and expires desp
       relationReads.push(token);
       if (denyAlice && token === 'relation-alice-renewed') return { statusCode: 403, body: { message: 'Relations denied' } };
       return { statusCode: 200, body: { data: [{
-        domain: 'AssetLocation', _sourceType: 'ARM', _sourceId: 501,
+        _id: 85, domain: 'AssetLocation', _sourceType: 'ARM', _sourceId: 501,
         _destinationType: 'Location', _destinationId: 9, _destinationCode: token
-      }] } };
+      }], meta: { total: 1 } } };
     }
   });
   const endpoint = `${fixture.origin}/cmdbuild/custom-api/templates/${code}/run?json=true`;

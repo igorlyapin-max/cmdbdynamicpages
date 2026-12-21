@@ -35,6 +35,9 @@ jobs:
           "$RUNNER_TEMP/cmdb-aa-venv/bin/pip" install -r scripts/requirements-aa.txt
           echo "$RUNNER_TEMP/cmdb-aa-venv/bin" >> "$GITHUB_PATH"
 
+      - name: Verify nginx routes and timeout inheritance offline
+        run: node --test tests/api/nginx-routes.mjs
+
       - name: Run CI gate
         run: npm run ci
 

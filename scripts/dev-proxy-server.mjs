@@ -12306,6 +12306,7 @@ function dynamicPagesClientScript() {
       pageCache_hit: 'Loaded from cache',
       pageCache_built: 'The result was generated again and saved to the cache',
       pageCache_view: 'From the prepared table',
+      pageCachePreparation: 'When preparing the table',
       pageCache_disabled: 'Caching disabled',
       pageCache_access: 'Shared cache scope not confirmed',
       pageCache_active_tenant_unconfirmed: 'The active tenant could not be verified',
@@ -12370,6 +12371,26 @@ function dynamicPagesClientScript() {
       sourceCacheKindBypass: 'cache bypassed',
       sourceCacheKindNotRead: 'not read',
       sourceCacheResultHit: 'Cards and relations were not read again',
+      sourceCachePreparation: 'Sources used to prepare the table',
+      sourceIssue_total_missing: 'CMDBuild did not return the total count',
+      sourceIssue_page_conflict: 'The source pages contain inconsistent data',
+      sourceIssue_duplicate_id: 'The source returned a duplicate ID',
+      sourceIssue_invalid_card: 'CMDBuild returned an invalid card',
+      sourceIssue_invalid_relation: 'CMDBuild returned an invalid relation',
+      sourceIssue_limit_exceeded: 'The source read limit was exceeded',
+      sourceIssue_verification_budget: 'Not enough REST calls left to verify the source',
+      sourceIssue_source_changed: 'The source data changed during verification',
+      sourceIssue_probe_failed: 'The source check failed',
+      sourceIssue_relation_denied: 'Access to relations was denied',
+      sourceRequiredCalls: 'REST calls required',
+      sourceRemainingCalls: 'REST calls remaining',
+      sourceRequested: 'Requested',
+      sourceReceived: 'Received',
+      sourceTotal: 'Total',
+      sourceTotalUnknown: 'unknown',
+      sourceMatched: 'Matched',
+      sourcePages: 'Pages',
+      sourceProbes: 'Checks',
       sourceCacheMiss: 'Source data saved to cache',
       sourceCacheMixed: 'Some source data was reused, the rest was read again',
       sourceCacheEviction: 'Cache space was freed automatically',
@@ -14326,6 +14347,7 @@ function dynamicPagesClientScript() {
       pageCache_hit: 'Загружено из кэша',
       pageCache_built: 'Результат сформирован заново и сохранён в кэше',
       pageCache_view: 'Из подготовленной таблицы',
+      pageCachePreparation: 'При подготовке таблицы',
       pageCache_disabled: 'Кэширование отключено',
       pageCache_access: 'Не подтверждены условия общего доступа к кэшу',
       pageCache_active_tenant_unconfirmed: 'Не удалось подтвердить текущую организацию',
@@ -14390,6 +14412,26 @@ function dynamicPagesClientScript() {
       sourceCacheKindBypass: 'без кэша',
       sourceCacheKindNotRead: 'не читались',
       sourceCacheResultHit: 'Карточки и связи повторно не читались',
+      sourceCachePreparation: 'Источники при подготовке таблицы',
+      sourceIssue_total_missing: 'CMDBuild не передал общее количество записей',
+      sourceIssue_page_conflict: 'Данные на страницах источника противоречат друг другу',
+      sourceIssue_duplicate_id: 'Источник вернул повторяющийся идентификатор',
+      sourceIssue_invalid_card: 'CMDBuild вернул некорректную карточку',
+      sourceIssue_invalid_relation: 'CMDBuild вернул некорректную связь',
+      sourceIssue_limit_exceeded: 'Превышен лимит чтения источника',
+      sourceIssue_verification_budget: 'Для проверки источника не хватает доступных REST-запросов',
+      sourceIssue_source_changed: 'Данные источника изменились во время проверки',
+      sourceIssue_probe_failed: 'Не удалось проверить источник',
+      sourceIssue_relation_denied: 'Нет доступа к связям',
+      sourceRequiredCalls: 'Требуется REST-запросов',
+      sourceRemainingCalls: 'Осталось REST-запросов',
+      sourceRequested: 'Запрошено',
+      sourceReceived: 'Получено',
+      sourceTotal: 'Всего',
+      sourceTotalUnknown: 'неизвестно',
+      sourceMatched: 'Совпадений',
+      sourcePages: 'Страниц',
+      sourceProbes: 'Проверок',
       sourceCacheMiss: 'Исходные данные сохранены в кэш',
       sourceCacheMixed: 'Часть исходных данных получена из кэша, часть прочитана заново',
       sourceCacheEviction: 'Место в кэше освобождено автоматически',
@@ -30991,40 +31033,74 @@ function dynamicPagesClientScript() {
     return '';
   }
 
+  function runtimeCacheIdentifier(value, field) {
+    if (typeof value !== 'string' || value.length > 128 || value.startsWith('__') ||
+        value === 'prototype' || Object.hasOwn(Object.prototype, value)) return '';
+    var pattern = field ? /^[\\p{L}_][\\p{L}\\p{N}_]*$/u : /^[A-Za-z][A-Za-z0-9_]*$/;
+    return pattern.test(value) ? value : '';
+  }
+
+  function runtimeCacheStepLabel(issue) {
+    var step = typeof issue.stepLabel === 'string' ? issue.stepLabel.trim() : '';
+    return step === issue.stepAlias || step.length > 128 || /[<>\\x00-\\x1f\\x7f]/.test(step) ? '' : step;
+  }
+
+  function runtimeSourceDetailText(detail) {
+    if (typeof detail?.issue !== 'string') return '';
+    var key = detail.issue === 'incomplete_source' ? 'pageCache_incomplete_source' : 'sourceIssue_' + detail.issue;
+    if (!Object.hasOwn(I18N.en, key)) return '';
+    var step = runtimeCacheStepLabel(detail);
+    var className = runtimeCacheIdentifier(detail.className);
+    var domain = runtimeCacheIdentifier(detail.domain);
+    var parts = [t(key), step && t('traceStep') + ': ' + step, className && t('class') + ': ' + className,
+      domain && t('domain') + ': ' + domain];
+    if (['direct', 'inverse', 'source', 'destination', 'both'].includes(detail.direction)) {
+      parts.push(t('relationDirection') + ': ' + detail.direction);
+    }
+    function count(label, value) {
+      if (Number.isSafeInteger(value) && value >= 0) parts.push(t(label) + ': ' + value.toLocaleString(state.language));
+    }
+    if (detail.issue === 'verification_budget') {
+      count('sourceRequiredCalls', detail.requiredCalls);
+      count('sourceRemainingCalls', detail.remainingCalls);
+    }
+    count('sourceRequested', detail.requested);
+    count('sourceReceived', detail.received);
+    if (detail.total === null) parts.push(t('sourceTotal') + ': ' + t('sourceTotalUnknown'));
+    else count('sourceTotal', detail.total);
+    count('sourceMatched', detail.matched);
+    count('sourcePages', detail.pages);
+    count('sourceProbes', detail.probes);
+    return parts.filter(Boolean).join('. ');
+  }
+
   function runtimeCacheAccessIssueText(issue, configuredMode) {
     if (!['class', 'attribute', 'domain', 'plan'].includes(issue?.kind) || typeof issue.issue !== 'string') return '';
     var mode = runtimeCacheModeLabel(issue.mode);
     if (!mode && (issue.kind !== 'domain' || Object.hasOwn(issue, 'mode'))) return '';
     var key = (issue.kind === 'plan' ? 'runtimePlanIssue_' : 'runtimeCacheIssue_') + issue.issue;
     if (!Object.hasOwn(I18N.en, key)) return '';
-    function identifier(value, field) {
-      if (typeof value !== 'string' || value.length > 128 || value.startsWith('__') ||
-          value === 'prototype' || Object.hasOwn(Object.prototype, value)) return '';
-      var pattern = field ? /^[\\p{L}_][\\p{L}\\p{N}_]*$/u : /^[A-Za-z][A-Za-z0-9_]*$/;
-      return pattern.test(value) ? value : '';
-    }
-    var step = typeof issue.stepLabel === 'string' ? issue.stepLabel.trim() : '';
-    if (step === issue.stepAlias || step.length > 128 || /[<>\\x00-\\x1f\\x7f]/.test(step)) step = '';
+    var step = runtimeCacheStepLabel(issue);
     if (issue.kind === 'plan') {
       var index = Number.isSafeInteger(issue.stepIndex) && issue.stepIndex >= 0 ? String(issue.stepIndex + 1) : '';
       var title = step || (index ? t('traceStep') + ' ' + index : '');
-      var domain = identifier(issue.domain);
-      var setting = identifier(issue.setting);
+      var domain = runtimeCacheIdentifier(issue.domain);
+      var setting = runtimeCacheIdentifier(issue.setting);
       return [issue.stepType === 'expandRelations' && t('runtimePlanRelations'), title, t(key),
         domain && t('domain') + ': ' + domain, setting && t('runtimePlanSetting') + ': ' + setting].filter(Boolean).join('. ');
     }
-    var name = identifier(issue.kind === 'domain' ? issue.domain : issue.className);
+    var name = runtimeCacheIdentifier(issue.kind === 'domain' ? issue.domain : issue.className);
     if (issue.kind === 'attribute') {
-      var field = identifier(issue.field, true);
+      var field = runtimeCacheIdentifier(issue.field, true);
       name = field ? [name, field].filter(Boolean).join('.') : name && '(' + t('class') + ': ' + name + ')';
     }
     var target = [t(issue.kind), name].filter(Boolean).join(' ');
     var details = [target + ': ' + t(key)];
     if (issue.issue.startsWith('domain_')) {
       if (issue.kind !== 'domain') return '';
-      var source = identifier(issue.sourceClass);
-      var destination = identifier(issue.targetClass);
-      var affected = identifier(issue.className);
+      var source = runtimeCacheIdentifier(issue.sourceClass);
+      var destination = runtimeCacheIdentifier(issue.targetClass);
+      var affected = runtimeCacheIdentifier(issue.className);
       if (affected) details.push(t('class') + ': ' + affected);
       if (source) details.push(t('relationSourceClass') + ': ' + source);
       if (destination) details.push(t('relationTargetClass') + ': ' + destination);
@@ -31062,6 +31138,7 @@ function dynamicPagesClientScript() {
   function runtimeCacheResultReason(info, status, configuredMode) {
     var reason = info.reason;
     if (status === 'bypass') {
+      if (reason === 'incomplete_source') return runtimeSourceDetailText(info.sourceDetail) || t('pageCache_incomplete_source');
       if (reason === 'domain_endpoints_unconfirmed' || reason === 'unsupported_plan') return runtimeDomainIssueText(info, configuredMode);
       if (reason === 'metadata_permission_unconfirmed' || (!reason && info.accessIssue)) {
         return runtimeCacheAccessIssueText(info.accessIssue, configuredMode) || t('pageCache_metadata_permission_unconfirmed');
@@ -31089,9 +31166,14 @@ function dynamicPagesClientScript() {
   }
 
   function runtimeSourceCacheText(info, status) {
-    if (info.status === 'view') return '';
-    if (status === 'hit') return info.sourceStatus === 'not_read' ? t('sourceCacheResultHit') : '';
-    if (!info.sourceStatus || info.sourceStatus === 'not_read') return '';
+    var view = info.status === 'view';
+    var reason = info.sourceReason;
+    var quota = ['capacity_entries', 'capacity_bytes', 'entry_too_large'].includes(reason);
+    if (!view && status === 'hit' && !quota) return info.sourceStatus === 'not_read' ? t('sourceCacheResultHit') : '';
+    var resultExplainsSource = status === 'bypass' && info.reason === 'incomplete_source';
+    var detail = resultExplainsSource ? '' : runtimeSourceDetailText(info.sourceDetail);
+    if (!view && !info.sourceStatusByKind && !detail && (!info.sourceStatus || info.sourceStatus === 'not_read') &&
+        !(quota && ['built', 'miss', 'hit'].includes(status))) return '';
     var parts = [];
     var labels = { hit: 'sourceCacheKindHit', miss: 'sourceCacheKindMiss', mixed: 'sourceCacheKindMixed',
       bypass: 'sourceCacheKindBypass', not_read: 'sourceCacheKindNotRead' };
@@ -31101,21 +31183,24 @@ function dynamicPagesClientScript() {
     }
     addSource('cards', 'sourceCacheCards');
     addSource('relations', 'sourceCacheRelations');
-    var reason = info.sourceReason;
-    if (reason && reason === info.reason) return parts.join('. ');
+    // A view reports the current read separately from the original source decisions.
+    if (status === 'bypass' && reason === info.reason) reason = '';
     if (['capacity_entries', 'capacity_bytes', 'entry_too_large', 'version_capacity', 'source_reference_limit'].includes(reason)) {
       var description = reason === 'capacity_entries' || reason === 'capacity_bytes'
-        ? t('sourceCacheNoSpace') : t(cacheEvidenceKey(reason));
+        ? t(cacheEvidenceKey(reason)) + '. ' + t('sourceCacheNoSpace') : t(cacheEvidenceKey(reason));
       parts.push(t('sourceCacheRefused') + ': ' + description + '. ' +
         runtimeCacheLimitText(info.sourceLimit, reason === 'capacity_bytes' || reason === 'entry_too_large'));
     } else if (reason === 'redis_unavailable') {
       parts.push(t('sourceCacheRefused') + ': ' + t('pageCache_redis_unavailable'));
-    } else if (!parts.length) {
+    } else if (!detail && (reason === 'incomplete_source' || view && !resultExplainsSource && info.reason === 'incomplete_source')) {
+      parts.push(t('pageCache_incomplete_source'));
+    } else if (!parts.length && !detail) {
       var label = { hit: 'sourceCacheHit', miss: 'sourceCacheMiss', mixed: 'sourceCacheMixed' }[info.sourceStatus];
       if (typeof label === 'string') parts.push(t(label));
     }
+    if (detail) parts.push(detail);
     if (parts.length && info.sourcesEvicted > 0) parts.push(t('sourceCacheEviction'));
-    return parts.join('. ');
+    return (parts.length && (view || status === 'hit') ? t('sourceCachePreparation') + ': ' : '') + parts.join('. ');
   }
 
   function runtimeCacheDependencies(info, status) {
@@ -31136,7 +31221,11 @@ function dynamicPagesClientScript() {
     var expires = tableCache?.expiresAt || info.expiresAt;
     var validDates = stored && Date.parse(expires || '') > Date.parse(created || '');
     var label = runtimeCacheStatusLabel(status);
-    if (view) label = t('pageCache_view') + (status === 'bypass' || status === 'disabled' ? '. ' + label : '');
+    if (view) {
+      var prepared = status === 'view' ? '' : label;
+      label = t('pageCache_view') + '. ' + t('sourceCacheResultHit') +
+        (prepared ? '. ' + t('pageCachePreparation') + ': ' + prepared : '');
+    }
     return {
       label: label,
       scope: status === 'bypass' || status === 'disabled' || view && !stored ? '' : runtimeCacheScopeLabel(info),
@@ -47398,10 +47487,10 @@ function runtimeUserCacheScope(sessionData, permissionSensitive = false) {
 }
 
 const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
-const REPORT_SOURCE_CACHE_PROOF = 2;
+const REPORT_SOURCE_CACHE_PROOF = 3;
 const REPORT_CLASS_ACCESS_CACHE = (process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE ?? '1') === '1';
 const REPORT_CLASS_ACCESS_POLICY = 6;
-const REPORT_RUNTIME_RESULT_VERSION = 13;
+const REPORT_RUNTIME_RESULT_VERSION = 14;
 
 function reportCacheTenantConfirmed(sessionData) {
   const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
@@ -47518,7 +47607,7 @@ export function createVerifiedSourceCache(authToken, root, template, sessionData
   // Never bind an attested source to the role, report, result parameters or the consuming report's TTL.
   const owner = privateUser ? [sha256Hex(authToken), runtimeUserCacheScope(sessionData), sessionData?.rolePrivileges || {}, session?.multigroup]
     : perUser ? [session?.userId, session?.username] : null;
-  const scope = hashJson(['verified-source-v3', root, reportClassAccessContext(sessionData), owner, templateEpoch]);
+  const scope = hashJson(['verified-source-v5', root, reportClassAccessContext(sessionData), owner, templateEpoch]);
   const refs = new Map();
   return {
     scope, ttlMs, expiresAt: Infinity, namespace: VERIFIED_SOURCE_NAMESPACE, refs, reads: new Set(), limits: currentCacheLimits(),
@@ -47582,6 +47671,23 @@ async function readVerifiedSource(request, state, identity, projection, load, ac
   const result = await readSharedReportSource(state, key, key, load, accept, affected ? refresh.versions : null);
   request.assertAccess?.();
   assertExecutionDeadline(deadlineAt, DRAFT_PREVIEW_TIMEOUT_MS);
+  if (result.cache.reason === 'incomplete_source' && !state.sourceDetail) {
+    const detail = result.sourceDetail || { issue: identity[0] === 'card' ? 'invalid_card' : 'incomplete_source' };
+    const context = request.safeAccessIssue?.({
+      kind: 'domain', className: detail.className || (identity[0] !== LOOKUP_SOURCE ? identity[1] : undefined), domain: detail.domain,
+      stepAlias: request.activeStep?.()?.alias, direction: detail.direction
+    });
+    state.sourceDetail = {
+      issue: detail.issue, ...assistantTraceCounts(detail, SOURCE_DETAIL_COUNTERS),
+      ...(detail.total === null ? { total: null } : {}),
+      ...(context?.className && { className: context.className }),
+      ...(context?.domain && { domain: context.domain }),
+      ...(context?.direction && { direction: context.direction }),
+      ...(context?.stepLabel && { stepLabel: context.stepLabel })
+    };
+    const decisions = requestContext.getStore()?.cacheDecisions;
+    if (decisions) decisions.sourceDetail ??= state.sourceDetail;
+  }
   recordPageSourceRead(state, result.cache, identity[0]);
   return result;
 }
@@ -47795,11 +47901,11 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept, 
     if (!state.verified && startedAt < shared.refreshAfter) {
       throw changedSharedReportSource();
     }
-    const { value, savedRestCalls, reason, readStamp } = await load(true, { startedAt, readOrder });
+    const { value, savedRestCalls, reason, readStamp, sourceDetail } = await load(true, { startedAt, readOrder });
     // A second domain projection of the same raw GET must not appear newer
     // than a concurrent refresh, nor restart the freshness interval.
     if (readStamp) ({ startedAt, readOrder } = readStamp);
-    if (reason || !accept(value)) return bypass(value, reason || 'incomplete_source');
+    if (reason || !accept(value)) return { ...bypass(value, reason || 'incomplete_source'), sourceDetail };
     if (state.verified && startedAt + state.ttlMs <= Date.now()) return bypass(value, 'expired');
     if (bypassed()) return bypass(value, 'shared_source_bypassed');
     const version = crypto.randomUUID();
@@ -47837,7 +47943,7 @@ async function readSharedReportSource(state, identity, sourceKey, load, accept, 
       countCacheDecision('sourceWriteFailures');
       if (['version_capacity', 'expired', 'policy_changed'].includes(stored)) state.bypassReason = stored;
       // L1 can decline the body but still fence this value for the whole lifetime of L2.
-      if (['entry_too_large', 'capacity_entries', 'capacity_bytes'].includes(stored)) {
+      if (SOURCE_BODY_REFUSALS.has(stored)) {
         const pinned = { ...entry, retainUntil };
         const result = acceptSharedReportSource(state, identity, key, pinned, 'bypass');
         result.cache.reason = stored;
@@ -65060,7 +65166,7 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
   const access = { shapeHash: proof.shapeHash, partial: proof.partial, params, ...fence };
   const keyParts = !bypass && generation && runtimeCacheKeyParts(root, { ...template, spec: scope }, params, session,
     options, normalizeRuntimeCacheConfig(runtimeConfig), cacheConfig, null, { visibilityHash: proof.shapeHash }, {
-      part, generation, templateEpoch: viewer.templateEpoch, classAccess: reportClassAccessContext(session),
+      part, sourceContract: 5, generation, templateEpoch: viewer.templateEpoch, classAccess: reportClassAccessContext(session),
       ...(cacheConfig.scopeMode === 'privateUser' ? { session: sha256Hex(authToken) } : {}),
       templateId: template.id, templateSpecHash: template.specHash, maxPagedRows: options.maxPagedRows,
       ...(part[0] === 'shell' || part[0] === 'report' || part[0] === 'diagram' ? d2CacheContext() : {})
@@ -65159,7 +65265,7 @@ async function executeVerifiedResult(authToken, scope, params, options, viewer, 
       (viewer.bypassResult || unconfirmed ? 'access' : !key || sources?.skipResultCache ? 'unavailable' : 'incomplete');
     let stored = false;
     const measurement = { bytes: entry.bytes };
-    if (!lookupReason && sources?.skipResultCache && sources.bypassReason) cacheReason = sources.bypassReason;
+    if (!lookupReason && sources?.skipResultCache && sources.resultBlockReason) cacheReason = sources.resultBlockReason;
     if (key && !reportResultState.skipResultCache && complete(value) && expiresAt > Date.now()) {
       stored = await wait(storeMeasuredResult(storage, entry, indexId, fenceKey, generation, lease, measurement));
       cacheReason = measurement.failure;
@@ -65201,13 +65307,13 @@ function pageCacheMetadata(outcome) {
 // A viewId can serve more pages even when the result could not be cached.
 // Retain the write decision, never a previous reader's permission checks.
 function preparedPageEvidence(outcome) {
-  const metadata = pageCacheMetadata(outcome);
+  const metadata = { ...pageCacheMetadata(outcome), ...sourcePreparationEvidence(outcome.sources) };
+  if (outcome.status === 'hit') return { ...metadata, resultStatus: 'hit' };
+  if (outcome.tableCache) return { ...metadata, resultStatus: 'built' };
   if (outcome.status !== 'bypass' || !outcome.cacheReason) return metadata;
   return { ...metadata, resultStatus: 'bypass', reason: outcome.cacheReason,
     ...(outcome.accessIssue?.kind === 'plan' ? { accessIssue: outcome.accessIssue } : {}),
-    ...(outcome.resultLimit ? { resultLimit: outcome.resultLimit } : {}),
-    ...(outcome.sources?.sourceLimit && ['version_capacity', 'source_reference_limit'].includes(outcome.cacheReason)
-      ? { sourceLimit: outcome.sources.sourceLimit } : {}) };
+    ...(outcome.resultLimit ? { resultLimit: outcome.resultLimit } : {}) };
 }
 
 // Never persist the previous reader's checks in pageEvidence.
@@ -65217,11 +65323,22 @@ function lookupCheckEvidence() {
   return { lookupChecks: checks.size, lookupConfirmed: [...checks.values()].filter((value) => value === 'allowed').length };
 }
 
+function sourcePreparationEvidence(sources) {
+  if (!sources) return {};
+  const reason = sources.unavailable ? 'redis_unavailable' : sources.bypassReason;
+  return {
+    ...(reason && { sourceReason: reason }),
+    ...(sources.sourceDetail && { sourceDetail: sources.sourceDetail }),
+    ...(sources.sourceStatusByKind && { sourceStatusByKind: { ...sources.sourceStatusByKind } }),
+    ...(sources.sourceLimit && { sourceLimit: sources.sourceLimit })
+  };
+}
+
 export function pageCacheEvidence(outcome, viewer, sources) {
   sources = outcome.sources || sources;
   const metadata = { ...pageCacheMetadata(outcome), ...lookupCheckEvidence(),
     ...(outcome.resultLimit ? { resultLimit: outcome.resultLimit } : {}),
-    ...(sources?.sourceLimit ? { sourceLimit: sources.sourceLimit } : {}),
+    ...(outcome.status !== 'hit' && sourcePreparationEvidence(sources)),
     ...(outcome.missReason ? { missReason: outcome.missReason } : {}) };
   if (outcome.status === 'hit') return { ...metadata, status: 'hit', sourceStatus: 'not_read' };
   const reason = outcome.cacheReason || (viewer.noCache || !viewer.cacheConfig.enabled ? 'disabled' : 'source_only');
@@ -65233,10 +65350,7 @@ export function pageCacheEvidence(outcome, viewer, sources) {
   if (sources?.reads.size) {
     if (sources.evictions) page.sourcesEvicted = sources.evictions;
     page.sourceStatus = sources.reads.size > 1 ? 'mixed' : [...sources.reads][0];
-    if (sources.sourceStatusByKind) page.sourceStatusByKind = { ...sources.sourceStatusByKind };
     if (Number.isFinite(sources.expiresAt)) page.sourceExpiresAt = new Date(sources.expiresAt).toISOString();
-    if (sources.unavailable) page.sourceReason = 'redis_unavailable';
-    else if (sources.bypassReason) page.sourceReason = sources.bypassReason;
   } else if (reason !== 'composed') {
     page.sourceStatus = 'bypass';
     page.sourceReason = reportClassAccessEnabled(viewer.cacheConfig) && !viewer.noCache ? 'result_only' :
@@ -65593,7 +65707,7 @@ function reportSavedResultLabels(spec) {
     for (const selection of Array.isArray(model.selections) ? model.selections : []) remember(selection?.alias, selection?.name);
     remember(model.output?.alias, model.output?.title);
   }
-  for (const step of spec.steps || []) remember(step.as, step.title || step.name);
+  for (const step of spec.steps || []) remember(step.as, step.title || step.name || step.label);
   for (const table of spec.result?.tables || []) remember(table.name, table.title || table.label);
   return labels;
 }
@@ -65890,6 +66004,12 @@ async function executeReportTableSource(authToken, spec, table, params, options,
   if (reportLimitContext.limits.length || snapshotExecutionIncomplete(result)) rendered.truncated = true;
   if (rendered.truncated && !reportLimitContext.limits.length) {
     recordReportLimit(reportLimitContext, { reason: 'completeness_unconfirmed', limitHit: false, truncated: true });
+  }
+  // A bounded prefix can be displayed with a warning. Inconsistent source
+  // pages cannot form an index, even one scoped to a single Viewer session.
+  if (reportLimitContext.limits.some(({ reason, limitName }) =>
+    reason === 'completeness_unconfirmed' && ['maxSelectionScanRows', 'maxRelationsPerCard'].includes(limitName))) {
+    throw incompleteReportTable(reportLimitContext);
   }
   return { rendered, records, evidence: reportLimitContext };
 }
@@ -72259,7 +72379,7 @@ function recordIncompleteRelationRead(request, response, items, limit, requested
   const total = page ? page.total : executionPageTotal(response);
   const confirmed = total !== null && total >= items.length;
   const exceeded = items.length > limit || confirmed && total > limit;
-  const incomplete = exceeded || page?.conflict ||
+  const incomplete = exceeded || response.relationIncomplete || page?.conflict ||
     (confirmed ? total > items.length : items.length >= (page ? Math.min(limit, requested) : requested));
   if (incomplete) request.recordReportLimit?.(reportLimitEvidence('maxRelationsPerCard', limit, items.length, 'relations', {
     source: 'runtime-settings', configKey: 'maxRelationsPerCardDefault', total: confirmed ? total : null,
@@ -72358,16 +72478,33 @@ function rememberReportDomainSamples(rows, className, id) {
   }
 }
 
+function confirmedRelationDomain(row) {
+  const domain = relationDomainName(row);
+  if (!domain || RELATION_DOMAIN_KEYS.some((key) => row?.[key] != null && row[key] !== '' &&
+      (typeof row[key] !== 'string' || row[key].trim().toLowerCase() !== domain.toLowerCase()))) return '';
+  return domain;
+}
+
+function unrelatedRelation(row, domain, id) {
+  const source = relationSourceEndpoint(row);
+  const target = relationDestinationEndpoint(row);
+  // An unrelated domain may omit its endpoints, but may not contradict the anchor.
+  return /^[\p{L}_][\p{L}\p{N}_]*$/u.test(domain) &&
+    (!source.id || !target.id || source.id === String(id) || target.id === String(id));
+}
+
 function verifiedRelationRows(rows, className, id, projection, checkRead = true, rules) {
   const ids = new Set();
   return rows.every((row) => {
+    const domain = confirmedRelationDomain(row);
+    if (!domain) return false;
+    const rule = rules?.get(domain.toLowerCase());
+    if (rules && !rule) return unrelatedRelation(row, domain, id);
+    const source = relationSourceEndpoint(row);
+    const target = relationDestinationEndpoint(row);
     const relationId = sourceFilterId(row?._id);
     if (!relationId || ids.has(relationId) || (checkRead && relationReadDenied(row))) return false;
     ids.add(relationId);
-    const domain = relationDomainName(row);
-    const source = relationSourceEndpoint(row);
-    const target = relationDestinationEndpoint(row);
-    const rule = rules?.get(domain.toLowerCase());
     const anchored = (endpoint) => sameRelationEndpoint(endpoint, className, id) || (rule && endpoint.id === String(id) &&
       domainAncestors(rule.catalog, className).has(domainClass(rule.catalog, endpoint.className)));
     return domain && source.className && target.className && sourceFilterId(source.id) && sourceFilterId(target.id) &&
@@ -72431,12 +72568,24 @@ function resolveExecutionRelation(request, row, rule, className, id, targets, di
     _direction: side === 'source' ? 'direct' : 'inverse' };
 }
 
-async function readExecutionRelations(request, className, id, readLimit, limit, domains, targets, direction, rules) {
+async function readExecutionRelations(request, className, id, readLimit, limit, domains, targets, direction, rules, siblingDomains) {
   const path = `/cmdbuild/services/rest/v3/classes/${encodeURIComponent(className)}/cards/${encodeURIComponent(id)}/relations?limit=${readLimit}`;
   const state = request.reportSourceCache;
   const access = executionRelationAccess(request);
   const projection = relationSourceAccess(access, className, domains);
   const domainFilter = new Set(rules.keys());
+  const requested = [...new Set(domains)].sort();
+  // Nested attribute paths on the same driver can share one filtered raw GET.
+  const combined = siblingDomains?.has(requested[0]) ? siblingDomains : null;
+  const loadPages = async (stamp, verified) => {
+    const read = (names) => readRelationCollection(request, path, names, id, readLimit, limit, stamp, verified);
+    if (combined?.size > requested.length) {
+      const group = await read([...combined].sort());
+      if (group.issue !== 'limit_exceeded') return group;
+      // A cap on the combined query is not evidence of a limit on this path.
+    }
+    return read(requested);
+  };
   let normalized = [];
   const prepare = async (response) => {
     if (!response.ok || !Array.isArray(response.json?.data)) return response;
@@ -72490,7 +72639,9 @@ async function readExecutionRelations(request, className, id, readLimit, limit, 
     return { ok: true, relationCount: rows.length, incomplete,
       rows: projection ? selected.map((row) => projectExecutionRelation(row, projection)) : selected };
   };
-  if (!state?.verified || !domains.length && !projection) return fromResponse(await prepare(await request(path)));
+  if (!state?.verified || !domains.length && !projection) {
+    return fromResponse(await prepare((await loadPages(null, false)).response));
+  }
   const maximum = Math.min(limit, REPORT_SOURCE_CACHE_MAX_ROWS);
   const identity = ['relations-v3', className, String(id), [...domainFilter].sort(), direction,
     projection ? null : [...targets].sort()];
@@ -72500,42 +72651,126 @@ async function readExecutionRelations(request, className, id, readLimit, limit, 
     entry.rows.every((row) => matches(row, true)) &&
     verifiedRelationRows(entry.rows, className, id, projection);
   const { value, cache } = await readVerifiedSource(request, state, identity, projection,
-    async (_verify, stamp) => {
-      const { response, readStamp } = await readVerifiedRelationPage(request, path, stamp);
+    async (verify, stamp) => {
+      const { response, readStamp, issue, pages, probes, total, requiredCalls, remainingCalls } = await loadPages(stamp, verify);
       direct = await prepare(response);
-      const page = selectionPageEvidence(direct, 0, readLimit, null);
-      const complete = direct.ok && direct.json?.success !== false && !page.conflict &&
-        page.total === page.rows.length && page.total <= maximum &&
-        verifiedRelationRows(page.rows, className, id, null, false, rules);
-      if (!complete) return { value: null, reason: 'incomplete_source' };
+      const raw = direct.json?.data;
       const subset = normalized.filter((row) => matches(row, true));
+      const matched = subset.filter((row) => matches(row)).length;
+      countCacheDecision('relationMatches', matched);
+      const sourceDetail = { className, domain: requested.length === 1 ? requested[0] : undefined,
+        direction, requested: limit, received: raw?.length, matched, total, pages, probes, requiredCalls, remainingCalls };
+      const incomplete = (issue) => ({ value: null, reason: 'incomplete_source', sourceDetail: { ...sourceDetail, issue } });
+      if (issue) return incomplete(issue);
+      if (total > maximum) return incomplete('limit_exceeded');
+      if (!verifiedRelationRows(raw, className, id, null, false, domains.length ? rules : undefined)) {
+        return incomplete('invalid_relation');
+      }
       // A denial on another step must not become a reusable negative result.
       if (subset.some(relationReadDenied)) {
         if (subset.some((row) => relationReadDenied(row) && matches(row))) throw sharedReportProjectionDenied();
-        return { value: null, reason: 'incomplete_source' };
+        return incomplete('relation_denied');
       }
       const rows = subset.map((row) => projectExecutionRelation(row, projection));
-      return { value: { rows, total: page.total }, savedRestCalls: 1, readStamp };
+      return { value: { rows, total }, savedRestCalls: pages, readStamp, sourceDetail: { ...sourceDetail, issue: 'invalid_relation' } };
     }, accepts);
   request.recordSharedRelationEvidence?.(cache);
   if (direct && !accepts(value)) return fromResponse(direct);
   return { ok: true, relationCount: value.total, rows: selectedRows(value.rows) };
 }
 
-async function readVerifiedRelationPage(request, path, readStamp) {
+async function readRelationCollection(request, path, domains, id, readLimit, limit, readStamp, verified) {
+  const filter = domains.length ? '&' + new URLSearchParams({ filter: JSON.stringify({
+    attribute: { simple: { attribute: '_type', operator: domains.length === 1 ? 'equal' : 'in', value: domains } }
+  }) }) : '';
+  const query = path + filter;
   const memo = request.sourceReadMemo ??= { responses: new Map(), bytes: 0 };
-  const key = 'verified-relations:' + path;
+  const key = (readStamp ? 'verified-relations:' : 'relations:') + query;
   const previous = memo.responses.get(key);
-  if (previous && previous.readStamp.readOrder > request.reportSourceCache.verified.refreshOrder) return previous;
-  const response = await request(path, { bypassSourceMemo: true, verifiedSourceRead: true });
-  if (readStamp && response.ok && response.json?.success !== false && Array.isArray(response.json?.data)) {
-    const bytes = Buffer.byteLength(key) + Buffer.byteLength(JSON.stringify(response.json));
-    if (memo.bytes + bytes <= 8 * 1024 * 1024) {
-      memo.responses.set(key, { response: { ok: true, statusCode: response.statusCode, json: response.json }, readStamp });
-      memo.bytes += bytes;
+  if (previous && (!readStamp || previous.readStamp.readOrder > request.reportSourceCache.verified.refreshOrder)) return previous;
+  const options = { bypassSourceMemo: true, verifiedSourceRead: verified };
+  const first = await request(query, options);
+  let page = selectionPageEvidence(first, 0, readLimit, null);
+  const rows = [...page.rows];
+  const ids = new Set();
+  const names = new Set(domains.map((domain) => domain.toLowerCase()));
+  const scan = [{ path: query, response: first }];
+  const anonymousPages = new Set();
+  let dataPages = 0;
+  let probes = 0;
+  let total = page.total;
+  const finish = async (issue) => {
+    const pages = scan.length;
+    countCacheDecision('relationPages', pages);
+    countCacheDecision('relationProbes', probes);
+    countCacheDecision('relationRows', rows.length);
+    // A stable total does not catch shifted offsets. Recheck the same unprojected
+    // pages before sharing them. A failed optional check is not a missing page.
+    const verification = !issue && dataPages > 1 && (verified || request.reportResultState || request.recordReportLimit)
+      ? await verifyReportSourcePages(request, scan) : null;
+    if (verification && request.reportResultState) request.reportResultState.skipResultCache = true;
+    const response = {
+      ...first, ...(pages > 1 ? { json: { success: true, data: rows, meta: { total } } } : {}),
+      relationIncomplete: Boolean(issue) || verification?.issue === 'source_changed'
+    };
+    const result = { response, readStamp, pages, probes, total, issue, ...verification };
+    // Reuse the whole scan, never the first page with a newer continuation.
+    if (!result.issue) {
+      const bytes = Buffer.byteLength(key) + Buffer.byteLength(JSON.stringify(response.json));
+      if (memo.bytes + bytes <= 8 * 1024 * 1024) {
+        memo.responses.set(key, { ...result, response: { ok: true, statusCode: response.statusCode, json: response.json } });
+        memo.bytes += bytes;
+      }
     }
+    return result;
+  };
+  while (true) {
+    if (page.conflict) return finish('page_conflict');
+    if (total > limit || rows.length > limit) return finish('limit_exceeded');
+    if (page.rows.length) dataPages++;
+    const previousIds = ids.size;
+    for (const row of page.rows) {
+      const key = sourceFilterId(row?._id);
+      if (key && ids.has(key)) return finish('duplicate_id');
+      if (key) ids.add(key);
+      else if (rows.length !== total || dataPages > 1) {
+        const domain = confirmedRelationDomain(row);
+        if (!names.size || names.has(domain.toLowerCase()) || !unrelatedRelation(row, domain, id)) return finish('invalid_relation');
+      }
+    }
+    // An ignored offset can otherwise repeat an ID-less foreign page until the REST budget runs out.
+    if (page.rows.length && ids.size === previousIds && scan.at(-1).response.json.meta?.start === undefined) {
+      const fingerprint = hashJson(page.rows);
+      if (anonymousPages.has(fingerprint)) return finish('page_conflict');
+      anonymousPages.add(fingerprint);
+    }
+    if (rows.length === total) return finish();
+    if (!page.rows.length && total !== null) return finish('page_conflict');
+    // With no total, a short page alone never proves the end of the list.
+    const probe = total === null && (page.short || rows.length === limit);
+    const size = probe ? 1 : Math.min(readLimit, limit + 1 - rows.length);
+    if (probe) probes++;
+    const [route, params] = query.split('?');
+    const continuation = new URLSearchParams(params);
+    continuation.set('limit', size);
+    continuation.set('start', rows.length);
+    // This is a required data read, even for a one-row lookahead.
+    const nextPath = route + '?' + continuation;
+    const next = await request(nextPath, options);
+    scan.push({ path: nextPath, response: { json: next.json } });
+    if (isPermissionDeniedStatus(next.statusCode)) throw sharedReportProjectionDenied();
+    if (!next.ok || next.json?.success === false || !Array.isArray(next.json?.data)) return finish('probe_failed');
+    page = selectionPageEvidence(next, rows.length, size, total);
+    if (page.conflict) return finish('page_conflict');
+    total = page.total;
+    if (!rows.length && page.rows.length) return finish('page_conflict');
+    if (!page.rows.length && total === null) {
+      total = rows.length;
+      return finish();
+    }
+    if (page.rows.some((row) => ids.has(sourceFilterId(row?._id)))) return finish('duplicate_id');
+    rows.push(...page.rows);
   }
-  return { response, readStamp };
 }
 
 async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, id, domainName, targetClass, atRoot) {
@@ -72565,7 +72800,7 @@ async function readRelationsForPath(cmdbuildExecRequest, pathCache, className, i
   const relationLimitMax = pathCache.maxRelationsPerCardMax || ABSOLUTE_EXECUTION_LIMITS.maxRelationsPerCard;
   const readLimit = Math.min(relationLimit + 1, relationLimitMax);
   const response = await readExecutionRelations(cmdbuildExecRequest, className, id, readLimit, relationLimit,
-    [domainName], new Set([targetClass.toLowerCase()]), 'both', rules);
+    [domainName], new Set([targetClass.toLowerCase()]), 'both', rules, atRoot ? pathCache.rootDomains : undefined);
   if (response.incomplete) pathCache.relationLimitReached = true;
   const relations = response.rows || [];
   pathCache.relations.set(key, relations);
@@ -73029,78 +73264,129 @@ async function requestCardsForSelectionScan(request, className, limit, fields, f
   const ids = new Set();
   let pageSize = 1000;
   let total = null;
-  let confirmedPages = true;
+  let pages = 0;
+  let probes = 0;
+  let expectedId = null;
+  let issue;
   const finish = (reason, evidence) => {
     if (reason) evidence ||= reportLimitEvidence('maxSelectionScanRows', limit, rows.length, 'cards', { ...budget, total, reason });
+    const sourceDetail = !reason ? undefined : {
+      issue: issue || (reason === 'limit_exceeded' ? reason : total === null ? 'total_missing' : 'incomplete_source'),
+      className, requested: limit, received: rows.length, total, pages, probes
+    };
     return { ok: true, statusCode: 200, json: { data: rows.slice(0, limit) }, truncated: Boolean(reason), total,
-      ...(evidence ? { evidence } : {}),
-      sourceComplete: !reason && confirmedPages && total === rows.length && ids.size === rows.length };
+      ...(evidence ? { evidence } : {}), sourceComplete: !reason, sourceDetail };
+  };
+  // Execution requests enforce the budget after memo lookup and raise 422. Diagnostic readers only count calls.
+  const diagnosticLimitReached = () => !request.remainingRestCalls && request.getRestCalls?.() >= maxRestCalls;
+  const restLimit = () => {
+    const restCalls = request.getRestCalls?.();
+    return finish('limit_exceeded', reportLimitEvidence('maxRestCalls', maxRestCalls, restCalls, 'calls', {
+      source: 'runtime-settings', configKey: 'maxRestCallsDefault', restCallsByOperation: request.getRestCallBreakdown?.()
+    }));
   };
   while (rows.length < limit) {
+    request.assertDeadline?.();
+    if (diagnosticLimitReached()) return restLimit();
     const pageLimit = Math.min(pageSize, limit - rows.length);
     const response = await requestCardsForSelection(request, className, pageLimit, fields, rows.length, filter);
     if (!response.ok) return response;
+    pages++;
     const page = selectionPageEvidence(response, rows.length, pageLimit, total);
     pageSize = page.pageLimit;
-    confirmedPages &&= !page.conflict && executionPageTotal(response) !== null && page.rows.length <= pageLimit;
     total = page.total;
-    let repeats = false;
+    if (page.conflict || expectedId !== null && sourceFilterId(page.rows[0]?._id) !== expectedId) issue = 'page_conflict';
+    expectedId = null;
     for (const row of page.rows) {
-      confirmedPages &&= sourceFilterId(row?._id) !== null;
-      if (row?._id == null) continue;
-      const id = String(row._id);
-      if (ids.has(id)) repeats = true;
-      ids.add(id);
+      const id = sourceFilterId(row?._id);
+      if (id === null) issue ||= 'invalid_card';
+      else if (ids.has(id)) issue = 'duplicate_id';
+      else ids.add(id);
     }
     rows.push(...page.rows);
-    if (page.conflict || repeats) {
-      total = null;
+    if (issue) {
+      if (issue !== 'invalid_card') total = null;
       return finish('completeness_unconfirmed');
     }
-    if (total > limit && (page.short || rows.length >= limit)) return finish('limit_exceeded');
-    if (page.short && total > rows.length) return finish('completeness_unconfirmed');
-    if (page.short || total === rows.length) return finish();
-  }
+    if (total === rows.length) return finish();
+    if (total > rows.length) {
+      if (rows.length >= limit) return finish('limit_exceeded');
+      if (!page.rows.length) {
+        issue = 'page_conflict';
+        return finish('completeness_unconfirmed');
+      }
+      continue;
+    }
+    // An empty continuation already tested the first unread offset.
+    if (pages > 1 && !page.rows.length) return finish();
+    if (!page.short && rows.length < limit) continue;
+    if (rows.length === limit && !canProbe) return finish('completeness_unconfirmed');
 
-  if (!canProbe) return finish('completeness_unconfirmed');
-  const probePath = cardListPath(className, 1, fields, limit, filter);
-  const restCalls = request.getRestCalls?.();
-  if (restCalls >= maxRestCalls && !request.hasCachedSourceRead?.(probePath)) return finish('limit_exceeded', reportLimitEvidence('maxRestCalls', maxRestCalls, restCalls, 'calls', {
-    source: 'runtime-settings', configKey: 'maxRestCallsDefault', restCallsByOperation: request.getRestCallBreakdown?.()
-  }));
-  // Only probe the next position; never add the lookahead card to the selection.
-  const probe = await request(probePath);
-  if (!probe.ok) return probe;
-  const page = selectionPageEvidence(probe, limit, 1, total);
-  total = page.total;
-  if (page.conflict || page.rows.some((row) => row?._id != null && ids.has(String(row._id)))) {
-    return finish('completeness_unconfirmed');
+    // A short page can be an undocumented server cap. Probe the first unread position.
+    const start = rows.length;
+    const probePath = cardListPath(className, 1, fields, start, filter) + (start ? '' : '&start=0');
+    if (diagnosticLimitReached() && !request.hasCachedSourceRead?.(probePath)) return restLimit();
+    request.assertDeadline?.();
+    probes++;
+    let probe;
+    try {
+      probe = await request(probePath);
+    } catch (error) {
+      request.assertAccess?.();
+      if (error.statusCode === 422 || error.statusCode === 504 || errorLooksPermissionDenied(error)) throw error;
+      issue = 'probe_failed';
+      return finish('completeness_unconfirmed');
+    }
+    if (isPermissionDeniedStatus(probe.statusCode)) throw sharedReportProjectionDenied();
+    if (!probe.ok || probe.json?.success === false || !Array.isArray(probe.json?.data)) {
+      issue = 'probe_failed';
+      return finish('completeness_unconfirmed');
+    }
+    const next = selectionPageEvidence(probe, start, 1, total);
+    total = next.total;
+    const id = sourceFilterId(next.rows[0]?._id);
+    if (ids.has(id)) issue = 'duplicate_id';
+    else if (next.conflict || !next.rows.length && total > start || next.rows.length && !page.rows.length) issue = 'page_conflict';
+    else if (next.rows.length && id === null) issue = 'invalid_card';
+    if (issue) return finish('completeness_unconfirmed');
+    if (!next.rows.length) return finish();
+    if (start === limit) return finish('limit_exceeded');
+    // Read the actual page with the original projection and check the lookahead again.
+    expectedId = id;
   }
-  return finish(page.rows.length || total > limit ? 'limit_exceeded' : undefined);
+  return finish('completeness_unconfirmed');
 }
 
 async function verifyReportSourcePages(request, pages, maxRestCalls) {
-  if (!request.getRestCalls || request.getRestCalls() + pages.length > maxRestCalls) {
-    return 'source_verification_unavailable';
+  const remainingCalls = request.remainingRestCalls?.() ?? (maxRestCalls === undefined
+    ? Infinity : Math.max(0, maxRestCalls - (request.getRestCalls?.() ?? maxRestCalls)));
+  if (remainingCalls < pages.length) {
+    return { issue: 'verification_budget', requiredCalls: pages.length, remainingCalls };
   }
   for (const { path, response: initial } of pages) {
+    request.assertDeadline?.();
     let response;
     try {
       response = await request(path, { sourceVerification: true });
     } catch (error) {
       request.assertAccess?.();
       if (error.statusCode === 504 || errorLooksPermissionDenied(error)) throw error;
-      return 'source_verification_unavailable';
+      return { issue: 'probe_failed' };
     }
+    if (isPermissionDeniedStatus(response.statusCode)) throw sharedReportProjectionDenied();
     if (!response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) {
-      return 'source_verification_unavailable';
+      return { issue: 'probe_failed' };
     }
-    if (executionPageTotal(response) !== executionPageTotal(initial) ||
+    const query = new URLSearchParams(path.slice(path.indexOf('?') + 1));
+    const start = Number(query.get('start'));
+    const page = selectionPageEvidence(response, start, Number(query.get('limit')), null);
+    if (page.conflict ||
+        page.total !== responseTotalCount(initial) || executionPageTotal(response) !== executionPageTotal(initial) ||
         hashJson(response.json.data) !== hashJson(initial.json.data)) {
-      return 'source_changed_during_scan';
+      return { issue: 'source_changed' };
     }
   }
-  return '';
+  return null;
 }
 
 async function readReportSelectionSource(request, sourceCache, className, limit, fields, filter, budget, maxRestCalls, canProbe, projection) {
@@ -73130,15 +73416,28 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
     const multiPage = pages.filter(({ response }) => response.json.data.length > 0).length > 1;
     let reason = '';
     if (!cards.sourceComplete || !Array.isArray(rows) || restLists < 1) {
-      if (multiPage) sourceCache.skipResultCache = true;
+      sourceCache.skipResultCache = true;
       reason = 'incomplete_source';
     } else if (rows.length > REPORT_SOURCE_CACHE_MAX_ROWS) {
       reason = 'row_budget';
     } else if (multiPage && verify) {
-      reason = await verifyReportSourcePages(request, pages, maxRestCalls);
-      if (reason) sourceCache.skipResultCache = true;
+      const failure = await verifyReportSourcePages(request, pages, maxRestCalls);
+      if (failure) {
+        sourceCache.skipResultCache = true;
+        const changed = failure.issue === 'source_changed';
+        reason = sourceCache.verified ? 'incomplete_source'
+          : changed ? 'source_changed_during_scan' : 'source_verification_unavailable';
+        cards.sourceDetail = { ...failure, className, requested: limit, received: rows.length, total: cards.total, pages: pages.length };
+        if (changed) {
+          cards.sourceComplete = false;
+          cards.truncated = true;
+          cards.evidence = reportLimitEvidence('maxSelectionScanRows', limit, rows.length, 'cards',
+            { ...budget, total: cards.total, reason: 'completeness_unconfirmed' });
+        }
+      }
     }
-    return { cards, value: { rows }, savedRestCalls: restLists, reason };
+    return { cards, value: { rows }, savedRestCalls: restLists, reason,
+      ...(cards.sourceDetail ? { sourceDetail: cards.sourceDetail } : {}) };
   };
   if (sourceCache.verified) {
     const access = sourceCache.verified.access?.classes.get(className);
@@ -73334,6 +73633,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
   const resolvedClassCache = new Map();
   const pathCache = {
     selectionClasses: selectedClasses,
+    rootDomains: new Set(requestedColumns.map(({ path }) => /^\{([A-Za-z][A-Za-z0-9_]*):/.exec(path)?.[1]).filter(Boolean)),
     attributes: new Map(),
     cards: new Map(),
     relations: new Map(),
@@ -73752,8 +74052,9 @@ function relationValue(relation, keys) {
   return '';
 }
 
+const RELATION_DOMAIN_KEYS = ['domain', 'Domain', 'domainCode', 'DomainCode', '_domain', '_type'];
 function relationDomainName(relation) {
-  return String(relationValue(relation, ['domain', 'Domain', 'domainCode', 'DomainCode', '_domain', '_type']) || '').trim();
+  return String(relationValue(relation, RELATION_DOMAIN_KEYS) || '').trim();
 }
 
 function relationSourceEndpoint(relation) {
@@ -73865,7 +74166,8 @@ async function readRelatedCard(cmdbuildExecRequest, cache, className, id) {
         const complete = response.ok && response.statusCode === 200 && response.json?.success !== false &&
           data && typeof data === 'object' && !Array.isArray(data);
         const card = complete ? (projection ? projection.project(data) : data) : null;
-        return { value: { card, statusCode: response.statusCode }, savedRestCalls: 1, reason: complete ? '' : 'incomplete_source' };
+        return { value: { card, statusCode: response.statusCode }, savedRestCalls: 1, reason: complete ? '' : 'incomplete_source',
+          sourceDetail: { issue: 'invalid_card', className, requested: 1, received: complete ? 1 : 0 } };
       }, (entry) => entry?.statusCode === 200 && verifiedCardReadable(entry.card, className, projection, cmdbuildExecRequest.lookupFields) &&
         String(entry.card._id) === String(id));
     cmdbuildExecRequest.recordSharedRelationEvidence?.(result.cache);
@@ -75104,6 +75406,8 @@ function executionRestOperation(path) {
   return 'other';
 }
 
+const SOURCE_DETAIL_COUNTERS = ['requested', 'received', 'matched', 'total', 'pages', 'probes', 'requiredCalls', 'remainingCalls'];
+const SOURCE_BODY_REFUSALS = new Set(['entry_too_large', 'capacity_entries', 'capacity_bytes']);
 const SOURCE_CACHE_REASONS = new Set(['source_restriction_policy', 'row_budget', 'incomplete_source',
   'capacity_entries', 'capacity_bytes', 'entry_too_large', 'version_capacity', 'version_unconfirmed', 'policy_changed',
   'source_reference_limit', 'expired', 'redis_unavailable', 'visibility_unconfirmed']);
@@ -75125,6 +75429,10 @@ function recordPageSourceRead(state, evidence, sourceType) {
     statuses[kind] = previous && previous !== evidence.status ? 'mixed' : evidence.status;
   }
   if (evidence.status === 'bypass') {
+    // A quota can reject just the source body while its version still protects the result.
+    if (!SOURCE_BODY_REFUSALS.has(evidence.reason) && SOURCE_CACHE_REASONS.has(evidence.reason)) {
+      state.resultBlockReason ??= evidence.reason;
+    }
     if (!state.bypassReason || state.bypassReason === 'not_stored') {
       state.bypassReason = SOURCE_CACHE_REASONS.has(evidence.reason) ? evidence.reason : 'not_stored';
     }
@@ -75214,6 +75522,7 @@ function createExecutionRequest(authToken, limits, options = {}) {
     }
   };
   request.getRestCalls = () => restBudget.calls;
+  request.remainingRestCalls = () => Math.max(0, limits.maxRestCalls - restBudget.calls);
   request.assertDeadline = () => assertExecutionDeadline(deadlineAt, deadlineTimeoutMs);
   request.extendDeadline = (elapsed) => { if (deadlineAt) deadlineAt += elapsed; };
   request.hasCachedSourceRead = (path) => memo?.responses.has(path) === true;
@@ -75631,7 +75940,7 @@ async function reportFunctionCache(authToken, owner, output, params, options, pr
   const ttlMs = config.ttlSeconds * 1000;
   const index = runtimeTemplateIndexId(root, template.code);
   const key = runtimeCacheKeyParts(root, template, params, session, options, {}, config, null, { visibilityHash: proof.shapeHash }, {
-    reportFunction: 4, output: output.name, epoch, templateId: template.id, templateSpecHash: template.specHash,
+    reportFunction: 6, output: output.name, epoch, templateId: template.id, templateSpecHash: template.specHash,
     updatedAt: template.updatedAt, classAccess: reportClassAccessContext(session),
     ...(config.shareMode === 'user' ? { session: sha256Hex(authToken) } : {})
   }).key;
@@ -76894,6 +77203,21 @@ function cacheLimitEvidence(cache) {
   return evidence;
 }
 
+function sourceTraceDetail(capture, detail) {
+  if (!detail || !['invalid_card', 'invalid_relation', 'relation_denied', 'total_missing', 'page_conflict',
+    'duplicate_id', 'verification_budget', 'source_changed', 'probe_failed', 'limit_exceeded', 'incomplete_source'].includes(detail.issue)) return {};
+  const safe = { issue: detail.issue, ...assistantTraceCounts(detail, SOURCE_DETAIL_COUNTERS) };
+  if (detail.total === null) safe.total = null;
+  if (capture.status.mode === 'Verbose') {
+    const stepLabel = typeof detail.stepLabel === 'string' ? safeReportDiagnosticLabel(detail.stepLabel) : '';
+    if (stepLabel && stepLabel !== detail.stepAlias && !/[<>]/.test(stepLabel)) safe.stepLabel = stepLabel;
+    for (const key of ['className', 'domain', 'direction']) {
+      if (detail[key]) safe[key] = detail[key];
+    }
+  }
+  return { sourceDetail: safe };
+}
+
 export function reportRefreshServerEvidence(capture, statusCode, payload) {
   const code = REPORT_REFRESH_REASON_CODES.has(payload?.code) ? payload.code
     : REPORT_REFRESH_REASON_CODES.has(payload?.reason) ? payload.reason : undefined;
@@ -76921,9 +77245,11 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
   if (capture.cacheDecisions && Object.keys(capture.cacheDecisions).length) {
     metadata.cacheDecisions = assistantTraceCounts(capture.cacheDecisions,
       ['accessConfirmed', 'accessDenied', 'accessUnconfirmed', 'generationsRotated', 'sourcesRetired', 'sourcesEvicted',
-        'sourceWriteFailures', 'lookupChecks', 'lookupConfirmed', 'lookupCheckMs',
+        'sourceWriteFailures', 'relationPages', 'relationProbes', 'relationRows', 'relationMatches',
+        'lookupChecks', 'lookupConfirmed', 'lookupCheckMs',
         'domainChecks', 'domainConfirmed', 'domainSampleMisses', 'domainSamplesLearned',
         ...(capture.status.mode === 'Verbose' ? ['domainCheckMs'] : [])]);
+    Object.assign(metadata.cacheDecisions, sourceTraceDetail(capture, capture.cacheDecisions.sourceDetail));
     if (['denied', 'missing', 'unconfirmed'].includes(capture.cacheDecisions.lookupFailure)) {
       metadata.cacheDecisions.lookupFailure = capture.cacheDecisions.lookupFailure;
     }
@@ -76950,6 +77276,7 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
       ...(SOURCE_CACHE_REASONS.has(payload.cache.sourceReason) ? { sourceReason: payload.cache.sourceReason } : {}),
       ...(payload.cache.missReason === 'version_unconfirmed' ? { missReason: 'version_unconfirmed' } : {}),
       ...cacheLimitEvidence(payload.cache),
+      ...sourceTraceDetail(capture, payload.cache.sourceDetail),
       dependencies: assistantTraceCounts(dependencies, ['classes', 'domains', 'fields', 'lookups']),
       status: ['built', 'hit', 'bypass'].includes(resultStatus) ? resultStatus : undefined,
       sourceStatus: ['hit', 'miss', 'bypass', 'mixed', 'not_read'].includes(sourceStatus) ? sourceStatus : undefined,
@@ -76968,8 +77295,8 @@ export function reportRefreshServerEvidence(capture, statusCode, payload) {
     }
     if (payload?.pageCache) {
       // Names belong only in the sanitized verbose class-access evidence.
-      const { accessIssue, ...pageCache } = payload.pageCache;
-      metadata.pageCache = pageCache;
+      const { accessIssue, sourceDetail, ...pageCache } = payload.pageCache;
+      metadata.pageCache = { ...pageCache, ...sourceTraceDetail(capture, sourceDetail) };
       // Prepared views retain the plan decision without repeating the access proof.
       if (accessIssue?.kind === 'plan' && !metadata.classAccess) {
         metadata.classAccess = { mode: accessIssue.mode, reason: 'unsupported_plan',

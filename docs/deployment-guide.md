@@ -307,6 +307,12 @@ The optional LiteLLM assistant does not participate in runtime page rendering. E
 
 `Cst_QueryToolConfig.RuntimeConfigJson.assistant.mcp.timeoutMs` sets one duration in milliseconds. Each MCP context collection phase shares that budget across all its tool reads. Each LiteLLM call gets a separate budget of the same length. The minimum is 1 second (`1000` ms); the default remains **10 seconds** (`10000` ms). The default deployment ceiling is now **300 seconds** instead of 60.
 
+For `PUT /cmdbuild/custom-api/config?scope=assistant`, an optional `timeoutMs`
+must be an integer from `1000` through the active `CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE`,
+inclusive. Reads and full writes without `scope` keep the raw contract
+(`minimum: 1`); runtime limits apply at execution. Recheck the Nginx timeout
+margin when raising the ceiling.
+
 When upgrading:
 
 1. Check the backend environment. Compose defaults to `CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE=300000`. An explicit `60000` in the deployment still caps the effective value at 60 seconds. Change that override and recreate the backend to apply an environment change.
@@ -334,6 +340,9 @@ Local run:
 ```bash
 npm run nginx:dev
 ```
+
+Subsequent runs recreate only the current project's `nginx` service from this
+checkout. For name or label conflicts, see the [ownership check](runbook.md).
 
 Key routes:
 

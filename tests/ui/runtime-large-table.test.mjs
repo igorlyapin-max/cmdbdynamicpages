@@ -1336,6 +1336,127 @@ for (const locale of ['ru', 'en']) {
     });
   });
 
+  test(`Refresh tooltip distinguishes page reads from preparation and preserves the result lifetime (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const now = Date.now();
+    const tableCache = { createdAt: new Date(now - 3600000).toISOString(), expiresAt: new Date(now + 7200000).toISOString() };
+    const sources = { sourceStatusByKind: { cards: 'hit', relations: 'bypass' }, sourceReason: 'capacity_entries',
+      sourceLimit: { observed: 72, limit: 71 } };
+    await withViewer({ kind: 'dynamic', locale, fixedTime: now, viewport: { width: 390, height: 840 }, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
+        cache: { enabled: true, status: 'read', resultScopeReason: 'paged_viewer' } });
+      return rowPage(query, ['Prepared ' + query.offset], { total: 2, viewId: 'index', tableCache,
+        pageCache: { ...sources, scope: 'endpoint', reason: sources.sourceReason,
+          ...(query.offset ? { status: 'view', resultStatus: 'built', sourceStatus: 'not_read' } :
+            { status: 'built', sourceStatus: 'mixed' }) } });
+    } }, async (page) => {
+      for (const offset of [0, 1]) {
+        if (offset) await action(page, 'rows-next').click();
+        await page.getByText('Prepared ' + offset, { exact: true }).waitFor();
+        await page.locator('[data-action="runtime-refresh"]').focus();
+        await assertVisibleInWidth(page.getByRole('tooltip'), 390);
+        const text = await page.locator('[data-runtime-table-cache-status]').innerText();
+        assert.equal(text.includes(ru ? 'повторно не читались' : 'were not read again'), Boolean(offset));
+        if (offset) assert.match(text, ru ? /Из подготовленной таблицы.*При подготовке таблицы: Результат сформирован заново.*Источники при подготовке/ :
+          /From the prepared table.*When preparing the table: The result was generated again.*Sources used to prepare/);
+        assert.match(text, ru ? /сохранён в кэше.*Карточки: из кэша.*Связи: без кэша.*Фактически: 72.*Лимит: 71/ :
+          /saved to the cache.*Cards: loaded from cache.*Relations: cache bypassed.*Actual: 72.*Limit: 71/);
+        assert.doesNotMatch(text, /не сохранён|not saved|capacity_entries/);
+        assert.match(await page.locator('[data-runtime-table-cache-timing]').innerText(),
+          ru ? /закэшированы 1.*истекает через 2/ : /cached 1.*expires in 2/);
+        await page.keyboard.press('Escape');
+      }
+    });
+  });
+
+  test(`Refresh tooltip keeps the original cache hit and expiry when paging a warm table (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const now = Date.now();
+    const tableCache = { createdAt: new Date(now - 3600000).toISOString(), expiresAt: new Date(now + 7200000).toISOString() };
+    await withViewer({ kind: 'dynamic', locale, fixedTime: now, viewport: { width: 390, height: 840 }, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
+        cache: { enabled: true, status: 'read', resultScopeReason: 'paged_viewer' } });
+      return rowPage(query, ['Warm ' + query.offset], { total: 2, viewId: 'cached', tableCache,
+        pageCache: { scope: 'per-user', sourceStatus: 'not_read',
+          ...(query.offset ? { status: 'view', resultStatus: 'hit' } : { status: 'hit' }) } });
+    } }, async (page, calls) => {
+      await page.getByText('Warm 0', { exact: true }).waitFor();
+      await action(page, 'rows-next').click();
+      await page.getByText('Warm 1', { exact: true }).waitFor();
+      assert.equal(calls.at(-1).query.viewId, 'cached');
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      await assertVisibleInWidth(page.getByRole('tooltip'), 390);
+      const text = await page.locator('[data-runtime-table-cache-status]').innerText();
+      assert.match(text, ru ? /Из подготовленной таблицы.*При подготовке таблицы: Загружено из кэша.*Персональный кэш/ :
+        /From the prepared table.*When preparing the table: Loaded from cache.*Personal cache/);
+      assert.doesNotMatch(text, /сохранён|сформирован|saved|generated/);
+      assert.equal(text.split(ru ? 'повторно не читались' : 'were not read again').length, 2);
+      assert.match(await page.locator('[data-runtime-table-cache-timing]').innerText(),
+        ru ? /закэшированы 1.*истекает через 2/ : /cached 1.*expires in 2/);
+    });
+  });
+
+  test(`Refresh tooltip distinguishes optional source verification failures without showing aliases (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const cases = {
+      Budget: { issue: 'verification_budget', requiredCalls: 3, remainingCalls: 0, stepLabel: 'Inventory', stepAlias: 'hiddenAlias' },
+      Changed: { issue: 'source_changed', stepAlias: 'hiddenAlias', stepLabel: 'hiddenAlias' },
+      Failed: { issue: 'probe_failed', stepAlias: 'hiddenAlias' }
+    };
+    const tables = Object.keys(cases).map((name) => table(name, 'all'));
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic' }, tables, {
+        cache: { enabled: true, status: 'read', resultScopeReason: 'paged_viewer' } });
+      return rowPage(query, ['Row ' + query.table], { pageCache: { status: 'bypass', reason: 'incomplete_source',
+        sourceStatus: 'bypass', sourceReason: 'incomplete_source', sourceDetail: cases[query.table] } });
+    } }, async (page) => {
+      for (const item of tables) await page.getByText('Row ' + item.name, { exact: true }).waitFor();
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      const status = page.locator('[data-runtime-table-cache-status]');
+      await assertVisibleInWidth(status, 1280);
+      const text = await status.innerText();
+      assert.match(text, ru ? /Budget: .*не хватает доступных REST-запросов.*Шаг: Inventory.*Требуется REST-запросов: 3.*Осталось REST-запросов: 0/ :
+        /Budget: .*Not enough REST calls.*Step: Inventory.*REST calls required: 3.*REST calls remaining: 0/);
+      assert.match(text, ru ? /Changed: .*Данные источника изменились/ : /Changed: .*source data changed/);
+      assert.match(text, ru ? /Failed: .*Не удалось проверить источник/ : /Failed: .*source check failed/);
+      assert.doesNotMatch(text, /hiddenAlias|verification_budget|source_changed|probe_failed|Источник прочитан не полностью|Incomplete source data/);
+      assert.equal(await page.locator('[data-runtime-table-cache-timing]').textContent(), '');
+    });
+  });
+
+  test(`Refresh tooltip localizes source details and falls back for unknown issues (${locale})`, async () => {
+    const ru = locale === 'ru';
+    const detail = { issue: 'total_missing', stepLabel: 'Inventory', className: 'Asset', domain: 'AssetSite', direction: 'direct',
+      requested: 50, received: 11, total: null, matched: 0, pages: 2, probes: 1, extra: 'not_for_display' };
+    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
+      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
+        cache: { enabled: true, status: 'read', resultScopeReason: 'paged_viewer' } });
+      return rowPage(query, ['Details ' + query.offset], { total: 2, viewId: 'index', pageCache: {
+        status: query.offset ? 'view' : 'bypass', resultStatus: 'bypass', reason: 'incomplete_source',
+        sourceReason: 'incomplete_source', sourceStatus: query.offset ? 'not_read' : 'bypass',
+        sourceDetail: query.offset ? detail : { issue: 'unknown_issue', stepLabel: 'not_for_display' } } });
+    } }, async (page) => {
+      const status = page.locator('[data-runtime-table-cache-status]');
+      await page.getByText('Details 0', { exact: true }).waitFor();
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      await status.waitFor({ state: 'visible' });
+      assert.match(await status.innerText(), ru ? /Источник прочитан не полностью/ : /Incomplete source data/);
+      assert.doesNotMatch(await status.innerText(), /unknown_issue|not_for_display/);
+      await page.keyboard.press('Escape');
+      await action(page, 'rows-next').click();
+      await page.getByText('Details 1', { exact: true }).waitFor();
+      await page.locator('[data-action="runtime-refresh"]').focus();
+      const text = await status.innerText();
+      assert.match(text, ru ? /повторно не читались.*не передал общее количество.*Шаг: Inventory.*Класс: Asset.*Домен: AssetSite/ :
+        /not read again.*did not return the total count.*Step: Inventory.*Class: Asset.*Domain: AssetSite/);
+      assert.match(text, ru ? /Направление: direct/ : /Direction: direct/);
+      assert.match(text, ru ? /Запрошено: 50.*Получено: 11.*Всего: неизвестно.*Совпадений: 0.*Страниц: 2.*Проверок: 1/ :
+        /Requested: 50.*Received: 11.*Total: unknown.*Matched: 0.*Pages: 2.*Checks: 1/);
+      assert.doesNotMatch(text, /total_missing|incomplete_source|not_for_display|null/);
+      assert.equal(await page.locator('[data-runtime-table-cache-timing]').textContent(), '');
+    });
+  });
+
   test(`Refresh tooltip separates a source quota refusal from a stored result (${locale})`, async () => {
     await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
       if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {

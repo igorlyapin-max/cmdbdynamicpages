@@ -42,6 +42,64 @@ test('report capture records only cache counters and known states, not keys or d
   }
 });
 
+test('source proof diagnostics never include card content, and only Verbose names the step', () => {
+  const counts = { issue: 'invalid_relation', received: 4, matched: 3, total: null, pages: 2, probes: 1 };
+  const context = { stepLabel: 'Office sites', domain: 'At', className: 'Asset', direction: 'direct' };
+  const sourceDetail = { ...counts, ...context, url: 'private-url', data: 'private-record', id: 'private-id' };
+  for (const mode of ['Basic', 'Verbose']) {
+    const capture = { status: { mode }, phase: 'rows', page: {}, cacheDecisions: { relationPages: 2, sourceDetail } };
+    const result = reportRefreshServerEvidence(capture, 200, {
+      table: { rows: [] }, pageCache: { status: 'view', sourceDetail }, cache: { resultStatus: 'bypass', sourceDetail }
+    });
+    for (const section of [result.cacheDecisions, result.pageCache, result.resultCache]) {
+      assert.deepEqual(section.sourceDetail, mode === 'Basic' ? counts : { ...counts, ...context });
+    }
+    assert.equal(result.cacheDecisions.relationPages, 2);
+    assert.doesNotMatch(JSON.stringify(result), /private-/);
+    assert.equal(reportRefreshServerEvidence(capture, 200, {
+      pageCache: { sourceDetail: { issue: 'private-value' } }
+    }).pageCache.sourceDetail, undefined);
+  }
+});
+
+test('optional source verification reports the budget or a failed check without exposing aliases', () => {
+  for (const mode of ['Basic', 'Verbose']) {
+    for (const issue of ['verification_budget', 'probe_failed']) {
+      const counts = { issue, pages: 3, ...(issue === 'verification_budget' && { requiredCalls: 3, remainingCalls: 0 }) };
+      const sourceDetail = { ...counts, stepAlias: 'privateAlias',
+        stepLabel: issue === 'verification_budget' ? 'Inventory' : 'privateAlias', data: 'private-record' };
+      const capture = { status: { mode }, phase: 'rows', page: {}, cacheDecisions: { sourceDetail } };
+      const result = reportRefreshServerEvidence(capture, 200, {
+        table: { rows: [] }, pageCache: { status: 'view', resultStatus: 'bypass', sourceStatus: 'not_read', sourceDetail },
+        cache: { resultStatus: 'bypass', reason: 'incomplete_source', sourceDetail }
+      });
+      for (const section of [result.cacheDecisions, result.pageCache, result.resultCache]) {
+        assert.deepEqual(section.sourceDetail, mode === 'Verbose' && issue === 'verification_budget'
+          ? { ...counts, stepLabel: 'Inventory' } : counts);
+      }
+      assert.doesNotMatch(JSON.stringify(result), /private/);
+    }
+    const sourceDetail = { issue: 'verification_budget', requiredCalls: '3', remainingCalls: -1 };
+    const capture = { status: { mode }, phase: 'rows', cacheDecisions: { sourceDetail } };
+    assert.deepEqual(reportRefreshServerEvidence(capture, 200, { table: { rows: [] } }).cacheDecisions.sourceDetail,
+      { issue: 'verification_budget' });
+  }
+});
+
+test('a strict 422 keeps the changed source in diagnostics without reporting a prepared page', () => {
+  const counts = { issue: 'source_changed', pages: 2, received: 5 };
+  const sourceDetail = { ...counts, stepLabel: 'Office sites', stepAlias: 'privateAlias', data: 'private-record' };
+  for (const mode of ['Basic', 'Verbose']) {
+    const capture = { status: { mode }, phase: 'rows', page: {}, cacheDecisions: { sourceDetail } };
+    const result = reportRefreshServerEvidence(capture, 422, { success: false, reason: 'table_result_incomplete' });
+    assert.equal(result.outcome, 'rejected');
+    assert.equal(result.code, 'table_result_incomplete');
+    assert.equal(result.pageCache, undefined);
+    assert.deepEqual(result.cacheDecisions.sourceDetail, mode === 'Verbose' ? { ...counts, stepLabel: 'Office sites' } : counts);
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+  }
+});
+
 test('cache evidence separates a stored result, a refused source, and LRU evictions without recording values', () => {
   for (const mode of ['Basic', 'Verbose']) {
     const sourceLimit = { unit: 'bytes', limitName: 'maxEntryMiB', observed: 1048577, limit: 1048576 };
@@ -154,6 +212,17 @@ function mixedAccessFixture(t) {
   });
   return { run, runSpec, code, asset, reads: () => reads };
 }
+
+test('prepared views retain the original result decision and expiry on a build and a cache hit', async (t) => {
+  const { run, reads } = mixedAccessFixture(t);
+  const cold = await run('permissionOnly', ['Code']);
+  const warm = await run('permissionOnly', ['Code']);
+  assert.equal(cold.viewEvidence.pageEvidence.resultStatus, 'built');
+  assert.equal(warm.viewEvidence.pageEvidence.resultStatus, 'hit');
+  assert.deepEqual(cold.viewEvidence.tableCache, { createdAt: cold.cache.generatedAt, expiresAt: cold.cache.expiresAt });
+  assert.deepEqual(warm.viewEvidence.tableCache, cold.viewEvidence.tableCache);
+  assert.equal(reads(), 1);
+});
 
 for (const mode of ['permissionOnly', 'visibilityHash']) {
   test(`${mode} enforces Description access despite an unrelated missing read flag`, async (t) => {

@@ -466,6 +466,11 @@ paths:
       summary: Прочитать связи карточки для ограниченного traversal
       parameters:
         - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Start"
+        - name: filter
+          in: query
+          description: При явном выборе доменов JSON-фильтр attribute.simple по _type (equal или in).
+          schema: { type: string }
       responses:
         "2XX":
           description: Связи с идентификаторами class/card и домена
@@ -479,6 +484,8 @@ paths:
                     x-cmdp-unbounded-reason: "Размер списка зависит от лимита обхода связей вызывающего отчёта."
                     items:
                       $ref: "#/components/schemas/Relation"
+                  meta:
+                    $ref: "#/components/schemas/ListMeta"
         default:
           $ref: "#/components/responses/UpstreamFailure"
   /translations:

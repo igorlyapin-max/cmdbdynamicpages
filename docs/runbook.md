@@ -311,8 +311,16 @@ The local ports are a contract: do not change `8088`, `8093`, `8090`, or `6379` 
 
 ```bash
 docker compose -f docker-compose.nginx.yml config --quiet
-docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' cmdbdynamicpages-nginx
+docker container inspect --format '{{index .Config.Labels "com.docker.compose.project"}} {{index .Config.Labels "com.docker.compose.service"}} {{index .Config.Labels "com.docker.compose.project.config_files"}}' cmdbdynamicpages-nginx
 ```
+
+`npm run nginx:dev` creates a missing container or recreates its own with
+`compose up -d --force-recreate --no-deps nginx`. The name `cmdbdynamicpages-nginx`
+and the current Compose project's `nginx` service must identify the same single
+container. The `project.config_files` label must contain only the absolute path
+to this checkout's `docker-compose.nginx.yml`. Conflicting or missing labels
+stop the launcher without deleting anything. Check the project and ask the
+container owner to resolve any name conflict.
 
 The `/etc/nginx/templates/default.conf.template` requires `CMDP_NGINX_PUBLIC_HOST`, `CMDP_NGINX_PUBLIC_PROTO`, `CMDP_NGINX_CUSTOM_API_READ_TIMEOUT`, and `CMDP_NGINX_ASSISTANT_READ_TIMEOUT`. `unknown "cmdp_nginx_public_host" variable` means nginx was not created through the supported Compose entrypoint or was created without its complete environment. Restore only nginx with `npm run nginx:dev`; it recreates that container with the same `network_mode: host` and port `8088`, without touching the backend, Redis, or CMDBuild. Then check `GET http://localhost:8088/health/live`, `GET http://localhost:8088/health/ready`, and `GET http://localhost:8088/cmdbuild/ui/`.
 
@@ -537,6 +545,7 @@ Page size and CSV settings never disable these checks. Unknown presentation sett
 Upgrade all backend instances together. New verified source, result and index keys populate on first use. The key change does not require republishing every snapshot. Check previously published reports with custom page sizes and restricted columns individually; revoke and republish affected snapshots as needed.
 
 1. **Sources (L1, Redis 7.4+).** Compatible templates can reuse complete card lists, references and relations with matching upstream filters or anchors, projection and access. Local predicates alone do not split sources. The `requireSourceRestriction` policy applies before lookup. Multi-page list verification compares two passes against the execution budget. It is not a transactional snapshot. Inconsistent or incomplete reads are not stored.
+   Required reads follow raw offsets independently of cache settings. Without a total, check the first unread position even after a short page. Exhausting the REST budget here prevents a complete table, CSV or snapshot. A later `verification_budget` means that all pages were read but there were fewer requests left (`remainingCalls`) than needed for replay (`requiredCalls`). The result can be viewed without reuse. Check CMDBuild availability for `probe_failed`. A changed replay (`source_changed`) invalidates the result even if the total is unchanged. On a subsequent page the working view retains its original build or hit status; `sourceStatus=not_read` applies to this page only.
 2. **Results (L2).** Ordinary results, shell, options, large-table index including aggregates and raw rows, and eligible D2 outputs are cached separately. Page number, search and sort do not split the index. Composed reports check child exports rather than caching the whole parent. Concurrent requests for a key wait for one build. Only complete results are published; entries above 32 MiB use 1 MiB parts up to the configured result limit.
 3. **Views (L3).** A local session-bound `viewId` lasts at most two minutes without renewal. On recoverable expiry Viewer reopens it once with fresh access checks. A valid index avoids rereading lists. Denials and owner mismatches are not retryable.
 

@@ -90,7 +90,7 @@ export function reportSourceAccess(proof) {
   return { classes, domains, domainRules: proof.sourceAccess.domainRules };
 }
 
-// A card-scoped /relations response is not domain-filtered by CMDBuild.
+// Even with an upstream domain filter, verify the returned domain locally.
 // Only the concrete endpoints proved for this report can back a projection.
 export function relationSourceAccess(access, className, requestedDomains) {
   if (!access?.classes.has(className)) return null;

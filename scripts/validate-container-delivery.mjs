@@ -473,6 +473,7 @@ requireText('.github/workflows/ci.yml', '- go_vulncheck', 'Docker image vulnerab
 requireText('.github/workflows/ci.yml', 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', 'pinned custom page artifact upload');
 requireText('.github/workflows/ci.yml', 'dist/cmdbdynamicpages-custompage.zip', 'GitHub custom page artifact path');
 requireText('.github/workflows/ci.yml', 'bash scripts/nginx-test.sh', 'GitHub nginx template gate');
+requirePattern('.github/workflows/ci.yml', /^\s*run: node --test tests\/api\/nginx-routes\.mjs$/m, 'GitHub offline nginx route and timeout gate');
 requireText('.github/workflows/ci.yml', 'go test ./cmd/cmdp-d2-import', 'D2 importer test gate');
 requireText('.github/workflows/ci.yml', "go-version: '1.26.12'", 'patched Go toolchain gate');
 requireText('.github/workflows/ci.yml', 'govulncheck@v1.6.0', 'current Go vulnerability scanner gate');
@@ -510,6 +511,7 @@ requirePattern('.gitlab-ci.yml', /^\s*- name:\s*docker:27-dind@sha256:[0-9a-f]{6
 requireDigestPinnedReferences('.gitlab-ci.yml', /^\s*(?:image:|- name:)\s*((?:node|golang|docker):\S+)\s*$/gm, 'GitLab Node, Go, or Docker image references');
 requireText('.gitlab-ci.yml', 'docker compose --env-file .env.example -f docker-compose.runtime.yml config', 'runtime compose config gate');
 requireText('.gitlab-ci.yml', 'bash scripts/nginx-test.sh', 'nginx template syntax gate');
+requirePattern('.gitlab-ci.yml', /^\s*- node --test tests\/api\/nginx-routes\.mjs$/m, 'GitLab offline nginx route and timeout gate');
 
 if (/CMDBDYNAMICPAGES_CSRF_SECRET=(?!replace-me\b).+/m.test(envExample)) {
   failures.push('.env.example: CSRF secret must be a placeholder, not a real value');

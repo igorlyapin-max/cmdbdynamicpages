@@ -18,6 +18,7 @@ npm_test:
     - /tmp/cmdb-aa-venv/bin/pip install -r scripts/requirements-aa.txt
     - export PATH="/tmp/cmdb-aa-venv/bin:$PATH"
   script:
+    - node --test tests/api/nginx-routes.mjs
     - CMDP_TEST_PILOT_D2_IMPORT_BINARY="$CI_PROJECT_DIR/.omk/runs/d2-ci/cmdp-d2-import" npm run ci
   artifacts:
     name: "cmdbdynamicpages-custompage-$CI_COMMIT_REF_SLUG"

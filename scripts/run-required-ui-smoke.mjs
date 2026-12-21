@@ -95,7 +95,7 @@ function createMockCmdbuild() {
     { _id: 4, name: 'Cst_QueryTemplateVersion', description: 'Cst_QueryTemplateVersion', active: true }
   ];
   const templateCards = [{
-    _id: 'required-ui-template',
+    _id: 101,
     Code: 'RequiredUiFixture',
     Description: 'Required UI fixture',
     Active: true,
@@ -106,9 +106,9 @@ function createMockCmdbuild() {
     UpdatedAt: '2026-01-01T00:00:00.000Z'
   }];
   const templateVersionCards = [];
-  let nextTemplateId = 1;
+  let nextTemplateId = 102;
   templateCards.push({
-    ...templateCards[0], _id: 'required-ui-exact-snapshot', Code: 'RequiredExactSnapshot', Description: 'Typed snapshot fixture',
+    ...templateCards[0], _id: nextTemplateId++, Code: 'RequiredExactSnapshot', Description: 'Typed snapshot fixture',
     SpecJson: JSON.stringify({ version: 1, params: { site: { type: 'integer', default: 42 }, enabled: { type: 'boolean', default: false } },
       steps: [{ type: 'selectCards', as: 'items', className: 'Cst_QueryTemplate', limit: 1,
         filters: [{ path: 'Code', op: 'equals', value: 'RequiredExactSnapshot' }] }],
@@ -119,7 +119,7 @@ function createMockCmdbuild() {
   const visibleColumns = ['Code', 'Description', 'Owner'];
   templateCards.push({
     ...templateCards[0],
-    _id: 'required-ui-visible-columns-order',
+    _id: nextTemplateId++,
     Code: visibleColumnsCode,
     Description: 'Visible columns order fixture',
     SpecJson: JSON.stringify({
@@ -171,11 +171,13 @@ function createMockCmdbuild() {
       return;
     }
     if (url.pathname === '/cmdbuild/services/rest/v3/classes/Cst_QueryTemplate/cards' && request.method === 'GET') {
-      sendJson(response, 200, { data: templateCards });
+      const start = Number(url.searchParams.get('start') || 0);
+      const limit = Number(url.searchParams.get('limit') || templateCards.length);
+      sendJson(response, 200, { data: templateCards.slice(start, start + limit), meta: { start, total: templateCards.length } });
       return;
     }
     if (url.pathname === '/cmdbuild/services/rest/v3/classes/Cst_QueryTemplate/cards' && request.method === 'POST') {
-      const card = { _id: 'required-ui-created-' + nextTemplateId++, ...await readJson(request) };
+      const card = { _id: nextTemplateId++, ...await readJson(request) };
       templateCards.push(card);
       sendJson(response, 200, { data: card });
       return;

@@ -66,6 +66,32 @@ class InputContractTests(unittest.TestCase):
             (name, pointer) for name, spec in contracts.items() for pointer in exceptions(spec)
         ])
 
+    def test_assistant_timeout_scoped_input_and_raw_config(self) -> None:
+        operation = self.spec["paths"]["/cmdbuild/custom-api/config"]["put"]
+        body = operation["requestBody"]["content"]["application/json"]["schema"]
+        mcp = body["properties"]["runtimeConfig"]["properties"]["assistant"]["properties"]["mcp"]
+        raw = {"$ref": "#/components/schemas/AssistantMcpSettings"}
+        scoped = {"$ref": "#/components/schemas/AssistantMcpScopedInput"}
+        self.assertCountEqual(mcp["anyOf"], [raw, scoped])
+        self.assertIn("scope=assistant", mcp["description"])
+        config = self.schemas["RuntimeConfigResponse"]["properties"]["config"]["properties"]["runtimeConfig"]
+        self.assertEqual(config["properties"]["assistant"]["properties"]["mcp"], raw)
+
+        components = self.spec["components"]
+        raw_validator = Draft4Validator({**raw, "components": components})
+        scoped_validator = Draft4Validator({**scoped, "components": components})
+        self.assertTrue(scoped_validator.is_valid({"enabled": False}))
+        for value in (0, 1, 999, 1000, 1000.5, 300000, 300001):
+            with self.subTest(timeoutMs=value):
+                payload = {"timeoutMs": value}
+                integer = isinstance(value, int)
+                self.assertEqual(raw_validator.is_valid(payload), integer and value >= 1)
+                # The deployment cap is dynamic, not a fixed JSON Schema maximum.
+                self.assertEqual(scoped_validator.is_valid(payload), integer and value >= 1000)
+        timeout = self.schemas["AssistantMcpScopedInput"]["properties"]["timeoutMs"]
+        self.assertEqual(timeout["x-cmdp-maximum-env"], "CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE")
+        self.assertEqual(timeout["x-cmdp-maximum-default"], 300000)
+
     def test_consumed_message_limit_is_not_an_owned_authoring_limit(self):
         spec = read_spec(ROOT / "aa/openapi/litellm-consumed.openapi.yaml")
         messages = spec["components"]["schemas"]["ChatCompletionRequest"]["properties"]["messages"]

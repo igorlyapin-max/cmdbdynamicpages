@@ -72,7 +72,10 @@ function fixture() {
     if (route.endsWith('/domains/At')) return response({ ...metadata('At'), source: 'Asset', destination: 'Site' });
     if (route.endsWith('/domains/Backup')) return response({ ...metadata('Backup'), source: 'Asset', destination: 'Site' });
     if (route.endsWith('/Asset/cards')) { reads.lists++; return data.list; }
-    if (route.endsWith('/Asset/cards/1/relations')) { reads.relations++; return data.relations; }
+    if (route.endsWith('/Asset/cards/1/relations')) {
+      reads.relations++;
+      return typeof data.relations === 'function' ? data.relations(new URL(path, 'http://local').searchParams) : data.relations;
+    }
     if (route.endsWith('/Site/cards/2')) { reads.cards++; return data.card; }
     if (route.endsWith('/Site/cards/3')) { reads.cards++; return response({ _id: 3, Code: 'alternate' }); }
     const item = classes.find(({ name }) => route.endsWith('/classes/' + name));
@@ -93,7 +96,7 @@ function fixture() {
     });
     const dependencies = dependencyMapWithHash(proof?.executionSpec || spec);
     return {
-      state,
+      state, request,
       select: (step = steps[0]) => executeSelectCards(request, step, {}, {}, limits, dependencies, new Set(), false, null, [], { cache: state }),
       expand: (budget = limits) => executeExpandRelations(request, expand, {}, { items: { rows: [{ Class: 'Asset', _id: 1 }] } }, budget)
     };
@@ -284,9 +287,117 @@ test('only complete relation projections are shared, including empty results and
   }
 });
 
+test('complete relation scans use raw offsets and never cache ambiguous pages', async () => {
+  for (const scenario of ['total', 'no-total', 'repeat', 'conflict', 'failed', 'unknown-domain']) {
+    const { create, data, reads } = fixture();
+    const offsets = [];
+    data.relations = (query) => {
+      assert.deepEqual(JSON.parse(query.get('filter')).attribute.simple, { attribute: '_type', operator: 'equal', value: ['At'] });
+      const start = Number(query.get('start'));
+      offsets.push(start);
+      if (scenario === 'unknown-domain') return response([{ _id: 9 }, relation]);
+      if (!start) return response([relation], scenario === 'total' ? 2 : null);
+      if (scenario === 'repeat') return response([relation], null);
+      if (scenario === 'failed') return { ok: false, statusCode: 502 };
+      const next = { ...relation, _id: 8, _destinationId: 3 };
+      if (scenario === 'conflict') return response([next], 1);
+      return response(start === 1 ? [next] : [], scenario === 'total' ? 2 : null);
+    };
+    const cold = await create(related);
+    const first = await cold.expand();
+    const expectedIssue = { repeat: 'duplicate_id', failed: 'probe_failed', conflict: 'page_conflict',
+      'unknown-domain': 'invalid_relation' }[scenario];
+    assert.equal(cold.state.sourceDetail?.issue, expectedIssue, scenario);
+    assert.equal(cold.state.skipResultCache, Boolean(expectedIssue), scenario);
+    const count = reads.relations;
+    const warm = await create({ ...related, user: 'two' });
+    assert.deepEqual((await warm.expand()).rows, first.rows);
+    if (expectedIssue) {
+      assert.equal(reads.relations, 2 * count);
+      assert.equal(first.rows.length, 1);
+    } else {
+      assert.deepEqual(offsets, scenario === 'total' ? [0, 1, 0, 1] : [0, 1, 2, 0, 1, 2]);
+      assert.deepEqual(first.rows.map((row) => row.Code), ['related', 'alternate']);
+      assert.equal(warm.state.sourceStatusByKind.relations, 'hit');
+    }
+  }
+});
+
+test('relation page replay distinguishes a changed set from budget, transport and access failures', async () => {
+  for (const issue of ['source_changed', 'verification_budget', 'probe_failed', 'denied']) {
+    const { create, data, reads } = fixture();
+    data.relations = (query) => {
+      const start = Number(query.get('start'));
+      if (reads.relations === 3 && ['probe_failed', 'denied'].includes(issue)) {
+        return { ok: false, statusCode: issue === 'denied' ? 403 : 502 };
+      }
+      const shifted = issue === 'source_changed' && reads.relations > 1;
+      return response([{ ...relation, _id: 7 + start + Number(shifted), _destinationId: 2 + start }], 2);
+    };
+    const run = await create(related);
+    if (issue === 'verification_budget') run.request.remainingRestCalls = () => 1;
+    if (issue === 'denied') {
+      await assert.rejects(run.expand(), (error) => error.statusCode === 403 || error.cmdbuildStatus === 403);
+      continue;
+    }
+    const first = await run.expand();
+    assert.equal(first.truncated, issue === 'source_changed');
+    assert.equal(run.state.skipResultCache, true);
+    assert.equal(run.state.sourceDetail.issue, issue);
+    if (issue === 'verification_budget') {
+      assert.equal(run.state.sourceDetail.requiredCalls, 2);
+      assert.equal(run.state.sourceDetail.remainingCalls, 1);
+      assert.equal(reads.relations, 2);
+    }
+    const count = reads.relations;
+    await (await create(related)).expand();
+    assert.ok(reads.relations > count, issue);
+  }
+});
+
+test('an unrelated domain without ID counts towards the raw offset of a mandatory end probe', async () => {
+  const { create, data } = fixture();
+  const offsets = [];
+  data.relations = (query) => {
+    const offset = Number(query.get('start'));
+    offsets.push(offset);
+    return response(offset ? [] : [{ _domain: 'OtherDomain' }, relation], null);
+  };
+  const cold = await create(related);
+  assert.equal((await cold.expand()).rows.length, 1);
+  const warm = await create(related);
+  assert.equal((await warm.expand()).rows.length, 1);
+  assert.equal(warm.state.sourceStatusByKind.relations, 'hit');
+  assert.deepEqual(offsets, [0, 2]);
+});
+
+test('an ID-less foreign page ignoring start cannot consume the full request budget', async () => {
+  const { create, data, reads } = fixture();
+  data.relations = () => response([{ _domain: 'OtherDomain' }], null);
+  const run = await create(related);
+  assert.equal((await run.expand()).truncated, true);
+  assert.equal(run.state.sourceDetail.issue, 'page_conflict');
+  assert.equal(reads.relations, 2);
+});
+
+test('an unrelated named domain needs no relation identifiers, but cannot enter the cached projection', async () => {
+  const { create, data, reads, store } = fixture();
+  data.relations = response([{ _domain: 'OtherDomain', _destinationDescription: 'Unneeded' }, relation]);
+  for (let i = 0; i < 2; i++) {
+    const run = await create(related);
+    assert.equal((await run.expand()).rows.length, 1);
+    assert.equal(run.state.skipResultCache, false);
+  }
+  assert.equal(reads.relations, 1);
+  assert.doesNotMatch(JSON.stringify([...store.entries.values()]), /OtherDomain|Unneeded/);
+});
+
 test('different domain paths share a raw read but keep separate projections with its original order and age', async () => {
   const { create, data, reads, store } = fixture();
-  data.relations = response([relation, { ...relation, _id: 8, _domain: 'Backup', _destinationId: 3 }]);
+  data.relations = (query) => {
+    assert.deepEqual(JSON.parse(query.get('filter')).attribute.simple, { attribute: '_type', operator: 'in', value: ['At', 'Backup'] });
+    return response([relation, { ...relation, _id: 8, _domain: 'Backup', _destinationId: 3 }]);
+  };
   const paths = [{ path: '{At:Site}.Code', as: 'PrimarySite' }, { path: '{Backup:Site}.Code', as: 'BackupSite' }];
   const plan = { steps: [{ ...select, columns: paths }], tables: [{ ...table, columns: paths.map((p) => p.as) }] };
   for (const role of ['A', 'B']) {
@@ -327,10 +438,30 @@ test('absent proof, partial or conflicting reads, and Redis failure do not publi
       // A complete card remains reusable independently of a truncated relation page, and vice versa.
       assert.equal(state.refs.size, 1, scenario);
       await (await create(related)).expand();
-      assert.equal(reads.relations, scenario === 'truncated' ? 2 : 1);
+      // Both attempts to complete the truncated page hit the repeated first relation.
+      assert.equal(reads.relations, scenario === 'truncated' ? 4 : 1);
       assert.equal(reads.cards, scenario === 'related-id' ? 2 : 1);
     } else assert.equal(state.refs.size, 0, scenario);
   }
+});
+
+test('refusing the list payload does not mask a later failure to verify relations', async () => {
+  const { create, data, store } = fixture();
+  const run = await create(related);
+  run.state.command = async (args) => {
+    if (args[0] === 'EVAL' && args[1].includes('verified-v2:put')) return ['entry_too_large', 0, 100, 101, 'bytes'];
+    return store.command(args);
+  };
+  await run.select();
+  assert.equal(run.state.skipResultCache, false);
+  assert.equal(run.state.refs.size, 1);
+  data.relations = response([{ ...relation, _id: undefined }]);
+  await run.expand();
+  assert.equal(run.state.skipResultCache, true);
+  assert.equal(run.state.resultBlockReason, 'incomplete_source');
+  assert.equal(run.state.sourceDetail.issue, 'invalid_relation');
+  assert.equal(run.state.bypassReason, 'entry_too_large');
+  assert.equal(run.state.sourceLimit.limitName, 'maxEntryMiB');
 });
 
 test('a full version budget does not fail execution or issue a check larger than Redis accepts', async () => {

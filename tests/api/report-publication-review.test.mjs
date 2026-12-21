@@ -4996,7 +4996,9 @@ test('verified quotas: a metadata-only source permits L2 reuse and a smaller res
   assert.equal(next.json.pageCache.reason, reduced.reason);
   assert.deepEqual(next.json.pageCache.resultLimit, reduced.resultLimit);
   assert.equal(next.json.tableCache, undefined);
-  assert.equal(next.json.pageCache.sourceLimit, undefined);
+  assert.equal(next.json.pageCache.sourceStatus, 'not_read');
+  assert.equal(next.json.pageCache.sourceReason, 'entry_too_large');
+  assert.deepEqual(next.json.pageCache.sourceLimit, reduced.sourceLimit);
   const path = '/config?configScope=cache';
   assert.equal((await a(path, { token: 'alice' })).status, 403);
   const stats = async () => {
@@ -5912,7 +5914,7 @@ async function relationProjectionFixture(t, scopeMode, { classes, domain, relati
     result: { tables: [{ ...PAGED, name: 'related', columns: ['RelatedClass', 'Code'] }] }
   }]));
   let relationReads = 0;
-  const origin = await upstream(t, templates, ({ pathname }) => {
+  const origin = await upstream(t, templates, ({ pathname, searchParams }) => {
     if (pathname.endsWith('/classes')) return { data: catalog };
     const entry = catalog.find(({ name }) => pathname.endsWith('/classes/' + name));
     if (entry) return { data: entry };
@@ -5921,13 +5923,15 @@ async function relationProjectionFixture(t, scopeMode, { classes, domain, relati
       if (pathname.endsWith('/' + name + '/cards')) return { data: [{ _id: id, Code: 'source', _type: name }] };
       if (pathname.endsWith('/' + name + '/cards/' + id + '/relations')) {
         relationReads++;
+        if (typeof relations === 'function') return relations(searchParams);
         return { data: relations.filter((row) => row._sourceId === id || row._destinationId === id) };
       }
     }
   });
-  const redis = await redisFixture(t);
-  const request = await backend(t, origin, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1' });
-  const page = (code) => togglePage(request, 'templates', code, { table: 'related' }, { token: 'reader' });
+  const redis = sharedSourceTestRedisUrl ? { origin: sharedSourceTestRedisUrl,
+    env: { CMDBDYNAMIC_REDIS_KEY_PREFIX: 'relation-source-test-' + randomUUID() } } : await redisFixture(t);
+  const request = await backend(t, origin, redis.origin, { CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: '1', ...redis.env });
+  const page = (code, query = {}, token = 'reader') => togglePage(request, 'templates', code, { table: 'related', ...query }, { token });
   const checkRows = async (code, expected) => {
     const beforeFirst = relationReads;
     const first = await page(code);
@@ -5942,8 +5946,92 @@ async function relationProjectionFixture(t, scopeMode, { classes, domain, relati
     if (disabled) assert.ok(coldReads > 0 && coldReads <= Object.keys(drivers).length);
     assert.equal(relationReads - beforeRepeat, disabled ? coldReads : 0);
   };
-  return { page, checkRows };
+  return { page, checkRows, request };
 }
+
+test('relation sources prove the end before sharing results and keep the preparation reason on a view', async (t) => {
+  const relation = { _sourceType: 'Asset', _sourceId: 501, _destinationType: 'Site', _domain: 'At',
+    _direction: 'direct', _id: 1, _destinationId: 41, _destinationCode: 'office' };
+  const plan = {
+    classes: [{ name: 'Asset' }, { name: 'Site' }], domain: { name: 'At', source: 'Asset', destination: 'Site' },
+    steps: { Sites: { targetClass: 'Site', label: 'Office sites' } }
+  };
+  for (const mode of ['permissionOnly', 'visibilityHash', 'privateUser']) await t.test(mode, async (t) => {
+    const offsets = [];
+    const { page } = await relationProjectionFixture(t, mode, { ...plan, relations: (query) => {
+      const start = Number(query.get('start'));
+      offsets.push(start);
+      return { data: start ? [] : [relation], total: null };
+    } });
+    const cold = await page('Sites');
+    assert.equal(cold.json.pageCache?.status, 'built', JSON.stringify(cold.json));
+    assert.deepEqual(cold.json.table.rows, [{ RelatedClass: 'Site', Code: 'office' }]);
+    const warm = await page('Sites', {}, mode === 'privateUser' ? 'reader' : 'different-reader');
+    assert.equal(warm.json.pageCache.status, 'hit');
+    assert.deepEqual(offsets, [0, 1]);
+  });
+  await t.test('unidentified domain prevents reuse, without hiding the known rows', async (t) => {
+    const { page } = await relationProjectionFixture(t, 'permissionOnly', { ...plan,
+      relations: [relation, { _id: 2, _sourceId: 501 }] });
+    const cold = await page('Sites');
+    const cache = cold.json.pageCache;
+    assert.equal(cache?.reason, 'incomplete_source', JSON.stringify(cold.json));
+    assert.equal(cache.sourceDetail.issue, 'invalid_relation');
+    assert.equal(cache.sourceDetail.domain, 'At');
+    assert.equal(cache.sourceDetail.stepLabel, 'Office sites');
+    assert.equal(cache.sourceDetail.received, 2);
+    assert.equal(cache.sourceDetail.matched, 1);
+    assert.equal(cold.json.table.rows.length, 1);
+    assert.ok(cold.json.viewId);
+    const next = await page('Sites', { viewId: cold.json.viewId });
+    assert.equal(next.json.pageCache.status, 'view');
+    assert.equal(next.json.pageCache.resultStatus, 'bypass');
+    assert.equal(next.json.pageCache.sourceStatus, 'not_read');
+    assert.deepEqual(next.json.pageCache.sourceDetail, cache.sourceDetail);
+    assert.equal((await page('Sites')).json.pageCache.status, 'bypass');
+  });
+  for (const mode of ['disabled', 'permissionOnly']) await t.test('same paged data without a total: ' + mode, async (t) => {
+    const rows = [relation, { ...relation, _id: 2, _destinationId: 42, _destinationCode: 'branch' }];
+    const offsets = [];
+    const { page, request } = await relationProjectionFixture(t, mode, { ...plan, relations: (query) => {
+      const start = Number(query.get('start'));
+      offsets.push(start);
+      return { data: rows.slice(start, start + 1), total: null };
+    } });
+    const result = await page('Sites');
+    assert.equal(result.status, 200, JSON.stringify(result.json));
+    assert.deepEqual(result.json.table.rows.map((row) => row.Code), ['office', 'branch']);
+    assert.deepEqual(offsets.slice(0, 3), [0, 1, 2]);
+    assert.equal(result.json.pageCache.status, mode === 'disabled' ? 'bypass' : 'built');
+    if (mode === 'permissionOnly') {
+      const before = offsets.length;
+      const query = encodeURIComponent(JSON.stringify({ table: 'related', op: 'rows' }));
+      const direct = await request('/templates/Sites/table-page?noCache=1&cmdpTable=' + query, { token: 'reader' });
+      assert.equal(direct.json.pageCache?.reason, 'disabled', JSON.stringify(direct.json));
+      assert.deepEqual(direct.json.table.rows, result.json.table.rows);
+      assert.deepEqual(offsets.slice(before, before + 3), [0, 1, 2]);
+      const after = offsets.length;
+      assert.equal((await page('Sites')).json.pageCache.status, 'hit');
+      assert.equal(offsets.length, after);
+    }
+  });
+  for (const change of ['shift', 'conflicting-total']) await t.test('no mixed table on ' + change, async (t) => {
+    let reads = 0;
+    const { page } = await relationProjectionFixture(t, 'permissionOnly', { ...plan, relations: (query) => {
+      const start = Number(query.get('start'));
+      const index = start + Number(++reads > 1 && change === 'shift');
+      return { data: [{ ...relation, _id: index + 1, _destinationId: index + 41, _destinationCode: 'site' + index }],
+        total: change === 'conflicting-total' && reads === 2 ? 1 : 2 };
+    } });
+    const first = await page('Sites');
+    assert.equal(first.status, 422, JSON.stringify(first.json));
+    assert.equal(first.json.diagnostics.limits[0].reason, 'completeness_unconfirmed');
+    assert.equal(first.json.viewId, undefined);
+    const stable = await page('Sites');
+    assert.equal(stable.json.pageCache?.status, 'built', JSON.stringify(stable.json));
+    assert.equal((await page('Sites')).json.pageCache.status, 'hit');
+  });
+});
 
 test('expandRelations rebuilds a superclass selection without a newly disabled subclass', async (t) => {
   for (const mode of ['disabled', 'privateUser', 'permissionOnly', 'visibilityHash']) await t.test(mode, async (t) => {
@@ -6878,8 +6966,9 @@ test('ordinary result generation replaces a warm hit across both BFFs even when 
   refreshing = true;
   const refreshed = await run(b, { refresh: '1' });
   assert.equal(assertSourceCacheTrace(refreshed, 'bypass', 0).reason, 'source_changed_during_scan');
-  assert.equal(refreshed.json.cache.status, 'refresh');
-  assert.equal(refreshed.json.cache.key, warm.json.cache.key);
+  assert.equal(refreshed.json.cache.status, 'bypass');
+  assert.equal(refreshed.json.cache.reason, 'incomplete');
+  assert.equal(refreshed.json.tables[0].truncated, true);
   assert.deepEqual(refreshed.json.tables[0].rows, [{ Code: 'New' }]);
   assert.deepEqual(physicalEntries(), oldEntries, 'unverified refresh must not store a new result');
   assert.equal(redis.sourceEntries.size, 1, 'unverified refresh must not store a new source');
@@ -6887,7 +6976,8 @@ test('ordinary result generation replaces a warm hit across both BFFs even when 
   for (const request of [a, b]) {
     const subsequent = await run(request);
     assert.equal(assertSourceCacheTrace(subsequent, 'bypass', 0).reason, 'source_changed_during_scan');
-    assert.equal(subsequent.json.cache.status, 'miss');
+    assert.equal(subsequent.json.cache.status, 'bypass');
+    assert.equal(subsequent.json.tables[0].truncated, true);
     assert.deepEqual(subsequent.json.tables[0].rows, [{ Code: 'New' }]);
   }
   assert.equal(reads.length, 13, 'each post-rotation request must actually read and verify its source');
@@ -7010,6 +7100,226 @@ test('Redis report source reuses a complete CIDR source for a different paramete
   const expired = await run('203.0.113.0/24');
   assertSourceCacheTrace(expired, 'miss', 0);
   assert.equal(reads.length, 4);
+});
+
+// The common upstream only emits meta.total. This fixture controls offsets on card lists.
+async function cardOffsetFixture(t, read, { scanLimit = 8, maxRestCallsDefault = 1000, verified = false } = {}) {
+  const redis = await redisFixture(t);
+  const code = 'CardOffsets';
+  const spec = sourceCacheParamSpec({}, scanLimit);
+  const reads = [];
+  const server = http.createServer((req, res) => {
+    const { pathname, searchParams } = new URL(req.url, 'http://fixture');
+    let data = [];
+    let meta;
+    let status = 200;
+    if (pathname.endsWith('/sessions/current')) data = { username: 'editor', role: 'Reader' };
+    if (pathname.endsWith('/Cst_QueryTemplate/cards')) data = [templateCard(code, spec, true)];
+    if (pathname.endsWith('/Cst_QueryToolConfig/cards')) data = [{ _id: 1, Code: ROOT, RootCode: ROOT, Active: true,
+      RuntimeConfigJson: JSON.stringify({ executionLimits: { maxRestCallsDefault } }) }];
+    if (pathname.endsWith('/classes')) data = [{ name: 'Asset', active: true }];
+    if (pathname.endsWith('/classes/Asset')) data = { name: 'Asset', active: true, _can_read: true };
+    if (pathname.endsWith('/attributes')) data = ['Code', 'Description', 'Address'].map((name) => ({
+      name, type: name === 'Address' ? 'ipAddress' : 'string', active: true, _can_read: true
+    }));
+    if (pathname.endsWith('/classes/Asset/cards')) {
+      const start = Number(searchParams.get('start'));
+      const limit = Number(searchParams.get('limit'));
+      reads.push([start, limit]);
+      ({ data = [], meta = { start }, status = 200 } = read(start, limit, reads.length));
+    }
+    res.writeHead(status, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ success: status === 200, data, meta: meta || { total: data.length ?? 1 } }));
+  });
+  const port = await listen(server);
+  t.after(() => close(server));
+  const request = await backend(t, 'http://127.0.0.1:' + port, redis.origin, {
+    CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE: verified ? '1' : '0',
+    CMDP_REPORT_REST_CAP: String(maxRestCallsDefault)
+  });
+  const run = (network = cacheTestNetworkA, query = {}) =>
+    request(sourceCacheRunPath(code, network, { json: '1', ...query }), { token: 'editor' });
+  return { redis, reads, run };
+}
+
+test('card lists without total confirm a short page and reread a nonempty probe before caching', async (t) => {
+  const records = sourceCacheFixtureRows('');
+  const { redis, reads, run } = await cardOffsetFixture(t, (start) => ({ data: records.slice(start, start + 1), meta: {} }));
+  const cold = await run(cacheTestNetworkB);
+  assertSourceCacheTrace(cold, 'miss', 0);
+  assert.deepEqual(cold.json.tables[0].rows, [{ Code: 'Second' }]);
+  const scan = [[0, 8], [1, 1], [1, 7], [2, 1]];
+  assert.deepEqual(reads, [...scan, ...scan]);
+  assert.equal(redis.sourceEntries.size, 1);
+  const warm = await run();
+  assertSourceCacheTrace(warm, 'hit', scan.length);
+  assert.deepEqual(warm.json.tables[0].rows, [{ Code: 'First' }]);
+  assert.equal(reads.length, 8);
+  const direct = await run(cacheTestNetworkB, { noCache: '1' });
+  assert.deepEqual(direct.json.tables, cold.json.tables);
+  assert.deepEqual(reads.slice(8), scan);
+  assert.equal(redis.sourceEvents.filter((event) => event === 'store').length, 1);
+});
+
+test('card lists with total continue past a short page without probing', async (t) => {
+  const records = sourceCacheFixtureRows('');
+  const { reads, run } = await cardOffsetFixture(t, (start) => ({
+    data: records.slice(start, start + 1), meta: { total: records.length }
+  }));
+  const cold = await run(cacheTestNetworkB);
+  assertSourceCacheTrace(cold, 'miss', 0);
+  assert.deepEqual(cold.json.tables[0].rows, [{ Code: 'Second' }]);
+  assertSourceCacheTrace(await run(), 'hit', 2);
+  assert.deepEqual(reads, [[0, 8], [1, 7], [0, 8], [1, 7]]);
+  const direct = await run(cacheTestNetworkB, { noCache: '1' });
+  assert.deepEqual(direct.json.tables, cold.json.tables);
+  assert.deepEqual(reads.slice(4), [[0, 8], [1, 7]]);
+});
+
+test('card lists without total confirm an exact scan boundary with one empty probe', async (t) => {
+  const records = sourceCacheFixtureRows('');
+  const { reads, run } = await cardOffsetFixture(t, (start, limit) => ({ data: records.slice(start, start + limit) }), { scanLimit: 2 });
+  assertSourceCacheTrace(await run(), 'miss', 0);
+  assertSourceCacheTrace(await run(cacheTestNetworkB), 'hit', 2);
+  assert.deepEqual(reads, [[0, 2], [2, 1]]);
+});
+
+test('card lists without total use an empty continuation as the final probe at exact REST budget', async (t) => {
+  const records = sourceCacheFixtureRows('');
+  const { reads, run } = await cardOffsetFixture(t, (start) => ({
+    data: records.slice(start, start + 1), meta: { start, limit: 1 }
+  }), { maxRestCallsDefault: 4 });
+  for (const query of [{}, { noCache: '1' }]) {
+    const before = reads.length;
+    const response = await run(cacheTestNetworkB, query);
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    if (!query.noCache) assert.equal(assertSourceCacheTrace(response, 'bypass', 0).reason, 'source_verification_unavailable');
+    assert.deepEqual(response.json.tables[0].rows, [{ Code: 'Second' }]);
+    assert.equal(response.json.tables[0].truncated, false);
+    assert.deepEqual(reads.slice(before), [[0, 8], [1, 1], [2, 1]]);
+  }
+});
+
+test('card lists charge mandatory probes and continuations to the same REST budget with and without caching', async (t) => {
+  const records = sourceCacheFixtureRows('');
+  for (const [total, scan] of [
+    [2, [[0, 8]]],
+    [undefined, [[0, 8]]],
+    [undefined, [[0, 8], [1, 1]]],
+    [undefined, [[0, 8], [1, 1], [1, 7]]]
+  ]) {
+    const maxRestCallsDefault = scan.length + 1;
+    const { redis, reads, run } = await cardOffsetFixture(t, (start) => ({
+      data: records.slice(start, start + 1), meta: { start, total }
+    }), { maxRestCallsDefault });
+    for (const query of [{}, { noCache: '1' }]) {
+      const before = reads.length;
+      const response = await run(cacheTestNetworkB, query);
+      assert.equal(response.status, 422, JSON.stringify(response.json));
+      assert.equal(response.json.code, 'report_execution_limit');
+      const [limit] = response.json.diagnostics.limits;
+      assert.equal(limit.limitName, 'maxRestCalls');
+      assert.equal(limit.observed, maxRestCallsDefault);
+      assert.equal(limit.restCallsByOperation.lists, scan.length);
+      assert.deepEqual(reads.slice(before), scan);
+    }
+    assert.equal(redis.sourceEntries.size, 0);
+    assert.ok(![...redis.values.keys()].some((key) => key.includes(':runtime:')));
+  }
+});
+
+test('card lists distinguish a verification budget shortfall from an incomplete scan', async (t) => {
+  const records = sourceCacheFixtureRows('');
+  const { redis, reads, run } = await cardOffsetFixture(t, (start) => ({
+    data: records.slice(start, start + 1)
+  }), { verified: true, maxRestCallsDefault: 11 });
+  const response = await run(cacheTestNetworkB);
+  assert.equal(response.status, 200, JSON.stringify(response.json));
+  const { cache, tables } = response.json;
+  assert.equal(cache.status, 'bypass');
+  assert.equal(cache.sourceDetail.issue, 'verification_budget');
+  assert.equal(cache.sourceDetail.requiredCalls, 4);
+  assert.equal(cache.sourceDetail.remainingCalls, 3);
+  assert.equal(tables[0].truncated, false);
+  assert.deepEqual(tables[0].rows, [{ Code: 'Second' }]);
+  assert.deepEqual(reads, [[0, 8], [1, 1], [1, 7], [2, 1]]);
+  assert.equal(redis.sourceEntries.size, 0);
+  const direct = await run(cacheTestNetworkB, { noCache: '1' });
+  assert.deepEqual(direct.json.tables, tables);
+});
+
+test('card lists distinguish optional verification failure, changed rows and duplicate IDs', async (t) => {
+  const [first, second] = sourceCacheFixtureRows('');
+  let mode;
+  let call;
+  const { redis, reads, run } = await cardOffsetFixture(t, (start) => {
+    call++;
+    if (call === 3 && mode === 'probe_failed') return { status: 400 };
+    const card = start ? (mode === 'duplicate_id' ? { ...first, _id: '1' } : second)
+      : call === 3 ? { ...first, Code: 'Changed' } : first;
+    return { data: [card], meta: { start, total: 2 } };
+  }, { verified: true });
+  for (mode of ['probe_failed', 'source_changed', 'duplicate_id']) {
+    call = 0;
+    const before = reads.length;
+    const response = await run();
+    assert.equal(response.status, 200, JSON.stringify(response.json));
+    const { cache, tables } = response.json;
+    assert.equal(cache.status, 'bypass', mode);
+    assert.equal(cache.sourceDetail.issue, mode);
+    assert.equal(tables[0].truncated, mode !== 'probe_failed', mode);
+    assert.equal(reads.length - before, mode === 'duplicate_id' ? 2 : 3);
+    assert.equal(redis.sourceEntries.size, 0);
+    assert.ok(![...redis.values.keys()].some((key) => key.includes(':runtime:')));
+    if (mode === 'duplicate_id') {
+      assert.deepEqual(tables[0].rows, [{ Code: 'First' }, { Code: 'First' }]);
+      call = 0;
+      const direct = await run(cacheTestNetworkA, { noCache: '1' });
+      assert.deepEqual(direct.json.tables, tables);
+    }
+  }
+});
+
+test('card lists without total reject offset changes on verification and preserve a probe denial', async (t) => {
+  const records = sourceCacheFixtureRows('');
+  let deny = false;
+  const { redis, run } = await cardOffsetFixture(t, (start, limit, call) => {
+    if (deny && start) return { status: 403 };
+    return { data: records.slice(start, start + 1), meta: call === 5 ? { start: 1 } : { start } };
+  });
+  const changed = await run();
+  assert.equal(assertSourceCacheTrace(changed, 'bypass', 0).reason, 'source_changed_during_scan');
+  assert.equal(changed.json.tables[0].truncated, true);
+  deny = true;
+  assert.equal((await run()).status, 403);
+  assert.equal((await run(cacheTestNetworkA, { noCache: '1' })).status, 403);
+  assert.equal(redis.sourceEntries.size, 0);
+});
+
+test('card lists without total never cache unconfirmed offsets, repeated IDs or failed probes', async (t) => {
+  const [first, second] = sourceCacheFixtureRows('');
+  let mode;
+  const { redis, reads, run } = await cardOffsetFixture(t, (start, limit) => {
+    if (!start) return { data: [first], meta: mode === 'repeat' ? {} : { start } };
+    if (mode === 'ignored') return { meta: { start: 0 } };
+    if (mode === 'repeat') return { data: [first], meta: {} };
+    if (mode === 'changed') return { data: limit === 1 ? [second] : [{ ...second, _id: 3 }] };
+    if (mode === 'disappeared') return { data: limit === 1 ? [second] : [] };
+    if (mode === 'invalid') return { data: [{ Code: 'invalid' }] };
+    return { status: 400 };
+  });
+  for (mode of ['ignored', 'repeat', 'changed', 'disappeared', 'invalid', 'failed']) {
+    for (const query of [{}, {}, { noCache: '1' }]) {
+      const before = reads.length;
+      const response = await run(cacheTestNetworkA, query);
+      assert.equal(response.status, 200, mode);
+      if (!query.noCache) assert.equal(assertSourceCacheTrace(response, 'bypass', 0).reason, 'incomplete_source', mode);
+      assert.equal(response.json.tables[0].truncated, true, mode);
+      assert.equal(reads.length - before, ['changed', 'disappeared'].includes(mode) ? 3 : 2, mode);
+      if (mode === 'repeat') assert.deepEqual(response.json.tables[0].rows, [{ Code: 'First' }]);
+      assert.equal(redis.sourceEntries.size, 0, mode);
+    }
+  }
 });
 
 test('Redis report source never stores a partial scan and does not mask a strict read or Redis failure', async (t) => {
@@ -8220,6 +8530,7 @@ test('Redis skips both source and result entries if verification observes change
   const run = () => request(sourceCacheRunPath('ChangedSource', cacheTestNetworkA, { json: '1' }), { token: 'editor' });
   const rejected = await run();
   assert.equal(assertSourceCacheTrace(rejected, 'bypass', 0).reason, 'source_changed_during_scan');
+  assert.equal(rejected.json.tables[0].truncated, true);
   assert.deepEqual(rejected.json.tables[0].rows, [{ Code: 'before-1' }]);
   assert.deepEqual(reads.map(({ start, limit }) => [start, limit]), [[0, 1000], [1000, 100], [0, 1000]]);
   assert.equal(redis.sourceEntries.size, 0);

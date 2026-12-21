@@ -661,6 +661,10 @@ paths:
         С scope=assistant объединяет переданные редактируемые поля
         runtimeConfig.assistant.llm, mcp, semanticPlan и prompt с текущими настройками
         выбранного корня. Требуется хотя бы одно редактируемое поле.
+        При передаче assistant.mcp.timeoutMs с scope=assistant допустимы целые
+        значения от 1000 до действующего CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE
+        включительно (по умолчанию 300000 мс); нарушение возвращает 422 до записи.
+        Без scope используется полная конфигурация с RAW timeoutMs от 1 мс.
         При scope=assistant и полной записи без scope устаревшие счётчики
         классов и доменов удаляются из assistant.mcp. Другие поля при scope=assistant
         (в том числе assistant.diagnostics), активация и описание карточки не меняются.
@@ -711,7 +715,12 @@ paths:
                       type: object
                       properties:
                         mcp:
-                          $ref: "#/components/schemas/AssistantMcpSettings"
+                          description: >
+                            При scope=assistant применяется AssistantMcpScopedInput,
+                            при полной записи без scope применяется AssistantMcpSettings.
+                          anyOf:
+                            - $ref: "#/components/schemas/AssistantMcpScopedInput"
+                            - $ref: "#/components/schemas/AssistantMcpSettings"
                         diagnostics:
                           $ref: "#/components/schemas/AssistantDiagnosticsPolicyInput"
             examples:
@@ -3746,9 +3755,19 @@ components:
                 required: [status]
                 properties:
                   status: { type: string, enum: [built, hit, bypass, view, snapshot] }
-                  resultStatus: { type: string, enum: [bypass], description: При status=view указывает на отказ кэширования исходного результата }
+                  resultStatus:
+                    type: string
+                    enum: [hit, built, bypass]
+                    description: При status=view указывает, как был подготовлен результат. Результат загружен из кэша (hit), рассчитан и сохранён (built) или не сохранён (bypass). Срок действия кэша результата указан в tableCache.
                   reason: { type: string, description: Причина пропуска кэша результата или выбора его области видимости }
                   sourceStatus: { type: string, enum: [hit, miss, bypass, mixed, not_read] }
+                  sourceStatusByKind:
+                    type: object
+                    description: Чтение при подготовке результата. Для view не означает повторного обращения к источникам.
+                    properties:
+                      cards: { type: string, enum: [hit, miss, bypass, mixed] }
+                      relations: { type: string, enum: [hit, miss, bypass, mixed] }
+                  sourceDetail: { $ref: "#/components/schemas/CacheSourceDetail" }
                   sourceReason: { type: string, enum: [access, disabled, result_only, unavailable, no_source, source_restriction_policy, row_budget, incomplete_source, not_stored, capacity_entries, capacity_bytes, entry_too_large, version_capacity, version_unconfirmed, source_reference_limit, expired, redis_unavailable, visibility_unconfirmed, policy_changed] }
                   sourcesEvicted: { type: integer, minimum: 0, description: Число автоматически вытесненных источников при расчёте }
                   sourceLimit: { $ref: "#/components/schemas/CacheLimitEvidence" }
@@ -5021,7 +5040,25 @@ components:
           type: integer
           minimum: 1
           default: 10000
-          description: Бюджет всего сбора контекста и отдельно каждой попытки LiteLLM в миллисекундах.
+          description: >
+            RAW при чтении и полной записи без scope. При выполнении бюджет всего
+            сбора контекста и отдельно каждой попытки LiteLLM ограничивается
+            диапазоном от 1000 мс до действующего потолка развёртывания.
+    AssistantMcpScopedInput:
+      type: object
+      description: Частичная запись runtimeConfig.assistant.mcp с scope=assistant.
+      allOf:
+        - $ref: "#/components/schemas/AssistantMcpSettings"
+      properties:
+        timeoutMs:
+          type: integer
+          minimum: 1000
+          x-cmdp-maximum-env: CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE
+          x-cmdp-maximum-default: 300000
+          description: >
+            Верхняя граница включительна и определяется backend по
+            CMDP_ASSISTANT_MCP_TIMEOUT_MS_ABSOLUTE (по умолчанию 300000 мс,
+            не ниже 1000 мс). Если поле не передано, значение не меняется.
     ReportExecutionInput:
       type: object
       description: Три редактируемых поля scope=execution. Допускается частичное обновление.
@@ -5116,6 +5153,27 @@ components:
                       misses: { type: integer, minimum: 0 }
                       bytes: { type: integer, minimum: 0 }
                       writeFailures: { type: integer, minimum: 0 }
+    CacheSourceDetail:
+      type: object
+      description: Первая неподтверждённая выборка при подготовке результата. Отказ дополнительной проверки для кэширования не означает неполноту выданных данных. Без идентификаторов и значений карточек.
+      required: [issue]
+      properties:
+        issue:
+          type: string
+          enum: [invalid_card, invalid_relation, relation_denied, total_missing, page_conflict, duplicate_id, verification_budget, source_changed, probe_failed, limit_exceeded, incomplete_source]
+          description: Для проверки не хватает REST-запросов (verification_budget), данные изменились при повторном чтении (source_changed) или проверка завершилась ошибкой (probe_failed).
+        stepLabel: { type: string, maxLength: 128, description: Сохранённое пользовательское название шага. При отсутствии названия поле опускается. }
+        requiredCalls: { type: integer, minimum: 0, description: Число REST-запросов для дополнительной проверки при verification_budget }
+        remainingCalls: { type: integer, minimum: 0, description: Остаток доступных REST-запросов перед проверкой при verification_budget }
+        className: { type: string }
+        domain: { type: string }
+        direction: { type: string }
+        requested: { type: integer, minimum: 0 }
+        received: { type: integer, minimum: 0 }
+        matched: { type: integer, minimum: 0 }
+        total: { type: integer, minimum: 0, nullable: true }
+        pages: { type: integer, minimum: 0 }
+        probes: { type: integer, minimum: 0 }
     CacheLimitEvidence:
       type: object
       properties:

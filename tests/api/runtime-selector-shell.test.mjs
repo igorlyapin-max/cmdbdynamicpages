@@ -601,7 +601,7 @@ test('class-checked Viewer verifies new views but never re-probes prepared index
   assert.equal(first.pageCache.sourceStatus, 'hit');
   assert.ok(Date.parse(first.pageCache.sourceExpiresAt) > Date.now());
   assert.deepEqual(cached.pageCache, { ...evidence, status: 'hit', sourceStatus: 'not_read' });
-  assert.deepEqual(nextPage.pageCache, { ...evidence, status: 'view', sourceStatus: 'not_read' });
+  assert.deepEqual(nextPage.pageCache, { ...evidence, status: 'view', resultStatus: 'hit', sourceStatus: 'not_read' });
   const { createdAt, expiresAt } = first.tableCache;
   for (const [field, value] of Object.entries({ createdAt, expiresAt })) {
     assert.equal(typeof value, 'string', `tableCache.${field} must be an ISO timestamp`);
