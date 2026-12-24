@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 import {
   DEFAULT_TEMPLATE_CACHE_TTL_SEC,
@@ -116,6 +117,23 @@ test('runtime cache keys separate otherwise identical templates under different 
   const keyFor = (root) => runtimeCacheKeyParts(root, template, { city: 'city49' }, { username: 'alice' }, executionOptions, runtimeCache, config, dependencyMap, {}).key;
 
   assert.notEqual(keyFor('Cst_QueryTool'), keyFor('Acme_QueryTool'));
+});
+
+test('dynamic results and prepared tables cannot reuse v14 keys from before the lookup display fix', () => {
+  const runtimeCache = normalizeRuntimeCacheConfig(defaultRuntimeConfig());
+  const config = normalizeTemplateCacheConfig(baseSpec, runtimeCache);
+  const template = { code: 'CacheProbe', spec: baseSpec };
+  const contexts = [{}, { part: ['report', '', true, false, {}] },
+    { part: ['rows', 'Selection1', '', 'rowsHash'] }, { part: ['options', 'Selection1'] }];
+
+  for (const context of contexts) {
+    const { key, keyPayload } = runtimeCacheKeyParts('Cst_QueryTool', template, {}, { username: 'alice' },
+      executionOptions, runtimeCache, config, null, {}, context);
+    const previous = { ...keyPayload, reportRuntimeResultVersion: 14 };
+    const previousKey = createHash('sha256').update(JSON.stringify(previous, Object.keys(previous).sort())).digest('hex');
+    assert.notEqual(key, previousKey, context.part?.[0] || 'runtime');
+    assert.ok(keyPayload.reportRuntimeResultVersion > 14);
+  }
 });
 
 test('only CMDB model view adds the HTML renderer version to the runtime cache key', () => {

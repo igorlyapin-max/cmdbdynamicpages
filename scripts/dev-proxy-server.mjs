@@ -47490,7 +47490,7 @@ const REPORT_SOURCE_CACHE_MAX_ROWS = 20000;
 const REPORT_SOURCE_CACHE_PROOF = 3;
 const REPORT_CLASS_ACCESS_CACHE = (process.env.CMDBDYNAMIC_REPORT_CLASS_ACCESS_CACHE ?? '1') === '1';
 const REPORT_CLASS_ACCESS_POLICY = 6;
-const REPORT_RUNTIME_RESULT_VERSION = 14;
+const REPORT_RUNTIME_RESULT_VERSION = 15;
 
 function reportCacheTenantConfirmed(sessionData) {
   const { tenant, availableTenants } = sanitizeSession(sessionData) || {};
@@ -71256,14 +71256,18 @@ function reportLookupFields(spec) {
 }
 
 function cardLookupDisplay(request, card, className, field) {
-  if (!request.lookupFields?.has(field) || !card || !Object.hasOwn(card, field)) return;
-  return { className, path: field, translations: card['_' + field + '_description_translation'],
-    descriptions: card['_' + field + '_description'] };
+  if (!card || !Object.hasOwn(card, field)) return;
+  const labels = cardAttributeArrayLabels(card, field);
+  const translations = card['_' + field + '_description_translation'];
+  const descriptions = labels ?? card['_' + field + '_description'];
+  if (!translations && !descriptions && !card['_' + field + '_code'] && !request.lookupFields?.has(field)) return;
+  return { className, path: field, translations, descriptions };
 }
 
 function attachCardLookupDisplay(request, row, card, className, driverRow, step) {
-  if (!request.lookupFields?.size) return;
-  for (const field of request.lookupFields) {
+  // A later projection can expand an array even when no full path was requested.
+  for (const field of Object.keys(card || {})) {
+    if (field.startsWith('_') || (!Array.isArray(card[field]) && !request.lookupFields?.has(field))) continue;
     const info = cardLookupDisplay(request, card, className, field);
     if (info) setRuntimeFieldDisplay(row, field, info);
   }
@@ -71424,7 +71428,7 @@ async function normalizeFinalTableRows(cmdbuildExecRequest, spec, table, rows, c
       const origin = paths?.length === 1 ? paths[0] :
         paths?.find((candidate) => candidate.classNames.includes(sourceRow[candidate.classColumn]));
       const displayInfo = paths?.length ? runtimeFieldDisplay(sourceRow, column) : undefined;
-      const columnContext = (paths?.length > 1 && displayInfo) || (origin ? {
+      const columnContext = (paths?.length > 1 && displayInfo?.className && displayInfo) || (origin ? {
         className: (origin.classColumn && sourceRow[origin.classColumn]) ||
           (origin.classNames.length === 1 ? origin.classNames[0] : ''),
         path: origin.path
@@ -71986,7 +71990,8 @@ function addUniqueDisplayValue(target, value) {
   target.push(text);
 }
 
-function cardAttributeDisplayValues(card, field) {
+// Filters can match several representations of the same value. They are not separate report values.
+function cardAttributeFilterValues(card, field) {
   if (!card || !Object.prototype.hasOwnProperty.call(card, field)) return [];
   const values = [];
   addUniqueDisplayValue(values, card[`_${field}_description_translation`]);
@@ -71996,9 +72001,26 @@ function cardAttributeDisplayValues(card, field) {
   return values;
 }
 
+function attributeLabel(raw, translation, description, code) {
+  return displayCardValue(translation) || displayCardValue(description) || displayCardValue(code) || displayCardValue(raw);
+}
+
+function cardAttributeArrayLabels(card, field) {
+  const raw = card[field];
+  if (!Array.isArray(raw)) return;
+  const translations = card[`_${field}_description_translation`];
+  const descriptions = card[`_${field}_description`];
+  const codes = card[`_${field}_code`];
+  if (![translations, descriptions, codes].some(Array.isArray) &&
+      !raw.some((item) => item?.description || item?._description || item?._description_translation)) return;
+  const at = (values, index) => Array.isArray(values) ? values[index] : undefined;
+  return raw.map((item, i) => attributeLabel(item, at(translations, i), at(descriptions, i), at(codes, i)));
+}
+
 function cardAttributeDisplayValue(card, field) {
-  const values = cardAttributeDisplayValues(card, field);
-  return values.length ? values[0] : '';
+  const labels = cardAttributeArrayLabels(card, field);
+  if (labels) return displayCardValue(labels);
+  return attributeLabel(card[field], card[`_${field}_description_translation`], card[`_${field}_description`], card[`_${field}_code`]);
 }
 
 function uniqueDisplayValues(values) {
@@ -72115,10 +72137,9 @@ async function resolveCardPathValueEntries(cmdbuildExecRequest, pathCache, class
 
   if (text === 'Class') return pathValueEntries([className], lineage);
   if (card && Object.prototype.hasOwnProperty.call(card, text)) {
-    const values = cardAttributeDisplayValues(card, text);
+    const value = cardAttributeDisplayValue(card, text);
     const display = cardLookupDisplay(cmdbuildExecRequest, card, className, text);
-    return values.length ? pathValueEntries(values, lineage).map((entry) => ({ ...entry, rawValue: card[text], display }))
-      : [{ value: '', rawValue: card[text], lineage, display }];
+    return [{ value, rawValue: card[text], lineage, display }];
   }
   return [];
 }
@@ -72137,13 +72158,54 @@ async function resolveRowPathColumnValues(cmdbuildExecRequest, pathCache, row, c
 }
 
 async function resolveRowPathColumnValueEntries(cmdbuildExecRequest, pathCache, row, className, card, column) {
+  const entries = await readRowPathEntries(cmdbuildExecRequest, pathCache, row, className, card, column);
+  if (!entries.some(isLookupArrayEntry)) return entries;
+  return entries.map((entry) => isLookupArrayEntry(entry)
+    ? { ...entry, value: entry.display.descriptions.filter(Boolean).join(column.separator) } : entry);
+}
+
+function isLookupArrayEntry(entry) {
+  return Array.isArray(entry.rawValue) && Array.isArray(entry.display?.descriptions);
+}
+
+// Only a row-producing step can split a card's array. Never infer its members from formatted text.
+function expandLookupEntry(entry) {
+  if (!isLookupArrayEntry(entry)) return entry;
+  const { rawValue, display, lineage } = entry;
+  return rawValue.map((raw, index) => {
+    const translations = Array.isArray(display.translations) ? display.translations[index] : undefined;
+    const descriptions = display.descriptions[index];
+    return { value: attributeLabel(raw, translations, descriptions), rawValue: raw, lineage,
+      display: { ...display, translations, descriptions } };
+  });
+}
+
+function projectedPathEntries(row, field) {
+  const display = runtimeFieldDisplay(row, field);
+  if (display?.members) return display.members;
+  return pathValueEntries(row[field]).map((entry) => ({ ...entry, rawValue: runtimeRowValue(row, field), display }));
+}
+
+function pathEntryKey(entry) {
+  // Distinct IDs can have identical leaf labels under different parents.
+  return entry.display?.className ? runtimeSemanticKey([entry.value, entry.rawValue]) : entry.value;
+}
+
+function pathEntryLabels(entries) {
+  if (entries.length <= 1) return entries[0]?.value ? [entries[0].value] : [];
+  const labels = new Map();
+  for (const entry of entries) {
+    if (entry.value) labels.set(pathEntryKey(entry), entry.value);
+  }
+  return [...labels.values()];
+}
+
+async function readRowPathEntries(cmdbuildExecRequest, pathCache, row, className, card, column) {
   if (Object.prototype.hasOwnProperty.call(row, column.path)) {
-    return pathValueEntries(Array.isArray(row[column.path]) ? row[column.path] : [row[column.path]])
-      .map((entry) => ({ ...entry, rawValue: runtimeRowValue(row, column.path), display: runtimeFieldDisplay(row, column.path) }));
+    return projectedPathEntries(row, column.path);
   }
   if (Object.prototype.hasOwnProperty.call(row, column.as) && row[column.as] !== undefined && row[column.as] !== null && row[column.as] !== '') {
-    return pathValueEntries(Array.isArray(row[column.as]) ? row[column.as] : [row[column.as]])
-      .map((entry) => ({ ...entry, rawValue: runtimeRowValue(row, column.as), display: runtimeFieldDisplay(row, column.as) }));
+    return projectedPathEntries(row, column.as);
   }
   if (column.path === 'Class') return pathValueEntries([className || row.Class || '']);
   if (column.path === '_id') return pathValueEntries([(card && card._id !== undefined ? card._id : row._id) || '']);
@@ -72213,8 +72275,7 @@ async function materializeRowPathColumns(cmdbuildExecRequest, pathCache, row, cl
       fullCard = info.card || null;
     }
     const entries = await resolveRowPathColumnValueEntries(cmdbuildExecRequest, pathCache, row, className, fullCard, column);
-    const values = uniqueDisplayValues(entries.map((entry) => entry.value));
-    row[column.as] = values.length ? values.join(column.separator) : '';
+    row[column.as] = pathEntryLabels(entries).join(column.separator);
     setRuntimeRowValue(row, column.as, runtimePathEntriesValue(entries), runtimePathDisplay(entries));
     addColumnOnce(outputColumns, column.as);
   }
@@ -72222,8 +72283,11 @@ async function materializeRowPathColumns(cmdbuildExecRequest, pathCache, row, cl
 }
 
 function runtimePathDisplay(entries) {
-  const info = entries[0]?.display;
-  if (!info || entries.length < 2) return info;
+  // A domain projection is a collection of cards, not a lookupArray. Keep each
+  // card's original label, raw ID(s) and lineage for later projections.
+  const first = entries[0]?.display;
+  const info = entries.some((entry) => entry.lineage) ? { ...first, members: entries } : first;
+  if (!first || entries.length < 2) return info;
   const unique = new Map(entries.map((entry) => [runtimeSemanticKey(entry.rawValue), entry.display]));
   if (unique.size === 1) return info;
   return { ...info, descriptions: Array.from(unique.values(), (item) => item?.descriptions),
@@ -72690,23 +72754,24 @@ async function readRelationCollection(request, path, domains, id, readLimit, lim
   if (previous && (!readStamp || previous.readStamp.readOrder > request.reportSourceCache.verified.refreshOrder)) return previous;
   const options = { bypassSourceMemo: true, verifiedSourceRead: verified };
   const first = await request(query, options);
-  let page = selectionPageEvidence(first, 0, readLimit, null);
+  const scan = verified || request.reportResultState || request.recordReportLimit ? [] : null;
+  let page = reportSourcePageEvidence(first, 0, readLimit, null, scan, query);
+  let reportedStart = first.json?.meta?.start;
   const rows = [...page.rows];
   const ids = new Set();
   const names = new Set(domains.map((domain) => domain.toLowerCase()));
-  const scan = [{ path: query, response: first }];
+  let pages = 1;
   const anonymousPages = new Set();
   let dataPages = 0;
   let probes = 0;
   let total = page.total;
   const finish = async (issue) => {
-    const pages = scan.length;
     countCacheDecision('relationPages', pages);
     countCacheDecision('relationProbes', probes);
     countCacheDecision('relationRows', rows.length);
     // A stable total does not catch shifted offsets. Recheck the same unprojected
     // pages before sharing them. A failed optional check is not a missing page.
-    const verification = !issue && dataPages > 1 && (verified || request.reportResultState || request.recordReportLimit)
+    const verification = !issue && dataPages > 1 && scan
       ? await verifyReportSourcePages(request, scan) : null;
     if (verification && request.reportResultState) request.reportResultState.skipResultCache = true;
     const response = {
@@ -72739,7 +72804,7 @@ async function readRelationCollection(request, path, domains, id, readLimit, lim
       }
     }
     // An ignored offset can otherwise repeat an ID-less foreign page until the REST budget runs out.
-    if (page.rows.length && ids.size === previousIds && scan.at(-1).response.json.meta?.start === undefined) {
+    if (page.rows.length && ids.size === previousIds && reportedStart === undefined) {
       const fingerprint = hashJson(page.rows);
       if (anonymousPages.has(fingerprint)) return finish('page_conflict');
       anonymousPages.add(fingerprint);
@@ -72757,10 +72822,11 @@ async function readRelationCollection(request, path, domains, id, readLimit, lim
     // This is a required data read, even for a one-row lookahead.
     const nextPath = route + '?' + continuation;
     const next = await request(nextPath, options);
-    scan.push({ path: nextPath, response: { json: next.json } });
+    pages++;
     if (isPermissionDeniedStatus(next.statusCode)) throw sharedReportProjectionDenied();
     if (!next.ok || next.json?.success === false || !Array.isArray(next.json?.data)) return finish('probe_failed');
-    page = selectionPageEvidence(next, rows.length, size, total);
+    page = reportSourcePageEvidence(next, rows.length, size, total, scan, nextPath);
+    reportedStart = next.json.meta?.start;
     if (page.conflict) return finish('page_conflict');
     total = page.total;
     if (!rows.length && page.rows.length) return finish('page_conflict');
@@ -72851,7 +72917,7 @@ async function resolveCardPathValues(cmdbuildExecRequest, pathCache, className, 
   }
 
   if (text === 'Class') return [className];
-  if (card && Object.prototype.hasOwnProperty.call(card, text)) return cardAttributeDisplayValues(card, text);
+  if (card && Object.prototype.hasOwnProperty.call(card, text)) return cardAttributeFilterValues(card, text);
   return [];
 }
 
@@ -73258,8 +73324,21 @@ function selectionScanPolicy(step, filters, limits, resultLimit) {
   };
 }
 
+function reportSourcePageHash(response, rows) {
+  const meta = response.json?.meta;
+  return hashJson([rows, responseTotalCount(response), executionPageTotal(response),
+    executionPageCount(meta?.start), executionPageCount(meta?.limit), executionPageCount(meta?.count)]);
+}
+
+function reportSourcePageEvidence(response, start, limit, knownTotal, scan, path) {
+  const page = selectionPageEvidence(response, start, limit, knownTotal);
+  // A probe and the following page may share an offset but have different evidence.
+  scan?.push({ path, start, limit, knownTotal, received: page.rows.length, hash: reportSourcePageHash(response, page.rows) });
+  return page;
+}
+
 // All selection modes need the same evidence: meta.count may only count this page.
-async function requestCardsForSelectionScan(request, className, limit, fields, filter, budget, maxRestCalls, canProbe) {
+async function requestCardsForSelectionScan(request, className, limit, fields, filter, budget, maxRestCalls, canProbe, scan) {
   const rows = [];
   const ids = new Set();
   let pageSize = 1000;
@@ -73292,7 +73371,7 @@ async function requestCardsForSelectionScan(request, className, limit, fields, f
     const response = await requestCardsForSelection(request, className, pageLimit, fields, rows.length, filter);
     if (!response.ok) return response;
     pages++;
-    const page = selectionPageEvidence(response, rows.length, pageLimit, total);
+    const page = reportSourcePageEvidence(response, rows.length, pageLimit, total, scan, response.sourcePath);
     pageSize = page.pageLimit;
     total = page.total;
     if (page.conflict || expectedId !== null && sourceFilterId(page.rows[0]?._id) !== expectedId) issue = 'page_conflict';
@@ -73342,7 +73421,7 @@ async function requestCardsForSelectionScan(request, className, limit, fields, f
       issue = 'probe_failed';
       return finish('completeness_unconfirmed');
     }
-    const next = selectionPageEvidence(probe, start, 1, total);
+    const next = reportSourcePageEvidence(probe, start, 1, total, scan, probePath);
     total = next.total;
     const id = sourceFilterId(next.rows[0]?._id);
     if (ids.has(id)) issue = 'duplicate_id';
@@ -73363,7 +73442,7 @@ async function verifyReportSourcePages(request, pages, maxRestCalls) {
   if (remainingCalls < pages.length) {
     return { issue: 'verification_budget', requiredCalls: pages.length, remainingCalls };
   }
-  for (const { path, response: initial } of pages) {
+  for (const { path, start, limit, knownTotal, received, hash } of pages) {
     request.assertDeadline?.();
     let response;
     try {
@@ -73377,12 +73456,8 @@ async function verifyReportSourcePages(request, pages, maxRestCalls) {
     if (!response.ok || response.json?.success === false || !Array.isArray(response.json?.data)) {
       return { issue: 'probe_failed' };
     }
-    const query = new URLSearchParams(path.slice(path.indexOf('?') + 1));
-    const start = Number(query.get('start'));
-    const page = selectionPageEvidence(response, start, Number(query.get('limit')), null);
-    if (page.conflict ||
-        page.total !== responseTotalCount(initial) || executionPageTotal(response) !== executionPageTotal(initial) ||
-        hashJson(response.json.data) !== hashJson(initial.json.data)) {
+    const page = selectionPageEvidence(response, start, limit, knownTotal);
+    if (page.conflict || page.rows.length !== received || reportSourcePageHash(response, page.rows) !== hash) {
       return { issue: 'source_changed' };
     }
   }
@@ -73391,8 +73466,8 @@ async function verifyReportSourcePages(request, pages, maxRestCalls) {
 
 async function readReportSelectionSource(request, sourceCache, className, limit, fields, filter, budget, maxRestCalls, canProbe, projection) {
   const shareableClass = sourceCache?.shared && SHARED_REPORT_SOURCE_CLASSES.has(className.toLowerCase());
-  const fetchSource = async (reader = request) => {
-    const cards = await requestCardsForSelectionScan(reader, className, limit, fields, filter, budget, maxRestCalls, canProbe);
+  const fetchSource = async (reader = request, scan) => {
+    const cards = await requestCardsForSelectionScan(reader, className, limit, fields, filter, budget, maxRestCalls, canProbe, scan);
     if (shareableClass && cards.json?.data?.some?.((card) => card?._can_read === false)) throw sharedReportProjectionDenied();
     return cards;
   };
@@ -73407,13 +73482,12 @@ async function readReportSelectionSource(request, sourceCache, className, limit,
     const pages = [];
     const readFresh = Object.assign(async (path, options) => {
       const response = await request(path, { ...options, bypassSourceMemo: true, verifiedSourceRead: Boolean(sourceCache.verified) });
-      if (response.ok && response.json?.success !== false && Array.isArray(response.json?.data)) pages.push({ path, response });
-      return response;
+      return verify && response.ok ? { ...response, sourcePath: path } : response;
     }, request, { hasCachedSourceRead: () => false });
-    const cards = await fetchSource(readFresh);
+    const cards = await fetchSource(readFresh, verify ? pages : null);
     const restLists = (request.getRestCallBreakdown?.().lists || 0) - before;
     const rows = cards.json?.data;
-    const multiPage = pages.filter(({ response }) => response.json.data.length > 0).length > 1;
+    const multiPage = pages.filter(({ received }) => received > 0).length > 1;
     let reason = '';
     if (!cards.sourceComplete || !Array.isArray(rows) || restLists < 1) {
       sourceCache.skipResultCache = true;
@@ -73623,6 +73697,7 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
     sourceRead.omittedFilters = originalFilters.length - conditions.size;
   }
   const selectedClasses = new Set();
+  const skippedScanClasses = new Set();
   let scanTruncated = false;
   let scanEvidence;
   let scannedCards = 0;
@@ -73686,10 +73761,23 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
       (!usesResultLimit || scanEvidence.configKey === 'maxSelectionScanRowsMax');
     const evidence = shared ? reportLimitEvidence('maxSelectionScanRows', aggregateScanLimit, scannedCards, 'cards',
       { ...scanEvidence, total: availableTotal }) : scanEvidence;
+    if (skippedScanClasses.size && shared && evidence.reason === 'limit_exceeded') {
+      const stepLabel = cmdbuildExecRequest.safeAccessIssue?.({ kind: 'domain', stepAlias: step.as })?.stepLabel;
+      if (stepLabel) evidence.stepLabel = stepLabel;
+      // Each fetched subclass may be complete, but the combined selection is not.
+      const cache = cmdbuildExecRequest.reportResultState || sourcePolicy.cache;
+      if (cache) {
+        cache.skipResultCache = true;
+        cache.sourceDetail ??= { issue: evidence.reason, requested: aggregateScanLimit, received: scannedCards,
+          total: null, ...(stepLabel && { stepLabel }) };
+        recordPageSourceRead(cache, { status: 'bypass', reason: 'incomplete_source' }, 'cards');
+      }
+    }
     if (evidence) cmdbuildExecRequest.recordReportLimit?.(evidence);
     return {
       scanLimit: shared ? aggregateScanLimit : scanLimit, evidence, scannedRows: scannedCards, availableTotal,
-      classes: uniqueStrings(Array.from(cardsByClass.values()).filter((item) => item.truncated).map((item) => item.className))
+      classes: uniqueStrings(Array.from(cardsByClass.values()).filter((item) => item.truncated).map((item) => item.className)
+        .concat([...skippedScanClasses]))
     };
   };
   const cappedResult = (rowLimitReached = true) => ({
@@ -73764,11 +73852,10 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
         const remainingScan = Math.min(scanLimit, aggregateScanLimit - scannedCards);
         if (remainingScan <= 0) {
           scanTruncated = true;
+          skippedScanClasses.add(className);
           availableTotal = null;
-          scanEvidence ||= reportLimitEvidence('maxSelectionScanRows', aggregateScanLimit, scannedCards, 'cards', {
-            ...(usesResultLimit ? { source: 'runtime-settings', configKey: 'maxSelectionScanRowsMax' } : selectionBudget),
-            reason: 'completeness_unconfirmed'
-          });
+          scanEvidence ||= reportLimitEvidence('maxSelectionScanRows', aggregateScanLimit, scannedCards, 'cards',
+            usesResultLimit ? { source: 'runtime-settings', configKey: 'maxSelectionScanRowsMax' } : selectionBudget);
           continue;
         }
         const atScanMaximum = scannedCards + remainingScan >= scanMaximum;
@@ -73793,7 +73880,11 @@ async function executeSelectCards(cmdbuildExecRequest, step, params, context, li
           }
           throw new Error(`CMDBuild cards request for ${className} failed with status ${cards.statusCode}.`);
         }
-        if (!scanEvidence || cards.evidence?.limitHit && !scanEvidence.limitHit) scanEvidence = cards.evidence;
+        // A later card limit cannot turn an inconsistent page into a displayable prefix.
+        if (!scanEvidence || cards.evidence?.reason === 'completeness_unconfirmed' ||
+            cards.evidence?.limitName === 'maxRestCalls' && !scanEvidence.limitHit) {
+          scanEvidence = cards.evidence;
+        }
         scannedCards += cards.json?.data?.length || 0;
         availableTotal = availableTotal !== null && Number.isSafeInteger(cards.total) ? availableTotal + cards.total : null;
         if (cachedSource?.status !== 'hit') upstreamCards += cards.json?.data?.length || 0;
@@ -74515,29 +74606,38 @@ async function executeEnrichRows(cmdbuildExecRequest, step, params, context, lim
         continue;
       }
       addColumnOnce(columns, column.as);
-      const entries = await resolveEnrichColumnValueEntries(cmdbuildExecRequest, pathCache, row, className, card, column, sourceResolution);
-      const values = uniqueDisplayValues(entries.map((entry) => entry.value));
-      if (!values.length && column.emptyRow === false) {
+      const projected = await resolveEnrichColumnValueEntries(cmdbuildExecRequest, pathCache, row, className, card, column, sourceResolution);
+      const entries = column.multiMode === 'rows' && projected.some(isLookupArrayEntry)
+        ? projected.flatMap(expandLookupEntry) : projected;
+      const hasValue = entries.some((entry) => entry.value);
+      if (!hasValue && column.emptyRow === false) {
         variants = [];
         break;
       }
-      const effectiveValues = values.length ? values : [''];
       if (column.multiMode === 'rows') {
+        const groups = new Map();
+        for (const entry of entries) {
+          if (!entry.value && hasValue) continue;
+          const key = pathEntryKey(entry);
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(entry);
+        }
+        if (!groups.size) groups.set('', []);
         const expanded = [];
         for (const variant of variants) {
-          for (const value of effectiveValues) {
-            const matchingEntries = entries.filter((entry) => displayCardValue(entry.value) === value);
+          for (const [key, matchingEntries] of groups) {
+            const value = matchingEntries[0]?.value || '';
             const next = deriveRuntimeRowSemantics({
               ...variant,
               [column.as]: value
-            }, variant, ['enrich', column.path, matchingEntries.map((entry) => entry.lineage).sort(), value],
+            }, variant, ['enrich', column.path, matchingEntries.map((entry) => entry.lineage).sort(), key],
             { [column.as]: runtimePathEntriesValue(matchingEntries) });
             expanded.push(setRuntimeFieldDisplay(next, column.as, runtimePathDisplay(matchingEntries)));
           }
         }
         variants = expanded;
       } else {
-        const joined = effectiveValues.join(column.separator);
+        const joined = pathEntryLabels(entries).join(column.separator);
         const raw = runtimePathEntriesValue(entries);
         const display = runtimePathDisplay(entries);
         variants = variants.map((variant) => {

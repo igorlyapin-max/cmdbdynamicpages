@@ -1424,38 +1424,56 @@ for (const locale of ['ru', 'en']) {
     });
   });
 
-  test(`Refresh tooltip localizes source details and falls back for unknown issues (${locale})`, async () => {
-    const ru = locale === 'ru';
-    const detail = { issue: 'total_missing', stepLabel: 'Inventory', className: 'Asset', domain: 'AssetSite', direction: 'direct',
-      requested: 50, received: 11, total: null, matched: 0, pages: 2, probes: 1, extra: 'not_for_display' };
-    await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {
-      if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
-        cache: { enabled: true, status: 'read', resultScopeReason: 'paged_viewer' } });
-      return rowPage(query, ['Details ' + query.offset], { total: 2, viewId: 'index', pageCache: {
-        status: query.offset ? 'view' : 'bypass', resultStatus: 'bypass', reason: 'incomplete_source',
-        sourceReason: 'incomplete_source', sourceStatus: query.offset ? 'not_read' : 'bypass',
-        sourceDetail: query.offset ? detail : { issue: 'unknown_issue', stepLabel: 'not_for_display' } } });
-    } }, async (page) => {
-      const status = page.locator('[data-runtime-table-cache-status]');
-      await page.getByText('Details 0', { exact: true }).waitFor();
-      await page.locator('[data-action="runtime-refresh"]').focus();
-      await status.waitFor({ state: 'visible' });
-      assert.match(await status.innerText(), ru ? /Источник прочитан не полностью/ : /Incomplete source data/);
-      assert.doesNotMatch(await status.innerText(), /unknown_issue|not_for_display/);
-      await page.keyboard.press('Escape');
-      await action(page, 'rows-next').click();
-      await page.getByText('Details 1', { exact: true }).waitFor();
-      await page.locator('[data-action="runtime-refresh"]').focus();
-      const text = await status.innerText();
-      assert.match(text, ru ? /повторно не читались.*не передал общее количество.*Шаг: Inventory.*Класс: Asset.*Домен: AssetSite/ :
-        /not read again.*did not return the total count.*Step: Inventory.*Class: Asset.*Domain: AssetSite/);
-      assert.match(text, ru ? /Направление: direct/ : /Direction: direct/);
-      assert.match(text, ru ? /Запрошено: 50.*Получено: 11.*Всего: неизвестно.*Совпадений: 0.*Страниц: 2.*Проверок: 1/ :
-        /Requested: 50.*Received: 11.*Total: unknown.*Matched: 0.*Pages: 2.*Checks: 1/);
-      assert.doesNotMatch(text, /total_missing|incomplete_source|not_for_display|null/);
-      assert.equal(await page.locator('[data-runtime-table-cache-timing]').textContent(), '');
+  for (const [initial, refreshed] of [['known', 'unknown'], ['unknown', 'known']]) {
+    test(`Refresh tooltip keeps ${initial} source details across pages and switches to ${refreshed} on refresh (${locale})`, async () => {
+      const ru = locale === 'ru';
+      const details = {
+        known: { issue: 'total_missing', stepLabel: 'Inventory', className: 'Asset', domain: 'AssetSite', direction: 'direct',
+          requested: 50, received: 11, total: null, matched: 0, pages: 2, probes: 1, extra: 'not_for_display' },
+        unknown: { issue: 'unknown_issue', stepLabel: 'not_for_display' }
+      };
+      await withViewer({ kind: 'dynamic', locale, respond: ({ query, refreshId }) => {
+        if (!query) return shellPayload({ kind: 'dynamic', pageSize: 1 }, [all], {
+          cache: { enabled: true, status: refreshId ? 'refresh' : 'read', resultScopeReason: 'paged_viewer' } });
+        const viewId = query.viewId || (refreshId ? refreshed : initial);
+        return rowPage(query, [viewId + ' ' + query.offset], { total: 2, viewId, pageCache: {
+          reason: 'incomplete_source', sourceReason: 'incomplete_source', sourceDetail: details[viewId],
+          ...(query.viewId ? { status: 'view', resultStatus: 'bypass', sourceStatus: 'not_read' } :
+            { status: 'bypass', sourceStatus: 'bypass' }) } });
+      } }, async (page, calls) => {
+        const status = page.locator('[data-runtime-table-cache-status]');
+        const refresh = page.locator('[data-action="runtime-refresh"]');
+        const checkTooltip = async (viewId, offset) => {
+          await page.getByRole('cell', { name: viewId + ' ' + offset, exact: true }).waitFor();
+          if (offset) assert.equal(calls.at(-1).query.viewId, viewId);
+          await refresh.focus();
+          await assertVisibleInWidth(status, 1280);
+          const text = await status.innerText();
+          assert.equal(text.includes(ru ? 'повторно не читались' : 'were not read again'), Boolean(offset));
+          const fallback = ru ? /Источник прочитан не полностью/ : /Incomplete source data/;
+          if (viewId === 'unknown') {
+            assert.match(text, fallback);
+            assert.doesNotMatch(text, /Inventory|Asset|не передал общее количество|did not return the total count/);
+          } else {
+            assert.doesNotMatch(text, fallback);
+            assert.match(text, ru ? /не передал общее количество.*Шаг: Inventory.*Класс: Asset.*Домен: AssetSite/ :
+              /did not return the total count.*Step: Inventory.*Class: Asset.*Domain: AssetSite/);
+            assert.match(text, ru ? /Направление: direct/ : /Direction: direct/);
+            assert.match(text, ru ? /Запрошено: 50.*Получено: 11.*Всего: неизвестно.*Совпадений: 0.*Страниц: 2.*Проверок: 1/ :
+              /Requested: 50.*Received: 11.*Total: unknown.*Matched: 0.*Pages: 2.*Checks: 1/);
+          }
+          assert.doesNotMatch(text, /unknown_issue|total_missing|incomplete_source|not_for_display|null/);
+          assert.equal(await page.locator('[data-runtime-table-cache-timing]').textContent(), '');
+          await page.keyboard.press('Escape');
+        };
+        await checkTooltip(initial, 0);
+        await action(page, 'rows-next').click();
+        await checkTooltip(initial, 1);
+        await refresh.press('Enter');
+        await checkTooltip(refreshed, 0);
+      });
     });
-  });
+  }
 
   test(`Refresh tooltip separates a source quota refusal from a stored result (${locale})`, async () => {
     await withViewer({ kind: 'dynamic', locale, respond: ({ query }) => {

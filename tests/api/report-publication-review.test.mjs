@@ -3112,6 +3112,21 @@ test('lookupDisplay preserves translated leaves and other paths in a partially a
   assert.deepEqual(result.json.tables[0].rows.map((row) => row.Status), ['Laptop \\ Альфа, Missing', 'Laptop \\ Alpha']);
 });
 
+test('lookupDisplay expands different IDs with the same label into separate hierarchy rows', async (t) => {
+  const { request, spec, cards, catalogs } = await lookupDisplayFixture(t, TABLE, { multiple: true });
+  catalogs.Types.push({ _id: 12, _type: 'Types', description: 'Printer' });
+  Object.assign(catalogs.Models[1], { parent_id: 12, description: 'Alpha' });
+  cards.splice(1);
+  Object.assign(cards[0], { Status: [17, 18], _Status_description: ['Alpha', 'Alpha'], _Status_code: ['A', 'B'] });
+  spec.steps = [{ ...SELECT, as: 'assets' }, {
+    type: 'enrichRows', from: 'assets', as: TABLE.name, columns: [{ path: 'Status', multiMode: 'rows' }]
+  }];
+  spec.result.tables[0] = { ...TABLE, columns: ['Status'] };
+  const result = await request('/templates/LookupPath/run?json=1', { token: 'editor' });
+  assert.equal(result.status, 200, JSON.stringify(result.json));
+  assert.deepEqual(result.json.tables[0].rows, [{ Status: 'Laptop \\ Alpha' }, { Status: 'Printer \\ Alpha' }]);
+});
+
 test('lookupDisplay preserves lookupArray order, column separator and empty values in a final projection', async (t) => {
   const { request, spec, cards, catalogReads } = await lookupDisplayFixture(t, TABLE, { multiple: true });
   Object.assign(cards[0], { Status: [18, 17], _Status_description: ['Beta', 'Alpha'] });
@@ -3177,13 +3192,54 @@ test('lookupDisplay follows both colliding and unprefixed right columns in one j
   ]);
 });
 
+test('lookupDisplay shows one reference lookup label per record in rows, pages and CSV', async (t) => {
+  const column = 'Filial.TKM_ORTPgroup';
+  const label = 'Региональная группа Волга и Юг';
+  const asset = { _id: 1, Filial: 42, _Filial_description: 'Branch', _Filial_code: 'BR' };
+  const report = (table, multiMode) => ({ version: 1, steps: [{ ...SELECT, as: 'assets' },
+    { type: 'enrichRows', from: 'assets', as: TABLE.name, columns: [{ path: column, multiMode }] }],
+    result: { presentation: { csvExport: true }, tables: [{ ...table, columns: [column] }] } });
+  const lookups = [];
+  const paged = report(PAGED, 'join');
+  paged.result.tables[0].presentation = { ...PAGED.presentation, columnLinks: {
+    [column]: { mode: 'link', urlTemplate: '/regions?name=${mysource.value}' }
+  } };
+  const origin = await upstream(t, { GroupRows: report(TABLE, 'rows'), GroupPage: paged }, ({ pathname }) => {
+    if (pathname.includes('/lookup_types/')) lookups.push(pathname);
+    if (pathname.endsWith('/Asset/cards')) return { data: [asset] };
+    if (pathname.endsWith('/Asset/cards/1')) return { data: asset };
+    if (pathname.endsWith('/Asset/attributes')) return { data: [
+      { name: 'Filial', type: 'reference', targetClass: 'Target', active: true, _can_read: true }
+    ] };
+    if (pathname.endsWith('/Target/attributes')) return { data: [
+      { name: 'TKM_ORTPgroup', type: 'lookup', lookupType: 'L_GroupORTP', active: true, _can_read: true }
+    ] };
+    if (pathname.endsWith('/Target/cards/42')) return { data: { _id: 42, TKM_ORTPgroup: 17,
+      _TKM_ORTPgroup_description: label, _TKM_ORTPgroup_code: 'L_GroupORTP_1' } };
+  });
+  const request = await backend(t, origin, null);
+  const ordinary = await request('/templates/GroupRows/run?json=1', { token: 'editor' });
+  assert.equal(ordinary.status, 200, JSON.stringify(ordinary.json));
+  assert.deepEqual(ordinary.json.tables[0].rows, [{ [column]: label }]);
+  const page = (query) => togglePage(request, 'templates', 'GroupPage', query, { token: 'editor' });
+  const first = await page({});
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  assert.deepEqual(first.json.table.rows, [{ [column]: label }]);
+  assert.equal(first.json.table.cellLinks[0][column].href, '/regions?name=' + label);
+  assertCsv(await page({ op: 'exportCsv', viewId: first.json.viewId }), ['"' + column + '"', '"' + label + '"']);
+  assert.deepEqual(lookups, []);
+});
+
 test('lookupDisplay resolves each related lookupArray in table rows and CSV', async (t) => {
   const spec = { version: 1, steps: [{ ...SELECT, as: 'assets' }, {
     type: 'enrichRows', from: 'assets', as: 'items',
     columns: [{ path: '{Owns:Target}.Status', as: 'Models', separator: ' / ' }]
   }], result: { presentation: { csvExport: true }, tables: [{ ...PAGED, columns: ['Models'],
     presentation: { ...PAGED.presentation, lookupDisplay: { Models: 'fullPath' } } }] } };
-  const origin = await upstream(t, { RelatedModels: spec }, ({ pathname }) => {
+  const expanded = { ...spec, steps: [spec.steps[0], { ...spec.steps[1], as: 'related' },
+    { type: 'enrichRows', from: 'related', as: 'items',
+      columns: [{ path: 'Models', multiMode: 'rows', emptyRow: false }] }] };
+  const origin = await upstream(t, { RelatedModels: spec, ExpandedModels: expanded }, ({ pathname }) => {
     if (pathname.endsWith('/domains/Owns')) return { data: { name: 'Owns', source: 'Asset', destination: 'Target' } };
     if (pathname.endsWith('/Asset/cards')) return { data: rows('owner') };
     if (pathname.endsWith('/Asset/cards/1')) return { data: rows('owner')[0] };
@@ -3210,6 +3266,13 @@ test('lookupDisplay resolves each related lookupArray in table rows and CSV', as
   const expected = 'Laptop \\ First / Laptop \\ Alpha / Laptop \\ Last';
   assert.deepEqual(first.json.table.rows, [{ Models: expected }]);
   assertCsv(await page({ op: 'exportCsv', viewId: first.json.viewId }), ['"Models"', '"' + expected + '"']);
+  const expandedPage = (query) => togglePage(request, 'templates', 'ExpandedModels', query, { token: 'editor' });
+  const result = await expandedPage({});
+  assert.equal(result.status, 200, JSON.stringify(result.json));
+  const labels = ['Laptop \\ First', 'Laptop \\ Alpha', 'Laptop \\ Last'];
+  assert.deepEqual(result.json.table.rows, labels.map((Models) => ({ Models })));
+  assertCsv(await expandedPage({ op: 'exportCsv', viewId: result.json.viewId }),
+    ['"Models"', ...labels.map((label) => '"' + label + '"')]);
 });
 
 test('lookupDisplay bypasses the result cache when only the first card supplies a missing label', async (t) => {

@@ -8920,6 +8920,66 @@ test('large-table publication and personal refresh distinguish selector scan and
   assert.deepEqual((await requestJson('GET', snapshotUrl)).json, before.json);
 });
 
+test('a scanLimit between subclasses allows a warned Viewer prefix but never replaces a complete snapshot', async (t) => {
+  const code = 'SubclassScan';
+  const stepLabel = 'Selected assets';
+  const viewer = {
+    version: 1, steps: [{ type: 'selectCards', as: 'assets', title: stepLabel, className: 'Asset', scanLimit: 2 }],
+    result: { tables: [{ name: 'assets', columns: ['Code'], published: true, presentation: { largeTable: { mode: 'all' } } }] }
+  };
+  const spec = publishSpec(viewer);
+  let first = [{ _id: 1, Code: 'A' }];
+  const reads = [];
+  const { templateUrl, snapshotUrl, headers } = await startTemplateRace(t, code, {
+    templates: [templateCard(code, spec), templateCard(code + 'Viewer', viewer)],
+    classes: [{ name: 'Asset', prototype: true, active: true }, { name: 'First', parent: 'Asset', active: true },
+      { name: 'Second', parent: 'Asset', active: true }],
+    responseOverride(url) {
+      const match = /\/classes\/(First|Second)\/cards$/.exec(url.pathname);
+      if (!match) return;
+      reads.push(match[1]);
+      const data = match[1] === 'First' ? first : [{ _id: 3, Code: 'C' }];
+      return { statusCode: 200, body: { data, meta: { total: data.length } } };
+    }
+  });
+  const page = () => requestJson('GET', templateUrl + 'Viewer/table-page?cmdpTable=' +
+    encodeURIComponent(JSON.stringify({ table: 'assets', op: 'rows' })), undefined, headers);
+  const publish = () => publishWithBaseline(templateUrl + '/publish', { savedSpecHash: hashJson(spec) }, headers);
+  const initial = await publish();
+  assert.equal(initial.statusCode, 200, initial.body);
+  const before = await requestJson('GET', snapshotUrl);
+  assert.equal(before.statusCode, 200, before.body);
+  assert.deepEqual(before.json.tables[0].rows, [{ Code: 'A' }, { Code: 'C' }]);
+
+  reads.length = 0;
+  first = [...first, { _id: 2, Code: 'B' }];
+  const partial = await page();
+  assert.equal(partial.statusCode, 200, partial.body);
+  assert.equal(partial.json.incomplete, true);
+  assert.deepEqual(partial.json.table.rows, [{ Code: 'A' }, { Code: 'B' }]);
+  assert.equal(partial.json.pageCache.status, 'bypass');
+  const detail = partial.json.pageCache.sourceDetail;
+  assert.equal(detail.issue, 'limit_exceeded');
+  assert.equal(detail.stepLabel, stepLabel);
+  assert.deepEqual([detail.requested, detail.received, detail.total], [2, 2, null]);
+  assertSnapshotLimitError(await publish(), 'table_result_incomplete', {
+    stepAlias: 'assets', stepLabel, limitName: 'maxSelectionScanRows', configKey: 'scanLimit', effectiveLimit: 2,
+    observed: 2, total: undefined, reason: 'limit_exceeded', limitHit: true
+  });
+  assert.deepEqual((await requestJson('GET', snapshotUrl)).json, before.json);
+  first = [first[0], first[0]];
+  assertSnapshotLimitError(await page(), 'table_result_incomplete', {
+    stepAlias: 'assets', limitName: 'maxSelectionScanRows', reason: 'completeness_unconfirmed', limitHit: false
+  });
+  assert.deepEqual(reads, ['First', 'First', 'First']);
+  first = [first[0]];
+  const exact = await page();
+  assert.equal(exact.statusCode, 200, exact.body);
+  assert.equal(exact.json.incomplete, false);
+  assert.equal(exact.json.pageCache.sourceDetail, undefined);
+  assert.deepEqual(exact.json.table.rows, before.json.tables[0].rows);
+});
+
 test('large-table publication reports only CMDBuild REST calls sent before the budget rejects the next call', async (t) => {
   const code = 'PagedRestBudget';
   const spec = publishSpec({

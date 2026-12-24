@@ -71,7 +71,10 @@ function fixture() {
     if (route.endsWith('/attributes')) return response(data.attributes[route.split('/').at(-2)]);
     if (route.endsWith('/domains/At')) return response({ ...metadata('At'), source: 'Asset', destination: 'Site' });
     if (route.endsWith('/domains/Backup')) return response({ ...metadata('Backup'), source: 'Asset', destination: 'Site' });
-    if (route.endsWith('/Asset/cards')) { reads.lists++; return data.list; }
+    if (route.endsWith('/Asset/cards')) {
+      reads.lists++;
+      return typeof data.list === 'function' ? data.list(new URL(path, 'http://local').searchParams) : data.list;
+    }
     if (route.endsWith('/Asset/cards/1/relations')) {
       reads.relations++;
       return typeof data.relations === 'function' ? data.relations(new URL(path, 'http://local').searchParams) : data.relations;
@@ -92,12 +95,13 @@ function fixture() {
       { proof, deadlineAt: Date.now() + 2000, ...options });
     state.command = store.command;
     const request = Object.assign((path) => upstream(path), {
-      reportSourceCache: state, getRestCallBreakdown: () => ({ ...reads }), maxRelationsPerCard: limits.maxRelationsPerCard
+      reportSourceCache: state, getRestCallBreakdown: () => ({ ...reads }), maxRelationsPerCard: limits.maxRelationsPerCard,
+      getRestCalls: () => reads.lists + reads.relations + reads.cards
     });
     const dependencies = dependencyMapWithHash(proof?.executionSpec || spec);
     return {
       state, request,
-      select: (step = steps[0]) => executeSelectCards(request, step, {}, {}, limits, dependencies, new Set(), false, null, [], { cache: state }),
+      select: (step = steps[0], budget = limits) => executeSelectCards(request, step, {}, {}, budget, dependencies, new Set(), false, null, [], { cache: state }),
       expand: (budget = limits) => executeExpandRelations(request, expand, {}, { items: { rows: [{ Class: 'Asset', _id: 1 }] } }, budget)
     };
   };
@@ -286,6 +290,71 @@ test('only complete relation projections are shared, including empty results and
     }
   }
 });
+
+for (const kind of ['cards', 'relations']) {
+  for (const total of [1001, 5000, 15000]) test(`${kind} replay inherits the first total and caches ${total} rows`, async () => {
+    const { create, data, reads } = fixture();
+    const budget = { ...limits, maxRows: 20000, maxRelationsPerCard: 20000 };
+    const calls = [];
+    const cards = kind === 'cards';
+    data[cards ? 'list' : 'relations'] = (query) => {
+      const start = Number(query.get('start'));
+      const limit = Number(query.get('limit'));
+      calls.push([start, limit]);
+      const rows = Array.from({ length: Math.min(1000, limit, total - start) }, (_, i) => {
+        const id = start + i + 1;
+        return cards ? { _id: id, Code: String(id) } : { ...relation, _id: id, _destinationId: id === total ? 3 : 2 };
+      });
+      return { ok: true, statusCode: 200, json: { success: true, data: rows,
+        meta: { start, count: total, ...(!start ? { total } : {}) } } };
+    };
+    const scan = [];
+    for (let start = 0; start < total; start += 1000) scan.push([start, cards ? 1000 : budget.maxRelationsPerCard + 1 - start]);
+    for (const status of ['miss', 'hit']) {
+      const run = await create({ ...related, user: status, deadlineAt: Date.now() + 30000 });
+      const result = cards ? await run.select(select, budget) : await run.expand(budget);
+      assert.equal(result.truncated, false, run.state.sourceDetail?.issue);
+      assert.equal(result.rows.length, total);
+      assert.equal(result.rows.at(-1).Code, cards ? String(total) : 'alternate');
+      assert.equal(run.state.sourceStatusByKind[kind], status);
+      assert.equal(run.state.skipResultCache, false);
+      assert.deepEqual(calls, [...scan, ...scan]);
+      assert.equal(reads.cards, cards ? 0 : 2);
+    }
+  });
+
+  test(`${kind} replay keeps the total learned by a probe and rejects changed evidence`, async () => {
+    for (const change of ['none', 'probe-total', 'count', 'reported-total', 'duplicate']) {
+      const { create, data } = fixture();
+      const cards = kind === 'cards';
+      const scan = cards ? [[0, 10], [1, 1], [1, 9], [2, 8]] : [[0, 6], [1, 1], [2, 4]];
+      const calls = [];
+      data[cards ? 'list' : 'relations'] = (query) => {
+        const start = Number(query.get('start'));
+        const limit = Number(query.get('limit'));
+        const replay = calls.length >= scan.length;
+        calls.push([start, limit]);
+        const id = replay && change === 'duplicate' && start === 2 ? 1 : start + 1;
+        const row = cards ? { _id: id, Code: String(id) } : { ...relation, _id: id };
+        const meta = { start };
+        if (limit === 1) meta.total = replay && change === 'probe-total' ? 4 : 3;
+        else if (start) {
+          meta.count = replay && change === 'count' ? 4 : 3;
+          if (replay && change === 'reported-total') meta.total = 3;
+        }
+        return { ok: true, statusCode: 200, json: { success: true, data: [row], meta } };
+      };
+      const run = await create(related);
+      const result = cards ? await run.select() : await run.expand();
+      const changed = change !== 'none';
+      assert.equal(result.truncated, changed, change);
+      assert.equal(run.state.sourceDetail?.issue, changed ? 'source_changed' : undefined, change);
+      assert.equal(run.state.sourceStatusByKind[kind], changed ? 'bypass' : 'miss', change);
+      const replayCount = change === 'probe-total' ? 2 : cards && ['count', 'reported-total'].includes(change) ? 3 : scan.length;
+      assert.deepEqual(calls, [...scan, ...scan.slice(0, replayCount)], change);
+    }
+  });
+}
 
 test('complete relation scans use raw offsets and never cache ambiguous pages', async () => {
   for (const scenario of ['total', 'no-total', 'repeat', 'conflict', 'failed', 'unknown-domain']) {

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { executeSelectCards, materializeExtractionTableRows } from '../../scripts/dev-proxy-server.mjs';
+import { buildResultDiagrams, executeEnrichRows, executeMatchRows, executeSelectCards, executeUnionRows,
+  materializeExtractionTableRows } from '../../scripts/dev-proxy-server.mjs';
+import { runtimeRowValue } from '../../scripts/runtime-row-semantics.mjs';
 import { encodeLargeTableKey } from '../../scripts/report-table-pages.mjs';
 
 const classesPath = '/cmdbuild/services/rest/v3/classes';
@@ -29,6 +31,160 @@ function fixture(handler, limits = {}) {
   );
   return { run, requests, evidence };
 }
+
+function branchFixture(branch) {
+  return fixture((path) => {
+    if (path === classesPath) return page([classItem('Asset')], { total: 1 });
+    if (path.endsWith('/Asset/attributes')) return page([
+      { name: 'Filial', type: 'reference', targetClass: 'Branch', active: true }
+    ]);
+    if (path.endsWith('/Asset/cards')) return page([{ _id: 1, Filial: 2, _Filial_description: 'Branch', _Filial_code: 'BR' }], { total: 1 });
+    if (path.endsWith('/Branch/cards/2')) return page({ _id: 2, ...branch });
+    assert.fail('Unexpected read: ' + path);
+  });
+}
+
+test('a reference path projects one label but still filters by lookup code and exposes explicitly selected code', async () => {
+  const path = 'Filial.TKM_ORTPgroup';
+  const description = 'Региональная группа Волга и Юг';
+  const { run, requests } = branchFixture({ TKM_ORTPgroup: 42,
+    _TKM_ORTPgroup_description: description, _TKM_ORTPgroup_code: 'L_GroupORTP_1' });
+  const selected = await run({ columns: [path, 'Filial._TKM_ORTPgroup_code', 'Filial._id'],
+    filters: [{ path, op: 'equals', value: 'L_GroupORTP_1' }] });
+  assert.equal(selected.rows.length, 1);
+  const [row] = selected.rows;
+  assert.equal(row.Filial, 'Branch');
+  assert.equal(row[path], description);
+  assert.equal(runtimeRowValue(row, path), 42);
+  assert.equal(row['Filial._TKM_ORTPgroup_code'], 'L_GroupORTP_1');
+  assert.equal(row['Filial._id'], '2');
+  assert.equal(requests.filter(({ path }) => path.endsWith('/Branch/cards/2')).length, 1);
+  const [diagram] = buildResultDiagrams({ result: { diagrams: [{ name: 'branches',
+    nodeMappings: [{ from: 'asset', fields: { id: '_id', label: path } }] }] } }, { asset: selected }, {}, { maxRows: 10 });
+  assert.equal(diagram.nodes[0].label, description);
+});
+
+test('lookup and reference paths prefer translation, description, code and finally the original value', async () => {
+  const { run } = branchFixture({
+    Region: 5, _Region_description_translation: 'Юг', _Region_description: 'South', _Region_code: 'S',
+    Office: 6, _Office_description: 'Main, office', _Office_code: 'HQ',
+    Other: 7, _Other_code: 'Other code', NoLabel: 8
+  });
+  const columns = ['Region', 'Office', 'Other', 'NoLabel'].map((key) => 'Filial.' + key);
+  const { rows: [row] } = await run({ columns });
+  assert.deepEqual(columns.map((key) => row[key]), ['Юг', 'Main, office', 'Other code', '8']);
+  assert.deepEqual(columns.map((key) => runtimeRowValue(row, key)), [5, 6, 7, 8]);
+});
+
+test('lookup arrays retain per-item labels, custom separators and IDs when reusing a path in rows mode', async () => {
+  const { run } = branchFixture({ Tags: [11, 12, 13], _Tags_description_translation: ['Волга', '', ''],
+    _Tags_description: ['Volga', 'Юг, Восток', ''], _Tags_code: ['A', 'B', 'C'] });
+  const path = 'Filial.Tags';
+  const selected = await run({ columns: [{ path, separator: ' / ' }] });
+  assert.equal(selected.rows[0][path], 'Волга / Юг, Восток / C');
+  assert.deepEqual(runtimeRowValue(selected.rows[0], path), [11, 12, 13]);
+  const { rows } = await executeEnrichRows(assert.fail, { from: 'asset', columns: [{ path, as: 'Label', multiMode: 'rows' }] },
+    {}, { asset: selected }, { maxRows: 10 });
+  assert.deepEqual(rows.map((row) => [row.Label, runtimeRowValue(row, 'Label')]), [['Волга', 11], ['Юг, Восток', 12], ['C', 13]]);
+});
+
+test('selectCards keeps array shape and equal labels until enrichRows expands a lookup', async () => {
+  for (const ids of [[11], [11, 12]]) {
+    const { run } = fixture((path) => {
+      if (path === classesPath) return page([classItem('Asset')], { total: 1 });
+      assert.ok(path.endsWith('/Asset/cards'));
+      return page([{ _id: 1, Tags: ids, _Tags_description: ids.map(() => 'One') }], { total: 1 });
+    });
+    const selected = await run({ columns: [{ path: 'Tags', multiMode: 'rows', separator: ' / ' }] });
+    assert.equal(selected.rows.length, 1);
+    assert.deepEqual(runtimeRowValue(selected.rows[0], 'Tags'), ids);
+    assert.equal(selected.rows[0].Tags, ids.map(() => 'One').join(' / '));
+    const expanded = await executeEnrichRows(assert.fail, { from: 'asset', columns: [{ path: 'Tags', multiMode: 'rows' }] },
+      {}, { asset: selected }, { maxRows: 10 });
+    assert.deepEqual(expanded.rows.map((row) => runtimeRowValue(row, 'Tags')), ids);
+  }
+});
+
+async function projectRelatedLookups(cards, fullPath = true) {
+  const request = async (url) => {
+    const path = url.split('?')[0];
+    if (path === classesPath) return page([classItem('Asset'), classItem('Target')], { total: 2 });
+    if (path.endsWith('/domains/Owns')) return page({ name: 'Owns', source: 'Asset', destination: 'Target' });
+    if (path.endsWith('/Asset/cards/1')) return page({ _id: 1 });
+    if (path.endsWith('/Asset/cards/1/relations')) return page(cards.map(({ _id }) => ({
+      _id, _domain: 'Owns', _sourceType: 'Asset', _sourceId: 1, _destinationType: 'Target', _destinationId: _id
+    })), { total: cards.length });
+    if (path.includes('/Target/cards/')) return page(cards.find((card) => path.endsWith('/' + card._id)));
+    assert.fail('Unexpected read: ' + path);
+  };
+  if (fullPath) request.lookupFields = new Set(['Status']);
+  const limits = { maxRows: 10, maxRelationsPerCard: 10, maxRelationsPerCardMax: 100 };
+  const asset = { rows: [{ Class: 'Asset', _id: 1 }] };
+  const first = await executeEnrichRows(request, { from: 'asset', columns: [
+    { path: '{Owns:Target}.Status', as: 'Regions' }, { path: '{Owns:Target}._id', as: 'Branch' }
+  ] }, {}, { asset }, limits);
+  const project = (columns) => executeEnrichRows(assert.fail, { from: 'first', columns }, {}, { first }, limits);
+  return { first, project };
+}
+
+test('reprojecting related lookup leaves preserves translations and fallback codes with emptyRow false', async () => {
+  for (const parts of [['_description_translation', '_description_translation'], ['_code', '_code'],
+    ['_description_translation', '_code']]) {
+    const { first, project } = await projectRelatedLookups(parts.map((part, i) => ({
+      _id: 41 + i, Status: 17 + i, ['_Status' + part]: 'Label ' + i
+    })));
+    assert.equal(first.rows[0].Regions, 'Label 0, Label 1');
+    const { rows } = await project([{ path: 'Regions', as: 'Final', emptyRow: false, separator: ' / ' }]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].Final, 'Label 0 / Label 1');
+    assert.deepEqual(runtimeRowValue(rows[0], 'Final'), [17, 18]);
+  }
+});
+
+test('lookup arrays from two related cards expand after projection without losing card correlation', async () => {
+  const { first, project } = await projectRelatedLookups([
+    { _id: 41, Status: [17, 18], _Status_description: ['Same', 'South'], _Status_description_translation: ['', 'Юг'] },
+    { _id: 42, Status: [19, 20], _Status_description: ['Same', ''], _Status_code: ['A', 'B'] }
+  ], false);
+  assert.deepEqual(runtimeRowValue(first.rows[0], 'Regions'), [[17, 18], [19, 20]]);
+  const column = { path: 'Regions', as: 'Final', multiMode: 'rows', separator: ' / ' };
+  const { rows } = await project([column]);
+  assert.deepEqual(rows.map((row) => [row.Final, runtimeRowValue(row, 'Final')]),
+    [['Same', 17], ['Юг', 18], ['Same', 19], ['B', 20]]);
+  const joined = await project([{ ...column, multiMode: 'join' }]);
+  assert.equal(joined.rows[0].Final, 'Same / Юг / Same / B');
+  const paired = await project([{ ...column, correlationKey: 'branch' },
+    { path: 'Branch', as: 'Owner', multiMode: 'rows', correlationKey: 'branch' }]);
+  assert.deepEqual(paired.rows.map((row) => [row.Owner, row.Final]), [['41', 'Same / Юг'], ['42', 'Same / B']]);
+});
+
+test('equal lookup descriptions from separate cards do not merge different IDs', async () => {
+  const { first, project } = await projectRelatedLookups([
+    { _id: 41, Status: 17, _Status_description: 'Alpha' },
+    { _id: 42, Status: 18, _Status_description: 'Alpha' }
+  ], false);
+  assert.equal(first.rows[0].Regions, 'Alpha, Alpha');
+  const { rows } = await project([{ path: 'Regions', as: 'Final', multiMode: 'rows' }]);
+  assert.deepEqual(rows.map((row) => runtimeRowValue(row, 'Final')), [17, 18]);
+});
+
+test('lookup IDs and labels survive a match prefix and a common union column', async () => {
+  const { first } = await projectRelatedLookups([
+    { _id: 41, Status: [17, 18], _Status_description_translation: ['Alpha', 'Beta'] },
+    { _id: 42, Status: [19], _Status_code: ['C'] }
+  ]);
+  const limits = { maxRows: 10 };
+  const source = { rows: [{ Parent: 1 }] };
+  const matched = await executeMatchRows({ from: 'source', with: 'first', rightPrefix: 'branch_',
+    rules: [{ leftColumn: 'Parent', rightColumn: '_id', operator: 'equals' }] }, {}, { source, first }, limits);
+  const union = executeUnionRows({ from: 'matched', with: 'first', distinct: false,
+    on: [{ left: 'branch_Regions', right: 'Regions', output: 'Common' }] }, { matched, first }, limits);
+  const { rows } = await executeEnrichRows(assert.fail, { from: 'union', columns: [
+    { path: 'Common', as: 'Final', multiMode: 'rows', emptyRow: false }
+  ] }, {}, { union }, limits);
+  const expected = [['Alpha', 17], ['Beta', 18], ['C', 19]];
+  assert.deepEqual(rows.map((row) => [row.Final, runtimeRowValue(row, 'Final')]), [...expected, ...expected]);
+});
 
 function extraction(count, readPage, fields = ['SerialNumber']) {
   const rows = cards(count).map((card) => ({ Class: 'Asset', ...card }));
@@ -235,6 +391,57 @@ test('selection reports the shared scan budget and totals across subclasses, not
     assert.deepEqual(scan.map((item) => [item.observed, item.total, item.effectiveLimit, item.configKey, item.requested]),
       [[5, 7, 5, configKey, requested]]);
   }
+});
+
+test('selection exhausts the shared scan only when another subclass still needs a read', async () => {
+  for (const [step, limits, configKey] of [
+    [{ scanLimit: 5 }, { maxRows: 10 }, 'scanLimit'],
+    [{}, { maxRows: 5, maxSelectionScanRowsMax: 5 }, 'maxSelectionScanRowsMax']
+  ]) for (const more of [false, true]) {
+    const classes = [classItem('Asset', { prototype: true }), classItem('First', { parent: 'Asset' }),
+      classItem('Second', { parent: 'Asset' })];
+    if (more) classes.push(classItem('Third', { parent: 'Asset' }));
+    const f = fixture((path) => {
+      if (path === classesPath) return page(classes, { total: classes.length });
+      if (path.endsWith('/First/cards')) return page(cards(2), { total: 2 });
+      assert.equal(path, classesPath + '/Second/cards');
+      return page(cards(3, 2), { total: 3 });
+    }, limits);
+    const result = await f.run(step);
+    assert.deepEqual(f.requests.slice(1).map(({ limit }) => limit), [5, 3]);
+    assert.deepEqual(result.rows.map(({ _id }) => _id), [1, 2, 3, 4, 5]);
+    assert.equal(result.truncated, more);
+    assert.equal(result.rowLimitReached, false);
+    if (!more) {
+      assert.equal(result.selectionScan, null);
+      assert.deepEqual(f.evidence, []);
+      continue;
+    }
+    assert.equal(result.selectionScan.availableTotal, null);
+    assert.deepEqual(result.selectionScan.classes, ['Third']);
+    assert.deepEqual(f.evidence, [result.selectionScan.evidence]);
+    const [scan] = f.evidence;
+    assert.equal(scan.limitName, 'maxSelectionScanRows');
+    assert.equal(scan.configKey, configKey);
+    assert.equal(scan.reason, 'limit_exceeded');
+    assert.equal(scan.limitHit, true);
+    assert.deepEqual([scan.effectiveLimit, scan.observed, scan.unit], [5, 5, 'cards']);
+    assert.equal(Object.hasOwn(scan, 'total'), false);
+  }
+});
+
+test('a later subclass hitting the scan limit cannot hide an inconsistent page', async () => {
+  const classes = [classItem('Asset', { prototype: true }),
+    ...['First', 'Second', 'Third'].map((name) => classItem(name, { parent: 'Asset' }))];
+  const f = fixture((path) => {
+    if (path === classesPath) return page(classes, { total: classes.length });
+    if (path.endsWith('/First/cards')) return page(cards(1), { start: 1, total: 1 });
+    assert.equal(path, classesPath + '/Second/cards');
+    return page(cards(1, 1), { total: 2 });
+  }, { maxRows: 5 });
+  const result = await f.run({ scanLimit: 2 });
+  assert.equal(result.truncated, true);
+  assert.deepEqual(f.evidence.map(({ reason, limitHit }) => [reason, limitHit]), [['completeness_unconfirmed', false]]);
 });
 
 test('selection does not invent aggregate totals for missing metadata or reinterpret calls as cards', async () => {
